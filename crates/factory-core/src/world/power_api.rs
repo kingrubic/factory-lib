@@ -2642,6 +2642,15 @@ impl World {
         let arrays = &mut self.active_power_buffer_arrays;
 
         for (idx, network_id, satisfaction) in buffer_networks {
+            // Demand is decided by fullness at the START of the tick, BEFORE
+            // charging: a buffer below capacity is drawing from the network
+            // this tick (it loads the grid at consumer priority), so it must
+            // report charge demand — even if its `charge_rate` tops it back off
+            // within the tick. Deciding on the POST-charge level instead would
+            // let a buffer drained ≤ charge_rate/tick refill silently and never
+            // load the network ("free" charge), under-accounting consumption.
+            let was_full = arrays.charge[idx] >= arrays.capacity[idx];
+
             // Charge based on satisfaction (same formula as StationPowerBuffers)
             if satisfaction > 0 {
                 let energy_scaled = arrays.charge_rate[idx] as u64 * satisfaction;
@@ -2653,12 +2662,11 @@ impl World {
                 arrays.charge[idx] = new_charge as CompactEnergy;
             }
 
-            // Report demand transitions
-            let is_full = arrays.charge[idx] >= arrays.capacity[idx];
-            if !is_full && !arrays.is_charging_online[idx] {
+            // Report demand transitions off the pre-charge fullness.
+            if !was_full && !arrays.is_charging_online[idx] {
                 demand_changes.push((network_id, arrays.charge_rate[idx] as Power, true));
                 arrays.is_charging_online[idx] = true;
-            } else if is_full && arrays.is_charging_online[idx] {
+            } else if was_full && arrays.is_charging_online[idx] {
                 demand_changes.push((network_id, arrays.charge_rate[idx] as Power, false));
                 arrays.is_charging_online[idx] = false;
             }

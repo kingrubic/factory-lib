@@ -403,6 +403,13 @@ impl StationPowerBuffers {
 
             let was_waiting = self.waiting_for_power.get(i);
             let was_empty = self.energy_buffers[i] == 0;
+            // Demand is decided by fullness at the START of the tick, BEFORE
+            // charging: a station buffer below capacity draws from the network
+            // this tick, so it must report charge demand even if `charge_rate`
+            // tops it back off within the tick. Deciding on the post-charge
+            // level would let a buffer drained ≤ charge_rate/tick refill
+            // silently and never load the network ("free" charge).
+            let was_full = self.energy_buffers[i] >= self.energy_capacities[i];
 
             if satisfaction > 0 {
                 // Station accumulates charge_rate energy per tick at 100% satisfaction.
@@ -419,16 +426,16 @@ impl StationPowerBuffers {
                 self.energy_buffers[i] = new_energy as CompactEnergy;
             }
 
-            // Report charging demand transitions on the network.
+            // Report charging demand transitions on the network, off the
+            // pre-charge fullness.
             let charge_rate = self.charge_rates[i] as Power;
             if charge_rate > 0 {
-                let is_full = self.energy_buffers[i] >= self.energy_capacities[i];
-                if !is_full && !self.is_charging_online.get(i) {
+                if !was_full && !self.is_charging_online.get(i) {
                     if let Some(network) = networks.get(network_id.0 as usize) {
                         network.report_consumer_online(charge_rate);
                     }
                     self.is_charging_online.set(i);
-                } else if is_full && self.is_charging_online.get(i) {
+                } else if was_full && self.is_charging_online.get(i) {
                     if let Some(network) = networks.get(network_id.0 as usize) {
                         network.report_consumer_offline(charge_rate);
                     }
@@ -623,12 +630,16 @@ mod tests {
 
     #[test]
     fn reports_offline_when_buffer_full() {
-        // charge_rate=200 → 200/tick, capacity=1000 → fills in 5 ticks
+        // charge_rate=200 → 200/tick, capacity=1000 → fills in 5 ticks, but
+        // demand is reported off PRE-charge fullness: the buffer loads the grid
+        // on the tick it tops off (tick 5) and only reports offline the first
+        // tick it starts full (tick 6). So 6 ticks to settle fully-charged +
+        // offline.
         let (mut buffers, id, network) = make_buffers(1000, 200);
         let satisfactions = [POWER_SCALE];
         let networks: Vec<&PowerNetwork> = vec![&network];
 
-        for _ in 0..5 {
+        for _ in 0..6 {
             buffers.fill_station_buffers(&satisfactions, &networks);
         }
         assert_eq!(buffers.buffer_level(id), 1000);
@@ -652,13 +663,15 @@ mod tests {
 
     #[test]
     fn resumes_online_after_energy_consumed() {
-        // charge_rate=200 → 200/tick, capacity=1000 → fills in 5 ticks
+        // charge_rate=200 → 200/tick, capacity=1000 → fills in 5 ticks; one
+        // extra tick to register the offline transition (demand is decided on
+        // pre-charge fullness, so offline lags the top-off by one tick).
         let (mut buffers, id, network) = make_buffers(1000, 200);
         let satisfactions = [POWER_SCALE];
         let networks: Vec<&PowerNetwork> = vec![&network];
 
-        // Fill to capacity
-        for _ in 0..5 {
+        // Fill to capacity (+1 tick for the offline transition)
+        for _ in 0..6 {
             buffers.fill_station_buffers(&satisfactions, &networks);
         }
         assert_eq!(buffers.buffer_level(id), 1000);
@@ -694,12 +707,13 @@ mod tests {
 
     #[test]
     fn online_charging_demand_empty_when_full() {
-        // charge_rate=200, capacity=1000 → fills in 5 ticks
+        // charge_rate=200, capacity=1000 → fills in 5 ticks; +1 tick for the
+        // offline transition (demand decided on pre-charge fullness).
         let (mut buffers, _id, network) = make_buffers(1000, 200);
         let satisfactions = [POWER_SCALE];
         let networks: Vec<&PowerNetwork> = vec![&network];
 
-        for _ in 0..5 {
+        for _ in 0..6 {
             buffers.fill_station_buffers(&satisfactions, &networks);
         }
 
