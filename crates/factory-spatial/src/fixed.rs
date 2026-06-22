@@ -56,9 +56,16 @@ impl Fixed {
     /// `1.0`.
     pub const ONE: Fixed = Fixed(ONE_RAW);
 
-    /// From a whole-unit integer count.
+    /// From a whole-unit integer count. `n` must fit after the Q-format
+    /// shift (`|n| < 2^(63 - FRAC_BITS)`), else `n << FRAC_BITS` overflows
+    /// `i64`; debug-asserted, since every caller is bounded by
+    /// `i32`-derived deltas (the Manhattan `dx + dy` path).
     #[inline]
     pub const fn from_int(n: i64) -> Self {
+        debug_assert!(
+            n >= -(1i64 << (63 - FRAC_BITS)) && n < (1i64 << (63 - FRAC_BITS)),
+            "from_int input overflows the Q-format shift"
+        );
         Fixed(n << FRAC_BITS)
     }
 
@@ -141,8 +148,11 @@ impl Fixed {
     }
 
     /// `ceil(self / divisor)` as an integer, in `u128` (caller saturates).
-    /// Assumes `self ≥ 0` and `divisor > 0` — the trip-cost
-    /// `ticks = ceil(distance / distance_per_tick)` shape.
+    /// Assumes `self ≥ 0` — the trip-cost
+    /// `ticks = ceil(distance / distance_per_tick)` shape. `divisor == 0`
+    /// returns `0` (the caller's `per_tick == 0 ⇒ instant` case) rather than
+    /// panicking; `debug_assert`-guarded since every caller already gates
+    /// `per_tick > 0`.
     #[inline]
     pub fn div_ceil_int(self, divisor: u64) -> u128 {
         debug_assert!(self.0 >= 0, "distance is non-negative");
@@ -150,6 +160,9 @@ impl Fixed {
             divisor > 0,
             "divisor is positive (caller gates per_tick > 0)"
         );
+        if divisor == 0 {
+            return 0;
+        }
         let denom = (ONE_RAW as u128) * divisor as u128;
         (self.0 as u128).div_ceil(denom)
     }

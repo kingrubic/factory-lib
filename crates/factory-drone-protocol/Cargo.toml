@@ -14,12 +14,10 @@ factory-core = { workspace = true }
 # Already reachable transitively via `factory-drone`; the direct dep lets
 # the const's type name it.
 factory-addon-types = { workspace = true }
-# factory-drone Step 5c-ii: the `Spatial*` carriers moved to
-# `factory-drone`; this crate re-exports them FROM there (one-way
-# `factory-drone-protocol → factory-drone`; no back-edge ⇒ no
-# Cargo cycle — MF3). `CancelOp`/`CancelFlightRef` stay in
-# `factory_core::drone::effect` (generic vocab); their re-export is
-# unchanged.
+# The `Spatial*` carriers + the drone wire enums (`FlightInfo`,
+# `CancelOp`, `CancelFlightRef`, …) live in `factory-drone`; this crate
+# re-exports them FROM there (one-way `factory-drone-protocol →
+# factory-drone`; no back-edge ⇒ no Cargo cycle).
 factory-drone = { workspace = true }
 rkyv = { workspace = true }
 

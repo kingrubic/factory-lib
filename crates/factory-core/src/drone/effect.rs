@@ -44,7 +44,7 @@
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
 //!
 //! The cancel-lane wire carriers (`CancelOp` / `CancelFlightRef`) live
-//! in `factory-spatial` next to their subset sibling
+//! in `factory-drone` next to their subset sibling
 //! `DemandExpired` — consumer vocabulary, never read by core (the
 //! cancel sweeps here take a bare correlation + kind mask).
 

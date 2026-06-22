@@ -14,7 +14,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// Saturating cast `u128` → `u32`. The trip-cost outputs are `u32`
 /// (`CompactEnergy` / `Ticks`); the fixed-point cost helpers
 /// ([`Fixed::mul_ceil_int`] / [`Fixed::div_ceil_int`]) return `u128` so large
-/// 3-D coordinate distances can't overflow mid-computation (codex-r1).
+/// coordinate distances can't overflow mid-computation.
 #[inline]
 fn saturating_u32(v: u128) -> u32 {
     v.min(u32::MAX as u128) as u32
