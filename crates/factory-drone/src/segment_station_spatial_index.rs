@@ -55,7 +55,7 @@ use std::collections::BTreeSet;
 
 use factory_core::drone::DroneError;
 use factory_core::utils::PackedBitmap;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{DroneNetworkId, StationId, TICK_NEVER, Ticks, TransportMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 

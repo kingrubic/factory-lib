@@ -36,7 +36,7 @@ use std::time::Instant;
 
 use factory_core::drone::effect::EffectKind;
 use factory_drone::{FlightDirection, FlightInfo};
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
     Ticks, TransportMode,

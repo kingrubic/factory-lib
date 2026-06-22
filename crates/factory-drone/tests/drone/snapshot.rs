@@ -16,7 +16,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
 use factory_drone::SpatialSim;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId, StorageId, WorldId,
@@ -234,7 +234,7 @@ fn build_demander_segment(
 fn drone_mid_flight_roundtrip() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);

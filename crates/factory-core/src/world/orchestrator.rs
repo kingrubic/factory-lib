@@ -20,7 +20,7 @@ use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
-use factory_spatial_types::{WorldCoords, WorldGeometry};
+use factory_spatial::{WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
     EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
@@ -3118,7 +3118,7 @@ mod storage_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3276,7 +3276,7 @@ mod connection_buffer_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3445,7 +3445,7 @@ mod router_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3609,7 +3609,7 @@ mod belt_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3820,7 +3820,7 @@ mod factory_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId, factory_types::SlotLimitConfigId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let seg_id = universe
             .add_segment(
@@ -4085,7 +4085,7 @@ mod power_consumer_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -4259,7 +4259,7 @@ mod station_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -4493,7 +4493,7 @@ mod world_network_sidecar_tests {
 
     fn make_world() -> (Universe, WorldId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         // Most power-network tests also need a segment (for factories
         // that might later attach to nodes). Add one.
         let _: SegmentId = universe
@@ -4910,7 +4910,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_fresh_allocate_starts_at_generation_zero() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let id = universe.world_mut(world).unwrap().add_energy_buffer(1_000);
         assert_eq!(
             universe
@@ -4927,7 +4927,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let id0 = universe.world_mut(world).unwrap().add_energy_buffer(1_000);
         universe
             .world_mut(world)
@@ -4967,7 +4967,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_validate_rejects_tombstoned_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let id = universe.world_mut(world).unwrap().add_energy_buffer(1_000);
         universe
             .world_mut(world)
@@ -4983,7 +4983,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let bogus = EnergyBufferId::new(42);
         let err = universe
             .validate_energy_buffer_ref(world, bogus, 0)
@@ -4998,7 +4998,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_consumer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let id0 = universe.world_mut(world).unwrap().add_passive_consumer(100);
         universe
             .world_mut(world)
@@ -5028,7 +5028,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_consumer_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let bogus = PassiveConsumerId::new(99);
         let err = universe
             .validate_passive_consumer_ref(world, bogus, 0)
@@ -5043,7 +5043,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_generator_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let id0 = universe
             .world_mut(world)
             .unwrap()
@@ -5081,7 +5081,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_generator_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let bogus = PassiveGeneratorId::new(7);
         let err = universe
             .validate_passive_generator_ref(world, bogus, 0)
@@ -5096,7 +5096,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn cyclic_generator_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let node = {
             let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -5144,7 +5144,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn cyclic_generator_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let bogus = CyclicGeneratorId::new(3);
         let err = universe
             .validate_cyclic_generator_ref(world, bogus, 0)
@@ -5159,7 +5159,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn active_power_buffer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let id0 = universe
             .world_mut(world)
             .unwrap()
@@ -5197,7 +5197,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn active_power_buffer_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let bogus = ActivePowerBufferId::new(5);
         let err = universe
             .validate_active_power_buffer_ref(world, bogus, 0)

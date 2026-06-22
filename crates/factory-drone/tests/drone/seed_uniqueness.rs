@@ -33,7 +33,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_drone::SpatialSim;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltSpeed, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationSlotId,
     StorageId,

@@ -3,7 +3,7 @@
 //! These tests verify the coordinate system and `TransportCostConfig` behavior.
 
 use factory_drone::{SpatialSim, TransportCostConfig};
-use factory_spatial_types::{Fixed, GlobalPosition};
+use factory_spatial::{Fixed, GlobalPosition};
 
 // Note: Tests for set_station_coords/station_coords require actual stations
 // to be created via segment.add_station(). Those APIs are tested indirectly
@@ -60,7 +60,7 @@ fn transport_cost_config_registry_via_world() {
 
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let config_id = spatial.add_transport_cost_config(TransportCostConfig {
         local_static_energy: 10,
         local_energy_per_distance: 5,

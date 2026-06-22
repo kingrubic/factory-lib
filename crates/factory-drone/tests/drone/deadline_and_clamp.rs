@@ -13,7 +13,7 @@ use factory_drone::policy::{
 };
 use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
 use factory_drone::transport_cost::TransportCostConfig;
-use factory_spatial_types::{GlobalPosition, WorldCoords};
+use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     PortId, PowerConsumerId, RequestId, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
     tick_is_after,

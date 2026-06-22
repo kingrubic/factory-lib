@@ -6,7 +6,7 @@
 //!
 //! Cost configuration and registries are in [`crate::transport_cost`].
 
-use factory_spatial_types::{Fixed, GlobalPosition};
+use factory_spatial::{Fixed, GlobalPosition};
 use factory_types::TransportMode;
 
 // =============================================================================
@@ -53,7 +53,7 @@ impl TransportDistance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_spatial_types::{LocalCoords, WorldCoords};
+    use factory_spatial::{LocalCoords, WorldCoords};
 
     #[test]
     fn same_world_is_local() {

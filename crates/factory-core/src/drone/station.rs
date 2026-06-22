@@ -9,7 +9,7 @@ use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, ItemType, PowerConsumerId,
     SegmentId, SlotLimitConfigId, StationGeneration, StationId, StationRef, StationSlotId,

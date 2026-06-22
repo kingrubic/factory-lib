@@ -1166,7 +1166,7 @@ mod tests {
     use super::*;
     use factory_core::drone::config::{StationConfig, StationSlotConfig};
     use factory_core::power::StationPowerBuffers;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{DroneNetworkId, PowerNetworkId, SegmentId, SlotLimitConfigId, StationId};
 
     fn segment_id() -> SegmentId {

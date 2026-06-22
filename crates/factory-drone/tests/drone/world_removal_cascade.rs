@@ -26,7 +26,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_drone::{FlightStatus, SpatialSim};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,

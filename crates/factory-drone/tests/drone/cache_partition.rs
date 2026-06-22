@@ -21,7 +21,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{StationSpec, Universe};
 use factory_drone::SpatialSim;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId};
 
 use super::super::common::{

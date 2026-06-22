@@ -206,9 +206,9 @@ impl std::error::Error for DroneError {}
 
 use factory_types::SegmentId;
 
-// `DroneModeConfig` lives in `factory-spatial-types` (it is the
+// `DroneModeConfig` lives in `factory-spatial` (it is the
 // conservation-invariant RHS — consumer-domain). Callers `use
-// factory_spatial_types::DroneModeConfig` explicitly; there is
+// factory_spatial::DroneModeConfig` explicitly; there is
 // intentionally no re-export from `factory_core::drone`, keeping the
 // substrate↔consumer boundary explicit at the import line.
 pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};

@@ -7,7 +7,7 @@
 //! consumer-domain and lives here.
 
 use crate::transport::TransportDistance;
-use factory_spatial_types::Fixed;
+use factory_spatial::Fixed;
 use factory_types::{CompactEnergy, Ticks, TransportCostConfigId, TransportMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -327,7 +327,7 @@ impl TripCost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_spatial_types::{Fixed, GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial::{Fixed, GlobalPosition, LocalCoords, WorldCoords};
 
     fn test_config() -> TransportCostConfig {
         TransportCostConfig {

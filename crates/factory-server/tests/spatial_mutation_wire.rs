@@ -34,7 +34,7 @@ use factory_drone_protocol::SpatialTick;
 use factory_protocol::CancelScheduledMutation;
 use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::StationSlotId;
 use factory_types::{
     DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationGeneration,
@@ -56,7 +56,7 @@ struct Setup {
 
 fn setup(num_clients: usize) -> Setup {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
     let _network = universe.network_for_node(power_node).unwrap();
     let pg = universe
@@ -949,7 +949,7 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
         .server
         .universe_and_spatial_both_mut()
         .0
-        .add_world(factory_spatial_types::WorldCoords::default());
+        .add_world(factory_spatial::WorldCoords::default());
     let client_b = ClientHandle(2);
     s.server.register_client_for_test(client_b, &[world_b]);
 

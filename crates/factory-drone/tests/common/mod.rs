@@ -34,7 +34,7 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::{FlightDirection, FlightInfo};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId, ITEM_SIZE,
     ItemType, Power, PowerConsumerId, PowerNetworkRef, PowerNodeRef, RequestId, SegmentId,
@@ -739,7 +739,7 @@ fn setup_powered_world_with(
     } else {
         Universe::new()
     };
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let (power_node, network) = add_power_network_in(&mut universe, world, power);
     (universe, world, power_node, network)
 }

@@ -25,7 +25,7 @@ use factory_core::world::{
     CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
     SegmentMutationBatch, Universe,
 };
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
     StationGeneration, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,

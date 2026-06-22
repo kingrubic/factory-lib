@@ -39,7 +39,7 @@ const FULL_TICKS: u32 = 2500;
 /// power requirements.
 fn run_dense_connection(num_producers: usize, simulation_ticks: u32) {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
@@ -81,7 +81,7 @@ fn dense_connection_50_inputs_stress_full() {
 /// Same high fan-in scenario with mixed belt speeds to exercise timing edge cases
 fn run_dense_connection_various_belt_speeds(num_producers: usize, simulation_ticks: u32) {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)

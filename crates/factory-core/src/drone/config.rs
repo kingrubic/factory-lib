@@ -2,7 +2,7 @@
 //!
 //! Station configuration (`StationConfig`, `StationSlotConfig`) defines
 //! per-station structure. The drone-count slice (`DroneModeConfig`)
-//! lives in `factory-spatial-types` (closed-core
+//! lives in `factory-spatial` (closed-core
 //! boundary: consumer-domain — only the spatial scheduler
 //! reads `drone_count` for the conservation invariant). Per-network
 //! transport cost configuration (`TransportCostConfig`,
@@ -206,9 +206,9 @@ impl StationSlotConfig {
 // Station Configuration
 // =============================================================================
 
-// `DroneModeConfig` lives in `factory-spatial-types` (closed-core
+// `DroneModeConfig` lives in `factory-spatial` (closed-core
 // boundary: it is the conservation-invariant RHS;
-// consumer-domain). Callers `use factory_spatial_types::DroneModeConfig`.
+// consumer-domain). Callers `use factory_spatial::DroneModeConfig`.
 
 /// Immutable configuration for a logistics station — substrate-only.
 ///

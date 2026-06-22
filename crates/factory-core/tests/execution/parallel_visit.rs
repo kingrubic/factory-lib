@@ -27,7 +27,7 @@ fn for_each_segment_parallel_visits_once_with_sticky_wave_affinity() {
     const CALLS: usize = 6;
 
     let mut universe = Universe::new_with_threads(WORKERS);
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let mut ids: Vec<SegmentId> = Vec::with_capacity(SEGMENTS);
     for _ in 0..SEGMENTS {
         ids.push(

@@ -17,7 +17,7 @@ use factory_core::utils::wake_trace;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
-use factory_spatial_types::{GlobalPosition, WorldCoords};
+use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, RequestId, ScheduledMutationHandle, SegmentId,
     StationId, StationRef, StationSlotId, Ticks, TransportMode,

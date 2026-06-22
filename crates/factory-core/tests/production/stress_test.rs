@@ -507,7 +507,7 @@ fn build_merging_segment(
 fn run_dense_world(num_producers: usize, num_ticks: u32) {
     // Use parallel execution with 4 threads
     let mut universe = Universe::new_with_threads(4);
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     // Create power nodes and networks
     let seg1_factories = num_producers * (NUM_LAYERS + 1);
     let seg2_factories = num_producers * (NUM_LAYERS + 1);
@@ -702,7 +702,7 @@ fn stress_test_large_factory_count() {
 
     // Create universe with power network
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     // Create power node and network
     let power_node_id = {
         let __w = world;

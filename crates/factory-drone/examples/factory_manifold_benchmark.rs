@@ -64,7 +64,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_drone::{SpatialSim, TransportCostConfig};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNetworkRef, PowerNodeRef, SegmentId,
     SlotLimitConfigId, StationId, StationSlotId, StorageId, StorageRef,
@@ -522,7 +522,7 @@ fn main() {
     // Build universe
     let mut universe = Universe::new_with_threads(config.thread_count);
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
 
     // Stack size scales with N so each belt carries enough items per tick to match
     // factory demand. Each segment produces N/10 items/tick; the supply chain must sustain

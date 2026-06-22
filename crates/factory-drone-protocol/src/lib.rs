@@ -218,7 +218,7 @@ impl SpatialTick {
 ///   `SetStationDroneCount` ops from core's apply (which becomes a
 ///   pure push — no dirty/wake) into the spatial drain's on-success
 ///   wake + post-spatial-drop `mark_stations_dirty_batch` pass.
-///   `DroneModeConfig` relocates to `factory-spatial-types` (leaf).
+///   `DroneModeConfig` relocates to `factory-spatial` (leaf).
 ///   `StationSpec` widens with 2 top-level fields (`local_drones` /
 ///   `global_drones`); `StationConfig` shrinks to substrate-only;
 ///   `StationInfoCoreFields` drops 4 drone count fields (joined
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
         use factory_drone::{FlightDirection, FlightInfo};
-        use factory_spatial_types::GlobalPosition;
+        use factory_spatial::GlobalPosition;
         use factory_types::{
             DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
             TransportMode,

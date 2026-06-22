@@ -12,7 +12,7 @@ use std::collections::btree_map::Entry;
 
 use crate::messages::CapacityUpdate;
 use crate::transport::TransportDistance;
-use factory_spatial_types::{Fixed, GlobalPosition};
+use factory_spatial::{Fixed, GlobalPosition};
 use factory_types::{
     CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode, tick_is_after,
     tick_later,
@@ -765,7 +765,7 @@ impl SupplierCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_spatial_types::{LocalCoords, WorldCoords};
+    use factory_spatial::{LocalCoords, WorldCoords};
     use factory_types::{DroneNetworkId, SegmentId, StationId};
 
     fn make_station(segment: usize, local: u16) -> StationRef {

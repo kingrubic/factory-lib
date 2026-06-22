@@ -3767,7 +3767,7 @@ fn manual_phases_match_convenience_tick() {
 fn station_cache_round_trip_populates_after_observe_and_tick() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -3870,7 +3870,7 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
 fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{StationId, StationSlotId, Ticks};
 
     let mut host = ListenHost::new();
@@ -3961,7 +3961,7 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
 fn station_cache_unobserve_drops_entry() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -4021,7 +4021,7 @@ fn station_cache_unobserve_drops_entry() {
 fn station_cache_pruned_on_removal_commit() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -4147,7 +4147,7 @@ fn station_cache_set_observation_populates_via_declarative_api() {
     use factory_client::ObservationSet;
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{StationId, StationRef};
 
     let mut host = ListenHost::new();
@@ -4202,7 +4202,7 @@ fn station_cache_set_observation_drops_unobserved_stations() {
     use factory_client::ObservationSet;
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{StationId, StationRef};
 
     let mut host = ListenHost::new();
@@ -4272,7 +4272,7 @@ fn station_cache_set_observation_drops_unobserved_stations() {
 fn station_cache_clear_observation_drops_stations() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -5332,7 +5332,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
     use factory_drone::{FlightDirection, FlightInfo};
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
     };
@@ -5552,7 +5552,7 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
     use factory_drone::{FlightDirection, FlightInfo};
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
     };
@@ -5733,7 +5733,7 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
 fn spatial_world_state_hash_detects_drone_count_divergence() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{SegmentId, StationId, TransportMode};
 
     // Setup helper: build a fresh ListenHost with one drone-owning

@@ -22,7 +22,7 @@ fn current_drone_generation(spatial: &SpatialSim, id: DroneNetworkId) -> Option<
 fn drone_fresh_allocate_starts_at_generation_zero() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let id = spatial.add_drone_network();
     assert_eq!(current_drone_generation(&spatial, id), Some(0));
 }
@@ -31,7 +31,7 @@ fn drone_fresh_allocate_starts_at_generation_zero() {
 fn drone_multiple_allocates_grow_sidecar_without_bumping() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let a = spatial.add_drone_network();
     let b = spatial.add_drone_network();
     let c = spatial.add_drone_network();
@@ -45,7 +45,7 @@ fn drone_multiple_allocates_grow_sidecar_without_bumping() {
 fn drone_validate_accepts_current_generation() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let id = spatial.add_drone_network();
     spatial.validate_drone_network_ref(id, 0).unwrap();
 }
@@ -56,7 +56,7 @@ fn drone_validate_rejects_generation_mismatch_on_live_slot() {
     // a non-zero generation on a freshly-allocated slot.
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let id = spatial.add_drone_network();
     let err = spatial.validate_drone_network_ref(id, 7).unwrap_err();
     match err {
@@ -76,7 +76,7 @@ fn drone_validate_rejects_generation_mismatch_on_live_slot() {
 fn drone_validate_rejects_out_of_range_with_not_found() {
     let mut universe = Universe::new();
     let spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let bogus = DroneNetworkId::new(99);
     let err = spatial.validate_drone_network_ref(bogus, 0).unwrap_err();
     assert!(matches!(err, StaleRefError::NotFound { .. }));
@@ -86,7 +86,7 @@ fn drone_validate_rejects_out_of_range_with_not_found() {
 fn drone_rkyv_roundtrip_preserves_sidecar() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     let a = spatial.add_drone_network();
     let b = spatial.add_drone_network();
 

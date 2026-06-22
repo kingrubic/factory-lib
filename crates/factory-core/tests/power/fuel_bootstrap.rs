@@ -39,7 +39,7 @@ const CONSUMER_CYCLE_TICKS: u16 = 5;
 #[test]
 fn fuel_generator_enables_powered_factories() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
@@ -147,7 +147,7 @@ fn fuel_generator_enables_powered_factories() {
 #[test]
 fn no_power_without_fuel() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
@@ -219,7 +219,7 @@ fn no_power_without_fuel() {
 #[test]
 fn consumer_on_empty_network_remains_idle() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node - network has zero generation capacity
@@ -286,7 +286,7 @@ fn consumer_on_empty_network_remains_idle() {
 #[test]
 fn fuel_depletion_stops_consumer_production() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node_id = {

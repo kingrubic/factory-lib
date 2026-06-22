@@ -9,7 +9,7 @@ use factory_core::world::mutation::{
     SegmentMutationBatch, StationSpec,
 };
 use factory_drone::SpatialSim;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     CompactEnergy, DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId,
     StationRef, StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
@@ -28,7 +28,7 @@ fn setup_world() -> (
 ) {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

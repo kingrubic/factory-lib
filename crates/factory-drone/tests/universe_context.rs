@@ -19,7 +19,7 @@
 
 use factory_core::world::{Universe, UniverseContext};
 use factory_drone::{SpatialSim, SpatialUniverseContext};
-use factory_spatial_types::WorldCoords;
+use factory_spatial::WorldCoords;
 use factory_types::ResearchTypeId;
 
 fn seeded_server_universe() -> (Universe, SpatialSim) {
@@ -39,7 +39,7 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
     // FlightInfo directly (bypassing the scheduler) — this test
     // exercises the wire shape, not the simulation.
     use factory_drone::{FlightDirection, FlightInfo};
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial::GlobalPosition;
     use factory_types::{
         DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
         TransportMode,

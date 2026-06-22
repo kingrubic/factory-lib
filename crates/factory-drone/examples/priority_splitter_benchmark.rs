@@ -191,7 +191,7 @@ fn main() {
 
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     universe.set_stack_size_config(StackSizeConfig::new(1));
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 

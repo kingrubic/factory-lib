@@ -54,7 +54,7 @@ use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_drone::SpatialSim;
 use factory_drone::composition::{Addon, CompositionDriver};
 use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, ItemType, PortId, Power, RequestId, SegmentId, SlotLimitConfigId, StationId,
     StationSlotId, Ticks,

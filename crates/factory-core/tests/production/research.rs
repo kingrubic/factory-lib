@@ -26,7 +26,7 @@ const RESEARCH_BLUE: ResearchTypeId = ResearchTypeId(1);
 #[test]
 fn source_factory_accumulates_research() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -76,7 +76,7 @@ fn source_factory_accumulates_research() {
 #[test]
 fn multiple_research_types_accumulate_independently() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -130,7 +130,7 @@ fn multiple_research_types_accumulate_independently() {
 #[test]
 fn drain_returns_points_and_resets() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -189,7 +189,7 @@ fn drain_returns_points_and_resets() {
 #[test]
 fn factory_without_research_does_not_contribute() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -229,7 +229,7 @@ fn factory_without_research_does_not_contribute() {
 #[test]
 fn no_power_means_no_research() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -263,7 +263,7 @@ fn no_power_means_no_research() {
 #[test]
 fn sink_factory_with_research_accumulates() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -312,7 +312,7 @@ fn sink_factory_with_research_accumulates() {
 #[test]
 fn multi_segment_research_merges() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -384,7 +384,7 @@ fn tick_once_standalone(universe: &mut Universe) {
 #[test]
 fn research_cap_blocks_production() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -445,7 +445,7 @@ fn research_cap_blocks_production() {
 #[test]
 fn research_cap_raise_resumes_production() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -510,7 +510,7 @@ fn research_cap_raise_resumes_production() {
 #[test]
 fn drain_unblocks_capped_research() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -574,7 +574,7 @@ fn drain_unblocks_capped_research() {
 #[test]
 fn research_cap_zero_blocks_immediately() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -624,7 +624,7 @@ fn research_cap_zero_blocks_immediately() {
 #[test]
 fn uncapped_types_unaffected() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -697,7 +697,7 @@ fn uncapped_types_unaffected() {
 #[test]
 fn remove_cap_unblocks() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -756,7 +756,7 @@ fn remove_cap_unblocks() {
 #[test]
 fn multi_segment_research_cap() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -818,7 +818,7 @@ fn research_slightly_overshoots_cap() {
     // Within a single tick, research can slightly exceed the cap.
     // The blocked set is computed BEFORE segment execution.
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -872,7 +872,7 @@ fn research_slightly_overshoots_cap() {
 /// return (universe, segment_id, factory_id).
 fn setup_no_recipe_factory() -> (Universe, factory_types::SegmentId, factory_types::FactoryId) {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1078,7 +1078,7 @@ fn clear_recipe_stops_research() {
 #[test]
 fn multiple_research_contributions_per_recipe() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1126,7 +1126,7 @@ fn multiple_research_contributions_per_recipe() {
 #[test]
 fn research_blocked_any_type_blocks_factory() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

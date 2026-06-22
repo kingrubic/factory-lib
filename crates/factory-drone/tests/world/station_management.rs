@@ -11,7 +11,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_drone::SpatialSim;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, WorldId};
 
 const ITEM_A: ItemType = 1;
@@ -24,7 +24,7 @@ fn setup_world_with_drone_network() -> (
 ) {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

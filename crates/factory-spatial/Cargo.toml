@@ -1,0 +1,14 @@
+[package]
+name = "factory-spatial"
+description = "Spatial-topology substrate for factory-lib: world/local coordinates, global position, the deterministic fixed-point distance metric, and DroneModeConfig — the position-aware building block consumers (the factory-drone subsystem, future combat) layer on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+factory-types = { workspace = true }
+serde = { workspace = true }
+rkyv = { workspace = true }
+
+[lints]
+workspace = true

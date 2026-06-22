@@ -8,7 +8,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_drone::SpatialSim;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId};
 
 const ITEM_A: ItemType = 1;
@@ -28,7 +28,7 @@ const ITEM_A: ItemType = 1;
 fn station_charging_counts_as_demand() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -132,7 +132,7 @@ fn station_charging_counts_as_demand() {
 fn station_demand_causes_brownout() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -207,7 +207,7 @@ fn station_demand_causes_brownout() {
 fn remove_segment_cleans_up_station_demand() {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {

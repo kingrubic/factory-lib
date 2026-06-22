@@ -34,7 +34,7 @@ fn empty_segment() -> Segment {
 fn round_trip_item_flow_after_reconnection() {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
 
     // Power setup
     let power_node = factory_types::PowerNodeRef::new(

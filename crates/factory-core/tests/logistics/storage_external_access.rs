@@ -144,7 +144,7 @@ fn push_stacks_via_queue(
 #[test]
 fn storage_info_returns_raw_slots() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -172,7 +172,7 @@ fn storage_info_returns_raw_slots() {
 #[test]
 fn storage_info_nonexistent_returns_none() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -195,7 +195,7 @@ fn storage_info_nonexistent_returns_none() {
 #[test]
 fn storage_info_includes_cursor_positions() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -225,7 +225,7 @@ fn storage_info_includes_cursor_positions() {
 #[test]
 fn storage_set_slot_swap_different_type() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -246,7 +246,7 @@ fn storage_set_slot_swap_different_type() {
 #[test]
 fn storage_set_slot_merge_same_type() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg64 = slot_cfg(&mut universe, 64);
     let segment = SegmentBuilder::new()
         .storage(10, cfg64)
@@ -267,7 +267,7 @@ fn storage_set_slot_merge_same_type() {
 #[test]
 fn storage_set_slot_places_at_exact_index() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -292,7 +292,7 @@ fn storage_set_slot_places_at_exact_index() {
 #[test]
 fn storage_take_slot_removes_stack() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -318,7 +318,7 @@ fn storage_take_slot_removes_stack() {
 #[test]
 fn storage_take_slot_empty_returns_none() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -337,7 +337,7 @@ fn storage_take_slot_empty_returns_none() {
 #[test]
 fn storage_push_stacks_all_fit() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
@@ -357,7 +357,7 @@ fn storage_push_stacks_all_fit() {
 #[test]
 fn storage_push_stacks_with_overflow() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(2, cfg)
@@ -385,7 +385,7 @@ fn storage_push_stacks_with_overflow() {
 #[test]
 fn storage_pull_extracts_items() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage_with_items(cfg, ITEM_A, 50)
@@ -408,7 +408,7 @@ fn storage_pull_extracts_items() {
 #[test]
 fn storage_move_stack_to_empty_slot() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -430,7 +430,7 @@ fn storage_move_stack_to_empty_slot() {
 #[test]
 fn storage_move_stack_swap_different_type() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -455,7 +455,7 @@ fn storage_move_stack_swap_different_type() {
 #[test]
 fn storage_move_stack_merge_same_type() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -485,7 +485,7 @@ fn storage_move_stack_merge_same_type() {
 #[test]
 fn storage_split_stack_to_empty_slot() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -507,7 +507,7 @@ fn storage_split_stack_to_empty_slot() {
 #[test]
 fn storage_split_stack_rejects_different_type_target() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
@@ -538,7 +538,7 @@ fn storage_split_stack_rejects_different_type_target() {
 #[test]
 fn push_into_empty_storage_wakes_downstream_belt() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (power_node, _network) = add_power_network_in(&mut universe, world, 10_000);
 
@@ -574,7 +574,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
 #[test]
 fn pull_from_full_storage_wakes_upstream_belt() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (power_node, _network) = add_power_network_in(&mut universe, world, 10_000);
 
@@ -611,7 +611,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
 #[test]
 fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (power_node, _network) = add_power_network_in(&mut universe, world, 10_000);
 
@@ -678,7 +678,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
 #[test]
 fn pull_fifo_returns_items_in_insertion_order() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -722,7 +722,7 @@ fn pull_fifo_returns_items_in_insertion_order() {
 #[test]
 fn pull_lifo_returns_items_in_reverse_insertion_order() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -769,7 +769,7 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
 #[test]
 fn pull_lifo_partial_stacks_from_back() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -810,7 +810,7 @@ fn pull_lifo_partial_stacks_from_back() {
 #[test]
 fn pull_lifo_multiple_stacks_drains_from_back() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -860,7 +860,7 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
 #[test]
 fn switching_mode_mid_use_changes_extraction_direction() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()

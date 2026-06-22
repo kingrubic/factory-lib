@@ -20,7 +20,7 @@ const ITEM_B: ItemType = 2;
 #[test]
 fn satisfaction_increase_populates_changed_factories() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -92,7 +92,7 @@ fn satisfaction_increase_populates_changed_factories() {
 #[test]
 fn satisfaction_decrease_populates_changed_factories() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -169,7 +169,7 @@ fn satisfaction_decrease_populates_changed_factories() {
 #[test]
 fn stable_satisfaction_has_empty_changed_factories() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -217,7 +217,7 @@ fn stable_satisfaction_has_empty_changed_factories() {
 #[test]
 fn multi_network_mixed_changes_populates_both() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: starts at 50%, will increase to 100%
@@ -322,7 +322,7 @@ fn multi_network_mixed_changes_populates_both() {
 #[test]
 fn non_consumer_factories_excluded_from_changed() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {

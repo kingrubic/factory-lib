@@ -1,9 +1,12 @@
-//! Spatial primitive types for factory-lib.
+//! The spatial-topology substrate for factory-lib.
 //!
-//! The leaf "types" crate of the spatial layer: world/local coordinates
-//! and global position. Keeping these in a leaf crate lets the spatial
-//! layer own its own primitives — and lets `factory-core` name them —
-//! without `factory-core` gaining a `factory-drone` (driver) edge.
+//! The base crate of the spatial layer: world/local coordinates, global
+//! position, the deterministic distance metric, and `DroneModeConfig`.
+//! These are the position-aware building blocks that consumers (the
+//! `factory-drone` subsystem today; combat in future) layer on. Keeping
+//! them in a leaf crate lets `factory-core` name them without
+//! `factory-core` gaining a `factory-drone` (driver) edge — the
+//! closed-core boundary.
 //!
 //! The coordinate *storage* (`i32` fields) is determinism-inert — no `Ord`,
 //! never a map key, never read by the closed-core tick. The *distance metric*

@@ -15,7 +15,7 @@ sanity-check = [
 [dependencies]
 factory-types = { workspace = true }
 factory-addon-types = { workspace = true }
-factory-spatial-types = { workspace = true }
+factory-spatial = { workspace = true }
 factory-core = { workspace = true }
 # factory-drone Step 5c-ii: ListenHost shares the client's
 # `SimHost`-owned `Universe`; the paired `SpatialSim` placement for the

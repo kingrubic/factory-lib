@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 factory-types = { workspace = true }
-factory-spatial-types = { workspace = true }
+factory-spatial = { workspace = true }
 factory-core = { workspace = true }
 # #182 P3 (#185): the connect-time handshake. `ClientHello`/`ServerWelcome`
 # carry a `factory_addon_types::BuildCompat` (core wire version + the

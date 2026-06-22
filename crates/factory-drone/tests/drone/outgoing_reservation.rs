@@ -18,7 +18,7 @@ use factory_drone::SpatialSim;
 use factory_drone::drone_coord::NetworkOutputs;
 use factory_drone::{CancelFlightRef, CancelOp};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
     TransportMode,

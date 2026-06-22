@@ -16,7 +16,7 @@ use factory_server::{
     ClientHandle, DEFAULT_MIN_APPLY_LATENCY, DedicatedServer, ScheduleError, ServerInput,
     ServerOutput,
 };
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, ItemType, PowerNodeRef, ScheduledMutationHandle, SegmentId, StationGeneration,
     StationId, StationSlotId, Ticks, WorldId,

@@ -19,7 +19,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
-use factory_spatial_types::{GlobalPosition, WorldCoords};
+use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, ScheduledMutationHandle, SegmentId, StationId,
     StationRef, StationSlotId, Ticks,

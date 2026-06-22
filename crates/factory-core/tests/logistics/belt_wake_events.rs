@@ -39,7 +39,7 @@ use factory_types::{BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, TI
 #[test]
 fn belt_sleeps_on_full_storage_wakes_on_drain() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -196,7 +196,7 @@ fn belt_back_adds_until_full_from_storage_against_rejecting_front() {
     let belt_speed: BeltSpeed = (ITEM_SIZE / 4) as BeltSpeed;
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = super::super::common::slot_cfg(&mut universe, 100);
 
     // Use SegmentBuilder for the sink; manually wire the storage→belt edge
@@ -275,7 +275,7 @@ fn belt_back_adds_until_full_from_storage_against_rejecting_front() {
 #[test]
 fn storage_empty_to_non_empty_wakes_downstream() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -384,7 +384,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
 #[test]
 fn storage_full_to_non_full_wakes_upstream() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -858,7 +858,7 @@ fn factory_consumes_wakes_upstream_belt() {
 #[test]
 fn router_consumes_wakes_upstream_belt() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),

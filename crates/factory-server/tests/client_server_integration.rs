@@ -61,7 +61,7 @@ impl TestHarness {
     /// need a multi-tick apply-latency window.
     fn with_min_apply_latency(num_clients: usize, min_apply_latency: factory_types::Ticks) -> Self {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
             world,
             universe.world_mut(world).unwrap().add_power_node(),
@@ -528,7 +528,7 @@ fn setup_production_server_with_floor(
     min_apply_latency: factory_types::Ticks,
 ) -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = factory_types::PowerNodeRef::new(
         world,
         universe.world_mut(world).unwrap().add_power_node(),
@@ -661,9 +661,9 @@ fn partial_subscriber_state_hash_matches_on_subscribed_world() {
     // exercises the steady-state path (no mutation traffic) to
     // pin the resync stream's per-world correctness.
     let mut universe = Universe::new();
-    let world_a = universe.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
-    let world_b = universe.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
-    let world_c = universe.add_world(factory_spatial_types::WorldCoords::new(2, 0, 0));
+    let world_a = universe.add_world(factory_spatial::WorldCoords::new(0, 0, 0));
+    let world_b = universe.add_world(factory_spatial::WorldCoords::new(1, 0, 0));
+    let world_c = universe.add_world(factory_spatial::WorldCoords::new(2, 0, 0));
     // One empty segment per world so the worlds have non-trivial
     // segment_ids_cache state to mirror.
     let _seg_a = universe
@@ -1213,7 +1213,7 @@ fn snapshot_rehydrates_subscribed_world() {
 #[test]
 fn multiple_segments_snapshot_sync() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let power_node = factory_types::PowerNodeRef::new(
         world,
         universe.world_mut(world).unwrap().add_power_node(),
@@ -3054,7 +3054,7 @@ mod overlay_prediction {
     /// non-empty pull path.
     pub(super) fn build_seeded_harness(num_clients: usize, items_in_chest: u16) -> TestHarness {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Pre-seed the chest. `storage_with_items` writes
@@ -4148,7 +4148,7 @@ mod overlay_connection_buffer_ops {
     /// equal world state across participants.
     fn build_harness_with_factory(num_clients: usize) -> TestHarness {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
 
         let segment_builder = SegmentBuilder::new()
@@ -4787,7 +4787,7 @@ mod overlay_abort {
     use factory_core::logistics::Stack;
     use factory_core::world::mutation::StationSpec;
     use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, StationId, StationSlotId, WorldId,
     };
@@ -4810,7 +4810,7 @@ mod overlay_abort {
         min_apply_latency: factory_types::Ticks,
     ) -> TestHarness {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
             world,
             universe.world_mut(world).unwrap().add_power_node(),
@@ -5565,7 +5565,7 @@ mod overlay_abort {
 mod subscribe_protocol_tests {
     use super::*;
     use factory_protocol::{SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld};
-    use factory_spatial_types::WorldCoords;
+    use factory_spatial::WorldCoords;
     use factory_types::{ClientRequestId, WorldId};
 
     fn build_two_world_universe() -> (Universe, WorldId, WorldId, SegmentId, SegmentId) {
@@ -6114,8 +6114,8 @@ mod world_removal_cascade_wire_routing {
     use factory_core::world::segment::Segment;
     use factory_drone::{FlightDirection, FlightDisposition};
     use factory_protocol::mutation::UniverseOp;
-    use factory_spatial_types::DroneModeConfig;
-    use factory_spatial_types::{GlobalPosition, WorldCoords};
+    use factory_spatial::DroneModeConfig;
+    use factory_spatial::{GlobalPosition, WorldCoords};
     use factory_types::{
         BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,
         ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId, StationId,
@@ -6542,7 +6542,7 @@ mod scheduler_pipeline_wire_lockstep {
     use factory_core::world::mutation::StationSpec;
     use factory_core::world::segment::Segment;
     use factory_drone_protocol::SpatialTick;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+    use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
     use factory_types::{
         DroneNetworkId, PowerNetworkRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
         Ticks, WorldId,
@@ -7393,7 +7393,7 @@ mod multi_world_state_hash_tests {
     use super::*;
     use factory_core::CHECKSUM_INTERVAL_TICKS;
     use factory_protocol::mutation::{SegmentOp, UniverseOp};
-    use factory_spatial_types::WorldCoords;
+    use factory_spatial::WorldCoords;
     use factory_types::ResearchTypeId;
 
     /// Build a 3-world universe with one storage segment in each
@@ -7691,7 +7691,7 @@ mod multi_world_state_hash_tests {
 mod broadcast_filter_tests {
     use super::*;
     use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
-    use factory_spatial_types::WorldCoords;
+    use factory_spatial::WorldCoords;
     use factory_types::StorageRef;
 
     /// Two clients, each subscribed to their own disjoint world.
@@ -7969,7 +7969,7 @@ mod boot_migration_tests {
     use super::*;
     use factory_client::{ClientInput, NetworkedClient};
     use factory_protocol::{ServerWelcome, SubscribeWorld};
-    use factory_spatial_types::WorldCoords;
+    use factory_spatial::WorldCoords;
     use factory_types::WorldId;
 
     fn build_universe_with_world() -> (Universe, WorldId) {

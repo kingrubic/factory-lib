@@ -31,7 +31,7 @@ use factory_client::factory_core::power::PowerNodeError;
 use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_client::factory_core::world::mutation::SegmentMutationBatch;
 use factory_client::{NetworkedClient, ObservationMut, ObservationSet};
-use factory_spatial_types::WorldCoords;
+use factory_spatial::WorldCoords;
 use factory_types::{
     FactoryId, FactoryRef, FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PoweredEntityId, RouterId,

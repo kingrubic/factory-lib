@@ -36,7 +36,7 @@ use factory_core::world::mutation::{
 use factory_drone::FlightDisposition;
 use factory_drone::SpatialSim;
 use factory_drone::{CancelFlightRef, CancelOp};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotLimitConfigId, StationGeneration,
     StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER, TransportMode,

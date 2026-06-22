@@ -82,7 +82,7 @@ use crate::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use crate::world::segment::NO_EDGE;
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactEnergy, CompactFluidVolume,
     DroneNetworkId, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
@@ -9258,7 +9258,7 @@ mod tests {
     #[test]
     fn test_remove_station_reports_slot_items() {
         use crate::drone::{StationConfig, StationSlotConfig};
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+        use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
@@ -9323,7 +9323,7 @@ mod tests {
     #[test]
     fn test_remove_station_cascade_drops_connected_belts() {
         use crate::drone::{StationConfig, StationSlotConfig};
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+        use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
@@ -9374,7 +9374,7 @@ mod tests {
     #[test]
     fn test_remove_station_only_leaves_belts_dangling() {
         use crate::drone::{StationConfig, StationSlotConfig};
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+        use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
@@ -10098,7 +10098,7 @@ mod tests {
         item: factory_types::ItemType,
     ) -> (Segment, ConnectionBufferId) {
         use crate::drone::{StationConfig, StationSlotConfig};
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+        use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::DroneNetworkId;
 
         let mut segment = empty_segment();

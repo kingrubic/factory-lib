@@ -16,7 +16,7 @@ use super::super::common::{TEST_CFG, build_drone_demander_segment, build_drone_s
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_drone::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactPower, FactoryId, FactoryRef, FluidType, ItemType, Power, PowerNetworkRef, PowerNodeRef,
     SegmentId,
@@ -59,7 +59,7 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         Universe::new_with_threads(thread_count)
     };
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = TEST_CFG;
     // Ensure TEST_CFG slot at index 0 is registered.
     let _ = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
@@ -407,7 +407,7 @@ fn build_fluid_universe(thread_count: usize) -> (Universe, SpatialSim) {
         Universe::new_with_threads(thread_count)
     };
     let mut spatial = SpatialSim::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
 
     let power_node = factory_types::PowerNodeRef::new(
         world,

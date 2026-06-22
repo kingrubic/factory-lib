@@ -2,9 +2,10 @@
 //!
 //! Asserts that `factory-core` has no dependency on the driver crate
 //! `factory-drone` — nor on the orchestrator crate
-//! `factory-composition` — on any edge type (NORMAL or DEV). The leaf
-//! `factory-spatial-types` (shared geometry + message enums) and the
-//! wire-envelope `factory-drone-protocol` remain allowed; the driver
+//! `factory-composition` — on any edge type (NORMAL or DEV). The
+//! substrate leaf `factory-spatial` (coordinates + the distance metric +
+//! `DroneModeConfig`) and the wire-envelope `factory-drone-protocol`
+//! remain allowed; the driver
 //! and orchestrator crates are forbidden because `{factory-drone,
 //! factory-composition} → factory-core` are the only allowed edge
 //! directions and any reverse edge would cycle the lib graph and break
@@ -34,13 +35,13 @@ fn factory_core_has_no_factory_drone_edge() {
         String::from_utf8_lossy(&out.stderr)
     );
     let tree = String::from_utf8_lossy(&out.stdout);
-    // `factory-spatial-types` (the leaf) and `factory-drone-protocol`
+    // `factory-spatial` (the leaf) and `factory-drone-protocol`
     // are allowed; the driver crate `factory-drone` and the
     // orchestrator crate `factory-composition` must NOT appear on any
     // edge (NORMAL or DEV). `--prefix none` makes each line start with
     // the crate name, so the exact-match filter cleanly distinguishes
     // the forbidden crates from
-    // `factory-spatial-types`/`factory-drone-protocol`.
+    // `factory-spatial`/`factory-drone-protocol`.
     let offending: Vec<_> = tree
         .lines()
         .filter(|l| {

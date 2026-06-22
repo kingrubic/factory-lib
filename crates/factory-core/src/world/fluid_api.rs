@@ -2837,7 +2837,7 @@ mod sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -2996,7 +2996,7 @@ mod fluid_tank_sidecar_tests {
 
     fn make_world_with_node() -> (Universe, SegmentId, FluidNodeRef) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3118,7 +3118,7 @@ mod fluid_node_sidecar_tests {
 
     fn make_world_with_node() -> (Universe, SegmentId, FluidNodeRef) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3221,7 +3221,7 @@ mod passive_fluid_source_sidecar_tests {
 
     fn make_world() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3361,7 +3361,7 @@ mod fluid_consumer_sidecar_tests {
 
     fn make_world() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -3475,7 +3475,7 @@ mod fluid_producer_sidecar_tests {
 
     fn make_world() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,

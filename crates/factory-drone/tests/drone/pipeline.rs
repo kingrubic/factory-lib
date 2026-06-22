@@ -19,7 +19,7 @@ use factory_core::world::{DroneCountChange, StationSpec, Universe};
 use factory_drone::drone_coord::NetworkOutputs;
 use factory_drone::policy::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo, PendingRequest, SpatialSim};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, PowerConsumerId, RequestId, SegmentId, SlotLimitConfigId, StationId,
     StationRef, StationSlotId, TransportMode,
@@ -1066,7 +1066,7 @@ fn natural_same_tick_multi_aged_out_distinct_cancels() {
 fn worker_panic_resurfaces_on_driver_with_its_own_payload() {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
-    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial::WorldCoords::default());
     spatial.add_drone_network();
 
     // Poison the network mutex: a scoped thread locks it and panics.

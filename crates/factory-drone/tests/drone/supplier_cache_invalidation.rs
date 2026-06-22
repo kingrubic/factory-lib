@@ -18,7 +18,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
-use factory_spatial_types::{GlobalPosition, WorldCoords};
+use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{DroneNetworkId, ItemType, SegmentId, StationId, StationRef, StationSlotId};
 
 use super::super::common::{
@@ -409,7 +409,7 @@ fn backfill_skips_station_removed_before_network() {
     use factory_core::production::FactoryArrays;
     use factory_core::world::StationSpec;
     use factory_core::world::segment::Segment;
-    use factory_spatial_types::DroneModeConfig;
+    use factory_spatial::DroneModeConfig;
     use factory_types::DroneNetworkId;
 
     let mut universe = Universe::new();

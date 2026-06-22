@@ -106,7 +106,7 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     // research cap, then snapshot + stamp assigned_worlds the way
     // build_universe_context_snapshot would.
     let mut server = Universe::new_sequential();
-    let server_world = server.add_world(factory_spatial_types::WorldCoords::new(7, 0, 0));
+    let server_world = server.add_world(factory_spatial::WorldCoords::new(7, 0, 0));
     server.set_research_cap(factory_types::ResearchTypeId(1), 99);
 
     // `assigned_worlds` lives on
@@ -1458,7 +1458,7 @@ fn resync_complete_terminator_clears_awaiting_resync() {
     // Send a UniverseContext from a fresh server universe so the
     // client has something to apply.
     let mut server = Universe::new_sequential();
-    let _w = server.add_world(factory_spatial_types::WorldCoords::default());
+    let _w = server.add_world(factory_spatial::WorldCoords::default());
     let ctx = server.universe_context_snapshot();
     let _ = client.process(ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),
@@ -2575,8 +2575,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_drone::{FlightDirection, FlightInfo};
-    use factory_spatial_types::DroneModeConfig;
-    use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial::DroneModeConfig;
+    use factory_spatial::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         DroneNetworkId, FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId,
         TransportMode,
@@ -2829,7 +2829,7 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     use factory_drone::{FlightDirection, FlightInfo};
     use factory_drone_protocol::DroneSegmentOutputs;
     use factory_protocol::ScheduledMutationOrigin;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
     };
@@ -3121,8 +3121,8 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
     // locally. `assigned_worlds` rides
     // the sibling `SpatialUniverseContext`; feed both halves.
     let mut server = Universe::new_sequential();
-    let world_a = server.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
-    let world_b = server.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
+    let world_a = server.add_world(factory_spatial::WorldCoords::new(0, 0, 0));
+    let world_b = server.add_world(factory_spatial::WorldCoords::new(1, 0, 0));
     let server_spatial = factory_drone::SpatialSim::new();
     let ctx = server.universe_context_snapshot();
     let mut spatial = server_spatial.spatial_universe_context(&server);
@@ -3214,7 +3214,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{ItemType, StationSlotId};
 
     const ITEM_A: ItemType = 1; // supplied in world A
@@ -3372,7 +3372,7 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{ItemType, StationSlotId};
 
     const ITEM_A: ItemType = 1;

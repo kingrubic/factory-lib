@@ -3,7 +3,7 @@
 //! These messages enable parallel execution of segment processing and drone network routing
 //! by decoupling communication through MPMC queues.
 
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef,
     StationSlotId, Ticks, TransportMode,

@@ -1442,7 +1442,7 @@ mod tests {
         use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
         use factory_drone::SpatialSim;
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+        use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
             DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
             StationRef, StationSlotId,
@@ -1536,7 +1536,7 @@ mod tests {
         use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
         use factory_drone::SpatialSim;
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+        use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
             DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
             StationSlotId,

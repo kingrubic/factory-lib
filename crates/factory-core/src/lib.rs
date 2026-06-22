@@ -34,10 +34,10 @@ pub mod world;
 
 // Re-export factory-types for convenience
 pub use factory_types;
-// Re-export factory-spatial-types (the geometry leaf) so downstream
-// `factory_core::factory_spatial_types::…` paths keep resolving
+// Re-export factory-spatial (the geometry leaf) so downstream
+// `factory_core::factory_spatial::…` paths keep resolving
 // symmetrically with `factory_core::factory_types`.
-pub use factory_spatial_types;
+pub use factory_spatial;
 
 use crate::world::Universe;
 use factory_types::Ticks;

@@ -18,7 +18,7 @@ use factory_client::factory_core::world::{
     mutation::{DroneCountChange, StationSpec},
     segment::Segment,
 };
-use factory_client::factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_client::factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_client::factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerRole, SlotLimitConfigId, StationId, TransportMode,
     WorldId,

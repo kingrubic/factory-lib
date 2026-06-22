@@ -31,7 +31,7 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn factory_produces_at_partial_satisfaction() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with weak passive generator
@@ -142,7 +142,7 @@ fn factory_produces_at_partial_satisfaction() {
 #[test]
 fn partial_power_bootstraps_to_full_power() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     // Create power node and network with weak passive generator
     let power_node_id = {
         let __w = world;
@@ -241,7 +241,7 @@ fn partial_power_bootstraps_to_full_power() {
 #[test]
 fn fuel_generator_adds_capacity() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator
@@ -340,7 +340,7 @@ fn fuel_generator_adds_capacity() {
 #[test]
 fn fuel_generator_increases_capacity_headroom() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator providing exactly enough

@@ -1033,7 +1033,7 @@ fn remove_factory_cascade_then_continue_execution() {
     use factory_types::{FactoryId, StorageId, StorageRef};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1103,7 +1103,7 @@ fn remove_storage_cascade_then_continue_execution() {
     use factory_types::StorageRef;
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1174,7 +1174,7 @@ fn remove_router_cascade_then_continue_execution() {
     use factory_types::{RouterId, StorageRef};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1260,7 +1260,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1375,7 +1375,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1499,7 +1499,7 @@ fn remove_one_router_output_branch_other_continues() {
     use factory_types::{BeltId, StorageRef};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1588,7 +1588,7 @@ fn lifecycle_add_run_remove_run() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -2374,7 +2374,7 @@ fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     use factory_core::world::{FluidTankIdRef, Universe};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let seg_id = {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         universe.add_segment(world, segment)
@@ -2439,7 +2439,7 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     use factory_core::world::{FluidTankIdRef, Universe};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let seg_id = {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         universe.add_segment(world, segment)
@@ -2490,7 +2490,7 @@ fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let seg_id = {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         universe.add_segment(world, segment)
@@ -2546,7 +2546,7 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let seg_id = {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         universe.add_segment(world, segment)
@@ -2605,7 +2605,7 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -2681,7 +2681,7 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     use factory_core::world::{FluidNodeIdRef, Universe};
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let seg_id = {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         universe.add_segment(world, segment)
@@ -2719,7 +2719,7 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -2780,7 +2780,7 @@ fn test_same_batch_fluid_port_move_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -2852,7 +2852,7 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -2913,7 +2913,7 @@ fn test_disconnect_only_batch_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -2970,7 +2970,7 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {

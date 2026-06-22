@@ -30,7 +30,7 @@ use factory_core::world::mutation::{
 use factory_core::world::{SegmentOp, Universe};
 use factory_drone::SpatialSim;
 use factory_server::{DedicatedServer, IMMEDIATE_APPLY_LATENCY, ServerOutput};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     CompactEnergy, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationGeneration,
     StationId, StationRef, StorageGeneration, StorageId, StorageRef, Ticks, WorldId,

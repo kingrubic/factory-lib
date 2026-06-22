@@ -25,8 +25,8 @@ pub mod flight;
 /// `DemandExpired`, `CapacityUpdate`, …). Consumer-domain wire types —
 /// the closed core never names them; they live here on the driver side
 /// and ride the `factory-drone-protocol` carriers (which re-export
-/// them from this crate). Moved out of the `factory-spatial-types`
-/// substrate leaf in #187 Phase 2a.
+/// them from this crate). Split out of the spatial substrate leaf (now
+/// `factory-spatial`) in #187 Phase 2.
 pub mod messages;
 pub mod mutation;
 pub mod network;

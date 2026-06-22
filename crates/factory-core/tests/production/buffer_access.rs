@@ -71,7 +71,7 @@ fn factory_buffer_pull_via_queue(
 /// Uses a buffer capacity of 100 (via SlotLimitConfig).
 fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
     let segment = SegmentBuilder::new()
         .factory(

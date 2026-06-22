@@ -66,7 +66,7 @@ use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
-use factory_spatial_types::WorldCoords;
+use factory_spatial::WorldCoords;
 use factory_types::{
     ActivePowerBufferId, CyclicGeneratorId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId,
     PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
@@ -402,7 +402,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   fields (`local_drones` / `global_drones`); `StationConfig`
 ///   shrinks to substrate-only; `StationInfoCoreFields` drops 4 drone
 ///   count fields (joined spatial-side via `SpatialSim::station_info`).
-///   `DroneModeConfig` relocates to `factory-spatial-types` (leaf).
+///   `DroneModeConfig` relocates to `factory-spatial` (leaf).
 ///   `UniverseSnapshot` segments lose 4 reservoir SoA columns and 2
 ///   `StationConfig` fields; the spatial save (`SpatialSnapshot`,
 ///   `SPATIAL_PROTOCOL_VERSION` 4→5) gains them. `factory-protocol`'s

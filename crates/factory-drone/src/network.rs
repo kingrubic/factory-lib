@@ -22,7 +22,7 @@ use crate::transport::TransportDistance;
 use crate::transport_cost::TransportCostConfig;
 use factory_core::power::node_graph::bump_generation_on_allocate;
 use factory_core::utils::DenseMap;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
     Ticks, TransportCostConfigId, TransportMode,
@@ -1073,7 +1073,7 @@ impl DroneNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial::GlobalPosition;
     use factory_types::{SegmentId, StationId};
 
     fn station(segment: SegmentId, local: u16) -> StationRef {

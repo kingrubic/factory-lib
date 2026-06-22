@@ -9,7 +9,7 @@
 use factory_core::world::Universe;
 use factory_drone::SpatialSim;
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
-use factory_spatial_types::GlobalPosition;
+use factory_spatial::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId,
     StationRef, StationSlotId, TransportMode,

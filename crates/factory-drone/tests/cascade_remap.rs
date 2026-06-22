@@ -31,12 +31,12 @@ mod cascade_remap_drone_tests {
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{OpResult, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+        use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{ItemType, PowerNodeRef, StationGeneration, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let power_node =
             PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
         let _ = universe.network_for_node(power_node).unwrap();
@@ -142,12 +142,12 @@ mod cascade_remap_drone_tests {
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::StationSpec;
         use factory_core::world::{StationIdRef, Universe};
-        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+        use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{ItemType, PowerNodeRef, StationGeneration, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
         let power_node =
             PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
         let _ = universe.network_for_node(power_node).unwrap();
