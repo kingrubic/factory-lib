@@ -93,7 +93,7 @@ wire boundary, instead of silently indexing into an unrelated entity.
 | `PowerConsumerId` | `StationPowerBuffers.generations` | `validate_power_consumer_ref` | no (test-only) |
 | `CyclicGeneratorId` | `World.cyclic_generator_arrays.generations` | `validate_cyclic_generator_ref` | no (test-only) |
 | `PowerNetworkId` | `World.power_network_generations` | `validate_power_network_ref` | no (test-only) |
-| `DroneNetworkId` | `SpatialSim.drone_network_generations` (`factory-spatial`) | `SpatialSim::validate_drone_network_ref` | no (test-only) |
+| `DroneNetworkId` | `SpatialSim.drone_network_generations` (`factory-drone`) | `SpatialSim::validate_drone_network_ref` | no (test-only) |
 | `PowerNodeId` | (monotonic; no sidecar) | `PowerTopologyOp` ingress checks existence via `WorldRef::network_for_node` | n/a |
 
 The "test-only" rows have the validator written but no wire handler reaches

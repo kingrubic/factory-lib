@@ -6,7 +6,7 @@ layers, landed across the #172 family and #174, all reading or writing **one
 server-only lock structure**.
 
 **This doc is the authoritative cross-crate placement map.** The mechanism spans
-`factory-core` ⊥ `factory-spatial` ⊥ `factory-server` ⊥ `factory-protocol`, so a
+`factory-core` ⊥ `factory-drone` ⊥ `factory-server` ⊥ `factory-protocol`, so a
 refactor that moves code between crates must keep the [placement table](#cross-crate-placement-authoritative)
 current (maintenance clause at the end). For the substrate-vs-consumer rationale
 behind *why* a given piece lives where it does, see the litmus in
@@ -58,9 +58,9 @@ The raw setters `StationConfigArrays::set_slot_{item_type,mode}` are `pub(crate)
 `ApplyContext` itself is `pub(crate)` (unnameable outside core). See **#177** for
 the accepted forgeable residual on the remaining `Scheduled` seam (sealing it is
 architecturally infeasible without relocating `apply_wire_segment_batch` into
-`factory-spatial`).
+`factory-drone`).
 
-### 2. Drone-scheduler lock (#172 P2-b) — `factory-spatial`
+### 2. Drone-scheduler lock (#172 P2-b) — `factory-drone`
 
 ```rust
 // SpatialSim — server-only, NOT serialized, NOT hashed (its effect replicates
@@ -82,7 +82,7 @@ schedule-accept on **both** schedule paths (server- and client-origin); cleanup 
 lazy-prune-at-capture (normal apply), immediate on cancel/disconnect/apply-fail, and
 all-locks-for-station on station removal (the ABA defense).
 
-### 3. Player-mutation accept-gate (#174) — `factory-server` + `factory-spatial`
+### 3. Player-mutation accept-gate (#174) — `factory-server` + `factory-drone`
 
 When the server accepts a client mutation (`handle_client_mutation_impl`), it
 **flags** each op that **conflicts** with an open reconfig lock on the targeted
@@ -158,15 +158,15 @@ need the hashed lock (#173) + the same-tick handle tiebreak (#175).
 |---|---|---|
 | op-gate (`Direct` rejects retype) | `factory-core` | `commit_inner` + `ApplyContext` (`pub(crate)`) |
 | raw slot setters (gated `pub(crate)`) | `factory-core` | `StationConfigArrays::set_slot_{item_type,mode}` |
-| reconfig lock **state** | `factory-spatial` | `SpatialSim.reconfig_locks` (server-only, non-serialized) |
-| drone-scheduler reader (`[A−D, A]`) | `factory-spatial` | `ReconfigLockSnapshot::is_supplier_locked` |
-| **accept-gate reader** (`apply_at_tick > now`) | `factory-spatial` | `SpatialSim::station_slot_reconfig_pending` (#174) |
+| reconfig lock **state** | `factory-drone` | `SpatialSim.reconfig_locks` (server-only, non-serialized) |
+| drone-scheduler reader (`[A−D, A]`) | `factory-drone` | `ReconfigLockSnapshot::is_supplier_locked` |
+| **accept-gate reader** (`apply_at_tick > now`) | `factory-drone` | `SpatialSim::station_slot_reconfig_pending` (#174) |
 | lock **install** + cleanup | `factory-server` | `install_reconfig_locks_for_batch`, cancel/disconnect/removal hooks |
 | **accept-gate decision + conflict matrix** | `factory-server` | `reconfig_conflict_in_batch` + `handle_client_mutation_impl` (#174) |
 | skip-set wire field (rides to apply) | `factory-protocol` | `SegmentMutationScheduled.reconfig_rejected: Vec<(op_index, retry)>` (#174) |
 | apply-time skip + per-op failure | `factory-protocol` | `apply_wire_segment_batch` (`is_dropped` + `operation_failures`) (#174) |
 
-Rule of thumb: **state and its readers live in `factory-spatial`** (the lock is
+Rule of thumb: **state and its readers live in `factory-drone`** (the lock is
 scheduler-only consumer state per the closed-core litmus); **`SegmentOp`
 classification and the accept/reject decision live in `factory-server`** (it already
 classifies ops to decide what to lock); the **op-gate is pure `factory-core`** (no

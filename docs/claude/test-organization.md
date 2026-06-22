@@ -18,7 +18,7 @@ tests/
 └── *.rs                 # Entry point files declaring submodules
 ```
 
-Drone/spatial tests (including determinism and the drone↔core parity suites) live in `crates/factory-spatial/tests/`, alongside the `closed_core_boundary.rs` dependency-cut assertion and the `composition.rs` Addon/CompositionDriver tests.
+Drone/spatial tests (including determinism and the drone↔core parity suites) live in `crates/factory-drone/tests/`, alongside the `closed_core_boundary.rs` dependency-cut assertion and the `composition.rs` Addon/CompositionDriver tests.
 
 ## Internal tests (`crates/factory-core/src/tests/`)
 

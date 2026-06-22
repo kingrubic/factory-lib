@@ -11,7 +11,7 @@
 - **Wire is optional + two-mode:** in-band typed frames (spatial) or **out-of-band own channel** (combat, forced by 2× cadence). §15.3–15.5.
 - **Save = in-band composite; spatial fully migrates** onto the typed generic path. §13.
 - **Two facets the coupling sweep forced into the trait:** an addon **lead-time constraint** (§5 `min_lead_time`) and the **`AddonCtx` hub handle** (§15.6).
-- **Forward-looking second axis (§20):** "spatial" is a **pluggable topology substrate** (grid | hex | graph | …), eventually swappable at build time; drones reclassify to a topology-consumer addon. First cut: combat on the narrow seam, drones stay in `factory-spatial`; migrate + promote to a swappable `SpatialTopology` trait once a 2nd consumer/impl proves the seam. Narrow-seam-now, don't ossify.
+- **Forward-looking second axis (§20):** "spatial" is a **pluggable topology substrate** (grid | hex | graph | …), eventually swappable at build time; drones reclassify to a topology-consumer addon. First cut: combat on the narrow seam, drones stay in `factory-drone`; migrate + promote to a swappable `SpatialTopology` trait once a 2nd consumer/impl proves the seam. Narrow-seam-now, don't ossify.
 
 ---
 
@@ -34,14 +34,14 @@ Two things the initial framing got subtly wrong; the design must start from the 
 
 ### 2.1 Core does **not** absorb spatial save state
 
-`factory-core`'s `Universe` (`crates/factory-core/src/world/orchestrator.rs:366`) and `UniverseSnapshot` (`crates/factory-core/src/world/snapshot.rs:137`) have **zero** drone/spatial fields. The spatial runtime (`segment_spatial: BTreeMap<SegmentId, Mutex<SegmentSpatialState>>`, `drone_networks`, …) lives on `SpatialSim` (`crates/factory-spatial/src/sim.rs:544`). `SegmentSpatialState` is defined in `factory-spatial` (`segment_spatial_state.rs:170`). The state extraction already happened (Steps 0–6).
+`factory-core`'s `Universe` (`crates/factory-core/src/world/orchestrator.rs:366`) and `UniverseSnapshot` (`crates/factory-core/src/world/snapshot.rs:137`) have **zero** drone/spatial fields. The spatial runtime (`segment_spatial: BTreeMap<SegmentId, Mutex<SegmentSpatialState>>`, `drone_networks`, …) lives on `SpatialSim` (`crates/factory-drone/src/sim.rs:544`). `SegmentSpatialState` is defined in `factory-drone` (`segment_spatial_state.rs:170`). The state extraction already happened (Steps 0–6).
 
 **What is actually welded** (the real target of the "delegate save to the orchestrator" ask):
-- `SaveBlob` is a fixed 2-field struct — `struct SaveBlob { universe: UniverseSnapshot, spatial: SpatialSnapshot }` (`crates/factory-spatial/src/spatial_snapshot.rs:274`). It hard-codes "core + the one addon."
+- `SaveBlob` is a fixed 2-field struct — `struct SaveBlob { universe: UniverseSnapshot, spatial: SpatialSnapshot }` (`crates/factory-drone/src/spatial_snapshot.rs:274`). It hard-codes "core + the one addon."
 - `to_save_bytes` / `state_hash` / `from_save_bytes` are **inherent methods on `SpatialSim`** (`sim.rs:4274/4192/4307`) that hand-assemble `SaveBlob { core.snapshot(), self.spatial_snapshot(core) }`. The orchestrator owns none of it.
-- `SAVE_MAGIC` / `SAVE_VERSION` (=23, `snapshot.rs:588`) / `SaveError` live in `factory-core`. PROTOCOL=35 (`factory-protocol/src/lib.rs:542`), SPATIAL_PROTOCOL=19 (`factory-spatial-protocol/src/lib.rs:409`). *(verified 2026-06-19; the `to_save_bytes`/`state_hash`/`from_save_bytes` methods are at `sim.rs:4404/4322/4437` — the `:4274/4192/4307` above drifted ~+115.)*
+- `SAVE_MAGIC` / `SAVE_VERSION` (=23, `snapshot.rs:588`) / `SaveError` live in `factory-core`. PROTOCOL=35 (`factory-protocol/src/lib.rs:542`), SPATIAL_PROTOCOL=19 (`factory-drone-protocol/src/lib.rs:409`). *(verified 2026-06-19; the `to_save_bytes`/`state_hash`/`from_save_bytes` methods are at `sim.rs:4404/4322/4437` — the `:4274/4192/4307` above drifted ~+115.)*
 
-Implication: generalizing save **requires no `factory-core` change**. It's a `factory-composition` + `factory-spatial` refactor. Cheapest axis.
+Implication: generalizing save **requires no `factory-core` change**. It's a `factory-composition` + `factory-drone` refactor. Cheapest axis.
 
 ### 2.2 Tick orchestration is already generic — just unused in production
 
@@ -88,10 +88,10 @@ Client `factory-client/src/lib.rs`:
 10. The closed dispatch `match` + handlers (`:1244`–`:1296`), `apply_drone_outputs` (`:1965`), `apply_world_snapshot_bundle_immediate_inner` (`:2763`, core-then-spatial apply)
 
 ### Protocol payloads
-`SpatialTick` / `DroneSegmentOutputs` / `SpatialUniverseContext` / `SpatialWorldBundle` — typed rkyv structs (`factory-spatial-protocol`, `factory-spatial/src/spatial_snapshot.rs`). **Not opaque bytes.** rkyv has no `dyn` archive ⇒ can't add typed out-of-tree variants.
+`SpatialTick` / `DroneSegmentOutputs` / `SpatialUniverseContext` / `SpatialWorldBundle` — typed rkyv structs (`factory-drone-protocol`, `factory-drone/src/spatial_snapshot.rs`). **Not opaque bytes.** rkyv has no `dyn` archive ⇒ can't add typed out-of-tree variants.
 
-### Wire-apply executor — `factory-protocol → factory-spatial` (the deeper muddle; verified via `cargo tree`)
-The shared scheduled-apply executor `factory_protocol::apply_wire_segment_batch` (`crates/factory-protocol/src/mutation.rs` ~:279) — used by **both** server scheduled-apply and the client mutation pump (lockstep) — ends in a hardcoded `spatial.commit_segment_batch_paired_scheduled(universe, segment_id, batch)` so the spatial-owned `SegmentStationSpatialIndex` mirrors station add/remove in lockstep with core. So the "core" protocol crate **depends on `factory-spatial`** (a real `cargo tree -p factory-protocol -e normal` edge, since Step 5c-ii) and its apply path is welded to the concrete `SpatialSim`. This is **surface 2 (commit)** in the five-surface model (§15.2). `ApplyContext` is `pub(crate)` in core (`mutation.rs:1341`); the forgeable surface is the `#[doc(hidden)] pub` `*_scheduled` commit methods. **This is the same coupling as the server one, one layer down** — see §15.10 for how generalizing surface 2 removes the edge and subsumes #177.
+### Wire-apply executor — `factory-protocol → factory-drone` (the deeper muddle; verified via `cargo tree`)
+The shared scheduled-apply executor `factory_protocol::apply_wire_segment_batch` (`crates/factory-protocol/src/mutation.rs` ~:279) — used by **both** server scheduled-apply and the client mutation pump (lockstep) — ends in a hardcoded `spatial.commit_segment_batch_paired_scheduled(universe, segment_id, batch)` so the spatial-owned `SegmentStationSpatialIndex` mirrors station add/remove in lockstep with core. So the "core" protocol crate **depends on `factory-drone`** (a real `cargo tree -p factory-protocol -e normal` edge, since Step 5c-ii) and its apply path is welded to the concrete `SpatialSim`. This is **surface 2 (commit)** in the five-surface model (§15.2). `ApplyContext` is `pub(crate)` in core (`mutation.rs:1341`); the forgeable surface is the `#[doc(hidden)] pub` `*_scheduled` commit methods. **This is the same coupling as the server one, one layer down** — see §15.10 for how generalizing surface 2 removes the edge and subsumes #177.
 
 ### Wire-ingress ABA validation — preserve the seam through the generalization
 The existing wire-ingress ABA layer — `validate_wire_ops` / `External { id, generation }` / `WireValidationError::StaleRef`, and the per-ref `validate_*_ref` family (`orchestrator.rs:1167+`) — **must survive** the wire/apply generalization. The generic `validate` + apply path (§5) keeps a **clean per-ref generation-validation hook** so the deferred wire-ABA gates (#140 world / #142 drone-network) and the not-yet-built universe-mutation ops (#143/#144/#145) drop into the post-#182 structure cleanly rather than being re-threaded. ABA risk tracks the **container**: DenseMap-backed ids reuse slots and need a generation gate (worlds = `DenseMap`, #140 real-but-deferred; drone-networks gated via `drone_network_generations`, #142); the **`SegmentId` (BTreeMap + monotonic `next_segment`) is reuse-free and needs no gate** — #139 audited safe (2026-06-20: `orchestrator.rs:189/:379`, resolver compares the full id at `resolver.rs:373`; invariant: if segment reuse is ever introduced, bump the vestigial `generation` field — the resolver already gates).
@@ -105,9 +105,9 @@ The existing wire-ingress ABA layer — `validate_wire_ops` / `External { id, ge
 ---
 
 ### Exhaustive weld inventory — full four-crate sweep (2026-06-16)
-A sweep of `factory-protocol`/`-server`/`-client`/`-host` for every concrete `SpatialSim` / `factory_spatial::` reference confirms the five-surface model **covers every weld** and surfaces ~30 sites beyond the headline five. **No consumer crate is clean.** By surface (S0–S7), with the non-obvious welds called out:
+A sweep of `factory-protocol`/`-server`/`-client`/`-host` for every concrete `SpatialSim` / `factory_drone::` reference confirms the five-surface model **covers every weld** and surfaces ~30 sites beyond the headline five. **No consumer crate is clean.** By surface (S0–S7), with the non-obvious welds called out:
 
-- **S0 deps (verified `cargo tree`):** all four → `factory-spatial` (normal). Target: becomes `factory-addon-types` + `factory-composition`; the concrete `factory-spatial` edge **drops** (the surface-2 litmus, §15.10).
+- **S0 deps (verified `cargo tree`):** all four → `factory-drone` (normal). Target: becomes `factory-addon-types` + `factory-composition`; the concrete `factory-drone` edge **drops** (the surface-2 litmus, §15.10).
 - **S1 tick + ownership (heaviest):** owned `SpatialSim` on `DedicatedServer` (`server:923`), `NetworkedClient` (`client:720`), `ListenHost` (`host:51`), both `Concurrent*` wrappers; `universe_and_spatial_mut` splits ×3 crates; `spatial.tick()` (`server:3971`, `client:1943`). → `Vec<Box<dyn Addon>>` + `CompositionDriver` (P1).
 - **S2 commit/apply — TWO executors:** core-segment `apply_wire_segment_batch` → `commit_segment_batch_paired_scheduled` (`protocol:284`) **+** a second direct `commit_segment_batch_paired` (`client world.rs:370`); spatial-segment `apply_wire_spatial_segment_batch` (`server:4488`, `client mutation_pump.rs:278`). → surface-2 commit hook + surface-4 addon-mutation family.
 - **S3 save/hash/resync — bigger than the SaveBlob:** `world_state_hash` (`server:4071`, `client:2269/2292`), `state_hash` (`client:2170`); resync **build** `active_flights()` (`server:2515`) + `segment_spatial_touching_world` (`server:2537`); resync **apply** `apply_spatial_world_bundle` (`client:2923`) + `apply_spatial_universe_context` (`client:3139`) + host `restore_spatial_*` (`host:453+`). → surface-3 hash hook + surface-4 resync build/apply hooks.
@@ -115,7 +115,7 @@ A sweep of `factory-protocol`/`-server`/`-client`/`-host` for every concrete `Sp
 - **S5 segment + world lifecycle (scattered):** `seed_segment_spatial`/`drop_segment_spatial` (`host:813/833/855`); world-removal `cascade_drone_state_for_removed_world` + `remove_world_cache` (`protocol:856/858`, `client:3260/3262`); read accessor `with_segment_spatial` (`client services.rs ×4`). → surface-5 generic lifecycle slot (W6).
 - **S6 mutation routing:** `handle_client_spatial_mutation_impl` + `HandleFamily::SpatialSegment` (`server:2281/3468+`). → generic `ClientAddonMutation` routing (P2).
 - **S7 — TWO newly-surfaced cross-cutting welds:**
-  - **Lead-time floor:** the server invariant `min_apply_latency ≥ drone_pipeline_delay + 2` is welded to a spatial policy constant — `min_apply_latency_floor(factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY)` (`server:888`), `clamp_drone_pipeline_delay` (`server:1091/1108`, `host:456/477`), `drone_pipeline_delay()` (`host:310`). This is exactly what #179 hardened. → **NEW facet: an addon declares its own minimum lead-time constraint; the server asserts the max over installed addons.**
+  - **Lead-time floor:** the server invariant `min_apply_latency ≥ drone_pipeline_delay + 2` is welded to a spatial policy constant — `min_apply_latency_floor(factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY)` (`server:888`), `clamp_drone_pipeline_delay` (`server:1091/1108`, `host:456/477`), `drone_pipeline_delay()` (`host:310`). This is exactly what #179 hardened. → **NEW facet: an addon declares its own minimum lead-time constraint; the server asserts the max over installed addons.**
   - **Mode discrimination:** `is_client_mirror()` branched in `protocol:790/855`, `server:4003`, `client:3259`. → mode stays addon-internal (§5); branch sites fold into the addon's own hooks.
 
 **Headline:** five surfaces cover every weld, but the trait must additionally expose (a) an addon **lead-time/scheduling constraint** (S7), and (b) **per-surface resync build+apply + hash** — S3 is materially bigger than §7's SaveBlob-only framing implied. And `factory-protocol`'s coupling is **broader than #177**: it also threads `&mut SpatialSim` through world-removal (`apply_universe_op`, `mutation.rs:751/856/858`) and branches on mode — so dropping the protocol→spatial edge (§15.10) requires generalizing those too, not just the segment-commit.
@@ -306,7 +306,7 @@ struct SaveBlob {
 // core-owned SAVE_MAGIC/SAVE_VERSION framing.
 ```
 - Each addon `save()`s a **typed** `SaveState`; the thin layer serializes it into its section, and load deserializes back to `A::SaveState` and calls `A::load` — no `&[u8]` ever appears in addon code. **DECIDED (Q2): no compat** — load hard-fails on any tag-set / version mismatch (no section, no addon, or version skew).
-- `SAVE_MAGIC` / `SAVE_VERSION` / `SaveError` stay core-owned (framing). `AddonTag` / `AddonError` from `factory-addon-types`. The composite `SaveBlob` + assembly live in `factory-composition` — **not** `factory-core` (no core→addon edge), **not** `factory-spatial` (not welded to one addon).
+- `SAVE_MAGIC` / `SAVE_VERSION` / `SaveError` stay core-owned (framing). `AddonTag` / `AddonError` from `factory-addon-types`. The composite `SaveBlob` + assembly live in `factory-composition` — **not** `factory-core` (no core→addon edge), **not** `factory-drone` (not welded to one addon).
 - No `factory-core` change. `Universe::snapshot()` is already drone-free.
 
 This directly delivers "each addon owns its save/load handling, orchestrator assembles" — now type-safe.
@@ -375,7 +375,7 @@ The spatial subsystem has a parity oracle (wake_traj + state_traj goldens). Gene
 4. **Identity (§5/§8) → compile-time `AddonTag` now; reverse-DNS string is Regime 2.** Matched builds agree on a `u16` tag; the handshake is a single build-compat hash. Reverse-DNS string identity returns only when independent parties' addons coexist (Regime 2).
 5. **Handshake strictness (§8) → identical sets** (lockstep). **Save compat (§7) → none** — load hard-fails on tag-set/version mismatch; mod-on-old-save is a long-term non-priority (§11).
 6. **Crate homes → `factory-addon-types` leaf** (`AddonTag`/`AddonError`/`Subscription`); the three traits + composite `SaveBlob` + `compose_addons!` in `factory-composition`; no protocol crate names an addon type.
-7. **Spatial (§9) → fully migrate** onto the typed generic path — "just another addon," removing the `factory-{protocol,server,client}` → `factory-spatial` welds (§4). The proof of the design.
+7. **Spatial (§9) → fully migrate** onto the typed generic path — "just another addon," removing the `factory-{protocol,server,client}` → `factory-drone` welds (§4). The proof of the design.
 
 No open questions remain on the framework shape. Combat-side open items live in §16 (Q4 replication model, Q5 reconfig-lock). Ready to translate into a scoped GH issue under the open umbrella **#150** when the user is ready.
 
@@ -394,7 +394,7 @@ Integrates `.tmp/combat-addon-design-handoff.md` (a design session with the comb
 ### 15.1 Principle: star topology (breaks design ties)
 Addons are **mutually oblivious** — each talks only to the shared hub (core + substrate); none holds a handle to another. `SpatialSim` stops being *the* addon and becomes the **reference** addon — one spoke among N, demonstrating the pattern a third-party modder follows. Any cross-addon interaction is **substrate-mediated** through a typed hub surface, never a direct addon→addon dependency (that path is addon load-order / optional-dep / version-mesh hell). The orchestrator enforces it by construction: it hands addons the hub, never each other.
 
-**Caveat [review-B C4]: the star is the destination, not the as-built cheap path.** Coords today live *inside* `SpatialSim`'s station index (consumer-domain per the closed-core litmus), not a shared substrate. So the §15.6 cheap path is, concretely, a **sanctioned read-only `combat → factory-spatial` crate edge** behind an allowlist — *not* yet substrate-mediated. Full star-obliviousness arrives only after the spatial-substrate split lands `AddonCtx.substrate`. Until then "mutually oblivious" is aspirational; the interim is a documented one-way edge.
+**Caveat [review-B C4]: the star is the destination, not the as-built cheap path.** Coords today live *inside* `SpatialSim`'s station index (consumer-domain per the closed-core litmus), not a shared substrate. So the §15.6 cheap path is, concretely, a **sanctioned read-only `combat → factory-drone` crate edge** behind an allowlist — *not* yet substrate-mediated. Full star-obliviousness arrives only after the spatial-substrate split lands `AddonCtx.substrate`. Until then "mutually oblivious" is aspirational; the interim is a documented one-way edge.
 
 ### 15.2 The five composition surfaces (only #1 is generic today)
 `Addon` covers only surface 1; 2–5 are hard-wired to `SpatialSim`. Combat forces generalizing them:
@@ -430,7 +430,7 @@ Combat ticks at **2× the core rate** (64 vs 32 TPS). factory-lib's in-band wire
 3. **Bounded-skew determinism.** Combat consumes core structural deltas **lazily at next `pre_core`** (D6), not at commit — its core writes are generation-stamped & self-defending, so no commit-bracket (surface 2). The "one tick late" window (~15 ms @ 64 Hz) is cosmetic and deterministic (every combat instance derives identical deltas from identical committed factory mutations).
 
 ### 15.6 The hub handle: `AddonCtx` (mediates combat ↔ spatial without star violation)
-"Combat needs to know about spatial" must be **substrate-mediated**, not combat→drone-addon. The hook passes only `&Universe` (core) today, but the spatial-substrate queries combat needs (coords/region/occupancy — W3) live in `factory-spatial`, not core. Generalize the hook argument to an orchestrator-assembled hub handle:
+"Combat needs to know about spatial" must be **substrate-mediated**, not combat→drone-addon. The hook passes only `&Universe` (core) today, but the spatial-substrate queries combat needs (coords/region/occupancy — W3) live in `factory-drone`, not core. Generalize the hook argument to an orchestrator-assembled hub handle:
 
 ```rust
 fn pre_core(&mut self, ctx: &AddonCtx);   // was: core: &Universe
@@ -441,9 +441,9 @@ fn pre_core(&mut self, ctx: &AddonCtx);   // was: core: &Universe
 // }
 ```
 - Drone and combat both read `ctx.substrate`; neither reaches into the other ⇒ star preserved.
-- **Honest prerequisite tension:** coords currently live *inside* `SpatialSim`'s station index (consumer-side per closed-core litmus), not a shared substrate. Clean star eventually needs a **spatial-substrate split** (coords/geometry out of the drone addon into a hub layer both read). Handoff **D1 defers** this ("cheap path": combat reads `factory-spatial`'s query API, disciplined to substrate-only columns via a documented allowlist; on the later drone-split `factory-spatial` *becomes* the substrate layer). `AddonCtx.substrate` is the long-term home; cheap-path wires it to today's query API.
+- **Honest prerequisite tension:** coords currently live *inside* `SpatialSim`'s station index (consumer-side per closed-core litmus), not a shared substrate. Clean star eventually needs a **spatial-substrate split** (coords/geometry out of the drone addon into a hub layer both read). Handoff **D1 defers** this ("cheap path": combat reads `factory-drone`'s query API, disciplined to substrate-only columns via a documented allowlist; on the later drone-split `factory-drone` *becomes* the substrate layer). `AddonCtx.substrate` is the long-term home; cheap-path wires it to today's query API.
 - **DECIDED (§16 Q1): static queries only.** Combat needs only read-only coords/region/occupancy — **no live drone state crosses to combat**. (No hub-published live-drone channel; that was the expensive branch, off the table.) Per handoff Q3 the queries are even deferrable — the initial spike can be `factory-core` + `factory-composition` only.
-- **EXTENDED by §20 (2026-06-19).** The substrate is now framed as a **pluggable spatial-topology state-holder** combat queries directly via a borrowable interface (one copy, borrow-speed — not a passive hub copy). The spatial-substrate split is **reframed from "later cleanliness" to the topology foundation**: first cut puts **combat** on the narrow consumer seam while **drones stay in `factory-spatial`**; drones migrate after the seam is proven. Combat→substrate is hub-ward (the substrate *layer*, not the drone *addon*), so the star holds.
+- **EXTENDED by §20 (2026-06-19).** The substrate is now framed as a **pluggable spatial-topology state-holder** combat queries directly via a borrowable interface (one copy, borrow-speed — not a passive hub copy). The spatial-substrate split is **reframed from "later cleanliness" to the topology foundation**: first cut puts **combat** on the narrow consumer seam while **drones stay in `factory-drone`**; drones migrate after the seam is proven. Combat→substrate is hub-ward (the substrate *layer*, not the drone *addon*), so the star holds.
 
 ### 15.7 Substrate write-seam narrowing — `SegmentAddonView` (#159 / W1)
 Today addons lock `Arc<Mutex<Segment>>` → full `&mut Segment`. Replace with a `SegmentAddonView` exposing only: effect-seam producers (`enqueue_effect`, `mark_stations_dirty`), optional decide-time reserves (`reserve_port`/`reserve_energy` — must encapsulate the disjoint port+power borrow internally, never hand out `&mut StationPowerBuffers`), and this-segment reads (`port_available`/`node_energy`/`station_alive`). **Excludes** (the #159 win, combat-confirmed forbiddable, F4): `station_arrays_mut`, all belt/factory/router/fluid mutators, `Segment::run`, `sweep_effects` + cancel-lane, `add_station`, observation drains. Two obtain-paths: reshaped `for_each_segment_parallel` (sweep) **and** ad-hoc `lock_view(seg)` (combat's per-turret access is random, not a sweep).
@@ -457,15 +457,15 @@ The handoff's W1–W7 fold onto the §10 phases:
 - **`AddonCtx`** (15.6) → **P1** (the hook-arg generalization).
 - **W4 save** → **P0** (already the composite-save phase; combat registers an opaque section).
 - **W5 wire** → **P2**, but now *split*: in-band registration (spatial) **+** the out-of-band no-op path (combat self-channels). Out-of-band is mostly *removing* the assumption that every addon emits in-band, plus exposing the tick/snapshot barrier (15.5.2).
-- **W3 spatial queries** → behind `AddonCtx.substrate`; cheap-path keeps them in `factory-spatial` (Q3: deferrable — a core+composition-only spike needs neither).
+- **W3 spatial queries** → behind `AddonCtx.substrate`; cheap-path keeps them in `factory-drone` (Q3: deferrable — a core+composition-only spike needs neither).
 - **W6 lifecycle** → **P1/P5**. **W7 docs** → each phase's same-commit doc clause.
 
 ### 15.10 #177 — generalizing surface 2 subsumes the `ApplyContext::Scheduled` seal
-#177 ("Harden the scheduled-apply op-gate") closed **CLOSED/COMPLETED 2026-06-16** as *feasible-part-landed + full-seal wontfix*. Landed (`fc63872`): removed `Universe::commit_segment_batch_scheduled` (no production caller). Wontfix rationale, **verbatim**: "`factory-protocol` depends on `factory-spatial` … any token a downstream crate can mint needs a `pub` (forgeable) constructor … True sealing would require relocating `apply_wire_segment_batch` … **into** `factory-spatial`."
+#177 ("Harden the scheduled-apply op-gate") closed **CLOSED/COMPLETED 2026-06-16** as *feasible-part-landed + full-seal wontfix*. Landed (`fc63872`): removed `Universe::commit_segment_batch_scheduled` (no production caller). Wontfix rationale, **verbatim**: "`factory-protocol` depends on `factory-drone` … any token a downstream crate can mint needs a `pub` (forgeable) constructor … True sealing would require relocating `apply_wire_segment_batch` … **into** `factory-drone`."
 
 Our surface-2 generalization **inverts** that premise rather than relocating into spatial:
 - The wire executor calls an **orchestrator-bracketed commit** (core applies the batch under `ApplyContext::Scheduled`; each registered addon mirrors via a **commit hook** — spatial mirrors its `SegmentStationSpatialIndex`; combat does nothing, it consumes lazily, D6).
-- `factory-protocol` then depends on `factory-composition` (core-only), **not** `factory-spatial` ⇒ the dependency edge that made sealing infeasible is **removed**.
+- `factory-protocol` then depends on `factory-composition` (core-only), **not** `factory-drone` ⇒ the dependency edge that made sealing infeasible is **removed**.
 - `commit_segment_batch_paired_scheduled` stops being a `#[doc(hidden)] pub` forgeable surface — it becomes an orchestrator-invoked hook, so `ApplyContext::Scheduled` is reachable only through the orchestrator's scheduled-commit path.
 
 Net: the #177 seal becomes **feasible or moot** as a *consequence* of surface 2, so #177 is a motivating **acceptance criterion** for the commit-surface work, not a separate item. (It's CLOSED, so we don't reopen it — we note in the surface-2 work that it lands the seal #177 judged out-of-proportion at the old layering.)
@@ -564,7 +564,7 @@ Three parallel reviewers: **A** (Rust type-system / idioms), **B** (architecture
 - [B coverage gap] **`on_world_removed`** world-level lifecycle hook (was absent; world removal drives a real spatial cascade today). §5.
 - [A-Med] **`compose_addons\!` as a proc-macro**, not `macro_rules\!`; `tick_slice` a generated inherent method. §18.2.
 - [A-Med / B-C6] **Confine `<A: AddonSet>` to the wire/save boundary**; the tick path stays `&mut dyn Addon`. §18.3.
-- [B-C4] **Star topology downgraded** to "destination, not as-built" — the cheap path is a sanctioned `combat → factory-spatial` read edge. §15.1.
+- [B-C4] **Star topology downgraded** to "destination, not as-built" — the cheap path is a sanctioned `combat → factory-drone` read edge. §15.1.
 - Smaller: AddonCtx must borrow only core/hub (else `&mut self`+ctx aliasing); BUILD_COMPAT_HASH order-sensitive + checked before deserialize; save records the lazy-consume cursor [B-C5]. §5/§18.
 - [C] Factual corrections: version constants → **SAVE 23 / PROTOCOL 35 / SPATIAL_PROTOCOL 19**; `spatial.tick` → `:3971`; save-method lines drifted ~+115. Everything else C checked (protocol→spatial edge, the two apply executors, SaveBlob shape, #177 CLOSED, ~35 §4 weld anchors) verified accurate — line-drift only.
 
@@ -596,7 +596,7 @@ SpatialTopology (seam)   impl chosen at build: grid | hex | graph | …   (one p
 `factory-core`'s sim is already topology-agnostic — it operates on *connections*, not physical space, which is exactly why coordinates failed the closed-core litmus and live consumer-side. So the topology sits **beside** core, consumed by position-aware addons; it doesn't wedge underneath it. The occupancy/passability state-holder (§15.6 / the combat discussion) is simply the **first slice** of this topology substrate: one copy, borrow-speed reads, no addon→addon edge (it's hub-ward — combat depends on the *substrate layer*, not the drone *addon*).
 
 ### 20.3 Sequencing — DECIDED: prove the seam, then migrate drones
-- **First cut:** leave drones in `factory-spatial` as-is. Stand up the spatial-substrate state-holder + a **narrow** consumer interface, and put **combat** on it. This proves the crate-dependency structure (consumer → substrate interface, embedder-wired handle, single-copy state-holder) with one real consumer, cheaply.
+- **First cut:** leave drones in `factory-drone` as-is. Stand up the spatial-substrate state-holder + a **narrow** consumer interface, and put **combat** on it. This proves the crate-dependency structure (consumer → substrate interface, embedder-wired handle, single-copy state-holder) with one real consumer, cheaply.
 - **After it's proven:** migrate drones onto the same consumer seam — drones become a consumer like combat (the reference consumer that validates the seam against a second, very different workload).
 - **Do NOT ossify the boundary** until the drone migration validates it — the interface stays narrow + evolvable.
 

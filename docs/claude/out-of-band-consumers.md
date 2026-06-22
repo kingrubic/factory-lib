@@ -6,7 +6,7 @@
 
 Two ways a subsystem composes on top of `factory-core`:
 
-- **In-band addon** — a sub-tick `factory_spatial::composition::Addon` (e.g. `SpatialSim`, the drone subsystem) the `CompositionDriver` runs *inside* each core tick (`pre_core` → core wave → `post_core`). Core-tick-paced; its wire rides factory-lib's per-tick fan-out. See [spatial-boundary.md](spatial-boundary.md).
+- **In-band addon** — a sub-tick `factory_drone::composition::Addon` (e.g. `SpatialSim`, the drone subsystem) the `CompositionDriver` runs *inside* each core tick (`pre_core` → core wave → `post_core`). Core-tick-paced; its wire rides factory-lib's per-tick fan-out. See [spatial-boundary.md](spatial-boundary.md).
 - **Out-of-band consumer** — a subsystem that runs **beside** the core loop at its *own* cadence, bridged by the embedder. It is **not** an `Addon` and is never inside `CompositionDriver`. Each core tick it reads a snapshot of factory state, decides, and feeds effects back through the **public mutation API**. Its own private state + wire are the embedder's concern; factory-lib emits nothing for it.
 
 The motivating consumer is **combat** (a downstream, closed-source layer). Combat is out-of-band *by force*: it ticks at 2× the core rate (64 vs 32 TPS), so its sub-tick messages have no factory-lib tick to ride. Its entire factory coupling is tiny and binary-bridged: **two reads + two writes**, with the game binary translating between combat's opaque `building_id`s and factory IDs. It needs **none** of the in-band addon framework (typed `AddonWire` / `compose_addons!` / the multi-cursor journal / `SegmentAddonView` / `AddonCtx`) — that framework is deferred with no consumer.

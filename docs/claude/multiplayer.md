@@ -14,7 +14,7 @@ This is **not** classical lockstep (the kind where the server pauses each tick u
 
 This is closer to "deterministic state replication with input ordering by an authoritative server" than to true lockstep. The factory simulation's determinism is a hard prerequisite (every peer must produce bit-identical state from the same input stream), but the server is *not* gated on client acks — it ticks at its own clock and clients are responsible for keeping up.
 
-The bandwidth payoff over per-tick state replication is huge for factories of any real size; the determinism is enforced by the per-world checksums (`World::state_hash()` plus the spatial companion `SpatialSim::world_state_hash()`) and the `world_state_hash_determinism_*` tests in `crates/factory-spatial/tests/execution/determinism.rs`.
+The bandwidth payoff over per-tick state replication is huge for factories of any real size; the determinism is enforced by the per-world checksums (`World::state_hash()` plus the spatial companion `SpatialSim::world_state_hash()`) and the `world_state_hash_determinism_*` tests in `crates/factory-drone/tests/execution/determinism.rs`.
 
 ## The apply-at-tick latency budget
 
@@ -160,7 +160,7 @@ The single shared `Universe` is the entire architectural payoff of the listen-ho
 
 Desync detection lives in the per-world checksums: `World::state_hash()` (in [`crates/factory-core/src/world/orchestrator.rs`](../../crates/factory-core/src/world/orchestrator.rs)) plus the spatial companion `SpatialSim::world_state_hash()` — rkyv-serialize-then-xxhash 64-bit checksums. Clients and server compare per `CHECKSUM_INTERVAL_TICKS` and `RequestResync` on mismatch.
 
-Tests in [`crates/factory-spatial/tests/execution/determinism.rs`](../../crates/factory-spatial/tests/execution/determinism.rs) cover sequential and parallel-thread-pool variants. Drone-subsystem World-level determinism — the cross-segment merge phases (drone collection, supplier cache lookups, multi-network coordination) — is covered end-to-end by [`crates/factory-spatial/tests/world/determinism.rs`](../../crates/factory-spatial/tests/world/determinism.rs) (`world_state_hash_drone_determinism_*`, `drone_parallel_trajectory_matches_sequential`).
+Tests in [`crates/factory-drone/tests/execution/determinism.rs`](../../crates/factory-drone/tests/execution/determinism.rs) cover sequential and parallel-thread-pool variants. Drone-subsystem World-level determinism — the cross-segment merge phases (drone collection, supplier cache lookups, multi-network coordination) — is covered end-to-end by [`crates/factory-drone/tests/world/determinism.rs`](../../crates/factory-drone/tests/world/determinism.rs) (`world_state_hash_drone_determinism_*`, `drone_parallel_trajectory_matches_sequential`).
 
 An incremental cached hash with per-subsystem dirty tracking is not needed until the rkyv-then-xxhash approach becomes a profiled bottleneck under multiplayer load.
 

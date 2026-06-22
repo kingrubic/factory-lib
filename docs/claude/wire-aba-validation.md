@@ -192,7 +192,7 @@ sidecars (`FactoryArrays.generations`, `BeltSleepArrays.generations`,
 …) are part of the SoA structs that serialize with `Segment`;
 `power_network_generations` is an explicit field on `WorldSnapshot`,
 and `drone_network_generations` rides the spatial snapshot surface
-(`SpatialUniverseContext` / `SpatialSnapshot` in `factory-spatial`).
+(`SpatialUniverseContext` / `SpatialSnapshot` in `factory-drone`).
 New clients joining mid-session inherit the live sidecar state through
 the same snapshot mechanism used for save/load.
 
@@ -204,7 +204,7 @@ router, etc.) are validated against that segment's sidecar.
 Cross-segment ABA in the drone path is handled separately:
 `RequestId.segment_generation` defeats reuse of a freed segment
 slot in flight messages (see `DroneQueues::next_request_id` in
-`factory-spatial/src/queues.rs`, which stamps the issuing segment's
+`factory-drone/src/queues.rs`, which stamps the issuing segment's
 generation into every emitted `RequestId`).
 
 `PowerTopologyOp` is world-scoped — `ConnectPowerNodes(a, b)` can name
@@ -236,7 +236,7 @@ counter: any change to the archived shape of `Segment` / `World` /
 `SpatialSim::from_save_bytes` with `SaveError::VersionMismatch`. A
 `Version history` list is maintained alongside the constant in
 `snapshot.rs`; the spatial wire/save surface versions separately via
-`SPATIAL_PROTOCOL_VERSION` (`factory-spatial-protocol`).
+`SPATIAL_PROTOCOL_VERSION` (`factory-drone-protocol`).
 
 ## Pointers
 

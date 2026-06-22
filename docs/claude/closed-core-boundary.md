@@ -2,7 +2,7 @@
 
 **Status: as-built.** This doc specifies the seam between the closed
 `factory-core` deterministic substrate and N consumer layers (today:
-`factory-spatial`; potential later consumers in the same shape: combat
+`factory-drone`; potential later consumers in the same shape: combat
 per-tick port I/O, construction fleets, manual-ferry tooling). The cut
 it designed has landed: the residual logistics-domain state lives
 consumer-side behind the substrate-only seam below (§7/§8 are the work
@@ -70,7 +70,7 @@ two-part test is the criterion the proxy was approximating.
 Belts and item slots correctly classify as substrate; the rest failed
 the litmus by part 1 *and* extracted under part 2, and now lives
 consumer-side (the `SegmentStationSpatialIndex` columns inside
-`factory_spatial::SegmentSpatialState` — §3).
+`factory_drone::SegmentSpatialState` — §3).
 
 The litmus answers *correct placement*, not *priority*. Something can
 classify as consumer-domain cleanly and still cost meaningful refactor
@@ -152,7 +152,7 @@ vocabulary** (the pre-cut `CoreEffect::StationDrone`, with
 energy debit is the generic `PortEnergyWithdraw`; the Out-side
 reservoir decrement and the In-side reservoir increment + scheduler
 wake are spatial-internal events on
-[`factory_spatial::SegmentSpatialState`](../../crates/factory-spatial/src/segment_spatial_state.rs)'s
+[`factory_drone::SegmentSpatialState`](../../crates/factory-drone/src/segment_spatial_state.rs)'s
 `scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>`
 field (kinds: `Dispatch { owner, station_generation, mode }` /
 `Return { owner, station_generation, mode }` /
@@ -202,7 +202,7 @@ event. The drone consumer's spatial-domain fields (`{coordinates,
 network_id, available_local_drones, available_global_drones}`) are joined
 from its per-segment `SegmentStationSpatialIndex` inline where it builds
 scheduling input — e.g.
-[`broadcast_station_capacity`](../../crates/factory-spatial/src/segment_spatial_state.rs)
+[`broadcast_station_capacity`](../../crates/factory-drone/src/segment_spatial_state.rs)
 re-snapshots a station into a `CapacityUpdate` for both the periodic and
 the pickup rebroadcast — rather than through a separate observable-join
 type. (There is no mixed substrate/consumer observable type — the
@@ -219,7 +219,7 @@ structural_log: Vec<StructuralEvent>          // port-lifecycle ONLY
 
 Spatial joins `port → network_id` from its own per-station index
 before its cleanup runs.
-[`factory_spatial::SpatialSim::consume_structural`](../../crates/factory-spatial/src/sim.rs)
+[`factory_drone::SpatialSim::consume_structural`](../../crates/factory-drone/src/sim.rs)
 acquires the spatial guard for the entry's `port.segment`, runs
 the demander-side `pending_requests` clear AND reads
 `station_index.network_id(sid)` inside the same guard, drops the
@@ -233,7 +233,7 @@ The **per-commit ordering contract** — `pending_requests` clear
 *then* drone-network cleanup — is preserved because the join
 happens in spatial, on spatial's data, in spatial's order. The
 **drain** lives at the tail of
-[`SpatialSim::commit_segment_batch_paired`](../../crates/factory-spatial/src/sim.rs),
+[`SpatialSim::commit_segment_batch_paired`](../../crates/factory-drone/src/sim.rs),
 immediately after the add-mirror loop (where `station_index` is
 freshly seeded for this commit's adds), so the spatial-side join
 hits the just-added value AND no subsequent commit can reuse the
@@ -255,7 +255,7 @@ fire-time `consume_amount`); `PortEnergyWithdraw` does not wake
 clamp / brownout updates a buffer level but doesn't schedule any
 logistics work). The drone-return wake lives with the reservoir in
 the spatial scheduler (it fires from
-`factory_spatial::segment_spatial_state::apply_scheduler_event`'s
+`factory_drone::segment_spatial_state::apply_scheduler_event`'s
 `SchedulerEventKind::Return` arm — agent-domain, not substrate).
 The in-place `apply_port_energy_reserve` and the cancel-time
 `release_energy_reservation` both mutate substrate without
@@ -282,14 +282,14 @@ The substrate↔consumer cut, made concrete:
    │                                                                 │
    └─────────────────────────────────────────────────────────────────┘
                               ↑↓  generic seam (§2)
-   ┌───────────── consumer crate (e.g. factory-spatial) ─────────────┐
+   ┌───────────── consumer crate (e.g. factory-drone) ─────────────┐
    │                                                                 │
    │   Per-station agent index, per-segment SoA:                     │
    │   • drone reservoir (available_*, in_flight_*)                  │
    │   • is_awake, wake_at_tick (logistics-scheduling wake state)    │
    │   • network_id, coordinates                                     │
    │   • DroneModeConfig (the ex-StationConfig drone-count slice;    │
-   │       type lives in factory-spatial-types)                      │
+   │       type lives in factory-spatial)                      │
    │   Scheduler: DroneNetwork / FlightArrays / SupplierCache /      │
    │              DroneQueues (on SpatialSim)                        │
    │   pending_requests, demand-gen, capacity broadcast              │
@@ -298,8 +298,8 @@ The substrate↔consumer cut, made concrete:
    │     (per-flight carrier + spatial_segment_mutations_applied     │
    │      + spatial_world_checksums)                                 │
    │   Player wire op: SpatialSegmentOp::SetStationDroneCount        │
-   │     (defined in factory_spatial::mutation, re-exported via      │
-   │      factory-spatial-protocol)                                  │
+   │     (defined in factory_drone::mutation, re-exported via      │
+   │      factory-drone-protocol)                                  │
    │                                                                 │
    └─────────────────────────────────────────────────────────────────┘
 ```
@@ -324,7 +324,7 @@ work picks the one matching its shape, not a third:
 | Cadence | Discrete, player-paced or upper-layer | High-frequency, per-tick |
 | Failure | Can fail (validation, ABA refs) | Cannot fail (clamp / brownout) |
 | Example consumers | Player ops; combat-as-`SegmentMutationRequest`; construction's `schedule_server_mutation` | Drone logistics; any future per-tick port I/O |
-| Wire | `factory-protocol` (or `factory-spatial-protocol` for consumer-domain ops) | Spatial wire carriers per consumer |
+| Wire | `factory-protocol` (or `factory-drone-protocol` for consumer-domain ops) | Spatial wire carriers per consumer |
 
 A consumer that does **per-tick port I/O at existing ports** uses the
 effect seam. A consumer that does **discrete validatable
@@ -345,7 +345,7 @@ future-stamp.
 
 The `composition::{Addon, CompositionDriver}` orchestrator
 (`factory-composition/src/lib.rs`, its own crate,
-re-exported as `factory_spatial::composition`) makes ≥2 effect-seam consumers
+re-exported as `factory_drone::composition`) makes ≥2 effect-seam consumers
 *structurally* possible. The agent-agnostic seam vocabulary makes
 that *semantically* sound: each consumer (a) owns its agent state,
 (b) reads only the pure-core observable + its own join, (c) emits
@@ -362,7 +362,7 @@ convention — with no generic slot:
 |---|---|
 | 1. Tick | **Generic** — `Addon::{pre_core, post_core}` under `CompositionDriver::run` |
 | 2. Commit | **Hard-wired** — `SpatialSim::commit_segment_batch_paired` bookends core's commit and owns the per-commit structural-log drain (single-owner) |
-| 3. Save / hash | **Hard-wired** — `SaveBlob { universe, spatial }` ([`spatial_snapshot.rs`](../../crates/factory-spatial/src/spatial_snapshot.rs)); `SpatialSim::state_hash` / `to_save_bytes` |
+| 3. Save / hash | **Hard-wired** — `SaveBlob { universe, spatial }` ([`spatial_snapshot.rs`](../../crates/factory-drone/src/spatial_snapshot.rs)); `SpatialSim::state_hash` / `to_save_bytes` |
 | 4. Resync / wire | **Hard-wired** — the `Spatial*` sibling envelopes (`SpatialSnapshot` / `SpatialUniverseContext` / `SpatialWorldBundle`), per-world bundle pairing, `SpatialTick` checksums |
 | 5. Segment lifecycle | **Convention** — paired `SpatialSim::{add,insert,remove}_segment` hooks + the lazy reconcile ([`spatial-boundary.md`](spatial-boundary.md) §7.4) each addon must reimplement |
 
@@ -467,7 +467,7 @@ lands:
    silently destroy the drone's pending and mis-decrement an
    unrelated slot's `reserved_incoming`. As built, the
    demander-side cleanup lives on the drone-private
-   [`SchedulerEventKind::DeliveryCleanup { demander: PortId }`](../../crates/factory-spatial/src/segment_spatial_state.rs)
+   [`SchedulerEventKind::DeliveryCleanup { demander: PortId }`](../../crates/factory-drone/src/segment_spatial_state.rs)
    variant on `SegmentSpatialState.scheduler_apply_queue`. The drone
    subsystem enqueues both halves at flight commit
    (`SpatialSim::enqueue_flight_events` / `collect_flight_events`)
@@ -478,9 +478,9 @@ lands:
    is purely substrate
    (`add_items` + `wake`); the substrate seam is genuinely
    namespace-agnostic by construction (the enum lives in
-   `factory-spatial`; only the drone subsystem can enqueue this
+   `factory-drone`; only the drone subsystem can enqueue this
    variant). Regression test:
-   `crates/factory-spatial/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
+   `crates/factory-drone/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
 3. **Ambient wake-trace ownership.** `wake_trace::current_tick` is
    process-global ambient state (a `static Mutex<WakeTraceState>`) that
    the parity oracle hashes per-tick.
@@ -569,13 +569,13 @@ Phases 7a-i (#102), 7a-ii (#103), and 7a-iii (#104) landed: per-station
 SoA columns) + `StationConfig` drone-count slice
 (`local_drones` / `global_drones`, both `DroneModeConfig`) (7a-iii)
 all relocated out of `SegmentStationArrays`/`StationConfig` to the
-spatial-owned `factory_spatial::SegmentStationSpatialIndex` (now a
+spatial-owned `factory_drone::SegmentStationSpatialIndex` (now a
 10-column per-station index inside `SegmentSpatialState` — 2 mirrored
 coords/network_id, 8 spatial-owned-mutable: 2 wake + 4 reservoir + 2
 drone-count config). The conservation invariant
 `available + in_flight == drone_count` lives in the spatial-side
 `SegmentStationSpatialIndex::sanity_check_against_is_alive`.
-`DroneModeConfig` relocated to `factory-spatial-types` (leaf).
+`DroneModeConfig` relocated to `factory-spatial` (leaf).
 `StationSpec` gained 2 new top-level fields (`local_drones` /
 `global_drones`) so the wire `AddStation` op carries the data;
 `StationConfig` shrank to substrate-only (slots / energy buffer /
@@ -592,7 +592,7 @@ introduced during 7a:
   `PendingOperation::SetStationDroneCount` variant + the four legacy
   builder methods + the spatial-side Channel-A drain are all
   deleted. The spatial wire op
-  (`factory_spatial_protocol::mutation::SpatialSegmentOp::SetStationDroneCount`)
+  (`factory_drone_protocol::mutation::SpatialSegmentOp::SetStationDroneCount`)
   applies directly via the pub
   `SpatialSim::apply_station_drone_count_change` seam — no core
   bridging required.
@@ -647,7 +647,7 @@ The residual-entanglement list, all items closed:
   seam.~~ **Closed by #105** (Phase 7b — substrate variant deleted;
   energy debit became the generic `CoreEffect::PortEnergyWithdraw`;
   reservoir + return-wake became spatial-side `SchedulerApplyEvent`
-  on `factory_spatial::SegmentSpatialState.scheduler_apply_queue`).
+  on `factory_drone::SegmentSpatialState.scheduler_apply_queue`).
 - ~~The transitional `CommitResult.stations_woken` field +
   `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch field
   (7a-ii).~~ **Closed by #106** (pure-core `PortObservable`
@@ -679,7 +679,7 @@ The residual-entanglement list, all items closed:
   see §8 item 1.
 - ~~`PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
   consumer fields.~~ **Closed by #106** (Phase 7c — split into the
-  pure-core `PortObservable` + a consumer-side join in `factory-spatial`;
+  pure-core `PortObservable` + a consumer-side join in `factory-drone`;
   that join type, `PortSupplyJoined`, was later removed by #158-iii when
   the pickup rebroadcast was unified onto the live
   `broadcast_station_capacity` per-station re-snapshot — `PortObservable`
@@ -693,9 +693,9 @@ The residual-entanglement list, all items closed:
   before any subsequent commit can reuse it — equivalent safety to
   the pre-#107 eager capture).
 - ~~`SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
-  rather than `factory-spatial-protocol`.~~ **Closed by #108**:
+  rather than `factory-drone-protocol`.~~ **Closed by #108**:
   the wire op variant relocated to
-  `factory_spatial_protocol::mutation::SpatialSegmentOp`; the apply
+  `factory_drone_protocol::mutation::SpatialSegmentOp`; the apply
   pipeline (`apply_wire_spatial_segment_batch` + the pub
   `SpatialSim::apply_station_drone_count_change` seam) replaces the
   factory-core/factory-protocol-side `SegmentOp::SetStationDroneCount`
@@ -719,14 +719,14 @@ closed.
 The cut's work items, all landed:
 
 1. ~~**`SetStationDroneCount` wire-op relocation** to
-   `factory-spatial-protocol`, including its ABA-validated station
+   `factory-drone-protocol`, including its ABA-validated station
    reference (the existing validation surface reuses).~~ **Closed by
    #108.** The wire op
-   `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`
-   (re-exported via `factory_spatial_protocol::mutation`; the module
-   relocated from `factory-spatial-protocol` → `factory-spatial` by
-   #115 to avoid a `factory-spatial →
-   factory-spatial-protocol` cycle introduced by the
+   `factory_drone::mutation::SpatialSegmentOp::SetStationDroneCount`
+   (re-exported via `factory_drone_protocol::mutation`; the module
+   relocated from `factory-drone-protocol` → `factory-drone` by
+   #115 to avoid a `factory-drone →
+   factory-drone-protocol` cycle introduced by the
    `SpatialWorldBundle.pending_spatial_segment_mutations` field)
    carries `StationWireRef` (External-only); validation uses pub
    `Universe::validate_station_ref`; apply uses pub

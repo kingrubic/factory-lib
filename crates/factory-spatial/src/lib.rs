@@ -90,8 +90,8 @@ pub struct LocalCoords {
 impl LocalCoords {
     /// 2-D local coordinates. The within-world frame is 2-D: local drones fly
     /// fixed-altitude over the surface, so routing ignores elevation
-    /// (elevation, if ever added, is a separate sampled layer — see
-    /// `docs/plans/spatial-substrate-187.md`).
+    /// (elevation, if ever added, is a separate sampled layer keyed by
+    /// `(x, y)`, not a per-entity `z` — deferred until a consumer needs it).
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }

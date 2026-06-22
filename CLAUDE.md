@@ -23,11 +23,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Compiled Mode](docs/claude/compiled-mode.md) — when a balanced segment skips intermediates: rules, decompile triggers, conservation contract, frozen-vs-stepped table
 - [Render Overlay](docs/claude/overlay.md) — value-prediction overlay (`OverlayService`) + pending-construction registry (`PendingConstructions`): determinism contract, lifecycle, domain composition, mismatch detection, listen-host symmetry
 - [Server Roadmap](docs/claude/server-roadmap.md) — phased roadmap for `factory-server`: tiered mutation wire types (Segment / World / Universe), per-client world subscription, broadcast filtering, universe-level mutation audit, bootstrap-grace lockstep
-- [Drone Subsystem](docs/claude/drone-subsystem.md) — the server-authoritative drone-network **design-of-record**: replication model, broadcast-per-flight wire envelope, per-segment apply queue, `drone_pipeline_delay`, snapshot policy. **The drone subsystem was since extracted to the `factory-spatial` crate — for the as-built crate boundary, the `SpatialSim` driver, and the `Addon`/`CompositionDriver` orchestrator see [Spatial Boundary](docs/claude/spatial-boundary.md) (authoritative for placement); this doc's scheduler/wire *design rationale* remains accurate, its `Universe::*` driver/mode mechanics are pre-extraction**
+- [Drone Subsystem](docs/claude/drone-subsystem.md) — the server-authoritative drone-network **design-of-record**: replication model, broadcast-per-flight wire envelope, per-segment apply queue, `drone_pipeline_delay`, snapshot policy. **The drone subsystem was since extracted to the `factory-drone` crate — for the as-built crate boundary, the `SpatialSim` driver, and the `Addon`/`CompositionDriver` orchestrator see [Spatial Boundary](docs/claude/spatial-boundary.md) (authoritative for placement); this doc's scheduler/wire *design rationale* remains accurate, its `Universe::*` driver/mode mechanics are pre-extraction**
 - [Universe-Mutation Audit](docs/claude/universe-mutation-audit.md) — per-slice catalogue of universe-level mutable state: current mutators, wire-coverage status, sibling-family decisions for future `UniverseOp` variants
-- [Spatial Boundary](docs/claude/spatial-boundary.md) — **authoritative** for the `factory-core` ⊥ `factory-spatial` crate cut: ownership/dependency diagram, the closed-core proof (`cargo tree -p factory-core` ⊅ {`factory-spatial`, `factory-composition`} on any edge type), the `SpatialSim` driver + the `composition::{Addon, CompositionDriver}` multi-addon orchestrator (single trailing `advance_tick`; `pub` seams stay, re-encapsulation deferred — no concrete 2nd consumer), the segment-spatial lazy-reconcile, byte-identity contract. Keep current with the boundary (maintenance clause inside)
+- [Spatial Boundary](docs/claude/spatial-boundary.md) — **authoritative** for the `factory-core` ⊥ `factory-drone` crate cut: ownership/dependency diagram, the closed-core proof (`cargo tree -p factory-core` ⊅ {`factory-drone`, `factory-composition`} on any edge type), the `SpatialSim` driver + the `composition::{Addon, CompositionDriver}` multi-addon orchestrator (single trailing `advance_tick`; `pub` seams stay, re-encapsulation deferred — no concrete 2nd consumer), the segment-spatial lazy-reconcile, byte-identity contract. Keep current with the boundary (maintenance clause inside)
 - [Closed-Core Boundary](docs/claude/closed-core-boundary.md) — the `factory-core` ⊥ consumer cut (landed): the two-part **litmus** (read-test + seam-contraction) for substrate vs consumer classification, the agent-agnostic seam vocabulary (`PortReserve`/`Deposit`/`Withdraw`/`EnergyWithdraw` + pure-core observable projection + carrier-clean `StructuralEvent`), the substrate↔consumer state partition (drone reservoir, `is_awake`/`wake_at_tick`, `network_id`/`coordinates`, `StationConfig` drone-count slice all live outside core; slots/energy/power stay), the two-ingress taxonomy (mutation API vs effect seam), and the multi-consumer ordering constraint that makes the `Addon`/`CompositionDriver` composition semantically sound. The litmus is the living rule for classifying new state. Maintenance clause inside
-- [Reconfiguration Lockout](docs/claude/reconfiguration-lockout.md) — **authoritative cross-crate placement map** for the scheduled-reconfiguration gating family: the `factory-core` 0-lead op-gate (`ApplyContext`, #172 P2-a), the server-only `factory-spatial` drone-scheduler lock + pickup-horizon `[A−D,A]` reader (#172 P2-b), and the `factory-server` player-mutation accept-gate + conflict matrix (#174, **per-op best-effort**: conflicting ops ride `SegmentMutationScheduled.reconfig_rejected` → skipped at apply → `operation_failures`, survivors apply; atomic whole-batch reject-at-accept mode declined #181 — preview is a client-side concern served by the read-only pre-submit validators). Explains the "correctness-for-drones / exclusivity-policy-for-players" split, the `apply_at_tick > now` window, and determinism (skip-set rides the wire). Keep the placement table current on any cross-crate move (maintenance clause inside)
+- [Reconfiguration Lockout](docs/claude/reconfiguration-lockout.md) — **authoritative cross-crate placement map** for the scheduled-reconfiguration gating family: the `factory-core` 0-lead op-gate (`ApplyContext`, #172 P2-a), the server-only `factory-drone` drone-scheduler lock + pickup-horizon `[A−D,A]` reader (#172 P2-b), and the `factory-server` player-mutation accept-gate + conflict matrix (#174, **per-op best-effort**: conflicting ops ride `SegmentMutationScheduled.reconfig_rejected` → skipped at apply → `operation_failures`, survivors apply; atomic whole-batch reject-at-accept mode declined #181 — preview is a client-side concern served by the read-only pre-submit validators). Explains the "correctness-for-drones / exclusivity-policy-for-players" split, the `apply_at_tick > now` window, and determinism (skip-set rides the wire). Keep the placement table current on any cross-crate move (maintenance clause inside)
 - [Out-of-Band Consumers](docs/claude/out-of-band-consumers.md) — **authoritative** for the seam an out-of-band subsystem (e.g. combat) uses to consume factory resources, and the per-op apply-latency tiers (#186). Out-of-band = runs *beside* the core loop at its own cadence (NOT a `CompositionDriver` `Addon`), reads a snapshot, writes back via the **mutation API** (not the addon-internal effect seam). The new `WithdrawEnergy` op (debits *unreserved* energy only — energy analog of `remove_unreserved_items`). The `{Immediate, Scheduled}` latency split: the single `min_apply_latency` bundles 4 guarantees (lockstep / cancel / #172 reconfig-drain / reservation); best-effort consumption (`WithdrawEnergy`+`StoragePull`) needs none beyond lockstep → applies at `IMMEDIATE_APPLY_LATENCY=1`, drone/structural ops keep the floor. The §3.1 checklist is the rule for new ops/tiers; §3.2 records why the second fixed lane is lockstep-safe (#119 gate + research's order-guard is universe-tier). Combat is out-of-band by force (64 TPS, binary-bridged, 2 reads+2 writes); the in-band addon framework stays deferred (no consumer). Maintenance clause inside
 
 ## Build and Test Commands
@@ -123,14 +123,14 @@ factory-lib/
 ├── Cargo.toml                    # Workspace root
 ├── crates/
 │   ├── factory-types/            # Shared primitives + IDs (wire format)
-│   ├── factory-spatial-types/    # Leaf: geometry + drone/spatial wire enums
+│   ├── factory-spatial/          # Leaf: spatial-topology substrate (coords + Fixed + metric)
 │   ├── factory-core/             # CLOSED deterministic sim (no drone/scheduler)
 │   ├── factory-composition/      # Addon/CompositionDriver — generic multi-addon
 │   │                             #   tick orchestrator (addon-agnostic, deps: core)
 │   ├── factory-protocol/         # Core network messages (rkyv serialization)
-│   ├── factory-spatial/          # Drone/spatial subsystem + SpatialSim driver
+│   ├── factory-drone/          # Drone/spatial subsystem + SpatialSim driver
 │   │                             #   (re-exports factory-composition as ::composition)
-│   ├── factory-spatial-protocol/ # Spatial wire messages (no factory-protocol edge)
+│   ├── factory-drone-protocol/ # Spatial wire messages (no factory-protocol edge)
 │   ├── factory-server/           # Authoritative server (composes core ⊕ SpatialSim)
 │   ├── factory-client/           # Game-engine integration (core ⊕ mirror SpatialSim)
 │   └── factory-host/             # In-process ListenHost (server+client co-located)
@@ -138,14 +138,14 @@ factory-lib/
 
 ### Crate Dependency Graph
 
-The drone/spatial subsystem lives in `factory-spatial`, layered **on top**
+The drone/spatial subsystem lives in `factory-drone`, layered **on top**
 of the closed core (it was extracted out of `factory-core`).
 **`docs/claude/spatial-boundary.md` is the
 authoritative ownership/dependency diagram** (kept current by its
 maintenance clause); the summary:
 
 ```
-        factory-types          factory-spatial-types   (leaf primitives)
+        factory-types          factory-spatial   (leaf primitives)
              │  └──────┬───────────┘   │
              ▼         ▼               ▼
             factory-core          (CLOSED deterministic sim; no drone/
@@ -154,11 +154,11 @@ maintenance clause); the summary:
              │   │  factory-composition   (Addon + CompositionDriver —
              │   │   ▲             the generic, addon-agnostic orchestrator)
              │   │   │
-             │  factory-spatial ──────► (SpatialSim: the production Addon;
+             │  factory-drone ──────► (SpatialSim: the production Addon;
              │   ▲       ▲               drone scheduler/flights; re-exports
              │   │       │               factory_composition as ::composition)
              ▼   │       │
-  factory-protocol   factory-spatial-protocol   (NO factory-protocol
+  factory-protocol   factory-drone-protocol   (NO factory-protocol
        │         │       │                       edge — one-way)
        └──────┬──┴───┬───┘
               ▼      ▼
@@ -166,9 +166,9 @@ maintenance clause); the summary:
    (compose core ⊕ SpatialSim, PAIRED; the embedder runs the
     CompositionDriver / SpatialSim::tick — core never calls into spatial)
 
-  closed-core proof:  cargo tree -p factory-core  ⊅  {factory-spatial,
+  closed-core proof:  cargo tree -p factory-core  ⊅  {factory-drone,
   factory-composition}  (no edge on ANY type, NORMAL or DEV; CI #[test]
-   `crates/factory-spatial/tests/closed_core_boundary.rs`)
+   `crates/factory-drone/tests/closed_core_boundary.rs`)
 ```
 
 ### Crate Descriptions
@@ -176,12 +176,12 @@ maintenance clause); the summary:
 | Crate | Description |
 |-------|-------------|
 | **factory-types** | Shared ID types and primitives with rkyv derives for wire format |
-| **factory-spatial-types** | Leaf crate: world/station geometry + the drone/spatial wire enums (`DemandExpired`, `FlightInfo`, …) — split out so the closed core can name them without a spatial dep |
+| **factory-spatial** | Leaf crate: the **spatial-topology substrate** — world/local coordinates, `GlobalPosition`, `WorldGeometry`, `DroneModeConfig`, the `Fixed` fixed-point type, and the deterministic distance metric. The closed core names these without gaining a driver edge; position-aware consumers (the `factory-drone` subsystem, future combat) build on it. (Promoted from the former `factory-spatial-types` leaf in #187 Phase 2c.) |
 | **factory-core** | **Closed** deterministic simulation: segments, factories, belts, power, fluid, research. **No drone scheduler/networks** (extracted). Exposes the generic two-lane effect seam + the `pub` closed-tick sub-phase seams (`run_closed_tick_core_pre`/`_core_wave`/`advance_tick`/`prepare_sync_bitmaps_all`/`drain_structural_log`) the external driver sequences |
-| **factory-composition** | The generic **`Addon`/`CompositionDriver`** multi-addon tick orchestrator over core's `pub` seams — addon-agnostic, no spatial/drone knowledge (deps: `factory-core` + `tracing` only). Re-exported by `factory-spatial` as `factory_spatial::composition` |
+| **factory-composition** | The generic **`Addon`/`CompositionDriver`** multi-addon tick orchestrator over core's `pub` seams — addon-agnostic, no spatial/drone knowledge (deps: `factory-core` + `tracing` only). Re-exported by `factory-drone` as `factory_drone::composition` |
 | **factory-protocol** | Core network messages: `ServerTick`, `ClientHello`, `ServerWelcome`, etc. |
-| **factory-spatial** | The drone/spatial subsystem layered on top of the closed core: `DroneNetwork`/scheduler/`FlightArrays`, the `SpatialSim` driver, per-segment spatial state. `SpatialSim` is the production `Addon`; `SpatialSim::tick` = `CompositionDriver::run([self]); take_outputs()` |
-| **factory-spatial-protocol** | Spatial wire messages (`SpatialTick`, `DroneSegmentOutputs`, resync projections). Depends on `factory-spatial`/`factory-core`; **no `factory-protocol` edge** (one-way) |
+| **factory-drone** | The drone/spatial subsystem layered on top of the closed core: `DroneNetwork`/scheduler/`FlightArrays`, the `SpatialSim` driver, per-segment spatial state, and the drone/spatial wire enums (`FlightInfo`, `CancelOp`, `DemandExpired`, `CapacityUpdate`, …; moved here from the substrate leaf in #187 Phase 2a). `SpatialSim` is the production `Addon`; `SpatialSim::tick` = `CompositionDriver::run([self]); take_outputs()`. (Renamed from `factory-spatial` in #187 Phase 2b.) |
+| **factory-drone-protocol** | Spatial wire messages (`SpatialTick`, `DroneSegmentOutputs`, resync projections). Depends on `factory-drone`/`factory-core`; **no `factory-protocol` edge** (one-way) |
 | **factory-server** | Authoritative simulation: composes `core ⊕ SpatialSim` (paired), ticks via the driver, validates mutations, emits protocol messages — transport is the embedder's job |
 | **factory-client** | Client library for Bevy/Godot: local closed core + a mirror `SpatialSim` (scheduler gated off) synced from the wire |
 | **factory-host** | In-process `ListenHost` — server + client co-located for single-player / integration tests |

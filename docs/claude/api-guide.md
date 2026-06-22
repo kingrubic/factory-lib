@@ -8,7 +8,7 @@ SimState (factory-client)  ← Game engine integration, rendering caches
        ▼
     Universe (factory-core)       ← Global state: research, registries, current_tick,
        │                             ThreadPool, worlds: DenseMap<WorldId, World>
-       │                             (drone networks live on factory-spatial's SpatialSim)
+       │                             (drone networks live on factory-drone's SpatialSim)
        ▼
     World (factory-core)          ← Power-closed segment group: segments + power networks
        │                             + power SoA arrays + power_cycles + WorldCoords
@@ -296,11 +296,11 @@ Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` (which de
 
 ## Universe Usage (Direct Simulation)
 
-The closed core has no self-driving tick — the per-tick driver is `factory_spatial::SpatialSim` (or the multi-addon `CompositionDriver`), paired with the core `Universe`:
+The closed core has no self-driving tick — the per-tick driver is `factory_drone::SpatialSim` (or the multi-addon `CompositionDriver`), paired with the core `Universe`:
 
 ```rust
 let mut universe = Universe::new_sequential();
-let mut spatial = SpatialSim::new();   // factory_spatial — drives the tick
+let mut spatial = SpatialSim::new();   // factory_drone — drives the tick
 let world = universe.add_world(WorldCoords::default());
 
 // Power setup — power lives per-world; route through WorldMut.
@@ -574,7 +574,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 |-----------|-------|-----|
 | Create listen-host game | factory-host | `ListenHost::new()` |
 | Run one tick | factory-host | `client.tick(vec![])` (or with `LocalClientRequest`s) |
-| Run one tick (direct) | factory-spatial | `spatial.tick(&mut universe)` (`SpatialSim` paired with the core `Universe`; the core has no self-driving tick) |
+| Run one tick (direct) | factory-drone | `spatial.tick(&mut universe)` (`SpatialSim` paired with the core `Universe`; the core has no self-driving tick) |
 | Get current tick | both | `client.current_tick()` / `universe.current_tick()` |
 | Assigned worlds (post-welcome) | factory-client | `client.assigned_worlds()` → `&[WorldId]`; single-world fixtures use `client.assigned_worlds()[0]` (standalone clients / `ListenHost::new()` pre-populate `WorldId(0)`) |
 | Add segment (auto-ID) | factory-client | `client.world_mut(world).unwrap().add_segment(seg)` |
@@ -662,7 +662,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | **Stations** (world-scoped) | | |
 | Set station coords | factory-client | `client.world_mut(world).unwrap().set_station_coords(station, coords)` |
 | Get station coords | factory-client | `client.world(world).unwrap().station_coords(station)` |
-| Set drone count (wire op) | factory-client | `client.world_mut(world).unwrap().mutations().request_spatial_segment(segment_id, vec![SpatialSegmentOp::SetStationDroneCount { station: StationWireRef { id, generation }, mode, change: DroneCountChange::Set(count) }])` — the wire op lives at `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount` (re-exported from `factory_spatial_protocol::mutation` for API parity). The client convenience wrapper mirrors `request_segment` / `request_power_topology`; the server side runs the schedule/broadcast/apply pipeline, and the listen-host loopback is `LocalClientRequest::SpatialMutation` → `LocalClientEvent::SpatialMutation{Accepted,Rejected,Applied}`. Direct in-process callers (tests, single-process embedders) use the pub `SpatialSim::apply_station_drone_count_change` seam. |
+| Set drone count (wire op) | factory-client | `client.world_mut(world).unwrap().mutations().request_spatial_segment(segment_id, vec![SpatialSegmentOp::SetStationDroneCount { station: StationWireRef { id, generation }, mode, change: DroneCountChange::Set(count) }])` — the wire op lives at `factory_drone::mutation::SpatialSegmentOp::SetStationDroneCount` (re-exported from `factory_drone_protocol::mutation` for API parity). The client convenience wrapper mirrors `request_segment` / `request_power_topology`; the server side runs the schedule/broadcast/apply pipeline, and the listen-host loopback is `LocalClientRequest::SpatialMutation` → `LocalClientEvent::SpatialMutation{Accepted,Rejected,Applied}`. Direct in-process callers (tests, single-process embedders) use the pub `SpatialSim::apply_station_drone_count_change` seam. |
 | **Energy Buffers** | | |
 | Energy buffer lifecycle (wire) | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::RemoveEnergyBuffer { id }, PowerTopologyOp::AttachEnergyBuffer { id, node }, PowerTopologyOp::DetachEnergyBuffer { id }])` |
 | Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |

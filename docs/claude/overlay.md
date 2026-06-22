@@ -20,7 +20,7 @@ The wire side has no awareness of either subsystem — server delivers `SegmentM
 - `predict_one()` reads cached entity state but never mutates it — predictions feed stack-local temp `Storage` instances, mutations to those temps never escape into sim or caches.
 - Submit-time captures are the only authoritative source of overlay/pending-construction state. Resync clears entries for the resynced scope (per-segment via `drop_for_segments`, wholesale on full resync) and does not rehydrate; rehydration from `WorldSnapshotBundle.pending_segment_mutations` (filtered on `origin == Client(my_client_id)`) is tracked in [#163](https://github.com/richkcho/factory-lib/issues/163).
 
-Tests in [`crates/factory-spatial/tests/execution/determinism.rs`](../../crates/factory-spatial/tests/execution/determinism.rs) enforce the lockstep contract independent of the overlay subsystems; the per-op overlay tests assert mismatch detection separately.
+Tests in [`crates/factory-drone/tests/execution/determinism.rs`](../../crates/factory-drone/tests/execution/determinism.rs) enforce the lockstep contract independent of the overlay subsystems; the per-op overlay tests assert mismatch detection separately.
 
 # `OverlayService` — value prediction
 

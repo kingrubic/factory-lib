@@ -29,7 +29,7 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 | Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic, no reuse) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
 | Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs` (on `World`) |
 | Energy buffer / passive consumer / passive generator / cyclic generator / active power buffer | `*Arrays` (SoA, universe-level) | u32 | Hot | `world/power_api.rs` |
-| Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `factory-spatial/src/sim.rs` (`SpatialSim`) |
+| Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `factory-drone/src/sim.rs` (`SpatialSim`) |
 | Research counter / cap | `DenseMap<ResearchTypeId, u64>` | `ResearchTypeId` u8 (≤256) | Cold | `world/orchestrator.rs`, `world/segment.rs` |
 | World | `DenseMap<WorldId, World>` | `WorldId` u32 | Hot | `world/orchestrator.rs` |
 
@@ -48,7 +48,7 @@ Parallel `Vec<T>` columns with a shared `PackedBitmap` liveness bitmap and a `Ve
 Vec-backed dense map with a `BTreeSet<usize>` free list. Allocation pops the lowest free index; `remove` returns the slot to the list. Defined at `utils/dense_map.rs`.
 
 - **When**: hot-path iteration keyed by ID, but values are AoS (often `Arc<RwLock<_>>` or sub-graphs) and don't fit a flat SoA layout. Reuse is desired and the caller routes allocation through a wrapper that bumps a per-slot generation sidecar.
-- **Examples**: `Universe.worlds`, `World.power_networks` (via `PowerNetAlloc`), `SpatialSim.drone_networks` (via `DroneNetAlloc`, in `factory-spatial`), `Segment.fluid_networks` (via `FluidNetAlloc`).
+- **Examples**: `Universe.worlds`, `World.power_networks` (via `PowerNetAlloc`), `SpatialSim.drone_networks` (via `DroneNetAlloc`, in `factory-drone`), `Segment.fluid_networks` (via `FluidNetAlloc`).
 - **Reclamation**: `compact_tail()` trims trailing `None` slots; min-first `allocate()` keeps live entries low.
 
 ### `DenseMap<K, V>` mirrored to a freelist source

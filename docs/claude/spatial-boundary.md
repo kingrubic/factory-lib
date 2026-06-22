@@ -1,12 +1,20 @@
-# Spatial boundary — the `factory-core` ⊥ `factory-spatial` crate cut
+# Spatial boundary — the `factory-core` ⊥ `factory-drone` crate cut
 
 **Status: as-built. The extraction (Steps 0–6) landed at 6a-i (atop 5e
 `51e917d`) and the Phase-7 substrate↔consumer follow-on (see the
 Phase-7 section below) is complete; the addon seam collapsed
 4 hooks → 2 at #128; the orchestrator split into its own
 `factory-composition` crate at #153 (re-exported as
-`factory_spatial::composition`).** This is the canonical
-crate-boundary / ownership reference for the factory-spatial extraction.
+`factory_drone::composition`); and #187 (1) switched the drone distance
+metric to a deterministic fixed-point `Fixed` (the last lockstep-critical
+`f32`, killed; see `factory_spatial::Fixed`) and (2) renamed the crates so
+the names match the substrate↔consumer split — the **driver**
+`factory-spatial` → `factory-drone` (+ `factory-spatial-protocol` →
+`factory-drone-protocol`), the drone wire enums (`FlightInfo`, `CancelOp`,
+…) moved into `factory-drone`, and the **substrate leaf**
+`factory-spatial-types` → `factory-spatial` (now holding only coords +
+`Fixed` + metric + `DroneModeConfig`).** This is the canonical
+crate-boundary / ownership reference for the factory-drone extraction.
 **Maintenance clause:**
 when the spatial/core boundary, the `SpatialSim` driver shape /
 `CompositionDriver`+`Addon` composition seam, the dev-dep posture, or
@@ -17,9 +25,10 @@ this file in the same commit. It must stay true to the as-built tree.
 ## Ownership / dependency diagram
 
 ```
-                         factory-types  factory-spatial-types
-                              │   ┌───────────┘  │  (leaf: geometry
-                              │   │   ┌──────────┘   + messages enums)
+                         factory-types  factory-spatial
+                              │   ┌───────────┘  │  (leaf: spatial
+                              │   │   ┌──────────┘   substrate — coords
+                              │   │   │              + Fixed + metric)
                               ▼   ▼   ▼
    ┌──────────────────── factory-core ───────────────────────┐
    │  CLOSED DETERMINISTIC SIM (no drone/scheduler):          │
@@ -30,7 +39,7 @@ this file in the same commit. It must stay true to the as-built tree.
    │  CoreEffect/EnqueuedEffect/StructuralEvent/PortObservable │
    │  (drone/effect.rs — generic two-lane seam vocab; the      │
    │  cancel carriers CancelOp/CancelFlightRef live in         │
-   │  factory-spatial-types::messages, never read by core);    │
+   │  factory_drone::messages, never read by core);            │
    │  structural_log + drain_structural_log (pub producer);    │
    │  UniverseSnapshot/UniverseContext + snapshot/from_snapshot │
    │  (drone-free). `Universe::run` is DELETED.                 │
@@ -39,7 +48,7 @@ this file in the same commit. It must stay true to the as-built tree.
            │ composition→core  │ spatial→core  │ spatial-protocol→
            │ (NORMAL)          │ (NORMAL)      │ core (NORMAL)
    ┌───────┴──────────────┐    │       ┌───────┴────────────────┐
-   │ factory-composition  │    │       │ factory-spatial-       │
+   │ factory-composition  │    │       │ factory-drone-       │
    │ Addon +              │    │       │ protocol               │
    │ CompositionDriver —  │    │       │ Spatial* wire          │
    │ the generic, addon-  │    │       │ envelopes:             │
@@ -53,7 +62,7 @@ this file in the same commit. It must stay true to the as-built tree.
            │ exported as       │      / factory-host (compose core ⊕
            │ ::composition)    │      SpatialSim, PAIRED; SpatialSim
    ┌───────┴──────────────────┴──┐    drives the scheduler via core's
-   │  factory-spatial            │    PUBLIC seams; spatial()/
+   │  factory-drone            │    PUBLIC seams; spatial()/
    │  SpatialSim driver — the    │    spatial_mut()/universe_and_
    │  production Addon (::tick = │    spatial_mut() accessors)
    │  CompositionDriver::        │
@@ -71,28 +80,28 @@ this file in the same commit. It must stay true to the as-built tree.
    │  to_save_bytes              │
    └─────────────────────────────┘
 
-   cargo tree -p factory-core  ⊅  {factory-spatial, factory-composition}
+   cargo tree -p factory-core  ⊅  {factory-drone, factory-composition}
        (the closed-core compile-time proof — no edge on ANY type,
         NORMAL or DEV; the #[test]/CI assertion is
-        crates/factory-spatial/tests/closed_core_boundary.rs)
+        crates/factory-drone/tests/closed_core_boundary.rs)
 ```
 
 ## The dependency posture (as-built)
 
 - **The only NORMAL edges are `factory-composition → factory-core`,
-  `factory-spatial → factory-core`/`→ factory-composition`, and
-  `factory-spatial-protocol → factory-spatial`/`→ factory-core`.** No
-  `factory-core` *library/build* code ever names `factory_spatial::*`
+  `factory-drone → factory-core`/`→ factory-composition`, and
+  `factory-drone-protocol → factory-drone`/`→ factory-core`.** No
+  `factory-core` *library/build* code ever names `factory_drone::*`
   or `factory_composition::*`.
   The closed-core proof is **`cargo tree -p factory-core ⊅
-  {factory-spatial, factory-composition}`** — no `-e normal` qualifier
+  {factory-drone, factory-composition}`** — no `-e normal` qualifier
   needed (no dev-dep edge exists either).
-- **`factory-core` has NO `factory-spatial` edge** (NORMAL or DEV).
+- **`factory-core` has NO `factory-drone` edge** (NORMAL or DEV).
   The 2026-05-17 Option-A dev-dep was retired by GH
   [#112](https://github.com/richkcho/factory-lib/issues/112). Of the
   36 `tests/**` integration files that used to drive ticks via
-  `factory_spatial::SpatialSim`, the 7 truly-drone ones relocated to
-  `crates/factory-spatial/tests/` (joining the parity oracle + the
+  `factory_drone::SpatialSim`, the 7 truly-drone ones relocated to
+  `crates/factory-drone/tests/` (joining the parity oracle + the
   Step-5e closed-core CI gate); the 29 drone-free ones refactored to
   drive ticks via core's pub closed-tick seams
   (`prepare_sync_bitmaps_all` / `run_closed_tick_core_pre` /
@@ -105,29 +114,29 @@ this file in the same commit. It must stay true to the as-built tree.
   `factory-core/examples/` benchmarks (`factory_manifold_benchmark`,
   `priority_splitter_benchmark`, `modular_frame_benchmark`) — all
   drivers of `SpatialSim`, two drone-free + one drone-heavy —
-  relocated to `crates/factory-spatial/examples/` together. A crate's own
+  relocated to `crates/factory-drone/examples/` together. A crate's own
   **in-`src` `#[cfg(test)]`** modules likewise CANNOT (and post-#112,
-  need not) reach `factory_spatial::*` — the cfg(test) self-build
+  need not) reach `factory_drone::*` — the cfg(test) self-build
   links a different `factory_core` instance ("multiple different
   versions of crate factory_core"); so
   the ~15 pure-core in-`src` sidecar modules round-trip
   via the drone-free CORE `Universe::snapshot()`/`from_snapshot()`
   (byte-faithful for the core-sidecar invariant they assert) and
   stay in-`src`, and only the ~4 genuinely-spatial in-`src` modules
-  relocated to `factory-spatial/tests/`.
-- `factory-spatial` deps: `factory-core` + `factory-composition` +
-  `factory-types` + `factory-spatial-types` + rkyv/tracing/xxhash/flate2,
+  relocated to `factory-drone/tests/`.
+- `factory-drone` deps: `factory-core` + `factory-composition` +
+  `factory-types` + `factory-spatial` + rkyv/tracing/xxhash/flate2,
   plus a `[features]` table forwarding `sanity-check`/`wake-trace`/
   `client-cache-tracking` to
   `factory-core`. `factory-composition` deps: `factory-core` + `tracing`
-  only (no feature table — feature unification supplies core's features). **NO `factory-spatial-protocol` dep** (it produces the
+  only (no feature table — feature unification supplies core's features). **NO `factory-drone-protocol` dep** (it produces the
   in-core transient `NetworkOutputs`, never the wire envelopes ⇒ the
-  edge is one-way `factory-spatial-protocol → factory-spatial`, no
+  edge is one-way `factory-drone-protocol → factory-drone`, no
   cycle).
 
 ## The `SpatialSim` driver
 
-`factory_spatial::SpatialSim` owns the moved runtime state
+`factory_drone::SpatialSim` owns the moved runtime state
 (drone_networks, network_config_ids, segment_spatial,
 transport_cost_registry, drone_pipeline_delay,
 pending_drone_demand_expirations, pending_demand_expired_applies,
@@ -329,7 +338,7 @@ orchestrator is realized:
 `factory_composition::{Addon, CompositionDriver}` — its own crate
 (`crates/factory-composition`, #153; deps `factory-core` + `tracing`
 only, no spatial/drone knowledge), re-exported as
-`factory_spatial::composition` so consumer imports are unchanged.
+`factory_drone::composition` so consumer imports are unchanged.
 `CompositionDriver::run(core, &mut [&mut dyn Addon])` owns the
 closed-core seam skeleton — `prepare_sync_bitmaps_all` →
 (addons `pre_core`) → `run_closed_tick_core_pre` →
@@ -404,7 +413,7 @@ is a sub-tick phase-injection addon), so it is **deliberately deferred**
 until a real second *spatial* sim is designed. `factory-core` gains
 **no** `Addon`/`CompositionDriver` knowledge, **no** new public API,
 **no** Cargo edge — the closed-core proof (`cargo tree -p
-factory-core` ⊅ {`factory-spatial`, `factory-composition`} on any
+factory-core` ⊅ {`factory-drone`, `factory-composition`} on any
 edge type, `tests/closed_core_boundary.rs`) is
 untouched. **Channel-ownership contract:** five tick-time channels —
 `drain_structural_log` (Universe-resident), `drain_effects_at` +
@@ -436,7 +445,7 @@ A generic fan-out to multiple consumers is out of scope until a second
 channel-consuming addon exists; the runtime asserts are the backstop
 for any future second drainer that lands without co-design. The
 composition test
-(`crates/factory-spatial/tests/composition.rs`) is the executable
+(`crates/factory-drone/tests/composition.rs`) is the executable
 proof: phase order (`pre_core` before the core seams, `post_core` after
 the wave) + single trailing advance, addon isolation + `take_outputs`
 recovery equality, cross-addon ordering, negative control, plus
@@ -457,7 +466,7 @@ drone-effect drain ahead of the **inert** `core_pre` — the orchestrator
 preserves the exact prior statement/seam interleave, and
 `spatial_snapshot`/the save path are unchanged so nothing enters
 rkyv/xxh3/resync). The relocated parity
-oracle in `crates/factory-spatial/tests/parity/` is the authoritative
+oracle in `crates/factory-drone/tests/parity/` is the authoritative
 byte-identity proof; `crates/factory-core/src/utils/wake_trace.rs`
 stays `factory-core` (a pub API the relocated harness calls). The full
 `cargo nextest --features sanity-check` gate (esp.
@@ -511,7 +520,7 @@ hardening. The per-phase records:
   spatial-owned-mutable). The conservation invariant
   `available + in_flight == drone_count` moves with the data to the
   spatial-side `SegmentStationSpatialIndex::sanity_check_against_is_alive`.
-  `DroneModeConfig` relocates to `factory-spatial-types` (leaf — same
+  `DroneModeConfig` relocates to `factory-spatial` (leaf — same
   precedent as `GlobalPosition`). `StationSpec` gains 2 new top-level
   fields (`local_drones` / `global_drones`) so the wire `AddStation`
   op carries the data; `StationConfig` shrinks to substrate-only;
@@ -530,7 +539,7 @@ hardening. The per-phase records:
   failures merged into the returned `CommitFailures` (Ok→Err
   promotion or extend), sorted by op_index ascending after merge.
   `Segment::mark_stations_dirty_batch` was added as a transitional
-  `pub` API so factory-spatial could cross-crate mark dirty after the
+  `pub` API so factory-drone could cross-crate mark dirty after the
   drain's on-success arm. **Phase 7e Commit B (#108) retired the
   channel + apply helper + drain + builders + bare-commit arm; the
   `mark_stations_dirty_batch` API stays pub (re-classified as
@@ -544,7 +553,7 @@ hardening. The per-phase records:
   TransportMode`, `energy: CompactEnergy`) deleted; replaced by the
   substrate-only `CoreEffect::PortEnergyWithdraw { node, qty }` (the
   energy debit half) plus spatial-side
-  `factory_spatial::segment_spatial_state::SchedulerApplyEvent` on a
+  `factory_drone::segment_spatial_state::SchedulerApplyEvent` on a
   new `SegmentSpatialState.scheduler_apply_queue: BTreeMap<Ticks,
   Vec<SchedulerApplyEvent>>` field (the agent-side reservoir
   bookkeeping + return-tick wake — kinds `Dispatch { owner, mode }` /
@@ -570,7 +579,7 @@ hardening. The per-phase records:
   [`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
   (7 fields: `{port, station_present, available, push_enabled,
   available_energy, became_non_full, became_non_empty}`) + the
-  (then) consumer-side `factory_spatial::PortSupplyJoined`
+  (then) consumer-side `factory_drone::PortSupplyJoined`
   (joined the core observable with per-segment
   `SegmentStationSpatialIndex`'s 4 spatial-domain fields:
   `coordinates`, `network_id`, `available_local_drones`,
@@ -674,14 +683,14 @@ hardening. The per-phase records:
 
 - **Phase 7e** (GH #108): `SetStationDroneCount` wire-op relocation
   from `factory_core::world::wire_ops::SegmentOp` to
-  `factory_spatial_protocol::mutation::SpatialSegmentOp`. **Two
+  `factory_drone_protocol::mutation::SpatialSegmentOp`. **Two
   commits, both landed:**
   - **Commit A** `af64cd4` — additive infrastructure: new
     `SpatialSegmentOp` enum + `StationWireRef` (External-only ref) +
     envelope types (`SpatialSegmentMutationRequest` /
     `Scheduled` / `Rejected` / `AppliedSpatialSegmentMutation`) +
     `SpatialOperationFailureInfo` / `SpatialMutationRejectionReason` /
-    `SpatialWireApplyError` in factory-spatial-protocol; new pub
+    `SpatialWireApplyError` in factory-drone-protocol; new pub
     `apply_wire_spatial_segment_batch` apply pipeline; new pub
     `SpatialSim::apply_station_drone_count_change` seam (encapsulates
     private `station_index_mut` / `set_drone_count` / `wake` mutators
@@ -709,7 +718,7 @@ hardening. The per-phase records:
     (the `successful_dirty_marks` / `spatial_failures` orchestration
     + post-drop `mark_stations_dirty_batch` pass tied to it).
     Migrate 5 in-process tests in
-    `crates/factory-spatial/tests/drone/station_mutation.rs` from the
+    `crates/factory-drone/tests/drone/station_mutation.rs` from the
     deleted `batch.{add,remove,set}_station_drone_count*` builders to
     the new pub `SpatialSim::apply_station_drone_count_change` seam.
     `Segment::mark_stations_dirty_batch` re-documented as **permanent
@@ -729,7 +738,7 @@ hardening. The per-phase records:
 
 - **Phase 7e-followup** (GH #115): server/client wire-envelope
     integration for the relocated
-    `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`
+    `factory_drone::mutation::SpatialSegmentOp::SetStationDroneCount`
     (the deferred Commit B scope from #108). Adds:
     `pending_spatial_segment_mutations: BTreeMap<Ticks, Vec<ScheduledSpatialMutation>>`
     on `ServerSubsystem` + the new `apply_pending_spatial_mutations_impl`
@@ -764,10 +773,10 @@ hardening. The per-phase records:
     `SpatialMutationApplied` for the local client; single-apply
     invariant verified by `listen_mode_spatial_mutation_roundtrip_fires_applied`).
     The wire-envelope `mutation` module relocated from
-    `factory-spatial-protocol` → `factory-spatial` to avoid a
-    `factory-spatial → factory-spatial-protocol` cycle introduced by
+    `factory-drone-protocol` → `factory-drone` to avoid a
+    `factory-drone → factory-drone-protocol` cycle introduced by
     the new `SpatialWorldBundle` field; re-exported via
-    `factory_spatial_protocol::mutation` so consumer imports are
+    `factory_drone_protocol::mutation` so consumer imports are
     unchanged. `PROTOCOL_VERSION` 29 → 30
     (`AppliedMappings::SpatialSegment` variant added);
     `SPATIAL_PROTOCOL_VERSION` 7 → 8 (`SpatialTick` +
