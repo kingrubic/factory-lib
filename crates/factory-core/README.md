@@ -11,8 +11,9 @@ Depend on `factory-core` directly only when:
 ## Layer Hierarchy
 
 ```
-Universe              ← Session-level state: research, drone networks, registries,
+Universe              ← Session-level state: research, slot-limit registry,
   │                     current_tick, thread pool, DenseMap<WorldId, World>
+  │                     (drone networks live above core, on factory-drone's SpatialSim)
   ▼
   World               ← Power-closed segment group: power graphs, fluid topology,
   │                     DenseMap<SegmentId, Arc<Mutex<Segment>>>, WorldCoords
@@ -31,7 +32,10 @@ Cross-world power connections are a type error (the `WorldId` mismatches `PowerN
 use factory_core::world::Universe;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::logistics::SlotLimitConfig;
-use factory_types::{PowerNodeRef, StorageRef, StorageId, FactoryRef, FactoryId, WorldCoords};
+// `WorldCoords` lives in the `factory-spatial` substrate leaf; core
+// re-exports it (`factory_core::factory_spatial`), so no extra dep.
+use factory_core::factory_spatial::WorldCoords;
+use factory_types::{PowerNodeRef, StorageRef, StorageId};
 
 let mut universe = Universe::new_sequential();
 let w = universe.add_world(WorldCoords::default());
@@ -57,8 +61,21 @@ let segment = SegmentBuilder::new()
     .build_for_world(&universe, w);
 let segment_id = universe.add_segment(w, segment).unwrap();
 
-// Run: Universe::run ticks every world/segment for one tick.
-for _ in 0..100 { universe.run(); }
+// Tick. factory-core is a CLOSED sim — there is no `Universe::run`.
+// Production embedders drive the tick through
+// `factory_drone::SpatialSim::tick(&mut universe)` (or the multi-addon
+// `factory_composition::CompositionDriver::run`), which composes core's
+// `pub` closed-tick seams with the drone subsystem. A drone-free,
+// core-only loop drives those seams directly (the per-tick counter
+// resets are the driver's bookkeeping, load-bearing for repeated ticks):
+for _ in 0..100 {
+    universe.reset_per_tick_drain_counters();
+    universe.reset_per_tick_segment_drain_counters();
+    universe.prepare_sync_bitmaps_all();
+    universe.run_closed_tick_core_pre();
+    universe.run_closed_tick_core_wave();
+    universe.advance_tick();
+}
 
 // Query via WorldRef.
 let items = universe.world(w).unwrap()
@@ -71,11 +88,13 @@ let satisfaction = universe.world(w).unwrap()
 
 | Scope | Reached from | Examples |
 |---|---|---|
-| Session | `Universe` directly | `add_slot_limit_config`, `add_drone_network`, `current_tick`, `run` |
+| Session | `Universe` directly | `add_world`, `add_slot_limit_config`, `current_tick`, the closed-tick seams (`run_closed_tick_core_pre`/`_core_wave`/`advance_tick`) |
 | Per-world | `universe.world(w)` / `universe.world_mut(w)` | `add_power_node`, `add_passive_generator`, `add_segment`, `storage_item_count`, `power_satisfaction`, `fluid_network_stats` |
 | Segment | `universe.commit_segment_batch(id, batch)` (build a `SegmentMutationBatch` outside the lock) | `add_factory`, `add_edge`, `add_router`, `add_storage`, `add_station` |
 
 Segment-scoped mutation via `Universe::commit_segment_batch` bypasses render cache invalidation, which is fine for core tests but wrong for game code — integrate via `factory-client` instead.
+
+Drone networks and the production per-tick driver live **above** the closed core, on `factory_drone::SpatialSim` (`add_drone_network`, `tick`) — the closed core exposes only the `pub` closed-tick seams the driver composes (there is no `Universe::run`).
 
 ## Module Structure
 
@@ -85,7 +104,9 @@ src/
 ├── production/     factory (FactoryArrays SoA), recipes, power params, research
 ├── power/          PowerNetwork, StationPowerBuffers, active power buffers
 ├── fluid/          FluidNetwork, FluidNodeArrays, tanks, passive sources, factory fluid ports
-├── drone/          station (SegmentStationArrays), flight, network, queues
+├── drone/          station (SegmentStationArrays), config, effect, segment_state
+                    (substrate-side port endpoint + the generic effect seam; the
+                     drone scheduler / flights / networks live in factory-drone)
 ├── execution/      BatchSchedule, ExecutionStep, ThreadPool
                     (compiled / "mega-factory" mode lives in world/compiled_state.rs;
                      see docs/claude/compiled-mode.md)
