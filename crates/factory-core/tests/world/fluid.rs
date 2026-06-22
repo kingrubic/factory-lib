@@ -1,6 +1,6 @@
 //! Integration tests for the fluid network system.
 //!
-//! These tests verify end-to-end fluid behavior through Universe::run(),
+//! These tests verify end-to-end fluid behavior through CompositionDriver::run,
 //! covering both scalar and batch execution paths, mutation lifecycle,
 //! and network conservation invariants.
 //!

@@ -637,7 +637,7 @@ impl ListenHost {
     /// 4. **Sync render caches** via [`Self::sync_render_caches`], which
     ///    walks segment dirty + removed bitmaps, post-tick executed /
     ///    satisfaction state, and runs iterate-all sync for APBs + fluid
-    ///    network pools. No local `Universe::run` — the server already
+    ///    network pools. No local `CompositionDriver::run` — the server already
     ///    ran it in step 3.
     /// 5. **Translate server outputs** addressed to the local client
     ///    into `LocalClientEvent`s and return them.

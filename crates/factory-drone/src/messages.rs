@@ -109,7 +109,7 @@ pub struct FlightInfo {
     /// The demand this flight is fulfilling.
     pub request_id: RequestId,
     /// Network the flight belongs to. Combined with `flight_id` for
-    /// the `Universe::active_flights` composite key.
+    /// the `SpatialSim::active_flights` composite key.
     pub network_id: DroneNetworkId,
     /// Owner endpoint — the drone lives here when not in flight, and
     /// returns here at `return_tick`.

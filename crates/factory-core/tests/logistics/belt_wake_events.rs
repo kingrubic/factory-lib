@@ -173,7 +173,7 @@ fn belt_sleeps_on_filter_rejection() {
 /// Note on regression coverage: the original back-add-lag bug
 /// (`BeltStateSnapshot::into_run_result` forcing `TICK_NEVER` on
 /// `output_blocked && has_front_item`) is hard to reproduce as a minimal
-/// `Universe::run`-driven integration test. The wake-propagation paths in
+/// `CompositionDriver::run`-driven integration test. The wake-propagation paths in
 /// `process_completing_factories` / `wake_downstream_belts` plus the
 /// belt's own initial timed wakes (which fire BEFORE the front item
 /// reaches the front and trips the override) mask the deadlock — even

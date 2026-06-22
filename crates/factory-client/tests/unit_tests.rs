@@ -702,7 +702,7 @@ fn merge_cache_reports_improved_satisfaction_after_execution() {
 // =========================================================================
 // These tests verify that the factory cache updates within one tick when
 // power satisfaction changes via generator add/remove (NOT topology mutation).
-// This exercises the Universe::run() → satisfaction_changed_factories →
+// This exercises the CompositionDriver::run → satisfaction_changed_factories →
 // sync_entities() path, which is distinct from the immediate sync path
 // used by connect/disconnect_power_nodes.
 

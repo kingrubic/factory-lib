@@ -213,7 +213,7 @@ fn build_demander_segment(
     seg_id
 }
 
-/// Drives `universe.run()` up to `max_ticks` and stops once exactly one
+/// Drives `CompositionDriver::run` up to `max_ticks` and stops once exactly one
 /// active flight exists and `current_tick < dst_arrival_tick` (i.e. the
 /// flight is mid-Outbound). Returns `(network_id, flight_id)` for the
 /// captured flight.

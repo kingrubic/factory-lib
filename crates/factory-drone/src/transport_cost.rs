@@ -117,7 +117,7 @@ impl TransportCostConfig {
     /// Calculates the one-way cost for a Global transport trip.
     ///
     /// `global_distance` is the Euclidean distance between global-space coordinates.
-    /// Stations at the same global position have `global_distance = 0.0`.
+    /// Stations at the same global position have `global_distance = 0`.
     pub fn global_cost(&self, global_distance: Fixed) -> TripCost {
         let energy_cost = self.global_static_energy.saturating_add(saturating_u32(
             global_distance.mul_ceil_int(self.global_energy_per_distance as u64),

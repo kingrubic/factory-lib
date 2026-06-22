@@ -132,7 +132,7 @@ impl PowerNetwork {
     }
 
     /// Sentinel placeholder used to fill gaps in index-addressed reference
-    /// tables (see `Universe::run_phase2`). Reads `satisfaction()` as 100%
+    /// tables (see the per-world power phase). Reads `satisfaction()` as 100%
     /// so consumers attached to non-existent networks behave as fully
     /// powered — preserves the prior `collect_network_satisfactions`
     /// `POWER_SCALE` default when no `Vec<u64>` snapshot is built.

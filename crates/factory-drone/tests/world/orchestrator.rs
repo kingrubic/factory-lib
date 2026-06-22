@@ -1125,7 +1125,7 @@ fn segment_local_capacity_broadcasting() {
 // =========================================================================
 // Multi-world tests
 //
-// These cover the runtime that multi-world `Universe::run()` enables:
+// These cover the runtime that multi-world `CompositionDriver::run` enables:
 // - per-world segment-id allocation (regression for the pre-fix collision)
 // - independent power phase per world
 // - cross-world isolation under starvation
@@ -1453,7 +1453,7 @@ fn client_universe_run_is_no_op_for_drone_networks() {
 /// Used by the supplier-removal regression tests below. The two stations
 /// share one segment so the safety-net trigger (`DEMAND_REQUEST_TIMEOUT`
 /// in `generate_demand_requests` on the demander segment) fires inside
-/// the same Universe::run loop the cleanup runs in.
+/// the same CompositionDriver::run loop the cleanup runs in.
 fn setup_supplier_demander() -> (
     Universe,
     SpatialSim,

@@ -1366,7 +1366,7 @@ impl Segment {
     /// clears-and-resizes the executed/satisfaction bitmaps and
     /// resize-preserves the four `sync_dirty_*` bitmaps so mutation-time
     /// bits set before `run()` survive into `sync_entities`.
-    /// `Universe::run()` does this automatically.
+    /// `CompositionDriver::run` does this automatically.
     ///
     /// After `run()` returns, per-tick sync bitmaps are available for consumers:
     /// - [`Self::executed_factories_bitmap`] — factories that ran this tick
@@ -1670,7 +1670,7 @@ impl Segment {
         self.compiled_drain_demand.clear();
 
         // In compiled mode, only factories are executed (no belts/routers).
-        // satisfaction_changed is populated by Universe::run() after segment execution.
+        // satisfaction_changed is populated by CompositionDriver::run after segment execution.
         Ok(())
     }
 

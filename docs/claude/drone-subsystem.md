@@ -248,7 +248,7 @@ On rehydrate:
 
 **Client-side opacity contract.** Once a client rehydrates a `DroneNetwork` from snapshot, the network's internal scheduler state immediately drifts from server (server keeps running the scheduler; client doesn't). The client may read **only** `network_id` (for station→network grouping in UI). Internal fields — `pending_demands`, `pending_dispatches`, `supplier_cache`, `flight_arrays` — are post-snapshot stale on the client and reading them is a desync footgun.
 
-Enforced by demoting the relevant `pub` fields on `DroneNetwork` to `pub(crate)` (or `pub(in factory_core::drone)`) so factory-client code physically can't reach them. Network-level UI features that need internal state ("total demand on network X", "active flight count across network") become explicit wire emissions in a later phase, out of scope for the per-tick `DroneSegmentOutputs` envelope.
+Enforced by demoting the relevant `pub` fields on `DroneNetwork` to `pub(crate)` (or `pub(in factory_drone::network)`) so factory-client code physically can't reach them. Network-level UI features that need internal state ("total demand on network X", "active flight count across network") become explicit wire emissions in a later phase, out of scope for the per-tick `DroneSegmentOutputs` envelope.
 
 **Replay cursor on snapshot.** `SimState::last_drone_apply_tick` reseeds from `UniverseContext.last_drone_apply_tick` on full resync (and `WorldSnapshotBundle.at_tick` for subscribe-driven). Future bundles must have `tick > cursor` to apply. See §6.
 
@@ -335,7 +335,7 @@ Two wire kinds:
   `quantity`, `src_slot`, `dst_slot`, `src_pos` and `dst_pos`
   (`GlobalPosition`), `energy_cost`, and three tick fields:
   `dispatch_tick`, `dst_arrival_tick`, `return_tick`. Defined in
-  `factory_core::drone::messages`.
+  `factory_drone::messages`.
 - **`DemandExpired`** — broadcast-per-flight (same routing filter as
   `FlightInfo`). Carries `flight_id` (or `FlightId::NONE` for
   `AgedOut`), `network_id`, `demander_segment: SegmentId`,

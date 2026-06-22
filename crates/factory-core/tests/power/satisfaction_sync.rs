@@ -1,6 +1,6 @@
 //! Tests for `satisfaction_changed_bitmap` on `Segment`.
 //!
-//! Verifies that `Universe::run()` correctly populates the segment's
+//! Verifies that `CompositionDriver::run` correctly populates the segment's
 //! `satisfaction_changed_bitmap` when power satisfaction changes,
 //! ensuring client caches can detect and sync stale satisfaction data.
 

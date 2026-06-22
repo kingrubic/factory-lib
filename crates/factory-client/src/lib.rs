@@ -962,7 +962,7 @@ impl NetworkedClient {
     }
 
     /// Phase 1 (sim advance): drain mutations scheduled at the next tick
-    /// boundary, run `Universe::run`, and return per-tick wire outputs.
+    /// boundary, run `CompositionDriver::run`, and return per-tick wire outputs.
     /// Touches [`ClientServices`] only conditionally — when a
     /// `UniverseOp::RemoveWorld` applies, the universe-mutation pump
     /// runs `on_world_removed_inner` to scrub the removed world's
@@ -2020,7 +2020,7 @@ pub fn tick_sim_inner(
         drain_pending_cancellations_sim_inner(sim_state, apply_tick);
 
     // Universe-tier ops apply first so segment / world
-    // apply and `Universe::run` observe the post-universe state.
+    // apply and `CompositionDriver::run` observe the post-universe state.
     // Mirrors the server's ordering in `execute_tick_impl`.
     // Services are threaded through so a
     // `UniverseOp::RemoveWorld` apply can scrub its own client-side

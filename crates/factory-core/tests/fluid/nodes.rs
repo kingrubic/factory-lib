@@ -986,7 +986,7 @@ fn entities_visibility_apis() {
 
 /// When a consumer network merges with a producer network via
 /// `connect_fluid_nodes`, the surviving network's satisfaction should
-/// be correct immediately — without requiring `universe.run()`.
+/// be correct immediately — without requiring `CompositionDriver::run`.
 #[test]
 fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     let mut universe = Universe::new_sequential();

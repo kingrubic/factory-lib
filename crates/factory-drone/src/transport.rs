@@ -31,8 +31,8 @@ impl TransportDistance {
     /// - Same world → `Local(local_dist)`
     /// - Different worlds → `Global(world_dist)`
     ///
-    /// Because the frame is chosen by world-equality, the returned f32 is
-    /// always in a single well-defined metric.
+    /// Because the frame is chosen by world-equality, the returned
+    /// distance is always in a single well-defined metric.
     pub fn between(from: &GlobalPosition, to: &GlobalPosition) -> Self {
         if from.same_world(to) {
             Self::Local(from.local.distance_to(&to.local))

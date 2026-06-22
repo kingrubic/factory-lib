@@ -4313,7 +4313,7 @@ fn execute_tick_impl(
     let current = universe.current_tick();
 
     // Research-blocked-bitmap detection. Runs *after*
-    // `universe.run()` so `current_tick` already advanced to the
+    // `CompositionDriver::run` so `current_tick` already advanced to the
     // post-run value. The next `execute_tick_impl` drains entries
     // at `current_tick + 1`, so scheduling here (the delay is floored
     // to `min_apply_latency`) lands the apply on a later, not-yet-drained
@@ -4560,15 +4560,15 @@ struct AppliedSegmentMutationsOutcome {
     rejections: Vec<ServerOutput>,
 }
 
-/// Apply all mutations scheduled for the current tick (before universe.run()).
+/// Apply all mutations scheduled for the current tick (before `CompositionDriver::run`).
 fn apply_pending_mutations_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
     spatial: &mut SpatialSim,
 ) -> AppliedSegmentMutationsOutcome {
     // Mutations are keyed by apply_at_tick = accepted_at_tick + delay.
-    // current_tick() is the tick *about* to run (universe.run() increments it afterward).
-    // A mutation with apply_at_tick = N is applied here before universe.run() completes
+    // current_tick() is the tick *about* to run (`CompositionDriver::run` increments it afterward).
+    // A mutation with apply_at_tick = N is applied here before `CompositionDriver::run` completes
     // tick N-1, taking effect before tick N runs and reported in SendTick { tick: N }.
     let apply_tick = universe.current_tick() + 1;
 
