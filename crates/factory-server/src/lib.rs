@@ -977,6 +977,10 @@ impl<'a> ServerAddons<'a> {
         // index for the per-client complement filter below.
         let network_outputs = self.spatial.take_outputs();
         let capacity_updates = self.spatial.take_capacity_updates();
+        // GH #180 eviction carrier: this tick's removed suppliers, for the
+        // per-client complement filter below (the removal dual of
+        // `capacity_updates`).
+        let evicted_suppliers = self.spatial.take_supplier_evictions();
         let world_member_networks = if capacity_updates.is_empty() {
             BTreeMap::new()
         } else {
@@ -1060,12 +1064,16 @@ impl<'a> ServerAddons<'a> {
                 universe,
             );
 
+            let evictions_for_client =
+                filter_supplier_evictions_for_client(&evicted_suppliers, state, universe);
+
             let spatial_tick = SpatialTick {
                 tick: current,
                 drone_outputs,
                 spatial_segment_mutations_applied: spatial_mutations_for_client,
                 spatial_world_checksums,
                 capacity_updates: capacity_for_client,
+                evicted_suppliers: evictions_for_client,
             };
             frames.insert(
                 client,
@@ -5189,6 +5197,42 @@ fn filter_capacity_updates_for_client(
                 // fully materialized ⇒ client regenerates locally, don't ship.
                 None => false,
             }
+        })
+        .collect();
+    Arc::from(filtered)
+}
+
+/// Per-client filter for the GH #180 supplier-eviction carrier — the removal
+/// dual of [`filter_capacity_updates_for_client`]. Ships a removed supplier's
+/// `StationRef` to exactly the clients that hold a carrier-fed phantom of it:
+/// those that do NOT fully hold the supplier's world (unheld, or still
+/// materializing it). A client that fully holds the supplier's world evicts via
+/// its own `consume_structural` (it applies the structural removal), so shipping
+/// to it would be redundant; one whose supplier segment is gone entirely (world
+/// removal) is handled by the wholesale `RemoveWorld` client scrub, not this
+/// station-keyed channel. The network is intentionally NOT checked: the client's
+/// `drop_supplier_entries(station)` is a no-op when the station isn't cached, so
+/// over-shipping a rare eviction to an uncoupled client is harmless and
+/// deterministic.
+fn filter_supplier_evictions_for_client(
+    evicted: &[StationRef],
+    state: &ClientState,
+    universe: &Universe,
+) -> Arc<[StationRef]> {
+    if evicted.is_empty() {
+        return Arc::from([]);
+    }
+    let filtered: Vec<StationRef> = evicted
+        .iter()
+        .copied()
+        .filter(|s| {
+            let Some(supplier_world) = universe.world_for_segment(s.segment) else {
+                return false; // supplier segment gone entirely — RemoveWorld scrub handles it
+            };
+            // Ship iff the client does NOT fully hold the supplier's world:
+            // unheld, or held-but-still-materializing.
+            !state.assigned_worlds.contains(&supplier_world)
+                || state.materializing_worlds.contains_key(&supplier_world)
         })
         .collect();
     Arc::from(filtered)

@@ -635,6 +635,22 @@ pub struct SpatialSim {
     /// scatter) and cleared there. Excluded from snapshot/hash/save by
     /// construction (same rationale as `last_outputs`). Empty on the server.
     pending_wire_capacity: Vec<CapacityUpdate>,
+    /// **Non-projected transient scratch** (GH #180 eviction carrier, server
+    /// side). Suppliers removed this tick (recorded in [`Self::consume_structural`]),
+    /// stashed for the per-client wire eviction channel and drained by
+    /// [`Self::take_supplier_evictions`] after `tick()`. The removal dual of
+    /// `last_capacity_updates`: lets a client that does not hold a removed
+    /// supplier's world drop the carrier-fed phantom. Same non-projected
+    /// lifecycle as `last_capacity_updates` (never crosses a tick boundary,
+    /// excluded from snapshot/hash/save/wire by construction). Only populated on
+    /// the server (`!is_client_mirror`); empty on a mirror.
+    last_supplier_evictions: Vec<StationRef>,
+    /// **Non-projected transient scratch** (GH #180 eviction carrier,
+    /// client/mirror side). Wire-carried supplier evictions stashed by
+    /// [`Self::ingest_wire_evictions`] before a paired `tick()`, applied to the
+    /// per-segment supplier caches inside `pre_core` and cleared there.
+    /// Excluded from snapshot/hash/save by construction. Empty on the server.
+    pending_wire_evictions: Vec<StationRef>,
 }
 
 impl SpatialSim {
@@ -660,6 +676,8 @@ impl SpatialSim {
             reconfig_locks: BTreeMap::new(),
             last_capacity_updates: Vec::new(),
             pending_wire_capacity: Vec::new(),
+            last_supplier_evictions: Vec::new(),
+            pending_wire_evictions: Vec::new(),
         }
     }
 
@@ -755,6 +773,24 @@ impl SpatialSim {
     /// tick by the wire's replay gate).
     pub fn ingest_wire_capacity(&mut self, updates: Vec<CapacityUpdate>) {
         self.pending_wire_capacity = updates;
+    }
+
+    /// Takes this tick's removed-supplier set (GH #180 eviction carrier). The
+    /// server calls this after `tick()` to build the per-client
+    /// `SpatialTick.evicted_suppliers` complement filter (the removal dual of
+    /// [`Self::take_capacity_updates`]). `mem::take` of the non-projected
+    /// `last_supplier_evictions` scratch — empty on a mirror and if called
+    /// twice. See the field doc.
+    pub fn take_supplier_evictions(&mut self) -> Vec<StationRef> {
+        std::mem::take(&mut self.last_supplier_evictions)
+    }
+
+    /// Stashes wire-carried supplier evictions (GH #180 eviction carrier) for
+    /// the NEXT `tick()` to apply before its run. Client/mirror ingress only;
+    /// call before the paired `tick()`. Overwrites any un-consumed stash (one
+    /// carrier per tick by the wire's replay gate).
+    pub fn ingest_wire_evictions(&mut self, evicted: Vec<StationRef>) {
+        self.pending_wire_evictions = evicted;
     }
 
     /// The set of drone networks with a **live member station** on each
@@ -2392,6 +2428,16 @@ impl SpatialSim {
         // `PortRemoved`; removals are rare user ops so the per-station
         // walk is fine.
         self.scrub_supplier_station_advertisements(station_ref);
+        // (#180) Record the eviction for the per-client wire channel so a
+        // client that does NOT hold this supplier's world drops the
+        // carrier-fed phantom: it never applies the structural removal, so its
+        // own `consume_structural` never fires and the phantom would otherwise
+        // strand in its per-segment supplier sub-cache. Server only — a client
+        // mirror evicts via this same scrub locally (held removal) or via the
+        // wire channel (unheld), and never emits carriers itself.
+        if !self.is_client_mirror {
+            self.last_supplier_evictions.push(station_ref);
+        }
         // (#172 P2) Drop any supplier reconfiguration locks on the removed
         // station (all slots, all handles). With no live-generation check in
         // the scheduler hot path, station removal IS the ABA defense: a
@@ -5423,6 +5469,32 @@ impl crate::composition::Addon for SpatialSim {
         // no-direct-add path (explicit hooks held the counts equal);
         // only the bare-embedder-add/remove path pays the slow scan.
         self.reconcile_segment_spatial(core);
+
+        // (#180) Apply wire-carried supplier evictions BEFORE this tick's
+        // demand-gen (`post_core`). The removal dual of the capacity carrier,
+        // but it must land PRE-gen, not post-gen like capacity: the server
+        // evicts a removed supplier at mutation-apply (before its own
+        // demand-gen), so a client that holds only the demander world must drop
+        // the carrier-fed phantom before its demand-gen runs — otherwise it
+        // reserves against a gone supplier for one tick and its per-world hash
+        // diverges. Reuses the SAME `scrub_supplier_station_advertisements` the
+        // server's `consume_structural` runs (the removed supplier's segment is
+        // unheld here, so that scrub's carrier-half no-ops), so the eviction is
+        // byte-identical to the server's. No-op on the server
+        // (`pending_wire_evictions` is always empty there).
+        //
+        // Deliberately does NOT scrub the per-network `DroneNetwork.supplier_cache`
+        // (which the server's removal cascade `cleanup_for_removed_station` also
+        // drops): that cache is scheduler-only — its sole writer
+        // (`ingest_capacity_updates`, in `run_drone_networks_with_pending`) is
+        // gated off on a mirror, so it is never maintained per-tick here, is not
+        // in any per-world checksum (`world_state_hash` hashes only
+        // `segment_spatial`), is never read on a mirror, and is re-installed
+        // byte-for-byte by the next resync. Scrubbing it would be inert.
+        let evicted = std::mem::take(&mut self.pending_wire_evictions);
+        for station in evicted {
+            self.scrub_supplier_station_advertisements(station);
+        }
 
         // Reset the per-segment channel-ownership debug counter for
         // `SegmentSpatialState::drain_scheduler_events_at`.

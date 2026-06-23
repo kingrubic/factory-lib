@@ -34,7 +34,7 @@ pub use factory_drone::{CapacityUpdate, DemandExpired, FlightInfo};
 pub use factory_drone::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 
 use factory_drone::mutation::AppliedSpatialSegmentMutation;
-use factory_types::{Ticks, WorldId};
+use factory_types::{StationRef, Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -145,6 +145,22 @@ pub struct SpatialTick {
     /// cross-world drone coupling. Filtered server-side per client like
     /// `drone_outputs`; gated by the same replay cursor (`tick`).
     pub capacity_updates: Arc<[CapacityUpdate]>,
+    /// Suppliers removed this tick whose eviction the client cannot derive
+    /// locally (GH #180): the dual of [`Self::capacity_updates`]. When a
+    /// supplier station is removed, a client that does NOT hold the supplier's
+    /// world never applies the structural removal, so its `consume_structural`
+    /// eviction (`drop_supplier_entries`) never fires and the carrier-fed
+    /// phantom supplier strands in its per-segment supplier sub-cache — its
+    /// demand-gen keeps reserving against a gone supplier and its per-world
+    /// hash diverges. Capacity `available = 0` cannot evict it (that clears the
+    /// slot row but leaves the per-station meta scope), so removal rides this
+    /// station-keyed channel instead: the client calls the SAME
+    /// `drop_supplier_entries(station)` the server's removal path runs, so the
+    /// eviction is byte-identical by construction. Shipped server-side to the
+    /// same complement of clients as `capacity_updates` (supplier world unheld
+    /// or still materializing); empty `Arc<[_]>` otherwise. Gated by the same
+    /// replay cursor (`tick`).
+    pub evicted_suppliers: Arc<[StationRef]>,
 }
 
 impl SpatialTick {
@@ -163,6 +179,7 @@ impl SpatialTick {
             spatial_segment_mutations_applied: Arc::from(Vec::new()),
             spatial_world_checksums: Arc::from(Vec::new()),
             capacity_updates: Arc::from(Vec::new()),
+            evicted_suppliers: Arc::from(Vec::new()),
         }
     }
 }
@@ -411,7 +428,13 @@ impl SpatialTick {
 ///   fixed-point metric re-values the f32-derived trip costs the flight
 ///   carrier ships. `factory_core::world::SAVE_VERSION` and
 ///   `factory_protocol::PROTOCOL_VERSION` bump in parallel.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 20;
+/// - `21`: GH #180 — `SpatialTick` gains the `evicted_suppliers:
+///   Arc<[StationRef]>` wire channel: the removal dual of
+///   `capacity_updates`, so a client that does not hold a removed supplier's
+///   world evicts the carrier-fed phantom (`drop_supplier_entries`) and stays
+///   converged. New wire field only; `factory_core::world::SAVE_VERSION` and
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 21;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -486,6 +509,7 @@ mod tests {
             spatial_segment_mutations_applied: Arc::from(Vec::new()),
             spatial_world_checksums: Arc::from(Vec::new()),
             capacity_updates: Arc::from(Vec::new()),
+            evicted_suppliers: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -494,6 +518,7 @@ mod tests {
         assert!(archived.spatial_segment_mutations_applied.is_empty());
         assert!(archived.spatial_world_checksums.is_empty());
         assert!(archived.capacity_updates.is_empty());
+        assert!(archived.evicted_suppliers.is_empty());
     }
 
     /// Round-trip with a non-empty
@@ -527,6 +552,12 @@ mod tests {
                 available_global_drones: 0,
                 available_energy: 1000,
             }]),
+            // GH #180 eviction carrier — a non-empty payload pins the new
+            // station-keyed wire field's round-trip.
+            evicted_suppliers: Arc::from(vec![
+                StationRef::new(SegmentId::new(4, 1), StationId::new(2)),
+                StationRef::new(SegmentId::new(5, 0), StationId::new(9)),
+            ]),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -545,5 +576,14 @@ mod tests {
         assert_eq!(rt.capacity_updates[0].available, 42);
         assert_eq!(rt.capacity_updates[0].network_id, DroneNetworkId(1));
         assert_eq!(rt.capacity_updates[0].tick, 63);
+        assert_eq!(rt.evicted_suppliers.len(), 2);
+        assert_eq!(
+            rt.evicted_suppliers[0],
+            StationRef::new(SegmentId::new(4, 1), StationId::new(2))
+        );
+        assert_eq!(
+            rt.evicted_suppliers[1],
+            StationRef::new(SegmentId::new(5, 0), StationId::new(9))
+        );
     }
 }

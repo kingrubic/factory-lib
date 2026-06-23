@@ -288,6 +288,7 @@ impl ConcurrentNetworkedClient {
                     spatial.tick,
                     spatial.drone_outputs,
                     spatial.capacity_updates,
+                    spatial.evicted_suppliers,
                 );
                 // Mirror the bare-client path's
                 // stash of the per-world spatial checksums for the
@@ -542,6 +543,12 @@ impl ConcurrentNetworkedClient {
                             sim_state.pending_drone_ingest = None;
                             // GH #164 carrier: clear the paired capacity stash too.
                             sim_state.pending_capacity_updates = None;
+                            // GH #180 carrier: and the paired eviction stash —
+                            // a stale pre-resync eviction must not survive a
+                            // Full resync (it would scrub a freshly-resynced
+                            // same-`StationRef` row). Mirrors the bare
+                            // `NetworkedClient::handle_resync_complete`.
+                            sim_state.pending_supplier_evictions = None;
                         }
                         factory_protocol::ResyncKind::SubscribeDriven => {
                             // No cursor jump — buffered ticks

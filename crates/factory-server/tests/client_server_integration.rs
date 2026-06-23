@@ -6699,6 +6699,29 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
+    /// Total `capacity_updates` carried on the SpatialTick(s) addressed to
+    /// `handle` in `outs` (0 if none). Lets the materializing-window test
+    /// observe when the carrier is actively shipping to a partial subscriber
+    /// (so the subscribe lands while capacity overlaps the window).
+    fn carrier_updates_to(outs: &[ServerOutput], handle: ClientHandle) -> usize {
+        let mut n = 0;
+        for o in outs {
+            if let ServerOutput::SendAddonTick {
+                client,
+                tag,
+                payload,
+            } = o
+                && *client == handle
+                && *tag == factory_drone::SPATIAL_ADDON_TAG
+            {
+                let spatial =
+                    factory_addon_types::decode_addon_frame::<SpatialTick>(payload).unwrap();
+                n += spatial.capacity_updates.len();
+            }
+        }
+        n
+    }
+
     /// The end-to-end pin: ~150 ticks of cross-segment PUSH drone
     /// traffic through real encode/decode with `drone_pipeline_delay = 3`
     /// (a real pipeline window), a same-tick same-slot demander
@@ -7375,6 +7398,440 @@ mod scheduler_pipeline_wire_lockstep {
         assert_eq!(
             full.universe().world_state_hash(world_b),
             server.universe().world_state_hash(world_b),
+        );
+    }
+
+    /// GH #180 (test #5): a DEMANDER-only partial subscriber that issues
+    /// a MID-STREAM resync — taken *after* cross-world capacity is already
+    /// flowing over the carrier — lands byte-identical world-B caches from the
+    /// resync bundle and stays converged afterward.
+    ///
+    /// The headline `..._demander_only_converges` only resyncs at join (tick 0,
+    /// before any broadcast). This extends that leg to a resync taken
+    /// mid-flight: the resync re-arms `materializing_worlds[world_b]` while the
+    /// UNHELD world-A supplier keeps feeding the carrier, and the demander's
+    /// `reserved_incoming` is re-seeded from the bundle then re-fed by the
+    /// carrier without a double-apply or a stranded supplier-cache row.
+    #[test]
+    fn pipeline_wire_lockstep_demander_only_midstream_resync_converges() {
+        // PUSH fixture: world_a = supplier (= owner), world_b = demander.
+        let (mut server, _world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server(3);
+
+        let sub_handle = ClientHandle(2);
+        let mut sub = NetworkedClient::new();
+        sub.set_client_id(factory_protocol::ClientId(sub_handle.0));
+        let mut sub_stats = WireStats::default();
+
+        // Join: subscribe to the DEMANDER world (world_b) only.
+        {
+            let outs = register_client(&mut server, sub_handle, &[world_b]);
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: sub_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+        }
+        assert_eq!(
+            sub.universe().world_state_hash(world_b),
+            server.universe().world_state_hash(world_b),
+        );
+
+        let mut saw_dispatch = false;
+        let mut resynced = false;
+
+        for i in 0..120 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let sub_outputs = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let tick = server.current_tick();
+
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+            assert_no_resync_request(&sub_outputs, "sub", tick);
+
+            // Mid-stream resync, once capacity is genuinely flowing (a flight
+            // has dispatched) and we are well past join. Re-ships world_b's
+            // bundle at `at_tick = current` (immediate apply on the client,
+            // already at the same tick) and re-arms materializing_worlds.
+            if !resynced && saw_dispatch && i >= 40 {
+                let outs = server.process(ServerInput::ClientRequestResync {
+                    client: sub_handle,
+                    at_tick: server.current_tick(),
+                    local_checksum: None,
+                    world_subset: None,
+                });
+                // Non-vacuity: the resync actually shipped a world bundle.
+                assert!(
+                    outs.iter().any(|o| matches!(
+                        o,
+                        ServerOutput::SendWorldSnapshot { client, .. } if *client == sub_handle
+                    )),
+                    "mid-stream resync shipped no world bundle at tick {tick}",
+                );
+                let r = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+                assert_no_resync_request(&r, "sub(resync)", tick);
+                resynced = true;
+                // Byte-identical: world-B lands verbatim from the bundle.
+                assert_eq!(
+                    sub.universe().world_state_hash(world_b),
+                    server.universe().world_state_hash(world_b),
+                    "world-B caches not byte-identical right after mid-stream resync at tick {tick}",
+                );
+            }
+
+            // Per-tick oracle: converged across (and after) the resync.
+            assert_eq!(
+                sub.universe().world_state_hash(world_b),
+                server.universe().world_state_hash(world_b),
+                "demander-only subscriber world-B hash diverged at tick {tick} (GH #180 #5)"
+            );
+        }
+
+        assert!(
+            saw_dispatch,
+            "no PUSH flight ever dispatched — the carrier-fed demand-gen never fired",
+        );
+        assert!(resynced, "mid-stream resync never triggered — run vacuous");
+        assert!(
+            sub_stats.flights >= 1,
+            "demander-only subscriber received no FlightInfo (saw {}) — carrier path not exercised",
+            sub_stats.flights,
+        );
+    }
+
+    /// GH #180 (test #8, HIGHEST risk): a client holding the DEMANDER
+    /// world subscribes to the unheld SUPPLIER world MID-STREAM, while capacity
+    /// is actively flowing over the carrier.
+    ///
+    /// This is the only case that exercises the `source_tick == at_tick`
+    /// equal-boundary idempotent-duplicate and the add-only `materializing_worlds`
+    /// populate *with capacity present* — every other test subscribes at tick 0,
+    /// before the first broadcast, so the window and capacity never overlap.
+    ///
+    /// Asserts: (a) the held demander world never diverges across the handoff
+    /// (the carrier keeps feeding world_b's demand-gen through the bundle's
+    /// `at_tick` while world_a materializes, and the supplier capacity that
+    /// rides both the bundle and the carrier at the equal boundary is not
+    /// double-counted); (b) the newly-subscribed supplier world lands verbatim
+    /// from the bundle and converges; (c) once world_a is materialized the
+    /// client is a full subscriber and its carrier goes empty (world_a is
+    /// regenerated locally, not shipped).
+    #[test]
+    fn pipeline_wire_lockstep_subscribe_driven_materializing_window_converges() {
+        // PUSH fixture: world_a = supplier (unheld at first), world_b = demander.
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server(3);
+
+        let sub_handle = ClientHandle(2);
+        let mut sub = NetworkedClient::new();
+        sub.set_client_id(factory_protocol::ClientId(sub_handle.0));
+        let mut sub_stats = WireStats::default();
+
+        // Join: DEMANDER world (world_b) only — the carrier feeds world_b's
+        // demand-gen from the unheld world_a supplier.
+        {
+            let outs = register_client(&mut server, sub_handle, &[world_b]);
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: sub_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+        }
+        assert_eq!(
+            sub.universe().world_state_hash(world_b),
+            server.universe().world_state_hash(world_b),
+        );
+
+        let mut saw_dispatch = false;
+        let mut subscribed = false;
+        let mut subscribe_tick = Ticks::MAX;
+        let mut carrier_present_at_subscribe = false;
+
+        for i in 0..150 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let tick = server.current_tick();
+
+            // Carrier shipped to sub THIS tick (inspect before delivering).
+            let carrier_len = carrier_updates_to(&outs, sub_handle);
+
+            let sub_outputs = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+            // The subscribe itself legitimately triggers a resync request, so
+            // only police drift on the steady-state ticks.
+            if !subscribed {
+                assert_no_resync_request(&sub_outputs, "sub", tick);
+            }
+
+            // Subscribe to the SUPPLIER world (world_a) MID-STREAM, the moment
+            // capacity is actively flowing to the demander-only client (a flight
+            // dispatched AND the carrier is non-empty this tick) — so the
+            // materializing window genuinely overlaps live capacity.
+            if !subscribed && saw_dispatch && carrier_len > 0 && i >= 30 {
+                carrier_present_at_subscribe = true;
+                // Step 1: subscribe → the client acks and auto-emits a
+                // subscribe-driven RequestResync.
+                let outs = server.process(ServerInput::ClientSubscribeWorld {
+                    client: sub_handle,
+                    request: factory_protocol::SubscribeWorld {
+                        request_id: factory_types::ClientRequestId(7),
+                        world_id: world_a,
+                    },
+                });
+                let collected = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+                // Step 2: forward the client's auto-emitted resync (subscribe-
+                // driven: world_subset = Some([world_a])).
+                let (rt, lc, ws) = collected
+                    .iter()
+                    .find_map(|o| match o {
+                        ClientOutput::RequestResync {
+                            at_tick,
+                            local_checksum,
+                            world_subset,
+                        } => Some((*at_tick, *local_checksum, world_subset.clone())),
+                        _ => None,
+                    })
+                    .expect("fresh subscribe must auto-emit a RequestResync");
+                let resync_outs = server.process(ServerInput::ClientRequestResync {
+                    client: sub_handle,
+                    at_tick: rt,
+                    local_checksum: lc,
+                    world_subset: ws,
+                });
+                deliver(&mut sub, sub_handle, &resync_outs, &mut sub_stats);
+                subscribed = true;
+                subscribe_tick = tick;
+            }
+
+            // (a) The held demander world NEVER diverges across the handoff.
+            assert_eq!(
+                sub.universe().world_state_hash(world_b),
+                server.universe().world_state_hash(world_b),
+                "held demander world-B diverged at tick {tick} (GH #180 #8)"
+            );
+
+            if subscribed {
+                // (b) The newly-subscribed supplier world lands verbatim and
+                // stays converged.
+                assert_eq!(
+                    sub.universe().world_state_hash(world_a),
+                    server.universe().world_state_hash(world_a),
+                    "newly-subscribed supplier world-A diverged at tick {tick} (GH #180 #8)"
+                );
+                // (c) Once world_a is materialized (a couple ticks past the
+                // subscribe), the client holds both worlds and its carrier goes
+                // empty — world_a is regenerated locally, shipping any update
+                // would double-count.
+                if tick >= subscribe_tick.saturating_add(3) {
+                    assert_eq!(
+                        carrier_len, 0,
+                        "carrier still shipping {carrier_len} updates to a fully-materialized \
+                         client at tick {tick} (world-A should regenerate locally) (GH #180 #8)"
+                    );
+                }
+            }
+        }
+
+        assert!(saw_dispatch, "no PUSH flight ever dispatched — run vacuous");
+        assert!(subscribed, "never subscribed mid-stream — run vacuous");
+        assert!(
+            carrier_present_at_subscribe,
+            "carrier was empty when the mid-stream subscribe fired — the window never overlapped \
+             live capacity (the exact gap #8 closes)",
+        );
+        assert!(
+            sub_stats.flights >= 1,
+            "subscriber received no FlightInfo (saw {}) — carrier path not exercised",
+            sub_stats.flights,
+        );
+    }
+
+    /// GH #180 (test #7): a DEMANDER-only subscriber stays converged when
+    /// the UNHELD supplier is REMOVED mid-flight.
+    ///
+    /// PUSH fixture, so the supplier (world_a, unheld) is the flight OWNER;
+    /// removing it mid-Outbound yields an `OwnerKilledOutbound` disposition.
+    /// (Issue #180 labels this "Converted × PUSH", but by the flight geometry
+    /// the PUSH supplier is the owner — its removal is `OwnerKilledOutbound`;
+    /// `Converted` is the non-owner case. The invariant is the same either way:
+    /// the unheld supplier's release must reach the held demander.)
+    ///
+    /// The held demander (world_b) must (a) replay the owner-absent flight
+    /// cleanup that routes to it (#164 M2) and (b) drop the removed supplier
+    /// from its carrier-fed sub-cache so its demand-gen stops reserving against
+    /// a gone supplier. (b) is the **GH #180 fix**: a demander-only client never
+    /// applies the structural removal (world_a is unheld), so its own
+    /// `consume_structural` eviction never fires; the supplier instead rides the
+    /// `SpatialTick.evicted_suppliers` channel and the client runs the SAME
+    /// `drop_supplier_entries` the server's removal path runs. Without the fix
+    /// the phantom supplier strands and world_b diverges ~10 ticks later.
+    #[test]
+    fn pipeline_wire_lockstep_unheld_supplier_release_converges() {
+        // PUSH fixture: world_a = supplier (= owner, UNHELD), world_b = demander.
+        let (mut server, world_a, world_b, sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server(3);
+
+        let sub_handle = ClientHandle(2);
+        let mut sub = NetworkedClient::new();
+        sub.set_client_id(factory_protocol::ClientId(sub_handle.0));
+        let mut sub_stats = WireStats::default();
+
+        // Join: DEMANDER world (world_b) only; the unheld world_a supplier feeds
+        // its demand-gen over the carrier.
+        {
+            let outs = register_client(&mut server, sub_handle, &[world_b]);
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: sub_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+        }
+        assert_eq!(
+            sub.universe().world_state_hash(world_b),
+            server.universe().world_state_hash(world_b),
+        );
+
+        let mut saw_dispatch = false;
+        let mut released = false;
+        let mut release_tick = Ticks::MAX;
+        let mut saw_disposition = false;
+
+        for i in 0..150 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let tick = server.current_tick();
+            let carrier_len = carrier_updates_to(&outs, sub_handle);
+
+            // After release, watch for the flight-cleanup disposition routed to
+            // the held demander (the owner-absent #164 M2 path).
+            if released {
+                for o in &outs {
+                    if let ServerOutput::SendAddonTick {
+                        client,
+                        tag,
+                        payload,
+                    } = o
+                        && *client == sub_handle
+                        && *tag == factory_drone::SPATIAL_ADDON_TAG
+                    {
+                        let spatial =
+                            factory_addon_types::decode_addon_frame::<SpatialTick>(payload)
+                                .unwrap();
+                        for e in &spatial.drone_outputs.demand_expirations {
+                            if matches!(
+                                e.disposition,
+                                factory_drone::FlightDisposition::OwnerKilledOutbound
+                            ) {
+                                saw_disposition = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let sub_outputs = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+            assert_no_resync_request(&sub_outputs, "sub", tick);
+
+            // Release the UNHELD supplier (owner) station mid-flight, via a
+            // server-origin mutation on world_a (which the subscriber does not
+            // hold) — the disposition + the eviction must still reach it over
+            // the SpatialTick.
+            if !released && saw_dispatch && server.spatial().active_flights().count() > 0 && i >= 20
+            {
+                let (_h, sched_outs) = server
+                    .schedule_server_mutation(
+                        world_a,
+                        sup_seg,
+                        vec![SegmentOp::RemoveStation {
+                            station: StationIdRef::existing(
+                                StationId::new(0),
+                                StationGeneration::ZERO,
+                            ),
+                            cascade: true,
+                        }],
+                        1,
+                    )
+                    .expect("schedule supplier removal");
+                deliver(&mut sub, sub_handle, &sched_outs, &mut sub_stats);
+                released = true;
+                release_tick = tick;
+            }
+
+            // Teeth: the held demander converges through AND after the unheld
+            // supplier's removal (the #180 eviction-carrier fix).
+            assert_eq!(
+                sub.universe().world_state_hash(world_b),
+                server.universe().world_state_hash(world_b),
+                "held demander world-B diverged at tick {tick} after the unheld supplier's \
+                 removal (GH #180 #7)"
+            );
+
+            // Once the removal has fully applied and any in-flight trip has
+            // drained, the carrier must carry NO supplier capacity (the supplier
+            // is gone).
+            if released && tick >= release_tick.saturating_add(8) {
+                assert_eq!(
+                    carrier_len, 0,
+                    "carrier still shipping {carrier_len} supplier updates at tick {tick} after \
+                     the supplier was removed (GH #180 #7)"
+                );
+            }
+        }
+
+        assert!(saw_dispatch, "no PUSH flight ever dispatched — run vacuous");
+        assert!(released, "supplier was never released — run vacuous");
+        assert!(
+            saw_disposition,
+            "the unheld supplier's removal routed no OwnerKilledOutbound disposition to the held \
+             demander — the owner-absent cleanup path (#164 M2) was not exercised",
+        );
+        assert!(
+            sub_stats.flights >= 1,
+            "demander-only subscriber received no FlightInfo (saw {}) — carrier path not exercised",
+            sub_stats.flights,
         );
     }
 }

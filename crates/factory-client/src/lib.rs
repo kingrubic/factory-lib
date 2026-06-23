@@ -198,7 +198,7 @@ use factory_protocol::{
 };
 use factory_types::{
     ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId,
-    Ticks, TransportCostConfigId, WorldId,
+    StationRef, Ticks, TransportCostConfigId, WorldId,
 };
 use tracing::{info, warn};
 
@@ -698,6 +698,15 @@ pub struct SimState {
     /// inside `sync_capacity_and_swap`. Cleared at every site that clears
     /// `pending_drone_ingest` (full resync / context-install / disconnect).
     pub(crate) pending_capacity_updates: Option<(Ticks, Arc<[CapacityUpdate]>)>,
+    /// Wire-carried supplier evictions (GH #180 carrier), stashed under the
+    /// SAME replay gate + at the SAME `ReceiveAddonTick` as
+    /// [`Self::pending_capacity_updates`] but consumed EARLIER in the paired
+    /// `tick()` — handed to [`factory_drone::SpatialSim::ingest_wire_evictions`]
+    /// just before the run, which applies it in `pre_core` (before demand-gen)
+    /// so a removed supplier is dropped from the demander's sub-cache the same
+    /// tick the server evicted it. Cleared at every site that clears
+    /// `pending_capacity_updates` (full resync / context-install / disconnect).
+    pub(crate) pending_supplier_evictions: Option<(Ticks, Arc<[StationRef]>)>,
 }
 
 impl SimState {
@@ -817,6 +826,7 @@ impl NetworkedClient {
                 pending_spatial_world_bundles: std::collections::BTreeMap::new(),
                 pending_drone_ingest: None,
                 pending_capacity_updates: None,
+                pending_supplier_evictions: None,
             },
             services: ClientServices::new(),
         }
@@ -859,6 +869,7 @@ impl NetworkedClient {
                 pending_spatial_world_bundles: std::collections::BTreeMap::new(),
                 pending_drone_ingest: None,
                 pending_capacity_updates: None,
+                pending_supplier_evictions: None,
             },
             services: ClientServices::new(),
         }
@@ -1430,6 +1441,7 @@ impl NetworkedClient {
                 // through `at_tick`, so the stash is superseded.
                 self.sim_state.pending_drone_ingest = None;
                 self.sim_state.pending_capacity_updates = None;
+                self.sim_state.pending_supplier_evictions = None;
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -1790,6 +1802,7 @@ impl NetworkedClient {
             spatial.tick,
             spatial.drone_outputs,
             spatial.capacity_updates,
+            spatial.evicted_suppliers,
         );
         // Stash the per-world SPATIAL checksums
         // for the post-sync desync-detection loop to fold in alongside
@@ -2087,6 +2100,16 @@ pub fn tick_sim_inner(
             .spatial_mut()
             .ingest_wire_capacity(capacity_updates.to_vec());
     }
+    // GH #180 eviction carrier: hand the stashed removed-supplier set to the
+    // SpatialSim so the paired `tick()`'s `pre_core` drops the carrier-fed
+    // phantom BEFORE this tick's demand-gen (the server evicted it pre-gen at
+    // mutation-apply). Same stash/consume pairing as the capacity carrier, one
+    // phase earlier in the run; `None` for server-mode sims.
+    if let Some((_server_tick, evicted_suppliers)) = sim_state.pending_supplier_evictions.take() {
+        addons
+            .spatial_mut()
+            .ingest_wire_evictions(evicted_suppliers.to_vec());
+    }
 
     let world_run_span =
         tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
@@ -2154,6 +2177,7 @@ fn apply_drone_outputs(
     server_tick: Ticks,
     outputs: DroneSegmentOutputs,
     capacity_updates: Arc<[CapacityUpdate]>,
+    evicted_suppliers: Arc<[StationRef]>,
 ) {
     if server_tick <= sim_state.last_drone_apply_tick {
         warn!(
@@ -2190,6 +2214,14 @@ fn apply_drone_outputs(
         server_tick
     );
     sim_state.pending_capacity_updates = Some((server_tick, capacity_updates));
+    // GH #180 eviction carrier: stash the removed-supplier set under the SAME
+    // accept decision (same overwrite tripwire as the capacity carrier).
+    debug_assert!(
+        sim_state.pending_supplier_evictions.is_none(),
+        "pending_supplier_evictions overwritten at tick {} (paired-protocol invariant)",
+        server_tick
+    );
+    sim_state.pending_supplier_evictions = Some((server_tick, evicted_suppliers));
 }
 
 /// Routes a stashed drone/spatial bundle into the per-segment apply
@@ -2731,6 +2763,7 @@ pub fn handle_welcome_inner(
     // boundary — complements the resync clears).
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
+    sim_state.pending_supplier_evictions = None;
 
     info!(
         "Received welcome with {} assigned worlds",
@@ -3283,6 +3316,7 @@ pub fn handle_universe_context_inner(
     // and concurrent `ReceiveUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
+    sim_state.pending_supplier_evictions = None;
     // Wholesale-clear overlay + pending constructions on a
     // full-resync context apply. The applier rebuilt the universe's
     // world set from scratch; every in-flight prediction was made
@@ -3339,6 +3373,7 @@ pub fn handle_spatial_universe_context_inner(
     // concurrent `ReceiveAddonUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
+    sim_state.pending_supplier_evictions = None;
     vec![]
 }
 
@@ -4172,6 +4207,7 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     // boundary; `handle_welcome_inner` also clears defensively.)
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
+    sim_state.pending_supplier_evictions = None;
     vec![]
 }
 
