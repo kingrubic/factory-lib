@@ -153,6 +153,12 @@ pub struct SpatialSegmentMutationScheduled {
     pub apply_at_tick: Ticks,
 }
 
+impl factory_types::ScheduledMutation for SpatialSegmentMutationScheduled {
+    fn scheduled_handle(&self) -> ScheduledMutationHandle {
+        self.handle
+    }
+}
+
 /// A spatial mutation that has been applied by the server at the
 /// current tick.
 ///

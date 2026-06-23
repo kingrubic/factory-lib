@@ -19,7 +19,7 @@ use factory_drone::SpatialSim;
 use factory_protocol::mutation::SegmentMutationScheduled;
 use factory_protocol::power_topology::WorldMutationScheduled;
 use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
-use factory_types::{SegmentId, Ticks};
+use factory_types::{ScheduledMutation, SegmentId, Ticks};
 
 use crate::services::ClientServices;
 
@@ -107,7 +107,19 @@ fn gc_handle_mappings(
 /// would be orphaned by a plain `scheduled.remove(&apply_tick)`. We
 /// range-drain instead and warn on strictly-past entries — they still run
 /// at `apply_tick`, which is the closest we can do without time-travel.
-fn drain_due_scheduled<T>(
+///
+/// Each tick's bucket is sorted by its server-allocated handle (via
+/// [`ScheduledMutation::scheduled_handle`]) before draining (#175):
+/// same-`apply_at_tick` mutations then apply in a deterministic order that
+/// is a pure function of replicated state, independent of wire arrival
+/// order. This is a no-op under ordered transports (receive order already
+/// equals handle order, since the server allocates monotonically and emits
+/// in order) but is required under unordered transports (the library is
+/// transport-agnostic). Cross-tick order (ascending) is preserved — only the
+/// within-tick bucket is reordered. The server's sibling drains
+/// (`apply_pending_*_impl`) apply the identical per-tick handle sort, so the
+/// lockstep contract holds.
+fn drain_due_scheduled<T: ScheduledMutation>(
     scheduled: &mut BTreeMap<Ticks, Vec<T>>,
     apply_tick: Ticks,
     kind: &'static str,
@@ -115,13 +127,16 @@ fn drain_due_scheduled<T>(
     let due_ticks: Vec<Ticks> = scheduled.range(..=apply_tick).map(|(&t, _)| t).collect();
     let mut out = Vec::new();
     for t in due_ticks {
-        if let Some(v) = scheduled.remove(&t) {
+        if let Some(mut v) = scheduled.remove(&t) {
             if t < apply_tick {
                 tracing::warn!(
                     "Client draining stale scheduled {kind} planted at tick {t} (now applying at {apply_tick}); \
                      likely a snapshot-rehydration race",
                 );
             }
+            // Unstable is fine: handles are unique within a bucket (single
+            // monotonic server allocator), so sort stability is unobservable.
+            v.sort_unstable_by_key(|entry| entry.scheduled_handle());
             out.extend(v);
         }
     }
@@ -405,24 +420,40 @@ pub(crate) fn apply_scheduled_universe_mutations_impl(
 mod tests {
     use super::*;
 
+    /// Minimal [`ScheduledMutation`] stub so the `drain_due_scheduled`
+    /// range/sort logic can be exercised without building full wire entries.
+    /// The inner `u64` is the handle key.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Sched(u64);
+
+    impl ScheduledMutation for Sched {
+        fn scheduled_handle(&self) -> ScheduledMutationHandle {
+            ScheduledMutationHandle(self.0)
+        }
+    }
+
+    fn sched(handles: &[u64]) -> Vec<Sched> {
+        handles.iter().copied().map(Sched).collect()
+    }
+
     #[test]
     fn drain_due_fires_exact_tick() {
-        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
-        map.insert(10, vec![1, 2]);
+        let mut map: BTreeMap<Ticks, Vec<Sched>> = BTreeMap::new();
+        map.insert(10, sched(&[1, 2]));
         let out = drain_due_scheduled(&mut map, 10, "test");
-        assert_eq!(out, vec![1, 2]);
+        assert_eq!(out, sched(&[1, 2]));
         assert!(map.is_empty());
     }
 
     #[test]
     fn drain_due_skips_future_ticks() {
-        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
-        map.insert(10, vec![1]);
-        map.insert(20, vec![2]);
+        let mut map: BTreeMap<Ticks, Vec<Sched>> = BTreeMap::new();
+        map.insert(10, sched(&[1]));
+        map.insert(20, sched(&[2]));
         let out = drain_due_scheduled(&mut map, 10, "test");
-        assert_eq!(out, vec![1]);
+        assert_eq!(out, sched(&[1]));
         assert_eq!(map.len(), 1);
-        assert_eq!(map.get(&20), Some(&vec![2]));
+        assert_eq!(map.get(&20), Some(&sched(&[2])));
     }
 
     #[test]
@@ -431,21 +462,34 @@ mod tests {
         // pump didn't run until the local universe was at tick 10+1. The
         // stale entry must still drain (or it orphans) and fire alongside
         // the current bucket.
-        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
-        map.insert(5, vec![100]);
-        map.insert(11, vec![200]);
+        let mut map: BTreeMap<Ticks, Vec<Sched>> = BTreeMap::new();
+        map.insert(5, sched(&[100]));
+        map.insert(11, sched(&[200]));
         let out = drain_due_scheduled(&mut map, 11, "test");
-        assert_eq!(out, vec![100, 200]);
+        assert_eq!(out, sched(&[100, 200]));
         assert!(map.is_empty());
     }
 
     #[test]
     fn drain_due_empty_returns_empty_and_leaves_map_untouched() {
-        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
-        map.insert(20, vec![1]);
+        let mut map: BTreeMap<Ticks, Vec<Sched>> = BTreeMap::new();
+        map.insert(20, sched(&[1]));
         let out = drain_due_scheduled(&mut map, 10, "test");
         assert!(out.is_empty());
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn drain_due_sorts_within_tick_by_handle() {
+        // (#175) Each tick's bucket drains in handle order regardless of
+        // insertion (wire-arrival) order; cross-tick order stays ascending.
+        let mut map: BTreeMap<Ticks, Vec<Sched>> = BTreeMap::new();
+        map.insert(10, sched(&[3, 1, 2]));
+        map.insert(11, sched(&[6, 4, 5]));
+        let out = drain_due_scheduled(&mut map, 11, "test");
+        // Tick 10's bucket (sorted: 1,2,3) fully precedes tick 11's (4,5,6).
+        assert_eq!(out, sched(&[1, 2, 3, 4, 5, 6]));
+        assert!(map.is_empty());
     }
 
     fn empty_segment_mapping() -> AppliedMappings {

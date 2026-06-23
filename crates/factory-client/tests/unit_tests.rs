@@ -2777,12 +2777,16 @@ fn bundle_replay_dropped_by_tick_cursor() {
 ///      only the slot-reuse remove/add MUST be wire-scheduled so the apply
 ///      ordering is real.)
 ///   2. Wire-schedule TWO `ReceiveSegmentMutationScheduled` at
-///      `apply_at_tick = 1`: a `RemoveStation(X)` then an `AddStation`
-///      (`local_drones = 8`). They land as two *separate* entries in
-///      `scheduled_mutations[1]`, so `apply_scheduled_mutations_impl` replays
-///      them as two separate `apply_wire_segment_batch` calls — the remove
-///      frees slot 0, the add's freelist pop reuses it (a single
-///      batch applies ADDS before REMOVES and would tail-append, NOT reuse).
+///      `apply_at_tick = 1`: a `RemoveStation(X)` (`handle 1`) then an
+///      `AddStation` (`handle 2`, `local_drones = 8`). They land as two
+///      *separate* entries in `scheduled_mutations[1]`, so
+///      `apply_scheduled_mutations_impl` replays them as two separate
+///      `apply_wire_segment_batch` calls — the remove frees slot 0, the add's
+///      freelist pop reuses it (a single batch applies ADDS before REMOVES and
+///      would tail-append, NOT reuse). The remove-before-add apply order is
+///      guaranteed by the #175 per-tick handle sort (`handle 1 < handle 2`),
+///      not by wire-arrival order — the entries would reorder identically even
+///      if delivered out of order.
 ///   3. `ReceiveAddonTick { SpatialTick::new_drone_only(1, bundle) }` —
 ///      a synthetic Push flight whose `src.local == X` (owner == slot 0) with
 ///      `dispatch_tick = 2`. `handle_spatial_tick` stashes it on

@@ -473,6 +473,12 @@ pub struct SegmentMutationScheduled {
     pub apply_at_tick: Ticks,
 }
 
+impl factory_types::ScheduledMutation for SegmentMutationScheduled {
+    fn scheduled_handle(&self) -> ScheduledMutationHandle {
+        self.handle
+    }
+}
+
 /// A mutation that has been applied by the server at the current tick.
 ///
 /// Included in `ServerTick::segment_mutations_applied` for the tick when the mutation
@@ -710,6 +716,12 @@ pub struct UniverseMutationScheduled {
     pub apply_at_tick: factory_types::Ticks,
     /// The op to apply.
     pub op: UniverseOp,
+}
+
+impl factory_types::ScheduledMutation for UniverseMutationScheduled {
+    fn scheduled_handle(&self) -> ScheduledMutationHandle {
+        self.handle
+    }
 }
 
 /// A universe-mutation that has been applied at the current tick.

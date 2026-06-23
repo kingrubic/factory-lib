@@ -1670,6 +1670,23 @@ impl ScheduledMutationHandle {
     }
 }
 
+/// Canonical total order for same-`apply_at_tick` scheduled mutations (#175).
+///
+/// Every scheduled-mutation wire type carries a server-allocated
+/// [`ScheduledMutationHandle`] (monotonic, rides the wire). Draining a tick's
+/// bucket in `scheduled_handle()` order makes the apply order a pure function
+/// of replicated state — independent of accept / wire-arrival order, which can
+/// differ across unordered transports. Both the server's `apply_pending_*`
+/// drains and the client's `drain_due_scheduled` sort each tick's bucket by
+/// this key, so the per-tick apply order is identical on every peer and the
+/// lockstep contract holds. Implemented by each family's wire-scheduled type so
+/// the canonical key is defined once rather than chosen per drain site.
+pub trait ScheduledMutation {
+    /// The server-allocated handle that fixes this mutation's deterministic
+    /// position within its `apply_at_tick` bucket.
+    fn scheduled_handle(&self) -> ScheduledMutationHandle;
+}
+
 /// Network client identifier. Composed by `factory_server` when a client
 /// connects; included in [`ScheduledMutationOrigin::Client`] so every
 /// client on the broadcast receiver side can see which client originated

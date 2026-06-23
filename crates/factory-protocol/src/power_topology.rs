@@ -89,6 +89,12 @@ pub struct WorldMutationScheduled {
     pub apply_at_tick: Ticks,
 }
 
+impl factory_types::ScheduledMutation for WorldMutationScheduled {
+    fn scheduled_handle(&self) -> ScheduledMutationHandle {
+        self.handle
+    }
+}
+
 /// A power-topology request that has been applied by the server at the
 /// current tick.
 ///

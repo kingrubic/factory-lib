@@ -73,6 +73,10 @@ use factory_protocol::{
     SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{ClientRequestId, SegmentId, StationRef, StationSlotId, Ticks, WorldId};
+// Bring the trait into scope for `scheduled_handle()` without binding the name
+// — `factory-server` has its own local `struct ScheduledMutation` (the segment
+// queue-entry wrapper), so importing the trait by name would collide.
+use factory_types::ScheduledMutation as _;
 use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
@@ -4081,7 +4085,7 @@ fn apply_pending_power_topology_impl(
 ) -> AppliedWorldMutationsOutcome {
     let apply_tick = universe.current_tick() + 1;
 
-    let requests = match server.pending_world_mutations.remove(&apply_tick) {
+    let mut requests = match server.pending_world_mutations.remove(&apply_tick) {
         Some(r) => r,
         None => {
             return AppliedWorldMutationsOutcome {
@@ -4090,6 +4094,11 @@ fn apply_pending_power_topology_impl(
             };
         }
     };
+    // (#175) Deterministic same-tick apply order: sort the tick's bucket by
+    // server-allocated handle, matching the client's `drain_due_scheduled`,
+    // so the apply order is independent of accept/receive order (required
+    // under unordered transports — the library is transport-agnostic).
+    requests.sort_unstable_by_key(|r| r.wire.scheduled_handle());
 
     let mut applied = Vec::with_capacity(requests.len());
     let mut rejections: Vec<ServerOutput> = Vec::new();
@@ -4200,7 +4209,7 @@ fn apply_pending_universe_mutations_impl(
 ) -> AppliedUniverseMutationsOutcome {
     let apply_tick = universe.current_tick() + 1;
 
-    let queue = match server.pending_universe_mutations.remove(&apply_tick) {
+    let mut queue = match server.pending_universe_mutations.remove(&apply_tick) {
         Some(q) => q,
         None => {
             return AppliedUniverseMutationsOutcome {
@@ -4210,6 +4219,9 @@ fn apply_pending_universe_mutations_impl(
             };
         }
     };
+    // (#175) Deterministic same-tick apply order — see the segment/power-topology
+    // siblings and the client's `drain_due_scheduled`.
+    queue.sort_unstable_by_key(|e| e.wire.scheduled_handle());
 
     let mut applied = Vec::with_capacity(queue.len());
     let mut side_effect_outputs: Vec<ServerOutput> = Vec::new();
@@ -4617,7 +4629,7 @@ fn apply_pending_mutations_impl(
     // tick N-1, taking effect before tick N runs and reported in SendTick { tick: N }.
     let apply_tick = universe.current_tick() + 1;
 
-    let mutations = match server.pending_segment_mutations.remove(&apply_tick) {
+    let mut mutations = match server.pending_segment_mutations.remove(&apply_tick) {
         Some(m) => m,
         None => {
             return AppliedSegmentMutationsOutcome {
@@ -4626,6 +4638,9 @@ fn apply_pending_mutations_impl(
             };
         }
     };
+    // (#175) Deterministic same-tick apply order — see the universe/power-topology
+    // siblings and the client's `drain_due_scheduled`.
+    mutations.sort_unstable_by_key(|m| m.wire.scheduled_handle());
 
     let mut applied = Vec::with_capacity(mutations.len());
     let mut rejections: Vec<ServerOutput> = Vec::new();
@@ -4776,7 +4791,7 @@ fn apply_pending_spatial_mutations_impl(
     // at `current_tick + 1` so they take effect before `spatial.tick()`
     // and report in the matching `SpatialTick { tick: current }`.
     let apply_tick = universe.current_tick() + 1;
-    let mutations = match server.pending_spatial_segment_mutations.remove(&apply_tick) {
+    let mut mutations = match server.pending_spatial_segment_mutations.remove(&apply_tick) {
         Some(m) => m,
         None => {
             return AppliedSpatialSegmentMutationsOutcome {
@@ -4785,6 +4800,9 @@ fn apply_pending_spatial_mutations_impl(
             };
         }
     };
+    // (#175) Deterministic same-tick apply order — see the segment family
+    // sibling and the client's `drain_due_scheduled`.
+    mutations.sort_unstable_by_key(|m| m.wire.scheduled_handle());
 
     let mut applied = Vec::with_capacity(mutations.len());
     let mut rejections: Vec<ServerOutput> = Vec::new();
