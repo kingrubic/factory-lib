@@ -53,10 +53,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use factory_core::logistics::{MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack};
+use factory_core::logistics::{
+    MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode,
+};
 use factory_core::production::FactoryBufferPort;
 use factory_protocol::ScheduledMutationHandle;
-use factory_types::{FactoryId, SegmentId, StationId, StationSlotId, StorageId};
+use factory_types::{FactoryId, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId};
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 
@@ -99,17 +101,20 @@ pub enum DomainKey {
     StationSlot(StationId, StationSlotId),
 }
 
-/// Predicted return value for an overlayable op. Mirrors `OpResult`'s
-/// per-variant payloads so apply-time comparison is a structural
-/// equality check.
+/// Predicted return value for a **value-class** overlayable op. Mirrors
+/// `OpResult`'s per-variant payloads so apply-time comparison is a
+/// structural equality check.
 ///
-/// Every variant carries a real prediction. Ops we couldn't predict
-/// (cache miss, pending ref, target slot/port OOB) get no overlay
-/// entry at all — the caller of `predict_one` sees `None` in the
-/// `predictions` vec, treating the op identically to a non-overlayable
-/// op. This keeps the rule for per-op overlay events crisp:
-/// `PendingResultMismatch` and `PendingOpFailedAtApply` fire iff
-/// there was a real prediction to compare against.
+/// Every variant carries a real prediction. Two cases produce no
+/// prediction: ops we couldn't predict (cache miss, pending ref, target
+/// slot/port OOB) get no overlay entry at all, and **config-class** ops
+/// ([`PendingOp::predicted`] = `None`, e.g. `SetStorageMode`) get an
+/// entry with no value to compare. Both surface as `None` in the
+/// `predictions` vec. The per-op overlay-event rule:
+/// `PendingResultMismatch` fires only when there was a real prediction
+/// to compare against (value class); `PendingOpFailedAtApply` fires for
+/// **any** tracked entry whose op landed in `operation_failures`
+/// (value *or* config — the config-class snap-back).
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpPrediction {
     StoragePull(Vec<MultiStack>),
@@ -167,6 +172,24 @@ pub enum PendingOpInputs {
         storage_id: StorageId,
         stacks: Vec<Stack>,
     },
+    /// Config op: set a storage's extraction mode (FIFO/LIFO). No
+    /// return value — a config-class entry whose `PendingOp::predicted`
+    /// is `None`. Replayed into the temp `Storage` so the projection
+    /// (and any later same-domain value op) composes against the new
+    /// mode.
+    SetStorageMode {
+        storage_id: StorageId,
+        mode: StorageMode,
+    },
+    /// Config op: set a storage's slot-limit config id. No return
+    /// value (config-class). Replayed into the temp `Storage` so later
+    /// same-domain `set_slot`/`move`/`split`/`push` ops resolve their
+    /// per-item-type stack limits against the new config (composition
+    /// soundness — the fold owns the new state).
+    SetStorageSlotLimitConfigId {
+        storage_id: StorageId,
+        config_id: SlotLimitConfigId,
+    },
     FactoryBufferPush {
         factory_id: FactoryId,
         port: FactoryBufferPort,
@@ -192,11 +215,17 @@ pub enum PendingOpInputs {
 /// State retained per in-flight predicted op. Lives in the overlay
 /// queue between submit and authoritative-apply (or reject / cancel).
 ///
-/// - `predicted` is what we'll structurally compare against the
-///   authoritative `OpResult` at apply time.
+/// - `predicted` is the value-op return prediction we'll structurally
+///   compare against the authoritative `OpResult` at apply time.
+///   `None` for **config-class** entries (e.g. `SetStorageMode`,
+///   `SetStorageSlotLimitConfigId`) — those produce no `OpResult`, so
+///   there is nothing to compare; they're tracked only so the
+///   read-side fold replays them and reconcile drops them (a per-op
+///   apply failure still snaps back via `PendingOpFailedAtApply`).
 /// - `op_inputs` is the resolved input parameters used at submit
-///   time, retained so later predictions on the same domain can
-///   replay this op deterministically against a temp Storage.
+///   time, retained so the read-side fold (and later same-domain
+///   predictions) can replay this op deterministically against a temp
+///   Storage.
 /// - `segment_id` is the target segment of the submitted op. Carried
 ///   so per-world cleanup paths (per-world snapshot REPLACE,
 ///   `NetworkedClient::on_world_removed`) can drop the right entries
@@ -206,7 +235,9 @@ pub struct PendingOp {
     pub key: RequestKey,
     pub segment_id: SegmentId,
     pub domain: DomainKey,
-    pub predicted: OpPrediction,
+    /// `Some` for value ops (apply-time comparison baseline); `None`
+    /// for config-class ops with no `OpResult`.
+    pub predicted: Option<OpPrediction>,
     pub op_inputs: PendingOpInputs,
 }
 
@@ -481,6 +512,18 @@ fn replay_into_temp_storage(
         PendingOpInputs::StoragePushStacks { stacks, .. } => {
             let _ = temp.push_stacks(stacks, config);
         }
+        // Config ops mutate the temp in place so later same-domain
+        // value ops in the replay (and the projected `observe()`) see
+        // the new mode / slot-limit config — composition soundness.
+        // The `config` read at the top of this function is the OLD
+        // config; the next prior re-reads `temp.slot_limit_config_id()`
+        // so a slot-limit change here takes effect for subsequent ops.
+        PendingOpInputs::SetStorageMode { mode, .. } => {
+            temp.set_mode(*mode);
+        }
+        PendingOpInputs::SetStorageSlotLimitConfigId { config_id, .. } => {
+            temp.set_slot_limit_config_id(*config_id);
+        }
         // Non-storage priors shouldn't appear on a Storage-keyed prior
         // list — the per-domain index is the source of truth. Tolerate
         // by leaving the temp untouched.
@@ -580,6 +623,34 @@ pub fn predict_storage_push_stacks(
     let mut temp = build_replayed_temp_storage(cached, priors, registry);
     let config = registry.get(temp.slot_limit_config_id());
     temp.push_stacks(stacks, config)
+}
+
+/// Project the full **new** storage state by folding every in-flight
+/// op on the `Storage` domain over the cached base state.
+///
+/// This is the read-side half of the fold: where the submit-time
+/// resolvers above run one op and keep only its *return value*
+/// ([`OpPrediction`]), this builds the same replayed temp `Storage`
+/// and instead surfaces the post-replay **observable state** the
+/// resolvers throw away — slots, cursors (`next_drain`/`next_fill`),
+/// mode, and `slot_limit_config_id` all reflect the in-flight ops. The
+/// renderer draws this; authoritative reads (the unfolded cache entry)
+/// still give the old state side by side (transition rendering is the
+/// embedder's choice — see `docs/claude/overlay.md`).
+///
+/// `priors` must be the domain's in-flight ops in submission order
+/// (from [`OverlayService::pending_for_domain`]); composition is
+/// against the new state, so a config op earlier in the list (mode /
+/// slot-limit change) is visible to later value ops here. The caller
+/// short-circuits the empty-`priors` (miss) path to a zero-copy
+/// borrow of the cache entry; this function is only the hit path.
+pub fn project_storage(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    registry: &SlotLimitConfigRegistry,
+) -> ObservedStorageState {
+    let temp = build_replayed_temp_storage(cached, priors, registry);
+    temp.observe(cached.storage_id)
 }
 
 // =============================================================================
@@ -793,7 +864,7 @@ mod tests {
             },
             segment_id,
             domain: DomainKey::FactoryItemBuffer(factory, port),
-            predicted: OpPrediction::FactoryBufferPush(0),
+            predicted: Some(OpPrediction::FactoryBufferPush(0)),
             op_inputs: PendingOpInputs::FactoryBufferPush {
                 factory_id: factory,
                 port,

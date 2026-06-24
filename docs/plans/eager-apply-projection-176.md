@@ -1,5 +1,35 @@
 # Eager-apply state projection ([#176](https://github.com/richkcho/factory-lib/issues/176))
 
+**Status: Phase 1 IN PROGRESS — the storage-domain vertical slice landed (value + config ops, end-to-end).**
+
+## Implementation status
+
+- **Slice 1 — storage domain (value + config): DONE.** Pure `factory-client`:
+  `OverlayService::project_storage` fold surfaces the projected
+  `ObservedStorageState` the temp-replay threw away; `RenderView::projected_storage`
+  (returns `Cow<ObservedStorageState>` — zero-copy `Borrowed` miss path, `Owned`
+  hit path); `RenderView::factory_buffer_state_cache` accessor added (step 1);
+  storage config ops (`SetStorageMode` / `SetStorageSlotLimitConfigId`) folded via
+  new `PendingOpInputs` variants + `PendingOp::predicted: Option<OpPrediction>`
+  (`None` = config class) + `predict_one` config arms gated on observation; reconcile
+  extended for the no-`OpResult` config class (clean apply → silent drop; per-op
+  failure → `PendingOpFailedAtApply` snap-back). 8 tests: container projection
+  (slots + cursor), value composition (chained pulls), config projection
+  (`SetStorageMode`), config↔value composition soundness (slot-limit ↔ push), miss
+  path == cached + unobserved → `None`, determinism (`state_hash` unaffected), config
+  clean-apply silent drop, #174 reconfig-rejected snap-back. Full gate green; no
+  wire/protocol/save bump. `Storage`'s `DomainKey` was already entity-grain, so no
+  re-key was needed (only Factory/Station need that).
+- **Remaining fan-out (NOT yet built):** Factory domain re-key + projected buffer +
+  `SetFactoryRecipeWithBuffers` derivation + recipe-identity captured-intent; Station
+  domain re-key + projected accessor + config; `PendingRemovals` + the handle-match
+  reconcile contract for all captured-intent/existence drops (which also fixes the
+  `PendingConstructions` `request_id`-only drop at `lib.rs:2402`).
+
+---
+
+The original locked design follows.
+
 **Status: locked design (v2), review-clean, pre-implementation (paused before coding).**
 Six scoping decisions are user-locked; the design passed the constrained design-review pass
 (`docs/claude/design-review.md`) twice — **v1: Codex GO, 2 rounds; v2: Codex GO, 1 round

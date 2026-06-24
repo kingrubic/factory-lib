@@ -8,6 +8,9 @@
 //! active power buffers, fluid network pools, stations, routers, storages)
 //! has a typed cache accessor below.
 
+use std::borrow::Cow;
+
+use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_types::{
     ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, StorageId,
     WorldId,
@@ -16,9 +19,11 @@ use factory_types::{
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::entity_cache::EntityCache;
+use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
+use crate::overlay::{DomainKey, PendingOp, project_storage};
 use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
@@ -94,12 +99,69 @@ impl<'a> RenderView<'a> {
         self.services.router_cache(segment)
     }
 
-    /// Per-segment storage cache.
+    /// Per-segment storage cache (authoritative — the **old** state).
     pub fn storage_cache(
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<StorageId, StorageCacheEntry>> {
         self.services.storage_cache(segment)
+    }
+
+    /// Per-segment factory item-buffer state cache. Holds per-port
+    /// [`BufferSlotInfo`](factory_core::logistics::BufferSlotInfo) for
+    /// observed factories. Lives on [`ClientServices`] but was not
+    /// surfaced here until the render-side state projection needed it;
+    /// additive — no behaviour change for existing callers.
+    pub fn factory_buffer_state_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryBufferStateCacheEntry>> {
+        self.services.factory_buffer_state_cache(segment)
+    }
+
+    /// **Projected** storage state for `(segment, storage)` — the
+    /// render-side state projection layered on top of the authoritative
+    /// [`Self::storage_cache`] read.
+    ///
+    /// Returns the full **new** [`ObservedStorageState`] after folding
+    /// every in-flight overlay op on the `Storage` domain (the 6 item
+    /// ops + `SetStorageMode` + `SetStorageSlotLimitConfigId`) over the
+    /// cached base state — slots, cursors, mode, and slot-limit config
+    /// all reflect the player's not-yet-applied mutations, so a chest
+    /// pull/push updates the display instantly instead of reading as a
+    /// dropped input. The renderer draws this; the authoritative
+    /// [`Self::storage_cache`] read still gives the **old** state side
+    /// by side (transition rendering is the embedder's choice — see
+    /// `docs/claude/overlay.md`).
+    ///
+    /// Replay-on-read: the fold runs against the *current* cache each
+    /// call, so dependent chains self-heal as the cache advances.
+    /// **Miss path** (storage observed, no in-flight op on it) returns
+    /// the cache entry verbatim as a zero-copy [`Cow::Borrowed`] —
+    /// O(1); the hit path is O(in-flight on the storage) and allocates
+    /// the projected state. `None` if the storage isn't observed (no
+    /// cache entry).
+    ///
+    /// `registry` resolves per-item-type stack limits during the fold;
+    /// callers already hold it via `Universe::slot_limit_registry()`.
+    pub fn projected_storage(
+        &self,
+        segment: SegmentId,
+        storage: StorageId,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Cow<'_, ObservedStorageState>> {
+        let cached = self.services.storage_cache(segment)?.get(storage)?.info();
+        let priors: Vec<&PendingOp> = self
+            .services
+            .overlay()
+            .pending_for_domain(DomainKey::Storage(storage))
+            .collect();
+        if priors.is_empty() {
+            // Miss path: no in-flight op touches this storage — the
+            // projection is the cache entry verbatim. Zero-copy.
+            return Some(Cow::Borrowed(cached));
+        }
+        Some(Cow::Owned(project_storage(cached, &priors, registry)))
     }
 
     /// Observed factories for `segment`.

@@ -2598,8 +2598,19 @@ pub fn reconcile_overlay_with_applied(
         // Success path: try to drop the overlay entry. If nothing
         // was tracked at this index, fast-skip; the bulk of ops in a
         // typical batch aren't overlay-tracked.
-        let predicted = match overlay.drop_entry(key) {
-            Some(entry) => entry.predicted,
+        let entry = match overlay.drop_entry(key) {
+            Some(entry) => entry,
+            None => continue,
+        };
+        // Config-class entries (`predicted: None`) carry no return
+        // value — there's nothing to compare. Applying successfully
+        // (i.e. not in `operation_failures`, handled above) ends their
+        // lifecycle silently; the local sim now reflects the config and
+        // the projection's miss path serves the authoritative state. A
+        // per-op apply failure already snapped back via the failure
+        // branch above.
+        let predicted = match entry.predicted {
+            Some(predicted) => predicted,
             None => continue,
         };
         let auth_slot = applied.op_results.get(op_index).cloned().flatten();

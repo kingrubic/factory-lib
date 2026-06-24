@@ -3427,3 +3427,510 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
         "the unsubscribed world should be removed on a standalone client",
     );
 }
+
+// =============================================================================
+// Render-side state projection (#176 Phase 1 — storage domain).
+//
+// `RenderView::projected_storage` folds the local client's in-flight overlay
+// ops (the 6 storage item ops + the 2 config ops) over the authoritative
+// cache and surfaces the **new** `ObservedStorageState` for the renderer,
+// while `RenderView::storage_cache` still gives the **old** state side by
+// side. Replay-on-read: the fold runs each call against the current cache.
+// The projection is render-only — it never feeds the sim or the lockstep
+// `state_hash`.
+// =============================================================================
+
+/// Build a one-segment client whose storage 0 is observed (synced into the
+/// render cache) and whose slot-limit config is registered on the universe
+/// so the projection's per-item-type limit lookups resolve.
+///
+/// `fill = Some((item, qty))` preloads one stack (capacity 1000); `None`
+/// leaves an empty storage of `capacity`. Returns
+/// `(client, segment_id, storage_id, config_id)`.
+fn setup_storage_projection_client(
+    fill: Option<(factory_types::ItemType, u16)>,
+    capacity: u32,
+) -> (
+    NetworkedClient,
+    SegmentId,
+    factory_types::StorageId,
+    SlotLimitConfigId,
+) {
+    use factory_client::factory_core::utils::builders::SegmentBuilder;
+
+    let mut client = NetworkedClient::new();
+    let segment_id = SegmentId::new(0, 0);
+    let world_id = WorldId(0);
+    client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![world_id],
+        initial_tick: 0,
+    });
+    // Register the storage's config on the universe; the projection's
+    // `registry.get(config_id)` (reached on every fold replay) panics on
+    // an unregistered id, so a real id is required — not the NONE sentinel.
+    let cfg = client
+        .host_mut()
+        .universe_mut()
+        .add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
+    // Build against the *client universe's* registry so `cfg` validates
+    // at commit time (the default `build()` uses a throwaway registry
+    // that only knows the seeded unlimited config).
+    let segment = {
+        let registry = client.universe().slot_limit_registry();
+        match fill {
+            Some((item, qty)) => SegmentBuilder::new()
+                .storage_with_items(cfg, item, qty)
+                .build_with_registry(registry),
+            None => SegmentBuilder::new()
+                .storage(capacity, cfg)
+                .build_with_registry(registry),
+        }
+    };
+    client
+        .host_mut()
+        .universe_mut()
+        .insert_segment(world_id, segment_id, segment)
+        .unwrap();
+    let storage_id = factory_types::StorageId::new(0);
+    client
+        .observation_mut(world_id)
+        .unwrap()
+        .set_observed_storages(segment_id, &[storage_id]);
+    (client, segment_id, storage_id, cfg)
+}
+
+/// `StorageIdRef::External` for `id` at the zero generation (the overlay
+/// submit path ignores the generation — it resolves to the id alone).
+fn ext_storage(id: factory_types::StorageId) -> factory_client::factory_core::world::StorageIdRef {
+    factory_client::factory_core::world::StorageIdRef::External {
+        id,
+        generation: factory_types::StorageGeneration::ZERO,
+    }
+}
+
+#[test]
+fn projected_storage_reflects_in_flight_pull() {
+    // The container gap: a pull must update the displayed slots AND the
+    // cursor instantly, or it reads as a dropped input. The projection
+    // surfaces the post-pull state; the authoritative cache still holds
+    // the pre-pull state (old + new exposed side by side).
+    let (mut client, segment_id, storage_id, _cfg) =
+        setup_storage_projection_client(Some((7, 100)), 0);
+    let world_id = WorldId(0);
+
+    // Submit a pull that drains the only occupied slot.
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::StoragePull {
+                storage: ext_storage(storage_id),
+                max_stacks: 1,
+                stack_size: 200,
+            }],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+
+    // Authoritative (old) — unchanged by the in-flight pull.
+    let cached = view
+        .storage_cache(segment_id)
+        .unwrap()
+        .get(storage_id)
+        .unwrap();
+    assert_eq!(cached.occupied_count(), 1, "old state retains the stack");
+    assert_eq!(cached.info().total_item_count, 100);
+    assert_eq!(cached.next_drain(), Some(0), "old cursor points at slot 0");
+
+    // Projected (new) — the pull drained slot 0; counts AND cursor move.
+    let projected = view
+        .projected_storage(segment_id, storage_id, registry)
+        .expect("storage observed");
+    assert_eq!(projected.occupied_count, 0, "projection shows the drain");
+    assert_eq!(projected.total_item_count, 0);
+    assert!(projected.slots[0].is_none(), "projected slot 0 emptied");
+    assert_eq!(projected.next_drain, None, "projected cursor cleared");
+}
+
+#[test]
+fn projected_storage_composes_chained_pulls() {
+    // Replay-on-read: the fold runs over EVERY in-flight op on the domain
+    // each read, so two separate-submission pulls compose — the second
+    // sees the first's post-pull state (100 → 70 → 40).
+    let (mut client, segment_id, storage_id, _cfg) =
+        setup_storage_projection_client(Some((7, 100)), 0);
+    let world_id = WorldId(0);
+
+    for _ in 0..2 {
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment_id,
+                vec![SegmentOp::StoragePull {
+                    storage: ext_storage(storage_id),
+                    max_stacks: 1,
+                    stack_size: 30,
+                }],
+            )
+            .unwrap();
+    }
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_storage(segment_id, storage_id, registry)
+        .expect("storage observed");
+    assert_eq!(
+        projected.total_item_count, 40,
+        "two 30-item pulls compose against the post-first-pull state",
+    );
+}
+
+#[test]
+fn projected_storage_reflects_set_storage_mode() {
+    // Config-class op: `SetStorageMode` has no OpResult, but the fold
+    // replays it so the projection shows the new mode. Old state (cache)
+    // keeps the default FIFO.
+    use factory_client::factory_core::logistics::StorageMode;
+
+    let (mut client, segment_id, storage_id, _cfg) =
+        setup_storage_projection_client(Some((7, 50)), 0);
+    let world_id = WorldId(0);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetStorageMode {
+                storage: ext_storage(storage_id),
+                mode: StorageMode::Lifo,
+            }],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    assert_eq!(
+        view.storage_cache(segment_id)
+            .unwrap()
+            .get(storage_id)
+            .unwrap()
+            .mode(),
+        StorageMode::Fifo,
+        "authoritative cache keeps the old mode",
+    );
+    let projected = view
+        .projected_storage(segment_id, storage_id, registry)
+        .expect("storage observed");
+    assert_eq!(
+        projected.mode,
+        StorageMode::Lifo,
+        "projection shows new mode"
+    );
+    // The config op touches no contents.
+    assert_eq!(projected.total_item_count, 50);
+}
+
+#[test]
+fn projected_storage_composes_slot_limit_with_push() {
+    // Composition soundness across a same-batch config + value op: the
+    // fold owns the NEW state, so a `StoragePushStacks` in the same batch
+    // as a `SetStorageSlotLimitConfigId` sees the new (smaller) per-slot
+    // limit. With the default unlimited config the 100-item push would
+    // land in one slot; composed against the 50-cap config it splits
+    // across two slots.
+    use factory_client::factory_core::logistics::Stack;
+
+    let (mut client, segment_id, storage_id, _cfg_big) = setup_storage_projection_client(None, 10);
+    let world_id = WorldId(0);
+    let cfg_small = client
+        .host_mut()
+        .universe_mut()
+        .add_slot_limit_config(SlotLimitConfig::new(50));
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::SetStorageSlotLimitConfigId {
+                    storage: ext_storage(storage_id),
+                    config_id: cfg_small,
+                },
+                SegmentOp::StoragePushStacks {
+                    storage: ext_storage(storage_id),
+                    stacks: vec![Stack::new(7, 100)],
+                },
+            ],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_storage(segment_id, storage_id, registry)
+        .expect("storage observed");
+    assert_eq!(
+        projected.slot_limit_config_id, cfg_small,
+        "projection reflects the in-flight config change",
+    );
+    assert_eq!(
+        projected.occupied_count, 2,
+        "the push composed against the new 50-cap config (split across two slots)",
+    );
+    assert_eq!(
+        projected.slots[0],
+        Some(Stack::new(7, 50)),
+        "first slot capped at the composed limit",
+    );
+    assert_eq!(projected.total_item_count, 100);
+}
+
+#[test]
+fn projected_storage_miss_path_returns_cached() {
+    // No in-flight op on the storage → the projection is the cache entry
+    // verbatim (the O(1) zero-copy borrow path). And an unobserved
+    // storage projects to `None`.
+    let (client, segment_id, storage_id, _cfg) = setup_storage_projection_client(Some((7, 100)), 0);
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let cached = view
+        .storage_cache(segment_id)
+        .unwrap()
+        .get(storage_id)
+        .unwrap()
+        .info();
+    let projected = view
+        .projected_storage(segment_id, storage_id, registry)
+        .expect("storage observed");
+    assert_eq!(
+        &*projected, cached,
+        "miss path returns the authoritative state unchanged",
+    );
+
+    // Unobserved storage → no cache entry → no projection.
+    assert!(
+        view.projected_storage(segment_id, factory_types::StorageId::new(99), registry)
+            .is_none(),
+        "unobserved storage projects to None",
+    );
+}
+
+#[test]
+fn projection_does_not_affect_state_hash() {
+    // Determinism contract: submitting overlay ops (which feed the
+    // projection) and reading the projection must not perturb the sim's
+    // `state_hash`. Server and remote clients see no projection, so the
+    // lockstep cross-check must hold.
+    use factory_client::factory_core::logistics::StorageMode;
+
+    let (mut client, segment_id, storage_id, _cfg) =
+        setup_storage_projection_client(Some((7, 100)), 0);
+    let world_id = WorldId(0);
+
+    let hash_before = client.universe().world_state_hash(world_id);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::StoragePull {
+                    storage: ext_storage(storage_id),
+                    max_stacks: 1,
+                    stack_size: 40,
+                },
+                SegmentOp::SetStorageMode {
+                    storage: ext_storage(storage_id),
+                    mode: StorageMode::Lifo,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Exercise the read path too.
+    {
+        let registry = client.universe().slot_limit_registry();
+        let view = client.render_view();
+        let _ = view.projected_storage(segment_id, storage_id, registry);
+    }
+
+    let hash_after = client.universe().world_state_hash(world_id);
+    assert_eq!(
+        hash_before, hash_after,
+        "render-side projection must not influence the sim state_hash",
+    );
+}
+
+#[test]
+fn config_op_applied_cleanly_drops_overlay_silently() {
+    // No-OpResult config reconcile class: a config op that applies cleanly
+    // (not in `operation_failures`) ends its overlay lifecycle silently —
+    // no PendingResultMismatch (nothing to compare) and no
+    // PendingOpFailedAtApply. The local sim now shows the config; the
+    // projection's miss path serves the authoritative state.
+    use factory_client::factory_core::logistics::StorageMode;
+
+    let (mut client, segment_id, storage_id, _cfg) =
+        setup_storage_projection_client(Some((7, 50)), 0);
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetStorageMode {
+                storage: ext_storage(storage_id),
+                mode: StorageMode::Lifo,
+            }],
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(client.services().overlay().pending_count(), 1);
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 21);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+
+    let applied = AppliedSegmentMutation {
+        request_id,
+        handle,
+        segment_id,
+        operations: vec![SegmentOp::SetStorageMode {
+            storage: ext_storage(storage_id),
+            mode: StorageMode::Lifo,
+        }],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+        op_results: vec![None],
+    };
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+
+    assert!(
+        !outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::PendingResultMismatch { .. }
+                | ClientOutput::PendingOpFailedAtApply { .. }
+        )),
+        "a cleanly-applied config op emits no per-op overlay event",
+    );
+    assert_eq!(
+        client.services().overlay().pending_count(),
+        0,
+        "config overlay entry dropped on apply",
+    );
+}
+
+#[test]
+fn config_op_reconfig_rejected_snaps_back() {
+    // #174 reconfig-rejected: a config op that fails at apply
+    // (`operation_failures`) snaps back via PendingOpFailedAtApply so the
+    // embedder reverts the eager display.
+    use factory_client::factory_core::logistics::StorageMode;
+
+    let (mut client, segment_id, storage_id, _cfg) =
+        setup_storage_projection_client(Some((7, 50)), 0);
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetStorageMode {
+                storage: ext_storage(storage_id),
+                mode: StorageMode::Lifo,
+            }],
+        )
+        .unwrap()
+        .request_id;
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 22);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+
+    let applied = AppliedSegmentMutation {
+        request_id,
+        handle,
+        segment_id,
+        operations: vec![SegmentOp::SetStorageMode {
+            storage: ext_storage(storage_id),
+            mode: StorageMode::Lifo,
+        }],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![(
+            0,
+            factory_protocol::mutation::OperationFailureInfo {
+                reason: "reconfig_rejected".to_string(),
+                is_dependency_failure: false,
+            },
+        )],
+        op_results: vec![None],
+    };
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::PendingOpFailedAtApply { request_id: r, op_index: 0, .. } if *r == request_id
+        )),
+        "a rejected config op snaps back via PendingOpFailedAtApply",
+    );
+    assert_eq!(
+        client.services().overlay().pending_count(),
+        0,
+        "config overlay entry dropped on failed apply",
+    );
+}

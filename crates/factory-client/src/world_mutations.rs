@@ -117,12 +117,15 @@ pub struct ClientRequestBookkeeping {
 pub struct SubmissionAck {
     pub request_id: u64,
     pub outputs: Vec<ClientOutput>,
-    /// Per-op predicted result. `None` covers both "non-overlayable
-    /// op kind" (e.g. `AddFactory`) and "couldn't predict" (cache
-    /// miss / pending ref / target slot OOB) — the embedder treats
-    /// the two cases identically; the per-tick cache resync surfaces
-    /// the authoritative result. Empty for non-segment submission
-    /// paths.
+    /// Per-op predicted return value. `None` covers "non-overlayable
+    /// op kind" (e.g. `AddFactory`), "couldn't predict" (cache miss /
+    /// pending ref / target slot OOB), **and config-class ops** (e.g.
+    /// `SetStorageMode`) which are overlay-tracked for the render-side
+    /// projection but have no return value to surface to the cursor —
+    /// the embedder treats all three identically here; the per-tick
+    /// cache resync (and the projected-read query) surface the
+    /// authoritative / projected result. Empty for non-segment
+    /// submission paths.
     pub predictions: Vec<Option<OpPrediction>>,
 }
 
@@ -349,7 +352,12 @@ impl<'a> WorldMutator<'a> {
             if let Some(pending) =
                 self.predict_one(op, segment, request_id, op_index, &staged_pending)
             {
-                predictions[op_index] = Some(pending.predicted.clone());
+                // Value ops carry `Some(prediction)`; config-class ops
+                // carry `None` (no return value to surface to the
+                // cursor). `None` is indistinguishable from a
+                // non-overlayable op to the embedder — the projection
+                // and reconcile still track the entry.
+                predictions[op_index] = pending.predicted.clone();
                 staged_pending.push(pending);
             }
         }
@@ -465,10 +473,27 @@ impl<'a> WorldMutator<'a> {
                     },
                     segment_id: segment,
                     domain,
-                    predicted,
+                    predicted: Some(predicted),
                     op_inputs,
                 }
             };
+        // Build a config-class `PendingOp` — no return value to
+        // predict (`predicted: None`). Tracked only so the read-side
+        // fold replays it (mode / slot-limit change visible in the
+        // projection and to later same-domain value ops) and so
+        // reconcile drops it / snaps back on a per-op apply failure.
+        let mk_config_op = |op_inputs: PendingOpInputs, domain: DomainKey| -> PendingOp {
+            PendingOp {
+                key: RequestKey {
+                    request_id,
+                    op_index: op_index as u32,
+                },
+                segment_id: segment,
+                domain,
+                predicted: None,
+                op_inputs,
+            }
+        };
 
         match op {
             SegmentOp::StoragePull {
@@ -725,6 +750,35 @@ impl<'a> WorldMutator<'a> {
                         station_id,
                         slot: *slot,
                         quantity: *quantity,
+                    },
+                    domain,
+                ))
+            }
+            // Config-class storage ops: no return value, tracked so the
+            // read-side fold projects the new mode / slot-limit and
+            // reconcile snaps back on per-op apply failure. Gated on
+            // observation (same as the value ops) so we only track ops
+            // we can render.
+            SegmentOp::SetStorageMode { storage, mode } => {
+                let storage_id = resolve_storage_id(storage)?;
+                self.cache_view.observed_storage(segment, storage_id)?;
+                let domain = DomainKey::Storage(storage_id);
+                Some(mk_config_op(
+                    PendingOpInputs::SetStorageMode {
+                        storage_id,
+                        mode: *mode,
+                    },
+                    domain,
+                ))
+            }
+            SegmentOp::SetStorageSlotLimitConfigId { storage, config_id } => {
+                let storage_id = resolve_storage_id(storage)?;
+                self.cache_view.observed_storage(segment, storage_id)?;
+                let domain = DomainKey::Storage(storage_id);
+                Some(mk_config_op(
+                    PendingOpInputs::SetStorageSlotLimitConfigId {
+                        storage_id,
+                        config_id: *config_id,
                     },
                     domain,
                 ))
