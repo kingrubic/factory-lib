@@ -4532,25 +4532,32 @@ mod overlay_connection_buffer_ops {
     }
 
     /// Cross-bin same-batch where the config bin invalidates the port
-    /// the item-bin op was about to push to. Server applies
-    /// `ResizeFactoryBuffers` first (config bin runs before
-    /// `factory_buffer_item_ops`), shrinking the input buffers to
-    /// zero. The follow-up `FactoryBufferPush` lands on a port that
-    /// no longer resolves, so the apply helper silently early-returns
-    /// without writing an `OpResult`. The reconciler then sees
-    /// `(predicted = Some(FactoryBufferPush(_)), auth_slot = None)`
-    /// and takes the warn+drop arm — no `PendingResultMismatch`,
-    /// no `PendingOpFailedAtApply`, overlay queue empty post-tick.
-    /// Locks down the warn+drop (rather than `debug_assert!`)
-    /// handling of this case.
+    /// the item-bin op was about to push to. The batch clears the recipe
+    /// (so the resize is no longer blocked by `ResizeBelowActiveRecipe`)
+    /// then resizes the input buffers to zero; the server applies both
+    /// config ops (config bin runs before `factory_buffer_item_ops`)
+    /// before the follow-up `FactoryBufferPush`, which then lands on a
+    /// port that no longer resolves and silently early-returns without
+    /// writing an `OpResult`.
+    ///
+    /// The render-side fold composes against the new state, so the push's
+    /// submit-time prediction already anticipates the removed port (full
+    /// stack leftover — no silent None). At apply the reconciler sees
+    /// `(predicted = Some(FactoryBufferPush(_)), auth_slot = None)` and
+    /// takes the warn+drop arm — no `PendingResultMismatch`, no
+    /// `PendingOpFailedAtApply`, overlay queue empty post-tick. The two
+    /// config-class ops (clear, resize) apply cleanly and drop silently.
+    /// Locks down the warn+drop (rather than `debug_assert!`) handling.
     #[test]
     fn factory_buffer_push_against_resized_away_port_warn_drops_no_per_op_event() {
         let mut h = build_harness_with_factory(1);
         observe_factory(&mut h, 0);
 
-        // One submission, two ops in wire order: config first, item
-        // second. Server applies in the same order across bins (config
-        // bin precedes factory_buffer_item_ops).
+        // One submission: clear the recipe, resize the buffers away, then
+        // push at the now-removed port. Config ops precede the item op
+        // both in wire order and in the server's apply order (config bin
+        // before factory_buffer_item_ops; recipe ops apply in op-index
+        // order, so clear precedes resize).
         let segment = h.segment_id;
         let (server_handle, client) = &mut h.clients[0];
         let server_handle = *server_handle;
@@ -4561,6 +4568,9 @@ mod overlay_connection_buffer_ops {
             .request_segment(
                 segment,
                 vec![
+                    SegmentOp::ClearFactoryRecipe {
+                        factory: factory_ref_external(),
+                    },
                     SegmentOp::ResizeFactoryBuffers {
                         factory: factory_ref_external(),
                         target_inputs: 0,
@@ -4576,22 +4586,28 @@ mod overlay_connection_buffer_ops {
             .unwrap();
         let predictions = ack.predictions;
 
-        // Op 0 (resize) is non-overlayable → None.
+        // Ops 0/1 (clear, resize) are config-class: tracked in the overlay
+        // (so the projection composes against them) but carry no return
+        // value, so their `predictions` slots are `None`.
         assert!(
-            predictions[0].is_none(),
-            "resize is non-overlayable, got {:?}",
+            predictions[0].is_none() && predictions[1].is_none(),
+            "config ops have no predicted return value, got {:?} / {:?}",
             predictions[0],
-        );
-        // Op 1 (push) sees the cached factory pre-resize → real prediction.
-        assert!(
-            matches!(predictions[1], Some(OpPrediction::FactoryBufferPush(_))),
-            "push should have a real prediction against cached pre-resize state, got {:?}",
             predictions[1],
+        );
+        // Op 2 (push) composes against the staged clear+resize priors: the
+        // port is resized away, so the whole-factory fold predicts the full
+        // stack as leftover (no silent None — composition soundness).
+        assert_eq!(
+            predictions[2],
+            Some(OpPrediction::FactoryBufferPush(4)),
+            "push to the resized-away port accepts nothing, got {:?}",
+            predictions[2],
         );
         assert_eq!(
             h.clients[0].1.services().overlay().pending_count(),
-            1,
-            "only the push goes into the overlay queue",
+            3,
+            "clear + resize (config-class) and the push are all overlay-tracked",
         );
 
         for output in ack.outputs {

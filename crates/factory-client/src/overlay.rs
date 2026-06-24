@@ -56,9 +56,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use factory_core::logistics::{
     MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode,
 };
-use factory_core::production::FactoryBufferPort;
+use factory_core::production::{FactoryBufferInfo, FactoryBufferPort, Recipe};
 use factory_protocol::ScheduledMutationHandle;
-use factory_types::{FactoryId, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId};
+use factory_types::{
+    FactoryId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
+};
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 
@@ -84,18 +86,26 @@ pub struct RequestKey {
 
 /// Display domain a prediction touches. The per-domain index lets the
 /// resolver enumerate prior overlay entries against the same view
-/// without walking the full queue. `FactoryItemBuffer` is keyed
-/// per-port — two ops on the same factory but different ports touch
-/// disjoint state and don't compose. `StationSlot` is keyed per
-/// `(station, slot)` — slots on the same station hold disjoint
-/// item-count state.
+/// without walking the full queue.
+///
+/// The key is the **coarsest** granularity touched by composing ops — an
+/// entity, not a sub-slot/port. A factory's per-port buffer ops
+/// (`FactoryBufferPush`/`Pull`) AND its whole-factory config ops
+/// (`SetFactoryRecipe`, `ResizeFactoryBuffers`, …) all share state (the
+/// recipe reshapes the very buffers the value ops target), so they must
+/// compose in one replay — keyed by `Factory(FactoryId)`, with the port
+/// a replay attribute. `Storage(StorageId)` was already entity-grain.
+/// `StationSlot` is still keyed per `(station, slot)` — slots on the
+/// same station hold disjoint item-count state, and the station config
+/// ops that would force the entity-grain re-key are not yet folded
+/// (that re-key lands with the station slice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainKey {
     Storage(StorageId),
-    /// One factory connection-buffer port. Push and pull on the same
-    /// `(factory, port)` chain; ops on different ports of the same
-    /// factory don't.
-    FactoryItemBuffer(FactoryId, FactoryBufferPort),
+    /// One factory's connection buffers (all ports) + its recipe/buffer
+    /// config. Push/pull on any port and recipe/resize ops on the same
+    /// factory all compose; the port is a replay attribute, not a key.
+    Factory(FactoryId),
     /// One station slot. Add and remove on the same `(station, slot)`
     /// chain; ops on different slots of the same station don't.
     StationSlot(StationId, StationSlotId),
@@ -199,6 +209,46 @@ pub enum PendingOpInputs {
         factory_id: FactoryId,
         port: FactoryBufferPort,
         count: u16,
+    },
+    /// Config op: set a factory's recipe (no buffer resize). No return
+    /// value (config-class). Replayed into the temp factory buffers so
+    /// the projection (and later same-factory push/pull) composes
+    /// against the new per-port filters: used slots get `Typed`, unused
+    /// trailing buffers get `RejectAll` (displacing incompatible items).
+    /// `recipe` is also the source the recipe-identity captured-intent
+    /// registry reads; `ticks_per_cycle` is projected onto the factory
+    /// cache. Mirrors core `Factory::set_recipe`.
+    SetFactoryRecipe {
+        factory_id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: u16,
+    },
+    /// Config op: set a factory's recipe AND resize its buffers to fit
+    /// (the "atomic reconfigure"). No return value. Replay resizes the
+    /// temp buffers to the recipe's input/output counts (truncating —
+    /// displaced contents discarded; the embedder derives `old − new` —
+    /// or growing with empty reject-all buffers) then applies the recipe
+    /// filters. Mirrors core `set_factory_recipe_with_buffers`
+    /// (item-buffer half; fluid buffers are not in the render cache).
+    SetFactoryRecipeWithBuffers {
+        factory_id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: u16,
+    },
+    /// Config op: clear a factory's recipe. No return value. Replay sets
+    /// every input + output buffer to `RejectAll` (displacing contents),
+    /// mirroring core `Segment::clear_factory_recipe`. Buffer counts are
+    /// unchanged.
+    ClearFactoryRecipe {
+        factory_id: FactoryId,
+    },
+    /// Config op: resize a factory's item buffers. No return value.
+    /// Replay truncates / grows the temp buffer arrays, mirroring core
+    /// `Factory::resize_buffers` (grown buffers are empty reject-all).
+    ResizeFactoryBuffers {
+        factory_id: FactoryId,
+        target_inputs: usize,
+        target_outputs: usize,
     },
     StationSlotAddItems {
         station_id: StationId,
@@ -524,13 +574,10 @@ fn replay_into_temp_storage(
         PendingOpInputs::SetStorageSlotLimitConfigId { config_id, .. } => {
             temp.set_slot_limit_config_id(*config_id);
         }
-        // Non-storage priors shouldn't appear on a Storage-keyed prior
-        // list — the per-domain index is the source of truth. Tolerate
-        // by leaving the temp untouched.
-        PendingOpInputs::FactoryBufferPush { .. }
-        | PendingOpInputs::FactoryBufferPull { .. }
-        | PendingOpInputs::StationSlotAddItems { .. }
-        | PendingOpInputs::StationSlotRemoveItems { .. } => {}
+        // Factory / station priors shouldn't appear on a Storage-keyed
+        // prior list — the per-domain index is the source of truth.
+        // Tolerate by leaving the temp untouched.
+        _ => {}
     }
 }
 
@@ -654,88 +701,244 @@ pub fn project_storage(
 }
 
 // =============================================================================
-// Factory connection-buffer item ops (push + pull)
+// Factory connection-buffer ops — whole-factory fold (value + config)
 // =============================================================================
 //
-// Value-resolver follows the same pattern as the storage ops above:
-// build a temp `InputItemBuffer` from the cached `BufferSlotInfo`
-// (`InputItemBuffer::from_observed_buffer_state`), replay any prior
-// overlay entries against the same `(factory, port)` domain, then run
-// the new op's `inc_item_count` / `dec_item_count` against the temp.
+// The `Factory(FactoryId)` domain composes per-port value ops
+// (`FactoryBufferPush`/`Pull`) with whole-factory config ops
+// (`SetFactoryRecipe`, `ResizeFactoryBuffers`, …) — the recipe reshapes
+// the very buffers the value ops target, so a single replay maintains
+// the **whole** factory's input+output buffer arrays and routes each op
+// by its port. The fold mirrors core's buffer methods (`inc_item_count`,
+// `dec_item_count`, `set_filter`, `set_reject_all`, resize) on temp
+// buffers, so the projection can never drift from sim apply.
+//
+// Every port is modelled as `InputItemBuffer` regardless of direction —
 // `InputItemBuffer` and `OutputItemBuffer` share `ItemBufferState`
-// arithmetic, so we always build the temp as `InputItemBuffer`
-// regardless of port direction — see
-// `InputItemBuffer::from_observed_buffer_state` doc.
+// arithmetic (see `InputItemBuffer::from_observed_buffer_state`), and the
+// projection only reads the direction-agnostic `BufferSlotInfo` fields.
 
-use factory_core::logistics::buffer::{BufferSlotInfo, InputItemBuffer};
+use factory_core::logistics::buffer::{BufferFilter, BufferSlotInfo, InputItemBuffer};
 
-/// Replay a prior in-flight pending op against a temp
-/// `InputItemBuffer` so the next prediction sees the post-replay state.
-/// Match on `op_inputs` and call the corresponding `inc_item_count` /
-/// `dec_item_count`; discard the return (the prior already captured it
-/// as `predicted`).
-fn replay_into_temp_factory_buffer(
-    temp: &mut InputItemBuffer,
+/// The factory's shared slot-limit config id, read from any cached port
+/// (every buffer of one factory shares the factory's single config id —
+/// see core `Factory::resize_buffers`). Falls back to `NONE` when the
+/// factory has no ports yet; the first port a resize/recipe grows then
+/// carries this id.
+fn factory_buffer_config_id(cached: &FactoryBufferInfo) -> SlotLimitConfigId {
+    cached
+        .inputs
+        .first()
+        .or_else(|| cached.outputs.first())
+        .map(|b| b.slot_limit_config_id)
+        .unwrap_or(SlotLimitConfigId::NONE)
+}
+
+/// Reconstruct the factory's input + output temp buffers from cached
+/// state, ready for replay.
+fn factory_temp_buffers(
+    cached: &FactoryBufferInfo,
+) -> (Vec<InputItemBuffer>, Vec<InputItemBuffer>) {
+    let inputs = cached
+        .inputs
+        .iter()
+        .map(InputItemBuffer::from_observed_buffer_state)
+        .collect();
+    let outputs = cached
+        .outputs
+        .iter()
+        .map(InputItemBuffer::from_observed_buffer_state)
+        .collect();
+    (inputs, outputs)
+}
+
+/// A grown buffer: empty, reject-all, the factory's config id — matches
+/// core `resize_buffers`/`set_recipe_with_buffers` growth.
+fn grown_factory_buffer(config_id: SlotLimitConfigId) -> InputItemBuffer {
+    InputItemBuffer::with_buffer(config_id, BufferFilter::RejectAll, None)
+}
+
+/// Resize a temp buffer array to `target` ports: truncate from the end
+/// (displaced contents discarded — the embedder derives `old − new`) or
+/// grow with empty reject-all buffers. Mirrors core `resize_buffers`.
+fn resize_factory_temp(
+    buffers: &mut Vec<InputItemBuffer>,
+    target: usize,
+    config_id: SlotLimitConfigId,
+) {
+    if buffers.len() > target {
+        buffers.truncate(target);
+    } else {
+        while buffers.len() < target {
+            buffers.push(grown_factory_buffer(config_id));
+        }
+    }
+}
+
+/// Apply a recipe's per-slot filters to already-sized temp buffers:
+/// slot `i` with a `types[i]` gets `Typed(types[i])` (displacing
+/// incompatible items); trailing buffers beyond `types.len()` get
+/// `RejectAll`. Mirrors core `Factory::set_recipe`.
+fn apply_recipe_filters(buffers: &mut [InputItemBuffer], types: &[ItemType]) {
+    for (i, buf) in buffers.iter_mut().enumerate() {
+        match types.get(i) {
+            Some(&t) => {
+                let _ = buf.set_filter(BufferFilter::Typed(t));
+            }
+            None => {
+                let _ = buf.set_reject_all();
+            }
+        }
+    }
+}
+
+fn recipe_input_types(recipe: &Recipe) -> Vec<ItemType> {
+    recipe
+        .input_requirements
+        .iter()
+        .map(|b| b.item_type)
+        .collect()
+}
+
+fn recipe_output_types(recipe: &Recipe) -> Vec<ItemType> {
+    recipe.output_products.iter().map(|b| b.item_type).collect()
+}
+
+/// Resolve a `FactoryBufferPort` against the temp input/output arrays.
+/// Returns `None` when the port index is out of range — e.g. a prior
+/// recipe/resize removed the port (the value op then accepts nothing).
+fn port_buffer_mut<'a>(
+    inputs: &'a mut [InputItemBuffer],
+    outputs: &'a mut [InputItemBuffer],
+    port: FactoryBufferPort,
+) -> Option<&'a mut InputItemBuffer> {
+    match port {
+        FactoryBufferPort::Input(idx) => inputs.get_mut(idx),
+        FactoryBufferPort::Output(idx) => outputs.get_mut(idx),
+    }
+}
+
+/// Replay one prior in-flight op into the whole-factory temp buffers.
+/// Routes value ops by port and reshapes the arrays for config ops.
+fn replay_into_factory_temp(
+    inputs: &mut Vec<InputItemBuffer>,
+    outputs: &mut Vec<InputItemBuffer>,
+    config_id: SlotLimitConfigId,
     prior: &PendingOp,
     registry: &SlotLimitConfigRegistry,
 ) {
-    let config = registry.get(temp.slot_limit_config_id());
     match &prior.op_inputs {
-        PendingOpInputs::FactoryBufferPush { stack, .. } => {
-            let _ = temp.inc_item_count(stack.item_type, stack.item_count, config);
+        PendingOpInputs::FactoryBufferPush { port, stack, .. } => {
+            if let Some(buf) = port_buffer_mut(inputs, outputs, *port) {
+                let config = registry.get(buf.slot_limit_config_id());
+                let _ = buf.inc_item_count(stack.item_type, stack.item_count, config);
+            }
         }
-        PendingOpInputs::FactoryBufferPull { count, .. } => {
-            let _ = temp.dec_item_count(*count);
+        PendingOpInputs::FactoryBufferPull { port, count, .. } => {
+            if let Some(buf) = port_buffer_mut(inputs, outputs, *port) {
+                let _ = buf.dec_item_count(*count);
+            }
         }
-        // The other PendingOpInputs variants only touch storage domains —
-        // they should never appear on a FactoryItemBuffer-keyed prior,
-        // but the per-domain index is the source of truth here so we
-        // tolerate a mismatch by leaving the temp untouched.
+        PendingOpInputs::SetFactoryRecipe { recipe, .. } => {
+            apply_recipe_filters(inputs, &recipe_input_types(recipe));
+            apply_recipe_filters(outputs, &recipe_output_types(recipe));
+        }
+        PendingOpInputs::SetFactoryRecipeWithBuffers { recipe, .. } => {
+            resize_factory_temp(inputs, recipe.input_requirements.len(), config_id);
+            resize_factory_temp(outputs, recipe.output_products.len(), config_id);
+            apply_recipe_filters(inputs, &recipe_input_types(recipe));
+            apply_recipe_filters(outputs, &recipe_output_types(recipe));
+        }
+        PendingOpInputs::ResizeFactoryBuffers {
+            target_inputs,
+            target_outputs,
+            ..
+        } => {
+            resize_factory_temp(inputs, *target_inputs, config_id);
+            resize_factory_temp(outputs, *target_outputs, config_id);
+        }
+        PendingOpInputs::ClearFactoryRecipe { .. } => {
+            for buf in inputs.iter_mut().chain(outputs.iter_mut()) {
+                let _ = buf.set_reject_all();
+            }
+        }
+        // Storage / station priors never appear on a Factory-keyed prior
+        // list — the per-domain index is the source of truth. Tolerate by
+        // leaving the temp untouched.
         _ => {}
     }
 }
 
-/// Build a temp `InputItemBuffer` from the cached `BufferSlotInfo` and
-/// replay every prior in-flight overlay entry that touches the same
-/// `(factory, port)` domain. Returns the post-replay temp ready for
-/// the new op's `inc_item_count` / `dec_item_count` to run against.
-fn build_replayed_temp_factory_buffer(
-    cached: &BufferSlotInfo,
+/// Build the whole-factory temp buffers from cached state and replay
+/// every prior in-flight overlay entry on the `Factory` domain (in
+/// submission order). Returns `(inputs, outputs)` ready for the new op
+/// to run against (submit path) or to read back as `BufferSlotInfo`
+/// (read path).
+fn build_replayed_factory_buffers(
+    cached: &FactoryBufferInfo,
     priors: &[&PendingOp],
     registry: &SlotLimitConfigRegistry,
-) -> InputItemBuffer {
-    let mut temp = InputItemBuffer::from_observed_buffer_state(cached);
+) -> (Vec<InputItemBuffer>, Vec<InputItemBuffer>) {
+    let config_id = factory_buffer_config_id(cached);
+    let (mut inputs, mut outputs) = factory_temp_buffers(cached);
     for prior in priors {
-        replay_into_temp_factory_buffer(&mut temp, prior, registry);
+        replay_into_factory_temp(&mut inputs, &mut outputs, config_id, prior, registry);
     }
-    temp
+    (inputs, outputs)
 }
 
-/// Predict `factory_buffer_push` against the cached buffer slot plus
-/// priors. Returns the leftover (un-accepted) item count.
+/// Read a temp buffer back into a `BufferSlotInfo` (the cache-tier
+/// projection shape), resolving capacity against the registry.
+fn temp_buffer_slot_info(
+    buf: &InputItemBuffer,
+    registry: &SlotLimitConfigRegistry,
+) -> BufferSlotInfo {
+    let config = registry.get(buf.slot_limit_config_id());
+    BufferSlotInfo {
+        filter: buf.filter(),
+        current_item_type: buf.current_item_type(),
+        item_count: buf.buffered_item_count(),
+        capacity: buf.item_limit(config),
+        slot_limit_config_id: buf.slot_limit_config_id(),
+    }
+}
+
+/// Predict `factory_buffer_push` on `port` against the cached factory
+/// buffers plus priors. Returns the leftover (un-accepted) item count. A
+/// port removed by a prior recipe/resize accepts nothing (the full stack
+/// is leftover) — no silent `None`, so chained/same-batch ops compose
+/// soundly (v1 round-1).
 pub fn predict_factory_buffer_push(
-    cached: &BufferSlotInfo,
+    cached: &FactoryBufferInfo,
     priors: &[&PendingOp],
+    port: FactoryBufferPort,
     stack: Stack,
     registry: &SlotLimitConfigRegistry,
 ) -> u16 {
-    let mut temp = build_replayed_temp_factory_buffer(cached, priors, registry);
-    let config = registry.get(temp.slot_limit_config_id());
-    temp.inc_item_count(stack.item_type, stack.item_count, config)
+    let (mut inputs, mut outputs) = build_replayed_factory_buffers(cached, priors, registry);
+    match port_buffer_mut(&mut inputs, &mut outputs, port) {
+        Some(buf) => {
+            let config = registry.get(buf.slot_limit_config_id());
+            buf.inc_item_count(stack.item_type, stack.item_count, config)
+        }
+        None => stack.item_count,
+    }
 }
 
-/// Predict `factory_buffer_pull` against the cached buffer slot plus
-/// priors. Returns `Some(stack)` if items were pulled, `None` for an
-/// empty buffer (or `count == 0`).
+/// Predict `factory_buffer_pull` on `port` against the cached factory
+/// buffers plus priors. Returns `Some(stack)` if items were pulled,
+/// `None` for an empty / removed buffer (or `count == 0`).
 pub fn predict_factory_buffer_pull(
-    cached: &BufferSlotInfo,
+    cached: &FactoryBufferInfo,
     priors: &[&PendingOp],
+    port: FactoryBufferPort,
     count: u16,
     registry: &SlotLimitConfigRegistry,
 ) -> Option<Stack> {
-    let mut temp = build_replayed_temp_factory_buffer(cached, priors, registry);
-    let item_type = temp.current_item_type()?;
-    let leftover = temp.dec_item_count(count);
+    let (mut inputs, mut outputs) = build_replayed_factory_buffers(cached, priors, registry);
+    let buf = port_buffer_mut(&mut inputs, &mut outputs, port)?;
+    let item_type = buf.current_item_type()?;
+    let leftover = buf.dec_item_count(count);
     let pulled = count - leftover;
     if pulled == 0 {
         return None;
@@ -743,11 +946,34 @@ pub fn predict_factory_buffer_pull(
     Some(Stack::new(item_type, pulled))
 }
 
+/// Project the full **new** factory buffer state by folding every
+/// in-flight op on the `Factory` domain over the cached base state. The
+/// renderer draws this; authoritative reads (the unfolded cache entry)
+/// still give the old state side by side. Read-side half of the fold —
+/// see [`project_storage`] for the storage analogue.
+pub fn project_factory_buffers(
+    cached: &FactoryBufferInfo,
+    priors: &[&PendingOp],
+    registry: &SlotLimitConfigRegistry,
+) -> FactoryBufferInfo {
+    let (inputs, outputs) = build_replayed_factory_buffers(cached, priors, registry);
+    FactoryBufferInfo {
+        inputs: inputs
+            .iter()
+            .map(|b| temp_buffer_slot_info(b, registry))
+            .collect(),
+        outputs: outputs
+            .iter()
+            .map(|b| temp_buffer_slot_info(b, registry))
+            .collect(),
+    }
+}
+
 /// Looks up the `BufferSlotInfo` for a `(factory, port)` view inside
 /// the cache entry. Returns `None` if the port index is out of range
 /// for the cached factory's buffer arrays. `pub(crate)` so the
-/// world-mutations module can call it without re-implementing the
-/// port-resolution match.
+/// world-mutations module can use it to gate the value-op overlay entry
+/// on port existence without re-implementing the port-resolution match.
 pub(crate) fn buffer_slot_info_for(
     cached: &FactoryBufferStateCacheEntry,
     port: FactoryBufferPort,
@@ -863,7 +1089,7 @@ mod tests {
                 op_index,
             },
             segment_id,
-            domain: DomainKey::FactoryItemBuffer(factory, port),
+            domain: DomainKey::Factory(factory),
             predicted: Some(OpPrediction::FactoryBufferPush(0)),
             op_inputs: PendingOpInputs::FactoryBufferPush {
                 factory_id: factory,

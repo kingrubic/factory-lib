@@ -645,15 +645,20 @@ impl<'a> WorldMutator<'a> {
                 stack,
             } => {
                 let factory_id = resolve_factory_id(factory)?;
-                let domain = DomainKey::FactoryItemBuffer(factory_id, *port);
+                let domain = DomainKey::Factory(factory_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let info = self
+                let cached = self
                     .cache_view
-                    .observed_factory_buffer(segment, factory_id)
-                    .and_then(|cached| buffer_slot_info_for(cached, *port))?;
+                    .observed_factory_buffer(segment, factory_id)?;
+                // Gate on the port existing in the cached factory — keeps
+                // the existing "no entry for an OOB port" behaviour. The
+                // fold itself tolerates a port a prior recipe/resize later
+                // removes (composition soundness).
+                buffer_slot_info_for(cached, *port)?;
                 let predicted = OpPrediction::FactoryBufferPush(predict_factory_buffer_push(
-                    info,
+                    cached.info(),
                     &priors,
+                    *port,
                     *stack,
                     self.universe.slot_limit_registry(),
                 ));
@@ -673,15 +678,16 @@ impl<'a> WorldMutator<'a> {
                 count,
             } => {
                 let factory_id = resolve_factory_id(factory)?;
-                let domain = DomainKey::FactoryItemBuffer(factory_id, *port);
+                let domain = DomainKey::Factory(factory_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let info = self
+                let cached = self
                     .cache_view
-                    .observed_factory_buffer(segment, factory_id)
-                    .and_then(|cached| buffer_slot_info_for(cached, *port))?;
+                    .observed_factory_buffer(segment, factory_id)?;
+                buffer_slot_info_for(cached, *port)?;
                 let predicted = OpPrediction::FactoryBufferPull(predict_factory_buffer_pull(
-                    info,
+                    cached.info(),
                     &priors,
+                    *port,
                     *count,
                     self.universe.slot_limit_registry(),
                 ));
@@ -779,6 +785,75 @@ impl<'a> WorldMutator<'a> {
                     PendingOpInputs::SetStorageSlotLimitConfigId {
                         storage_id,
                         config_id: *config_id,
+                    },
+                    domain,
+                ))
+            }
+            // Config-class factory ops: no return value, tracked so the
+            // read-side fold projects the new buffer shape (filters /
+            // counts / displacement) and reconcile snaps back on per-op
+            // apply failure. Gated on observation (the factory buffer
+            // cache entry) so we only track ops we can render.
+            SegmentOp::SetFactoryRecipe {
+                factory,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                let factory_id = resolve_factory_id(factory)?;
+                self.cache_view
+                    .observed_factory_buffer(segment, factory_id)?;
+                let domain = DomainKey::Factory(factory_id);
+                Some(mk_config_op(
+                    PendingOpInputs::SetFactoryRecipe {
+                        factory_id,
+                        recipe: recipe.clone(),
+                        ticks_per_cycle: *ticks_per_cycle,
+                    },
+                    domain,
+                ))
+            }
+            SegmentOp::SetFactoryRecipeWithBuffers {
+                factory,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                let factory_id = resolve_factory_id(factory)?;
+                self.cache_view
+                    .observed_factory_buffer(segment, factory_id)?;
+                let domain = DomainKey::Factory(factory_id);
+                Some(mk_config_op(
+                    PendingOpInputs::SetFactoryRecipeWithBuffers {
+                        factory_id,
+                        recipe: recipe.clone(),
+                        ticks_per_cycle: *ticks_per_cycle,
+                    },
+                    domain,
+                ))
+            }
+            SegmentOp::ClearFactoryRecipe { factory } => {
+                let factory_id = resolve_factory_id(factory)?;
+                self.cache_view
+                    .observed_factory_buffer(segment, factory_id)?;
+                let domain = DomainKey::Factory(factory_id);
+                Some(mk_config_op(
+                    PendingOpInputs::ClearFactoryRecipe { factory_id },
+                    domain,
+                ))
+            }
+            SegmentOp::ResizeFactoryBuffers {
+                factory,
+                target_inputs,
+                target_outputs,
+            } => {
+                let factory_id = resolve_factory_id(factory)?;
+                self.cache_view
+                    .observed_factory_buffer(segment, factory_id)?;
+                let domain = DomainKey::Factory(factory_id);
+                Some(mk_config_op(
+                    PendingOpInputs::ResizeFactoryBuffers {
+                        factory_id,
+                        target_inputs: *target_inputs,
+                        target_outputs: *target_outputs,
                     },
                     domain,
                 ))

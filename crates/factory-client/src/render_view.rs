@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
+use factory_core::production::FactoryBufferInfo;
 use factory_types::{
     ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, StorageId,
     WorldId,
@@ -23,7 +24,7 @@ use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
-use crate::overlay::{DomainKey, PendingOp, project_storage};
+use crate::overlay::{DomainKey, PendingOp, project_factory_buffers, project_storage};
 use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
@@ -107,7 +108,8 @@ impl<'a> RenderView<'a> {
         self.services.storage_cache(segment)
     }
 
-    /// Per-segment factory item-buffer state cache. Holds per-port
+    /// Per-segment factory item-buffer state cache (authoritative — the
+    /// **old** buffer state). Holds per-port
     /// [`BufferSlotInfo`](factory_core::logistics::BufferSlotInfo) for
     /// observed factories. Lives on [`ClientServices`] but was not
     /// surfaced here until the render-side state projection needed it;
@@ -117,6 +119,57 @@ impl<'a> RenderView<'a> {
         segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, FactoryBufferStateCacheEntry>> {
         self.services.factory_buffer_state_cache(segment)
+    }
+
+    /// **Projected** factory buffer state for `(segment, factory)` — the
+    /// render-side state projection layered on top of the authoritative
+    /// [`Self::factory_buffer_state_cache`] read.
+    ///
+    /// Returns the full **new** [`FactoryBufferInfo`] after folding every
+    /// in-flight overlay op on the `Factory` domain over the cached base
+    /// state: per-port `FactoryBufferPush`/`Pull` plus the config ops
+    /// (`SetFactoryRecipe`, `SetFactoryRecipeWithBuffers`,
+    /// `ResizeFactoryBuffers`, `ClearFactoryRecipe`) that reshape the
+    /// buffers (counts, filters, post-displacement contents). The fold
+    /// composes against the new state, so a same-batch push to a port a
+    /// recipe removes correctly sees the port gone. The renderer draws
+    /// this; the authoritative [`Self::factory_buffer_state_cache`] read
+    /// still gives the **old** state side by side (transition rendering
+    /// is the embedder's choice — see `docs/claude/overlay.md`).
+    ///
+    /// Replay-on-read; **miss path** (factory observed, no in-flight op)
+    /// returns the cache entry verbatim as a zero-copy [`Cow::Borrowed`]
+    /// (O(1)); the hit path is O(in-flight on the factory). `None` if the
+    /// factory isn't observed. `registry` resolves per-item-type buffer
+    /// limits during the fold (callers hold it via
+    /// `Universe::slot_limit_registry()`).
+    ///
+    /// Recipe **identity** (quantities / fluid I/O / research) and
+    /// `ticks_per_cycle` are not in this buffer projection — they ride
+    /// the recipe-identity captured-intent registry and the factory
+    /// cache respectively (core-tier, not the buffer cache).
+    pub fn projected_factory_buffer(
+        &self,
+        segment: SegmentId,
+        factory: FactoryId,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Cow<'_, FactoryBufferInfo>> {
+        let cached = self
+            .services
+            .factory_buffer_state_cache(segment)?
+            .get(factory)?
+            .info();
+        let priors: Vec<&PendingOp> = self
+            .services
+            .overlay()
+            .pending_for_domain(DomainKey::Factory(factory))
+            .collect();
+        if priors.is_empty() {
+            return Some(Cow::Borrowed(cached));
+        }
+        Some(Cow::Owned(project_factory_buffers(
+            cached, &priors, registry,
+        )))
     }
 
     /// **Projected** storage state for `(segment, storage)` — the

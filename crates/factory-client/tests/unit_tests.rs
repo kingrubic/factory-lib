@@ -3934,3 +3934,383 @@ fn config_op_reconfig_rejected_snaps_back() {
         "config overlay entry dropped on failed apply",
     );
 }
+
+// =============================================================================
+// Render-side state projection (#176 Phase 1 — factory buffer domain).
+//
+// `RenderView::projected_factory_buffer` folds the `Factory(FactoryId)`
+// domain's in-flight overlay ops over the cached `FactoryBufferInfo`: per-port
+// push/pull value ops compose with the whole-factory config ops
+// (SetFactoryRecipe / SetFactoryRecipeWithBuffers / ResizeFactoryBuffers /
+// ClearFactoryRecipe) that reshape the buffers (counts, filters, displaced
+// contents). The fold mirrors core's buffer methods on temp buffers, so it
+// can't drift from sim apply; the projection is render-only.
+// =============================================================================
+
+/// Build a one-segment client with one observed processor factory (input +
+/// output buffers + a recipe). Returns `(client, segment_id, factory_id,
+/// config_id)`. The factory's buffer config is registered on the universe so
+/// the projection's per-item-type limit lookups resolve.
+fn setup_factory_projection_client(
+    inputs: Vec<(factory_types::ItemType, u16)>,
+    outputs: Vec<(factory_types::ItemType, u16)>,
+    cycle_ticks: u16,
+) -> (
+    NetworkedClient,
+    SegmentId,
+    factory_types::FactoryId,
+    SlotLimitConfigId,
+) {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = NetworkedClient::new();
+    let segment_id = SegmentId::new(0, 0);
+    let world_id = WorldId(0);
+    client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![world_id],
+        initial_tick: 0,
+    });
+    let cfg = client
+        .host_mut()
+        .universe_mut()
+        .add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
+    let segment = {
+        let registry = client.universe().slot_limit_registry();
+        SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::processor(inputs, outputs, cycle_ticks).with_slot_limit_config(cfg),
+            )
+            .build_with_registry(registry)
+    };
+    client
+        .host_mut()
+        .universe_mut()
+        .insert_segment(world_id, segment_id, segment)
+        .unwrap();
+    let factory_id = factory_types::FactoryId::new(0);
+    client
+        .observation_mut(world_id)
+        .unwrap()
+        .set_observed_factories(segment_id, &[factory_id]);
+    (client, segment_id, factory_id, cfg)
+}
+
+/// `FactoryIdRef::External` for `id` at the zero generation.
+fn ext_factory(id: factory_types::FactoryId) -> factory_client::factory_core::world::FactoryIdRef {
+    factory_client::factory_core::world::FactoryIdRef::External {
+        id,
+        generation: FactoryGeneration::ZERO,
+    }
+}
+
+fn item_batch(item_type: factory_types::ItemType, quantity: u16) -> factory_types::ItemBatch {
+    factory_types::ItemBatch {
+        item_type,
+        quantity,
+    }
+}
+
+#[test]
+fn projected_factory_buffer_reflects_in_flight_push() {
+    use factory_client::factory_core::logistics::Stack;
+    use factory_client::factory_core::logistics::buffer::BufferFilter;
+    use factory_client::factory_core::production::FactoryBufferPort;
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::FactoryBufferPush {
+                factory: ext_factory(factory_id),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(1, 5),
+            }],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+
+    // Sanity: the processor's recipe gave input 0 a Typed(1) filter.
+    let cached = view
+        .factory_buffer_state_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap();
+    assert_eq!(cached.inputs()[0].filter, BufferFilter::Typed(1));
+    assert_eq!(cached.inputs()[0].item_count, 0, "old state: empty input");
+
+    // Projected: the push landed 5 items of type 1 in input 0.
+    let projected = view
+        .projected_factory_buffer(segment_id, factory_id, registry)
+        .expect("factory observed");
+    assert_eq!(
+        projected.inputs[0].item_count, 5,
+        "projection shows the push"
+    );
+    assert_eq!(projected.inputs[0].current_item_type, Some(1));
+}
+
+#[test]
+fn projected_factory_buffer_recipe_change_displaces_and_refilters() {
+    // Composition: a same-batch push then a recipe change to a different
+    // input type. The fold owns the new state, so the recipe's Typed(7)
+    // filter displaces the just-pushed type-1 items (count -> 0) and the
+    // projected filter is the new one.
+    use factory_client::factory_core::logistics::Stack;
+    use factory_client::factory_core::logistics::buffer::BufferFilter;
+    use factory_client::factory_core::production::{FactoryBufferPort, Recipe};
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::FactoryBufferPush {
+                    factory: ext_factory(factory_id),
+                    port: FactoryBufferPort::Input(0),
+                    stack: Stack::new(1, 5),
+                },
+                SegmentOp::SetFactoryRecipe {
+                    factory: ext_factory(factory_id),
+                    recipe: Recipe::new(vec![item_batch(7, 1)], vec![item_batch(8, 1)]),
+                    ticks_per_cycle: 4,
+                },
+            ],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_factory_buffer(segment_id, factory_id, registry)
+        .expect("factory observed");
+    assert_eq!(
+        projected.inputs[0].filter,
+        BufferFilter::Typed(7),
+        "projected input filter is the new recipe's type",
+    );
+    assert_eq!(
+        projected.inputs[0].item_count, 0,
+        "type-1 items displaced by the recipe change",
+    );
+    assert_eq!(projected.outputs[0].filter, BufferFilter::Typed(8));
+}
+
+#[test]
+fn projected_factory_buffer_push_to_removed_port_composes_soundly() {
+    // v1 round-1: a same-batch push to a port a recipe REMOVES must see the
+    // port gone (accept nothing) — no silent None that hides the conflict.
+    use factory_client::factory_core::logistics::Stack;
+    use factory_client::factory_core::production::{FactoryBufferPort, Recipe};
+    use factory_client::overlay::OpPrediction;
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    // SetFactoryRecipeWithBuffers to (1 input, 0 outputs) resizes the output
+    // ports away; the same-batch push to Output(0) then accepts nothing.
+    let ack = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::SetFactoryRecipeWithBuffers {
+                    factory: ext_factory(factory_id),
+                    recipe: Recipe::new(vec![item_batch(1, 1)], vec![]),
+                    ticks_per_cycle: 4,
+                },
+                SegmentOp::FactoryBufferPush {
+                    factory: ext_factory(factory_id),
+                    port: FactoryBufferPort::Output(0),
+                    stack: Stack::new(2, 9),
+                },
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(
+        ack.predictions[1],
+        Some(OpPrediction::FactoryBufferPush(9)),
+        "push to the removed output port accepts nothing (full leftover)",
+    );
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_factory_buffer(segment_id, factory_id, registry)
+        .expect("factory observed");
+    assert!(
+        projected.outputs.is_empty(),
+        "the recipe removed the output port from the projection",
+    );
+    assert_eq!(projected.inputs.len(), 1);
+}
+
+#[test]
+fn projected_factory_buffer_miss_path_returns_cached() {
+    let (client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let cached = view
+        .factory_buffer_state_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .info();
+    let projected = view
+        .projected_factory_buffer(segment_id, factory_id, registry)
+        .expect("factory observed");
+    assert_eq!(
+        &*projected, cached,
+        "miss path returns the authoritative state"
+    );
+
+    assert!(
+        view.projected_factory_buffer(segment_id, factory_types::FactoryId::new(99), registry)
+            .is_none(),
+        "unobserved factory projects to None",
+    );
+}
+
+#[test]
+fn projection_does_not_affect_state_hash_factory() {
+    use factory_client::factory_core::logistics::Stack;
+    use factory_client::factory_core::production::{FactoryBufferPort, Recipe};
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    let hash_before = client.universe().world_state_hash(world_id);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::FactoryBufferPush {
+                    factory: ext_factory(factory_id),
+                    port: FactoryBufferPort::Input(0),
+                    stack: Stack::new(1, 5),
+                },
+                SegmentOp::SetFactoryRecipe {
+                    factory: ext_factory(factory_id),
+                    recipe: Recipe::new(vec![item_batch(7, 1)], vec![item_batch(8, 1)]),
+                    ticks_per_cycle: 4,
+                },
+            ],
+        )
+        .unwrap();
+    {
+        let registry = client.universe().slot_limit_registry();
+        let view = client.render_view();
+        let _ = view.projected_factory_buffer(segment_id, factory_id, registry);
+    }
+
+    assert_eq!(
+        hash_before,
+        client.universe().world_state_hash(world_id),
+        "factory projection must not influence the sim state_hash",
+    );
+}
+
+#[test]
+fn factory_config_op_reconfig_rejected_snaps_back() {
+    // The shared no-OpResult config reconcile class covers factory recipe
+    // ops too: a rejected SetFactoryRecipe snaps back via
+    // PendingOpFailedAtApply.
+    use factory_client::factory_core::production::Recipe;
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    let recipe = Recipe::new(vec![item_batch(7, 1)], vec![item_batch(8, 1)]);
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetFactoryRecipe {
+                factory: ext_factory(factory_id),
+                recipe: recipe.clone(),
+                ticks_per_cycle: 4,
+            }],
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(client.services().overlay().pending_count(), 1);
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 31);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+
+    let applied = AppliedSegmentMutation {
+        request_id,
+        handle,
+        segment_id,
+        operations: vec![SegmentOp::SetFactoryRecipe {
+            factory: ext_factory(factory_id),
+            recipe,
+            ticks_per_cycle: 4,
+        }],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![(
+            0,
+            factory_protocol::mutation::OperationFailureInfo {
+                reason: "reconfig_rejected".to_string(),
+                is_dependency_failure: false,
+            },
+        )],
+        op_results: vec![None],
+    };
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::PendingOpFailedAtApply { request_id: r, op_index: 0, .. } if *r == request_id
+        )),
+        "a rejected factory config op snaps back via PendingOpFailedAtApply",
+    );
+    assert_eq!(client.services().overlay().pending_count(), 0);
+}
