@@ -984,6 +984,68 @@ pub(crate) fn buffer_slot_info_for(
     }
 }
 
+/// The in-flight recipe change a factory's overlay ops imply.
+///
+/// Recipe **identity** (item quantities, fluid I/O, research) lives only
+/// on the core tier — no render cache carries a recipe — so it isn't
+/// folded into the cache-tier buffer projection. It is *captured intent*:
+/// the originator already submitted the [`Recipe`], so the projection
+/// surfaces it straight from the overlay's in-flight `SetFactoryRecipe` /
+/// `SetFactoryRecipeWithBuffers` / `ClearFactoryRecipe` entries (their
+/// `op_inputs` carry the recipe — captured for the buffer fold). The
+/// overlay's existing handle-matched reconcile drops those entries at
+/// apply / reject / cancel / resync, so this view's lifecycle is correct
+/// for free.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PendingRecipeChange<'a> {
+    /// An in-flight `SetFactoryRecipe`/`SetFactoryRecipeWithBuffers` — the
+    /// recipe the player is applying. The embedder draws this identity.
+    Set(&'a Recipe),
+    /// An in-flight `ClearFactoryRecipe` — the recipe is being removed.
+    Clear,
+}
+
+/// Scan a factory's in-flight overlay ops (submission order) and surface
+/// the **captured-intent** recipe view: the latest recipe-affecting op (if
+/// any) plus the projected `ticks_per_cycle`.
+///
+/// Returns `(None, base_ticks)` when no recipe op is in flight — the
+/// authoritative recipe (read via the core facade) and the cached
+/// `ticks_per_cycle` stand. A later op supersedes an earlier one, matching
+/// the apply order. `ClearFactoryRecipe` projects `ticks_per_cycle = 1`,
+/// mirroring core `Factory::clear_recipe` (placeholder, unused until a
+/// recipe is set).
+pub fn project_factory_recipe<'a>(
+    priors: &[&'a PendingOp],
+    base_ticks: u16,
+) -> (Option<PendingRecipeChange<'a>>, u16) {
+    let mut change = None;
+    let mut ticks = base_ticks;
+    for prior in priors {
+        match &prior.op_inputs {
+            PendingOpInputs::SetFactoryRecipe {
+                recipe,
+                ticks_per_cycle,
+                ..
+            }
+            | PendingOpInputs::SetFactoryRecipeWithBuffers {
+                recipe,
+                ticks_per_cycle,
+                ..
+            } => {
+                change = Some(PendingRecipeChange::Set(recipe));
+                ticks = *ticks_per_cycle;
+            }
+            PendingOpInputs::ClearFactoryRecipe { .. } => {
+                change = Some(PendingRecipeChange::Clear);
+                ticks = 1;
+            }
+            _ => {}
+        }
+    }
+    (change, ticks)
+}
+
 // =============================================================================
 // Station-slot item ops (add + remove)
 // =============================================================================

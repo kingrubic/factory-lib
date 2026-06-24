@@ -118,7 +118,7 @@ pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};
 pub use render_tick::RenderTick;
-pub use render_view::RenderView;
+pub use render_view::{ProjectedFactory, RenderView};
 pub use router_cache::RouterCacheEntry;
 pub use services::ClientServices;
 pub use station_cache::StationCacheEntry;

@@ -1,6 +1,6 @@
 # Eager-apply state projection ([#176](https://github.com/richkcho/factory-lib/issues/176))
 
-**Status: Phase 1 IN PROGRESS — the storage-domain vertical slice landed (value + config ops, end-to-end).**
+**Status: Phase 1 IN PROGRESS — storage + factory domains landed (value + config + recipe identity); station + removals remain.**
 
 ## Implementation status
 
@@ -20,11 +20,37 @@
   clean-apply silent drop, #174 reconfig-rejected snap-back. Full gate green; no
   wire/protocol/save bump. `Storage`'s `DomainKey` was already entity-grain, so no
   re-key was needed (only Factory/Station need that).
-- **Remaining fan-out (NOT yet built):** Factory domain re-key + projected buffer +
-  `SetFactoryRecipeWithBuffers` derivation + recipe-identity captured-intent; Station
-  domain re-key + projected accessor + config; `PendingRemovals` + the handle-match
-  reconcile contract for all captured-intent/existence drops (which also fixes the
-  `PendingConstructions` `request_id`-only drop at `lib.rs:2402`).
+- **Slice 2 — factory domain (two commits): DONE.**
+  - *Buffer fold:* `DomainKey::FactoryItemBuffer(FactoryId, port)` re-keyed to entity
+    grain `Factory(FactoryId)` (the v1 round-1 fix — per-port value ops compose with
+    whole-factory config ops in one replay; port is now a replay attribute). New
+    whole-factory buffer fold maintains input/output temp-buffer arrays and mirrors
+    core's own buffer methods (`inc`/`dec_item_count`, `set_filter`, `set_reject_all`,
+    resize) so it can't drift: `SetFactoryRecipe` (filters + reject-unused),
+    `SetFactoryRecipeWithBuffers` (resize-to-fit + filters), `ResizeFactoryBuffers`
+    (grow/shrink), `ClearFactoryRecipe` (reject-all). `predict_factory_buffer_push`/
+    `pull` take the whole `FactoryBufferInfo` + port; a port a prior recipe/resize
+    removes accepts nothing (no silent `None`). `RenderView::projected_factory_buffer`
+    → `Cow<FactoryBufferInfo>`. Config ops ride the existing config-class reconcile.
+  - *Recipe identity + `ticks_per_cycle` + unified query:* recipe identity is **sourced
+    from the overlay-view, not a separate registry** (user-decided) — the `Recipe` is
+    already captured in `PendingOpInputs::SetFactoryRecipe{..}` for the buffer fold, and
+    the overlay's existing handle-matched reconcile already drops the entry at
+    apply/reject/cancel/resync, so recipe identity is born handle-correct with no new
+    lifecycle wiring. `overlay::project_factory_recipe` scans the in-flight config ops
+    for the latest `PendingRecipeChange::{Set(&Recipe), Clear}` + projected
+    `ticks_per_cycle`. `RenderView::projected_factory` is the **unified projected-read
+    query** (`ProjectedFactory { buffers, pending_recipe, ticks_per_cycle }`) — the
+    embedder reads one value, the tier/mechanism split is invisible. This satisfies
+    locked decision 5 (captured-intent, core-tier, behind one query) via a cleaner
+    mechanism than the plan's "separate registry sibling" framing (no duplicate
+    `Recipe`, lifecycle for free). 9 factory tests; full gate green; no wire/protocol/
+    save bump.
+- **Remaining fan-out (NOT yet built):** Station domain re-key + projected accessor +
+  config ops; `PendingRemovals` + the handle-match reconcile contract for the
+  *separate-registry* captured-intent/existence drops (`PendingConstructions` /
+  `PendingRemovals`; the recipe-identity overlay-view is already handle-correct) —
+  which also fixes the `PendingConstructions` `request_id`-only drop at `lib.rs:2402`.
 
 ---
 

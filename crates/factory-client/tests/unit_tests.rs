@@ -4314,3 +4314,154 @@ fn factory_config_op_reconfig_rejected_snaps_back() {
     );
     assert_eq!(client.services().overlay().pending_count(), 0);
 }
+
+#[test]
+fn projected_factory_surfaces_pending_recipe_identity() {
+    // The unified query surfaces the in-flight recipe identity (captured
+    // from the overlay) + the projected ticks_per_cycle alongside the
+    // projected buffers — recipe identity is core-tier, not folded into
+    // the buffer cache.
+    use factory_client::factory_core::production::Recipe;
+    use factory_client::overlay::PendingRecipeChange;
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    let new_recipe = Recipe::new(vec![item_batch(7, 1)], vec![item_batch(8, 1)]);
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetFactoryRecipe {
+                factory: ext_factory(factory_id),
+                recipe: new_recipe.clone(),
+                ticks_per_cycle: 7,
+            }],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_factory(segment_id, factory_id, registry)
+        .expect("factory observed");
+    match projected.pending_recipe {
+        Some(PendingRecipeChange::Set(r)) => assert_eq!(*r, new_recipe),
+        other => panic!("expected Set(recipe), got {other:?}"),
+    }
+    assert_eq!(
+        projected.ticks_per_cycle, 7,
+        "projected cycle length is the in-flight op's value",
+    );
+    // The buffer half reflects the recipe's new filters too.
+    assert_eq!(
+        projected.buffers.inputs[0].filter,
+        factory_client::factory_core::logistics::buffer::BufferFilter::Typed(7),
+    );
+}
+
+#[test]
+fn projected_factory_clear_recipe_and_latest_wins() {
+    // ClearFactoryRecipe projects PendingRecipeChange::Clear and
+    // ticks_per_cycle = 1 (core placeholder). A later recipe op supersedes
+    // an earlier one (matches apply order).
+    use factory_client::factory_core::production::Recipe;
+    use factory_client::overlay::PendingRecipeChange;
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    // Clear in flight.
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::ClearFactoryRecipe {
+                factory: ext_factory(factory_id),
+            }],
+        )
+        .unwrap();
+    {
+        let registry = client.universe().slot_limit_registry();
+        let view = client.render_view();
+        let projected = view
+            .projected_factory(segment_id, factory_id, registry)
+            .unwrap();
+        assert_eq!(projected.pending_recipe, Some(PendingRecipeChange::Clear));
+        assert_eq!(projected.ticks_per_cycle, 1);
+    }
+
+    // A later SetFactoryRecipe supersedes the clear.
+    let recipe_b = Recipe::new(vec![item_batch(9, 1)], vec![item_batch(8, 1)]);
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetFactoryRecipe {
+                factory: ext_factory(factory_id),
+                recipe: recipe_b.clone(),
+                ticks_per_cycle: 9,
+            }],
+        )
+        .unwrap();
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_factory(segment_id, factory_id, registry)
+        .unwrap();
+    match projected.pending_recipe {
+        Some(PendingRecipeChange::Set(r)) => assert_eq!(*r, recipe_b),
+        other => panic!("latest recipe op should win, got {other:?}"),
+    }
+    assert_eq!(projected.ticks_per_cycle, 9);
+}
+
+#[test]
+fn projected_factory_no_inflight_recipe_uses_base() {
+    // No recipe op in flight (only a value push) → no pending recipe
+    // change, and ticks_per_cycle is the cached base.
+    use factory_client::factory_core::logistics::Stack;
+    use factory_client::factory_core::production::FactoryBufferPort;
+
+    let (mut client, segment_id, factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::FactoryBufferPush {
+                factory: ext_factory(factory_id),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(1, 5),
+            }],
+        )
+        .unwrap();
+
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_factory(segment_id, factory_id, registry)
+        .unwrap();
+    assert!(
+        projected.pending_recipe.is_none(),
+        "no recipe op in flight → authoritative recipe stands",
+    );
+    assert_eq!(
+        projected.ticks_per_cycle, 4,
+        "ticks_per_cycle falls back to the cached base (cycle 4)",
+    );
+    // The value push still shows in the unified query's buffer half.
+    assert_eq!(projected.buffers.inputs[0].item_count, 5);
+}

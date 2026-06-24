@@ -24,7 +24,10 @@ use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
-use crate::overlay::{DomainKey, PendingOp, project_factory_buffers, project_storage};
+use crate::overlay::{
+    DomainKey, PendingOp, PendingRecipeChange, project_factory_buffers, project_factory_recipe,
+    project_storage,
+};
 use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
@@ -33,6 +36,24 @@ use crate::storage_cache::StorageCacheEntry;
 /// Read-only render-side view of the client caches.
 pub struct RenderView<'a> {
     services: &'a ClientServices,
+}
+
+/// Unified projected-read for a factory — "what should I draw for this
+/// factory?" — combining the cache-tier fold with the core-tier
+/// captured-intent so the embedder reads one value and the tier/mechanism
+/// split is invisible. Returned by [`RenderView::projected_factory`].
+///
+/// - `buffers`: the **new** buffer state (counts / filters / contents)
+///   from the fold — see [`RenderView::projected_factory_buffer`].
+/// - `pending_recipe`: the in-flight recipe change, if any (captured
+///   intent surfaced from the overlay). `None` means no recipe op is in
+///   flight; the authoritative recipe (read via the core facade) stands.
+/// - `ticks_per_cycle`: the projected cycle length — the in-flight config
+///   op's value, or the cached factory's value if none is in flight.
+pub struct ProjectedFactory<'a> {
+    pub buffers: Cow<'a, FactoryBufferInfo>,
+    pub pending_recipe: Option<PendingRecipeChange<'a>>,
+    pub ticks_per_cycle: u16,
 }
 
 impl<'a> RenderView<'a> {
@@ -170,6 +191,49 @@ impl<'a> RenderView<'a> {
         Some(Cow::Owned(project_factory_buffers(
             cached, &priors, registry,
         )))
+    }
+
+    /// **Unified** projected-read for a factory — buffers (the fold) +
+    /// recipe identity + `ticks_per_cycle` (captured intent) in one query,
+    /// so the embedder reads "what should I draw for factory F?" without
+    /// caring which tier each field comes from. See [`ProjectedFactory`].
+    ///
+    /// Replay-on-read; the buffer half uses the same zero-copy miss path
+    /// as [`Self::projected_factory_buffer`]. `None` if the factory isn't
+    /// observed (no buffer or factory cache entry). `registry` resolves
+    /// per-item-type buffer limits during the buffer fold.
+    pub fn projected_factory(
+        &self,
+        segment: SegmentId,
+        factory: FactoryId,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<ProjectedFactory<'_>> {
+        let cached_buffers = self
+            .services
+            .factory_buffer_state_cache(segment)?
+            .get(factory)?
+            .info();
+        let base_ticks = self
+            .services
+            .factory_cache(segment)?
+            .get(factory)?
+            .ticks_per_cycle();
+        let priors: Vec<&PendingOp> = self
+            .services
+            .overlay()
+            .pending_for_domain(DomainKey::Factory(factory))
+            .collect();
+        let buffers = if priors.is_empty() {
+            Cow::Borrowed(cached_buffers)
+        } else {
+            Cow::Owned(project_factory_buffers(cached_buffers, &priors, registry))
+        };
+        let (pending_recipe, ticks_per_cycle) = project_factory_recipe(&priors, base_ticks);
+        Some(ProjectedFactory {
+            buffers,
+            pending_recipe,
+            ticks_per_cycle,
+        })
     }
 
     /// **Projected** storage state for `(segment, storage)` — the
