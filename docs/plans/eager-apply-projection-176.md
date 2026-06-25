@@ -69,9 +69,28 @@
     handle-bind + apply-drop, cross-client collision, reject + cancel teardown).
   - Recipe identity needed no separate registry — it rides the overlay-view (slice 2b),
     already handle-correct via the overlay's existing reconcile.
+- **Review pass — DONE (`014bf49`).** Multi-reviewer code review (Claude domain agents +
+  Codex) of `9c405e6..3676891`. Fixes, all pure `factory-client`(+host):
+  - **C1 (critical) — render-side `registry.get` panic.** The fold called the panicking
+    `SlotLimitConfigRegistry::get` on ids that can be unregistered (core uses `try_get`).
+    Two reachable triggers fixed: a client-submitted `SetStorageSlotLimitConfigId` with an
+    **unregistered** `config_id` (storage replay arm now a `try_get` match guard — falls
+    through to no-op, old config stays, matching core); and a zero-buffer factory grow
+    using the `NONE` sentinel (`FactoryBufferStateCacheEntry` now caches the factory's real
+    `slot_limit_config_id` from `factory_arrays()`, stamped onto grown buffers). The
+    projection fold is a **second mutation ingress that bypasses core's apply-time
+    validation** — the durable lesson, captured in memory
+    (`reference_render_projection_try_get.md`). 3 regression tests (all panicked pre-fix).
+  - **D1** — bound `PendingConstructions`/`PendingRemovals` against the shared overlay cap
+    (`WorldMutationError::PendingRegistryFull`) so a structural-only batch can't grow the
+    registries unbounded (transactional reject + test).
+  - **D3 / P1** — grouped the three registries into one `OverlayRegistries` value on
+    `ClientServices` (collapses the per-hook threading, drops the `too_many_arguments`
+    allows); `apply_recipe_filters` reads `ItemBatch::item_type` inline (no throwaway
+    `Vec<ItemType>`). Plus doc/dead-code cleanups.
 
-Full gate green at each commit; pure factory-client (+ factory-host symmetry); no
-factory-core / wire / protocol / save change anywhere in Phase 1.
+Full gate green at each commit (2519 tests post-review); pure factory-client (+ factory-host
+symmetry); no factory-core / wire / protocol / save change anywhere in Phase 1.
 
 ---
 
