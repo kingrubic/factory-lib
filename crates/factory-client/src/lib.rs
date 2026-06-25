@@ -2399,7 +2399,18 @@ pub fn handle_tick_post_sync_phase_inner(
         // the entry just disappear on per-op failure (existing
         // `PendingOpFailedAtApply` ClientOutput covers edge-triggered
         // hooks).
-        let _dropped = pending_constructions.drop_request(applied.request_id);
+        //
+        // Drop by the server-allocated **handle**, not `request_id`:
+        // `request_id` is client-local (counters start at 0), so a
+        // broadcast `AppliedSegmentMutation` from another originator
+        // routinely shares one of our entries' `request_id`. Matching the
+        // entry's bound handle against `applied.handle` (globally unique)
+        // drops only the constructions we originated — a `request_id`-only
+        // drop would prematurely tear down a still-in-flight ghost on a
+        // colliding cross-client apply (render-only → cosmetic, not a
+        // desync, but visible). The handle is always bound by apply time
+        // (schedule precedes apply; `rebind_to_handle`).
+        let _dropped = pending_constructions.drop_by_handle(applied.handle);
     }
 
     // Emit SegmentMutationApplied outputs for each applied mutation (ID mapping confirmation).

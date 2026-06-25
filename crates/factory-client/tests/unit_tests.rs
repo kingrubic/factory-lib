@@ -2460,6 +2460,95 @@ fn pending_constructions_dropped_on_applied_mutation() {
 }
 
 #[test]
+fn pending_constructions_not_dropped_by_cross_client_request_id_collision() {
+    // The apply-drop is handle-matched, not request_id-matched. `request_id`
+    // is client-local (counters start at 0), so a broadcast
+    // `AppliedSegmentMutation` from ANOTHER originator routinely shares our
+    // entry's request_id but carries a different (globally-unique) handle.
+    // Our in-flight construction must survive that collision and only drop
+    // on the apply whose handle matches the one we bound at schedule time.
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        )
+        .unwrap()
+        .request_id;
+
+    // Bind OUR handle for this request at schedule time.
+    let our_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 7);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle: our_handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+    assert_eq!(client.services().pending_constructions().iter().count(), 1);
+
+    // A DIFFERENT originator's apply, same request_id, different handle.
+    let other_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 999);
+    let foreign_applied = AppliedSegmentMutation {
+        request_id,
+        handle: other_handle,
+        segment_id,
+        operations: vec![],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+        op_results: vec![],
+    };
+    client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![foreign_applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert_eq!(
+        client.services().pending_constructions().iter().count(),
+        1,
+        "cross-client apply with a colliding request_id must NOT drop our ghost",
+    );
+
+    // Our own apply (matching handle) drops it.
+    let ours_applied = AppliedSegmentMutation {
+        request_id,
+        handle: our_handle,
+        segment_id,
+        operations: vec![],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+        op_results: vec![],
+    };
+    client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![ours_applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert!(
+        client.services().pending_constructions().is_empty(),
+        "the matching-handle apply drops our ghost",
+    );
+}
+
+#[test]
 fn pending_constructions_dropped_on_mutation_rejected() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = WorldId(0);

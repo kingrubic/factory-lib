@@ -1560,8 +1560,14 @@ pub fn dispatch_overlay_events(
                 );
                 // Pending-construction registry: drop the entries
                 // belonging to this batch — the construction lifecycle
-                // is over for every op (success or per-op failure).
-                let _dropped = pending_constructions.drop_request(applied.request_id);
+                // is over for every op (success or per-op failure). Drop
+                // by the server-allocated handle, not `request_id`: the
+                // listen-host's in-process client shares the wire
+                // `request_id` space with any remote clients, so a
+                // colliding cross-client apply would otherwise prematurely
+                // drop a still-in-flight ghost. The handle is bound at
+                // accept time (`SegmentMutationAccepted` → rebind).
+                let _dropped = pending_constructions.drop_by_handle(applied.handle);
             }
             LocalClientEvent::SegmentMutationRejected { request_id, .. } => {
                 let _dropped = overlay.drop_request(*request_id);
