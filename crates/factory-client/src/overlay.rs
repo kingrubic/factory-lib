@@ -60,7 +60,8 @@ use factory_core::logistics::{
 use factory_core::production::{FactoryBufferInfo, FactoryBufferPort, Recipe};
 use factory_protocol::ScheduledMutationHandle;
 use factory_types::{
-    FactoryId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
+    FactoryId, ItemBatch, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
+    StorageId,
 };
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
@@ -596,7 +597,17 @@ fn replay_into_temp_storage(
         PendingOpInputs::SetStorageMode { mode, .. } => {
             temp.set_mode(*mode);
         }
-        PendingOpInputs::SetStorageSlotLimitConfigId { config_id, .. } => {
+        // Only adopt a *registered* id. Core's apply rejects an
+        // unregistered id (`MutationError::InvalidSlotLimitConfigId`) and
+        // leaves the old config in force, so the projection must too — the
+        // guard makes an unregistered id fall through to the no-op arm.
+        // Guarding here, not at the `registry.get` read sites, keeps the
+        // temp's `slot_limit_config_id` provably registered at all times,
+        // so every later `registry.get` in the fold is panic-free
+        // (`registry.get` panics on an unregistered id).
+        PendingOpInputs::SetStorageSlotLimitConfigId { config_id, .. }
+            if registry.try_get(*config_id).is_some() =>
+        {
             temp.set_slot_limit_config_id(*config_id);
         }
         // Factory / station priors shouldn't appear on a Storage-keyed
@@ -745,20 +756,6 @@ pub fn project_storage(
 
 use factory_core::logistics::buffer::{BufferFilter, BufferSlotInfo, InputItemBuffer};
 
-/// The factory's shared slot-limit config id, read from any cached port
-/// (every buffer of one factory shares the factory's single config id —
-/// see core `Factory::resize_buffers`). Falls back to `NONE` when the
-/// factory has no ports yet; the first port a resize/recipe grows then
-/// carries this id.
-fn factory_buffer_config_id(cached: &FactoryBufferInfo) -> SlotLimitConfigId {
-    cached
-        .inputs
-        .first()
-        .or_else(|| cached.outputs.first())
-        .map(|b| b.slot_limit_config_id)
-        .unwrap_or(SlotLimitConfigId::NONE)
-}
-
 /// Reconstruct the factory's input + output temp buffers from cached
 /// state, ready for replay.
 fn factory_temp_buffers(
@@ -801,32 +798,23 @@ fn resize_factory_temp(
 }
 
 /// Apply a recipe's per-slot filters to already-sized temp buffers:
-/// slot `i` with a `types[i]` gets `Typed(types[i])` (displacing
-/// incompatible items); trailing buffers beyond `types.len()` get
-/// `RejectAll`. Mirrors core `Factory::set_recipe`.
-fn apply_recipe_filters(buffers: &mut [InputItemBuffer], types: &[ItemType]) {
+/// slot `i` with a requirement gets `Typed(requirements[i].item_type)`
+/// (displacing incompatible items); trailing buffers beyond
+/// `requirements.len()` get `RejectAll`. Mirrors core
+/// `Factory::set_recipe`. Reads `ItemBatch::item_type` inline so the
+/// render fold doesn't materialise a throwaway `Vec<ItemType>` per recipe
+/// prior per read.
+fn apply_recipe_filters(buffers: &mut [InputItemBuffer], requirements: &[ItemBatch]) {
     for (i, buf) in buffers.iter_mut().enumerate() {
-        match types.get(i) {
-            Some(&t) => {
-                let _ = buf.set_filter(BufferFilter::Typed(t));
+        match requirements.get(i) {
+            Some(req) => {
+                let _ = buf.set_filter(BufferFilter::Typed(req.item_type));
             }
             None => {
                 let _ = buf.set_reject_all();
             }
         }
     }
-}
-
-fn recipe_input_types(recipe: &Recipe) -> Vec<ItemType> {
-    recipe
-        .input_requirements
-        .iter()
-        .map(|b| b.item_type)
-        .collect()
-}
-
-fn recipe_output_types(recipe: &Recipe) -> Vec<ItemType> {
-    recipe.output_products.iter().map(|b| b.item_type).collect()
 }
 
 /// Resolve a `FactoryBufferPort` against the temp input/output arrays.
@@ -865,14 +853,14 @@ fn replay_into_factory_temp(
             }
         }
         PendingOpInputs::SetFactoryRecipe { recipe, .. } => {
-            apply_recipe_filters(inputs, &recipe_input_types(recipe));
-            apply_recipe_filters(outputs, &recipe_output_types(recipe));
+            apply_recipe_filters(inputs, &recipe.input_requirements);
+            apply_recipe_filters(outputs, &recipe.output_products);
         }
         PendingOpInputs::SetFactoryRecipeWithBuffers { recipe, .. } => {
             resize_factory_temp(inputs, recipe.input_requirements.len(), config_id);
             resize_factory_temp(outputs, recipe.output_products.len(), config_id);
-            apply_recipe_filters(inputs, &recipe_input_types(recipe));
-            apply_recipe_filters(outputs, &recipe_output_types(recipe));
+            apply_recipe_filters(inputs, &recipe.input_requirements);
+            apply_recipe_filters(outputs, &recipe.output_products);
         }
         PendingOpInputs::ResizeFactoryBuffers {
             target_inputs,
@@ -899,15 +887,28 @@ fn replay_into_factory_temp(
 /// submission order). Returns `(inputs, outputs)` ready for the new op
 /// to run against (submit path) or to read back as `BufferSlotInfo`
 /// (read path).
+///
+/// `factory_config_id` is the factory's own slot-limit config id (from
+/// [`FactoryBufferStateCacheEntry::slot_limit_config_id`]) — stamped onto
+/// buffers a resize/recipe *grows*, mirroring core. Sourcing it from the
+/// factory (not an existing buffer) is what makes the grow-from-zero-ports
+/// projection panic-free: a guaranteed-registered id, never the `NONE`
+/// sentinel that would make `registry.get` panic.
 fn build_replayed_factory_buffers(
     cached: &FactoryBufferInfo,
+    factory_config_id: SlotLimitConfigId,
     priors: &[&PendingOp],
     registry: &SlotLimitConfigRegistry,
 ) -> (Vec<InputItemBuffer>, Vec<InputItemBuffer>) {
-    let config_id = factory_buffer_config_id(cached);
     let (mut inputs, mut outputs) = factory_temp_buffers(cached);
     for prior in priors {
-        replay_into_factory_temp(&mut inputs, &mut outputs, config_id, prior, registry);
+        replay_into_factory_temp(
+            &mut inputs,
+            &mut outputs,
+            factory_config_id,
+            prior,
+            registry,
+        );
     }
     (inputs, outputs)
 }
@@ -932,15 +933,17 @@ fn temp_buffer_slot_info(
 /// buffers plus priors. Returns the leftover (un-accepted) item count. A
 /// port removed by a prior recipe/resize accepts nothing (the full stack
 /// is leftover) — no silent `None`, so chained/same-batch ops compose
-/// soundly (v1 round-1).
+/// soundly.
 pub fn predict_factory_buffer_push(
     cached: &FactoryBufferInfo,
+    factory_config_id: SlotLimitConfigId,
     priors: &[&PendingOp],
     port: FactoryBufferPort,
     stack: Stack,
     registry: &SlotLimitConfigRegistry,
 ) -> u16 {
-    let (mut inputs, mut outputs) = build_replayed_factory_buffers(cached, priors, registry);
+    let (mut inputs, mut outputs) =
+        build_replayed_factory_buffers(cached, factory_config_id, priors, registry);
     match port_buffer_mut(&mut inputs, &mut outputs, port) {
         Some(buf) => {
             let config = registry.get(buf.slot_limit_config_id());
@@ -955,12 +958,14 @@ pub fn predict_factory_buffer_push(
 /// `None` for an empty / removed buffer (or `count == 0`).
 pub fn predict_factory_buffer_pull(
     cached: &FactoryBufferInfo,
+    factory_config_id: SlotLimitConfigId,
     priors: &[&PendingOp],
     port: FactoryBufferPort,
     count: u16,
     registry: &SlotLimitConfigRegistry,
 ) -> Option<Stack> {
-    let (mut inputs, mut outputs) = build_replayed_factory_buffers(cached, priors, registry);
+    let (mut inputs, mut outputs) =
+        build_replayed_factory_buffers(cached, factory_config_id, priors, registry);
     let buf = port_buffer_mut(&mut inputs, &mut outputs, port)?;
     let item_type = buf.current_item_type()?;
     let leftover = buf.dec_item_count(count);
@@ -978,10 +983,12 @@ pub fn predict_factory_buffer_pull(
 /// see [`project_storage`] for the storage analogue.
 pub fn project_factory_buffers(
     cached: &FactoryBufferInfo,
+    factory_config_id: SlotLimitConfigId,
     priors: &[&PendingOp],
     registry: &SlotLimitConfigRegistry,
 ) -> FactoryBufferInfo {
-    let (inputs, outputs) = build_replayed_factory_buffers(cached, priors, registry);
+    let (inputs, outputs) =
+        build_replayed_factory_buffers(cached, factory_config_id, priors, registry);
     FactoryBufferInfo {
         inputs: inputs
             .iter()
@@ -1242,5 +1249,52 @@ mod tests {
         let dropped = overlay.drop_for_segments(&BTreeSet::new());
         assert!(dropped.is_empty());
         assert_eq!(overlay.pending_count(), 1);
+    }
+
+    #[test]
+    fn project_factory_buffers_grow_from_zero_ports_stamps_factory_config_id() {
+        // A factory with zero cached buffers, grown by an in-flight
+        // recipe-with-buffers prior. The grown buffer must take the
+        // factory's own (registered) config id — threaded in from the
+        // cache entry — not the `NONE` sentinel a buffer-derived guess
+        // would yield, which would make the fold's `registry.get` panic.
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_types::ItemBatch;
+
+        let mut registry = SlotLimitConfigRegistry::new();
+        let cfg = registry.add(SlotLimitConfig::unlimited());
+        let factory = FactoryId(0);
+        let cached = FactoryBufferInfo {
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let grow = PendingOp {
+            key: RequestKey {
+                request_id: 0,
+                op_index: 0,
+            },
+            segment_id: SegmentId::new(0, 0),
+            domain: DomainKey::Factory(factory),
+            predicted: None,
+            op_inputs: PendingOpInputs::SetFactoryRecipeWithBuffers {
+                factory_id: factory,
+                recipe: Recipe::new(
+                    vec![ItemBatch {
+                        item_type: 1,
+                        quantity: 1,
+                    }],
+                    vec![],
+                ),
+                ticks_per_cycle: 4,
+            },
+        };
+        let priors = vec![&grow];
+        // Must not panic; the grown input buffer carries `cfg`.
+        let projected = project_factory_buffers(&cached, cfg, &priors, &registry);
+        assert_eq!(projected.inputs.len(), 1, "recipe grew one input port");
+        assert_eq!(
+            projected.inputs[0].slot_limit_config_id, cfg,
+            "grown buffer takes the factory's config id, not NONE",
+        );
     }
 }

@@ -258,15 +258,12 @@ impl<'a> ClientWorldMut<'a> {
     /// sub-view calls.
     pub fn mutations(&mut self) -> WorldMutator<'_> {
         let world_id = self.core.id();
-        let (overlay, pending_constructions, pending_removals, cache_view) =
-            self.services.split_overlay_mut();
+        let (registries, cache_view) = self.services.split_overlay_mut();
         WorldMutator::new(
             world_id,
             self.core.universe(),
             self.requests,
-            overlay,
-            pending_constructions,
-            pending_removals,
+            registries,
             cache_view,
             self.awaiting_resync,
         )

@@ -27,7 +27,7 @@ use factory_client::factory_core::world::StorageSpec;
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::{
     CancelError, ClientInput, ClientOutput, ClientState, NetworkedClient, RenderTick,
-    SlotLimitConfig,
+    SlotLimitConfig, WorldMutationError,
 };
 use factory_drone::SPATIAL_ADDON_TAG;
 use factory_drone_protocol::{DroneSegmentOutputs, SpatialTick};
@@ -3786,6 +3786,62 @@ fn projected_storage_composes_slot_limit_with_push() {
 }
 
 #[test]
+fn projected_storage_unregistered_slot_limit_config_id_does_not_panic() {
+    // A client-submitted `SetStorageSlotLimitConfigId` carrying an
+    // *unregistered* config id must not panic the overlay fold. The fold's
+    // per-replay `registry.get` panics on an unregistered id, so the
+    // submit-time prediction of a same-batch value op (which replays the
+    // config change) would crash without the guard. Core rejects the op
+    // (`InvalidSlotLimitConfigId`) and leaves the old config in force; the
+    // projection composes the same way — the bogus id is ignored.
+    use factory_client::factory_core::logistics::Stack;
+    use factory_client::overlay::OpPrediction;
+
+    let (mut client, segment_id, storage_id, cfg) =
+        setup_storage_projection_client(Some((7, 100)), 0);
+    let world_id = WorldId(0);
+    let unregistered = SlotLimitConfigId(9999);
+
+    // Same batch: a config change to a bogus id, then a value op on the
+    // same storage. The value op's prediction replays the config op —
+    // the panic site pre-fix. Submit must not panic.
+    let ack = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::SetStorageSlotLimitConfigId {
+                    storage: ext_storage(storage_id),
+                    config_id: unregistered,
+                },
+                SegmentOp::StoragePushStacks {
+                    storage: ext_storage(storage_id),
+                    stacks: vec![Stack::new(7, 50)],
+                },
+            ],
+        )
+        .expect("submit must not panic on an unregistered config id");
+    assert!(
+        matches!(ack.predictions[1], Some(OpPrediction::StoragePushStacks(_))),
+        "the push prediction composed against the old config (bogus id ignored)",
+    );
+
+    // A render read of the projection must not panic either, and the old
+    // (registered) config still stands.
+    let registry = client.universe().slot_limit_registry();
+    let view = client.render_view();
+    let projected = view
+        .projected_storage(segment_id, storage_id, registry)
+        .expect("storage observed");
+    assert_eq!(
+        projected.slot_limit_config_id, cfg,
+        "unregistered config change is a no-op — old config in force",
+    );
+}
+
+#[test]
 fn projected_storage_miss_path_returns_cached() {
     // No in-flight op on the storage → the projection is the cache entry
     // verbatim (the O(1) zero-copy borrow path). And an unobserved
@@ -4200,8 +4256,8 @@ fn projected_factory_buffer_recipe_change_displaces_and_refilters() {
 
 #[test]
 fn projected_factory_buffer_push_to_removed_port_composes_soundly() {
-    // v1 round-1: a same-batch push to a port a recipe REMOVES must see the
-    // port gone (accept nothing) — no silent None that hides the conflict.
+    // A same-batch push to a port a recipe REMOVES must see the port gone
+    // (accept nothing) — no silent None that hides the conflict.
     use factory_client::factory_core::logistics::Stack;
     use factory_client::factory_core::production::{FactoryBufferPort, Recipe};
     use factory_client::overlay::OpPrediction;
@@ -5111,5 +5167,52 @@ fn pending_removals_dropped_on_reject_and_cancel() {
     assert!(
         client.services().pending_removals().is_empty(),
         "cancelled mutation drops the removal ghost",
+    );
+}
+
+#[test]
+fn structural_only_batch_respects_shared_registry_cap() {
+    // `Add*`/`Remove*` ops aren't overlay-predicted, so without the
+    // parallel registry cap a structural-only batch would grow
+    // `PendingRemovals` without bound. The registries share the overlay's
+    // cap; an over-cap structural batch is rejected transactionally
+    // (nothing committed, nothing on the wire).
+    let (mut client, segment_id, _factory_id, _cfg) =
+        setup_factory_projection_client(vec![(1, 2)], vec![(2, 3)], 4);
+    let world_id = WorldId(0);
+    // Shrink the shared cap so a two-op removal batch overflows it.
+    client.services_mut().overlay_mut().set_capacity(1);
+
+    let result = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::RemoveFactory {
+                    factory: ext_factory(FactoryId::new(0)),
+                    cascade: false,
+                },
+                SegmentOp::RemoveFactory {
+                    factory: ext_factory(FactoryId::new(1)),
+                    cascade: false,
+                },
+            ],
+        );
+    assert!(
+        matches!(
+            result,
+            Err(WorldMutationError::PendingRegistryFull {
+                attempted: 2,
+                cap: 1,
+                ..
+            })
+        ),
+        "structural-only batch over the shared cap is rejected: {result:?}",
+    );
+    assert!(
+        client.services().pending_removals().is_empty(),
+        "rejection is transactional — nothing captured",
     );
 }

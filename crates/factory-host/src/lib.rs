@@ -663,14 +663,8 @@ impl ListenHost {
         // `factory_client::reconcile_overlay_with_applied` from
         // `handle_tick_post_sync_phase_inner`; listen-host calls it
         // here.
-        let (overlay, pending_constructions, pending_removals) =
-            self.client.services_mut().split_overlay_and_pending_mut();
-        dispatch_overlay_events(
-            overlay,
-            pending_constructions,
-            pending_removals,
-            &mut outputs,
-        );
+        let registries = self.client.services_mut().split_overlay_and_pending_mut();
+        dispatch_overlay_events(registries, &mut outputs);
         self.sync_render_caches();
         outputs
     }
@@ -1535,12 +1529,15 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
 /// Public so test harnesses can drive it manually; production callers
 /// see it via [`ListenHost::tick`] / [`crate::concurrent::ConcurrentListenHost::tick`].
 pub fn dispatch_overlay_events(
-    overlay: &mut factory_client::overlay::OverlayService,
-    pending_constructions: &mut factory_client::pending_constructions::PendingConstructions,
-    pending_removals: &mut factory_client::pending_removals::PendingRemovals,
+    registries: &mut factory_client::OverlayRegistries,
     events: &mut Vec<LocalClientEvent>,
 ) {
     use factory_client::ClientOutput;
+    let factory_client::OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = registries;
 
     // Walk a snapshot of the current event count; any overlay-derived
     // events we push are appended after this index and excluded from

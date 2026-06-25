@@ -27,7 +27,7 @@ use crate::overlay::{
 };
 use crate::pending_constructions::{ConstructionSpec, PendingConstruction, PendingConstructions};
 use crate::pending_removals::{PendingRemoval, PendingRemovals, RemovalSpec};
-use crate::services::OverlayCacheView;
+use crate::services::{OverlayCacheView, OverlayRegistries};
 
 /// Per-subsystem request tracking shared by every wire family.
 ///
@@ -219,6 +219,26 @@ pub enum WorldMutationError {
         /// would have added.
         attempted: usize,
     },
+    /// The request would have pushed one of the captured-intent
+    /// registries — [`PendingConstructions`](crate::pending_constructions)
+    /// for `Add*` ops, [`PendingRemovals`](crate::pending_removals) for
+    /// `Remove*` ops — past its cap. Structural ops are not overlay-
+    /// predicted, so they don't count against the overlay queue; this is
+    /// the parallel bound that stops a structural-only batch from growing
+    /// the registries without limit. Like [`Self::OverlayQueueFull`] the
+    /// whole submission is rejected (nothing hits the wire), and the cap
+    /// is shared with the overlay (all three hold in-flight client intent
+    /// and are cleared together on resync). Caller can retry once some
+    /// in-flight structural ops resolve (apply / reject / cancel /
+    /// resync).
+    PendingRegistryFull {
+        /// Entries already tracked in the affected registry.
+        current: usize,
+        /// Configured cap on the registry (shared with the overlay).
+        cap: usize,
+        /// Newly-captured structural ops the failed submission would add.
+        attempted: usize,
+    },
     /// The client is in AwaitingResync. The local gate
     /// rejects player input before it hits the wire so the UI can
     /// grey out controls during the resync window. The server's
@@ -251,17 +271,22 @@ pub struct WorldMutator<'a> {
 }
 
 impl<'a> WorldMutator<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         world_id: WorldId,
         universe: &'a Universe,
         requests: &'a mut ClientRequestBookkeeping,
-        overlay: &'a mut OverlayService,
-        pending_constructions: &'a mut PendingConstructions,
-        pending_removals: &'a mut PendingRemovals,
+        registries: &'a mut OverlayRegistries,
         cache_view: OverlayCacheView<'a>,
         awaiting_resync: bool,
     ) -> Self {
+        // Split the grouped registries back into the disjoint field
+        // borrows the submission path uses (overlay write vs the two
+        // captured-intent registries vs the immutable cache view).
+        let OverlayRegistries {
+            overlay,
+            pending_constructions,
+            pending_removals,
+        } = registries;
         Self {
             world_id,
             universe,
@@ -375,6 +400,37 @@ impl<'a> WorldMutator<'a> {
                 current: self.overlay.pending_count(),
                 cap: self.overlay.capacity(),
                 attempted,
+            });
+        }
+
+        // Parallel cap on the captured-intent registries. `Add*`/`Remove*`
+        // ops are not overlay-predicted, so a structural-only batch slips
+        // past the overlay check above; bound the registries against the
+        // same cap so they can't grow without limit. Checked before any
+        // state is committed so the rejection stays transactional. The two
+        // registries are checked independently (a batch can carry both
+        // `Add*` and `Remove*`).
+        let cap = self.overlay.capacity();
+        let add_count = operations
+            .iter()
+            .filter(|op| ConstructionSpec::from_op(op).is_some())
+            .count();
+        if add_count > 0 && self.pending_constructions.len() + add_count > cap {
+            return Err(WorldMutationError::PendingRegistryFull {
+                current: self.pending_constructions.len(),
+                cap,
+                attempted: add_count,
+            });
+        }
+        let remove_count = operations
+            .iter()
+            .filter(|op| RemovalSpec::from_op(op).is_some())
+            .count();
+        if remove_count > 0 && self.pending_removals.len() + remove_count > cap {
+            return Err(WorldMutationError::PendingRegistryFull {
+                current: self.pending_removals.len(),
+                cap,
+                attempted: remove_count,
             });
         }
 
@@ -675,6 +731,7 @@ impl<'a> WorldMutator<'a> {
                 buffer_slot_info_for(cached, *port)?;
                 let predicted = OpPrediction::FactoryBufferPush(predict_factory_buffer_push(
                     cached.info(),
+                    cached.slot_limit_config_id(),
                     &priors,
                     *port,
                     *stack,
@@ -704,6 +761,7 @@ impl<'a> WorldMutator<'a> {
                 buffer_slot_info_for(cached, *port)?;
                 let predicted = OpPrediction::FactoryBufferPull(predict_factory_buffer_pull(
                     cached.info(),
+                    cached.slot_limit_config_id(),
                     &priors,
                     *port,
                     *count,

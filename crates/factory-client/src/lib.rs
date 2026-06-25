@@ -121,7 +121,7 @@ pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry}
 pub use render_tick::RenderTick;
 pub use render_view::{ProjectedFactory, RenderView};
 pub use router_cache::RouterCacheEntry;
-pub use services::ClientServices;
+pub use services::{ClientServices, OverlayRegistries};
 pub use station_cache::StationCacheEntry;
 pub use storage_cache::StorageCacheEntry;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
@@ -1583,30 +1583,16 @@ impl NetworkedClient {
         &mut self,
         scheduled: SegmentMutationScheduled,
     ) -> Vec<ClientOutput> {
-        let (overlay, pending_constructions, pending_removals) =
-            self.services.split_overlay_and_pending_mut();
-        handle_segment_mutation_scheduled_inner(
-            &mut self.sim_state,
-            overlay,
-            pending_constructions,
-            pending_removals,
-            scheduled,
-        )
+        let registries = self.services.split_overlay_and_pending_mut();
+        handle_segment_mutation_scheduled_inner(&mut self.sim_state, registries, scheduled)
     }
 
     fn handle_segment_mutation_rejected(
         &mut self,
         rejected: SegmentMutationRejected,
     ) -> Vec<ClientOutput> {
-        let (overlay, pending_constructions, pending_removals) =
-            self.services.split_overlay_and_pending_mut();
-        handle_segment_mutation_rejected_inner(
-            &mut self.sim_state,
-            overlay,
-            pending_constructions,
-            pending_removals,
-            rejected,
-        )
+        let registries = self.services.split_overlay_and_pending_mut();
+        handle_segment_mutation_rejected_inner(&mut self.sim_state, registries, rejected)
     }
 
     fn handle_world_mutation_scheduled(
@@ -1736,15 +1722,8 @@ impl NetworkedClient {
     }
 
     fn handle_cancelled(&mut self, msg: Cancelled) -> Vec<ClientOutput> {
-        let (overlay, pending_constructions, pending_removals) =
-            self.services.split_overlay_and_pending_mut();
-        handle_cancelled_inner(
-            &mut self.sim_state,
-            overlay,
-            pending_constructions,
-            pending_removals,
-            msg,
-        )
+        let registries = self.services.split_overlay_and_pending_mut();
+        handle_cancelled_inner(&mut self.sim_state, registries, msg)
     }
 
     fn handle_world_mutation_rejected(
@@ -1935,14 +1914,11 @@ impl NetworkedClient {
             &mut self.services,
             &self.spatial,
         );
-        let (overlay, pending_constructions, pending_removals) =
-            self.services.split_overlay_and_pending_mut();
+        let registries = self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
             &self.host,
             &mut self.sim_state,
-            overlay,
-            pending_constructions,
-            pending_removals,
+            registries,
             segment_mutations_applied,
             world_mutations_applied,
             world_checksums,
@@ -2300,19 +2276,10 @@ fn ingest_drone_outputs(
 /// The borrow shape is intentional: a future reordering can't introduce
 /// universe writes here without changing the signature.
 #[doc(hidden)]
-// 8 args — the paired `spatial:
-// &SpatialSim` is threaded alongside `host`/`sim_state` per the
-// core ⊕ SpatialSim embedder composition
-// (`SimHost` cannot hold `SpatialSim` — the forbidden core→spatial
-// edge). The arg-count lint is
-// a style heuristic, not correctness.
-#[allow(clippy::too_many_arguments)]
 pub fn handle_tick_post_sync_phase_inner(
     host: &factory_core::SimHost,
     sim_state: &mut SimState,
-    overlay: &mut crate::overlay::OverlayService,
-    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
-    pending_removals: &mut crate::pending_removals::PendingRemovals,
+    registries: &mut OverlayRegistries,
     segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
     world_mutations_applied: Arc<[AppliedWorldMutation]>,
     world_checksums: Arc<[(WorldId, u64)]>,
@@ -2321,6 +2288,11 @@ pub fn handle_tick_post_sync_phase_inner(
     // this phase only reads, matching the `host: &SimHost` borrow.
     spatial: &SpatialSim,
 ) -> Vec<ClientOutput> {
+    let OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = registries;
     let mut outputs: Vec<ClientOutput> = Vec::new();
 
     // Emit cancellations the sim phase drained from the
@@ -3162,8 +3134,11 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         .copied()
         .chain(post_replace_segments.iter().copied())
         .collect();
-    let (overlay, pending_constructions, pending_removals) =
-        services.split_overlay_and_pending_mut();
+    let OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = services.split_overlay_and_pending_mut();
     overlay.drop_for_segments(&affected_segments);
     pending_constructions.drop_for_segments(&affected_segments);
     pending_removals.drop_for_segments(&affected_segments);
@@ -3226,7 +3201,11 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     // only ever holds our own requests (inserted under the scheduled
     // handler's `is_ours` gate, removed at apply/reject/cancel —
     // exactly when the registry entry dies too).
-    let (_, pending_constructions, pending_removals) = services.split_overlay_and_pending_mut();
+    let OverlayRegistries {
+        pending_constructions,
+        pending_removals,
+        ..
+    } = services.split_overlay_and_pending_mut();
     for s in bundle.pending_segment_mutations {
         let is_ours = match (s.origin, sim_state.my_client_id) {
             (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
@@ -3381,8 +3360,11 @@ pub fn handle_universe_context_inner(
     // but entries for worlds that were dropped from `assigned_worlds`
     // (or whose segments don't appear in any incoming bundle) would
     // otherwise persist as dangling references.
-    let (overlay, pending_constructions, pending_removals) =
-        services.split_overlay_and_pending_mut();
+    let OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = services.split_overlay_and_pending_mut();
     overlay.clear();
     pending_constructions.clear();
     pending_removals.clear();
@@ -3663,8 +3645,11 @@ pub fn on_world_removed_inner(
 
     // 5 + 6. Overlay + the captured-intent registries — drop entries
     // targeting any segment in the removed world.
-    let (overlay, pending_constructions, pending_removals) =
-        services.split_overlay_and_pending_mut();
+    let OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = services.split_overlay_and_pending_mut();
     overlay.drop_for_segments(&removed_segments);
     pending_constructions.drop_for_segments(&removed_segments);
     pending_removals.drop_for_segments(&removed_segments);
@@ -3680,14 +3665,16 @@ pub fn on_world_removed_inner(
 /// Free-fn body of [`NetworkedClient::handle_segment_mutation_scheduled`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
 pub fn handle_segment_mutation_scheduled_inner(
     sim_state: &mut SimState,
-    overlay: &mut crate::overlay::OverlayService,
-    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
-    pending_removals: &mut crate::pending_removals::PendingRemovals,
+    registries: &mut OverlayRegistries,
     scheduled: SegmentMutationScheduled,
 ) -> Vec<ClientOutput> {
+    let OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = registries;
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
     let handle = scheduled.handle;
@@ -3758,14 +3745,16 @@ pub fn handle_segment_mutation_scheduled_inner(
 /// Free-fn body of [`NetworkedClient::handle_segment_mutation_rejected`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
 pub fn handle_segment_mutation_rejected_inner(
     sim_state: &mut SimState,
-    overlay: &mut crate::overlay::OverlayService,
-    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
-    pending_removals: &mut crate::pending_removals::PendingRemovals,
+    registries: &mut OverlayRegistries,
     rejected: SegmentMutationRejected,
 ) -> Vec<ClientOutput> {
+    let OverlayRegistries {
+        overlay,
+        pending_constructions,
+        pending_removals,
+    } = registries;
     let request_id = rejected.request_id;
 
     // Two arrival shapes both surface as `SegmentMutationRejected`:
@@ -4039,9 +4028,7 @@ pub fn handle_spatial_mutation_rejected_inner(
 #[doc(hidden)]
 pub fn handle_cancelled_inner(
     sim_state: &mut SimState,
-    _overlay: &mut crate::overlay::OverlayService,
-    _pending_constructions: &mut crate::pending_constructions::PendingConstructions,
-    _pending_removals: &mut crate::pending_removals::PendingRemovals,
+    _registries: &mut OverlayRegistries,
     msg: Cancelled,
 ) -> Vec<ClientOutput> {
     sim_state

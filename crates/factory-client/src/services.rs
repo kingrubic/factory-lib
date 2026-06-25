@@ -112,28 +112,37 @@ pub struct ClientServices {
     /// contents and cursor positions are discrete state with no sub-tick
     /// interpolation — read directly from the entry's snapshot.
     storage_caches: HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
-    /// Render-overlay prediction queue for in-flight mutation requests.
-    ///
-    /// Holds per-op `PendingOp` entries between submit and authoritative
-    /// apply (or reject / cancel). Composes with the cache layer at
-    /// render time so the local client sees an optimistic result for
-    /// latency-sensitive ops without waiting for the server's apply tick.
-    /// Determinism contract: overlay state never feeds the deterministic
-    /// sim — it's render-only. See [`crate::overlay`] for the design.
-    overlay: OverlayService,
-    /// In-flight construction-op registry — captures `SegmentOp::Add*`
-    /// at submit time so the embedder can render placeholders without
-    /// maintaining a parallel "what did I just submit" cache. Pure
-    /// query interface; sibling lifecycle to the value-prediction
-    /// overlay but disjoint state. See
-    /// [`crate::pending_constructions`] for the design.
-    pending_constructions: PendingConstructions,
-    /// In-flight removal-op registry — the twin of
-    /// [`Self::pending_constructions`] for `SegmentOp::Remove*`. Captures
-    /// removals at submit time so the embedder can render a "being torn
-    /// down" affordance without a parallel cache. Same render-only
-    /// lifecycle; see [`crate::pending_removals`].
-    pending_removals: PendingRemovals,
+    /// The render-overlay value-prediction queue + the two captured-intent
+    /// registries, grouped so the per-broadcast lifecycle hooks thread one
+    /// `&mut OverlayRegistries` instead of three parallel borrows. See
+    /// [`OverlayRegistries`].
+    overlay_registries: OverlayRegistries,
+}
+
+/// The render-overlay value-prediction queue ([`OverlayService`]) plus the
+/// two captured-intent registries ([`PendingConstructions`] for
+/// `SegmentOp::Add*`, [`PendingRemovals`] for `SegmentOp::Remove*`).
+///
+/// All three hold in-flight client intent with the same render-only
+/// lifecycle — pushed at submit, drained at apply / reject / cancel,
+/// cleared together on resync — and the per-broadcast lifecycle hooks
+/// mutate them in lockstep within one call. Grouping them lets those hooks
+/// take a single `&mut OverlayRegistries` rather than three parallel
+/// `&mut` params. Determinism contract: this state never feeds the
+/// deterministic sim — it's render-only (see [`crate::overlay`]).
+#[derive(Debug, Default)]
+pub struct OverlayRegistries {
+    /// Per-op value predictions composed with the cache at render time so
+    /// the local client sees an optimistic result for latency-sensitive
+    /// ops without waiting for the server's apply tick.
+    pub overlay: OverlayService,
+    /// Captures `SegmentOp::Add*` at submit time so the embedder can
+    /// render placeholders without a parallel "what did I just submit"
+    /// cache. See [`crate::pending_constructions`].
+    pub pending_constructions: PendingConstructions,
+    /// Twin of [`Self::pending_constructions`] for `SegmentOp::Remove*` —
+    /// the "being torn down" affordance. See [`crate::pending_removals`].
+    pub pending_removals: PendingRemovals,
 }
 
 impl ClientServices {
@@ -149,7 +158,7 @@ impl ClientServices {
     /// compose authoritative cache state with in-flight predicted
     /// mutations.
     pub fn overlay(&self) -> &OverlayService {
-        &self.overlay
+        &self.overlay_registries.overlay
     }
 
     /// Mutable accessor for the overlay service. Used by the
@@ -158,37 +167,25 @@ impl ClientServices {
     /// apply/reject/cancel reconciliation against translated
     /// `LocalClientEvent`s.
     pub fn overlay_mut(&mut self) -> &mut OverlayService {
-        &mut self.overlay
+        &mut self.overlay_registries.overlay
     }
 
-    /// Disjoint split: `(&mut OverlayService, &mut PendingConstructions, & ClientServices)`
-    /// for callers that need to compute predictions against the cache
-    /// (immutable read), push the resulting `PendingOp` into the
-    /// overlay (mutable write), and capture `Add*` ops into the
-    /// pending-construction registry — all without satisfying the
-    /// borrow checker by sequencing the calls. Used by
+    /// Disjoint split: `(&mut OverlayRegistries, OverlayCacheView)` for
+    /// callers that need to compute predictions against the cache
+    /// (immutable read) while pushing into the overlay / capturing
+    /// `Add*` / `Remove*` ops (mutable write) — all without satisfying
+    /// the borrow checker by sequencing the calls. Used by
     /// `WorldMutator::request_segment`.
-    pub(crate) fn split_overlay_mut(
-        &mut self,
-    ) -> (
-        &mut OverlayService,
-        &mut PendingConstructions,
-        &mut PendingRemovals,
-        OverlayCacheView<'_>,
-    ) {
+    pub(crate) fn split_overlay_mut(&mut self) -> (&mut OverlayRegistries, OverlayCacheView<'_>) {
         let Self {
-            overlay,
-            pending_constructions,
-            pending_removals,
+            overlay_registries,
             storage_caches,
             factory_buffer_state_caches,
             station_caches,
             ..
         } = self;
         (
-            overlay,
-            pending_constructions,
-            pending_removals,
+            overlay_registries,
             OverlayCacheView {
                 storage_caches: &*storage_caches,
                 factory_buffer_state_caches: &*factory_buffer_state_caches,
@@ -203,47 +200,22 @@ impl ClientServices {
     /// this each frame to render placeholders for player-submitted
     /// `Add*` ops that haven't yet been authoritatively applied.
     pub fn pending_constructions(&self) -> &PendingConstructions {
-        &self.pending_constructions
-    }
-
-    /// Mutable accessor for the pending-construction registry. Used
-    /// by lifecycle hooks (apply / reject / cancel / snapshot
-    /// rehydration) and by listen-host symmetry dispatch.
-    pub fn pending_constructions_mut(&mut self) -> &mut PendingConstructions {
-        &mut self.pending_constructions
+        &self.overlay_registries.pending_constructions
     }
 
     /// Returns the in-flight removal registry. Embedders read this each
     /// frame to render teardown affordances for player-submitted
     /// `Remove*` ops that haven't yet been authoritatively applied.
     pub fn pending_removals(&self) -> &PendingRemovals {
-        &self.pending_removals
+        &self.overlay_registries.pending_removals
     }
 
-    /// Mutable accessor for the pending-removal registry.
-    pub fn pending_removals_mut(&mut self) -> &mut PendingRemovals {
-        &mut self.pending_removals
-    }
-
-    /// Disjoint split of the render-overlay-adjacent registries
-    /// (`OverlayService` + the two captured-intent registries,
-    /// `PendingConstructions` and `PendingRemovals`). Used by the
-    /// per-broadcast lifecycle hooks (apply / reject / cancel /
-    /// scheduled) which mirror state across all three within one call.
-    pub fn split_overlay_and_pending_mut(
-        &mut self,
-    ) -> (
-        &mut OverlayService,
-        &mut PendingConstructions,
-        &mut PendingRemovals,
-    ) {
-        let Self {
-            overlay,
-            pending_constructions,
-            pending_removals,
-            ..
-        } = self;
-        (overlay, pending_constructions, pending_removals)
+    /// The render-overlay value-prediction queue + the two captured-intent
+    /// registries, grouped as [`OverlayRegistries`]. Used by the
+    /// per-broadcast lifecycle hooks (apply / reject / cancel / scheduled)
+    /// which mirror state across all three within one call.
+    pub fn split_overlay_and_pending_mut(&mut self) -> &mut OverlayRegistries {
+        &mut self.overlay_registries
     }
 
     // === Factory Cache Operations ===

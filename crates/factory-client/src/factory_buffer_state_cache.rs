@@ -24,7 +24,7 @@ use factory_core::logistics::{BufferSlotInfo, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
-use factory_types::{FactoryId, Ticks};
+use factory_types::{FactoryId, SlotLimitConfigId, Ticks};
 
 use crate::entity_cache::SyncFromSegment;
 
@@ -39,6 +39,15 @@ use crate::entity_cache::SyncFromSegment;
 #[derive(Debug, Clone, Default)]
 pub struct FactoryBufferStateCacheEntry {
     info: FactoryBufferInfo,
+    /// The factory's single slot-limit config id (every buffer of the
+    /// factory shares it — see core `Factory::resize_buffers`). Cached
+    /// here so the render-overlay fold can stamp the id onto buffers it
+    /// *grows* (a `ResizeFactoryBuffers` / `SetFactoryRecipeWithBuffers`
+    /// projection) the way core does — sourcing it from the factory, not
+    /// guessing from an existing buffer (which a zero-buffer factory
+    /// doesn't have). A guaranteed-registered id, so the fold's
+    /// `registry.get` never panics on a grown buffer.
+    slot_limit_config_id: SlotLimitConfigId,
     sync_tick: Ticks,
 }
 
@@ -46,6 +55,12 @@ impl FactoryBufferStateCacheEntry {
     /// Returns the wrapped [`FactoryBufferInfo`] payload.
     pub fn info(&self) -> &FactoryBufferInfo {
         &self.info
+    }
+
+    /// The factory's slot-limit config id (shared by every buffer). The
+    /// render-overlay fold stamps this onto buffers it grows.
+    pub fn slot_limit_config_id(&self) -> SlotLimitConfigId {
+        self.slot_limit_config_id
     }
 
     /// Tick this entry was last synced.
@@ -80,6 +95,7 @@ impl SyncFromSegment for FactoryBufferStateCacheEntry {
         if !segment.factory_buffer_info_into(id, slot_limit_registry, &mut self.info) {
             return false;
         }
+        self.slot_limit_config_id = segment.factory_arrays().slot_limit_config_id(id);
         self.sync_tick = tick;
         true
     }

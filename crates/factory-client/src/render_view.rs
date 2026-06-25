@@ -213,11 +213,11 @@ impl<'a> RenderView<'a> {
         factory: FactoryId,
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Cow<'_, FactoryBufferInfo>> {
-        let cached = self
+        let entry = self
             .services
             .factory_buffer_state_cache(segment)?
-            .get(factory)?
-            .info();
+            .get(factory)?;
+        let cached = entry.info();
         let priors: Vec<&PendingOp> = self
             .services
             .overlay()
@@ -227,7 +227,10 @@ impl<'a> RenderView<'a> {
             return Some(Cow::Borrowed(cached));
         }
         Some(Cow::Owned(project_factory_buffers(
-            cached, &priors, registry,
+            cached,
+            entry.slot_limit_config_id(),
+            &priors,
+            registry,
         )))
     }
 
@@ -246,11 +249,11 @@ impl<'a> RenderView<'a> {
         factory: FactoryId,
         registry: &SlotLimitConfigRegistry,
     ) -> Option<ProjectedFactory<'_>> {
-        let cached_buffers = self
+        let buffer_entry = self
             .services
             .factory_buffer_state_cache(segment)?
-            .get(factory)?
-            .info();
+            .get(factory)?;
+        let cached_buffers = buffer_entry.info();
         let base_ticks = self
             .services
             .factory_cache(segment)?
@@ -264,7 +267,12 @@ impl<'a> RenderView<'a> {
         let buffers = if priors.is_empty() {
             Cow::Borrowed(cached_buffers)
         } else {
-            Cow::Owned(project_factory_buffers(cached_buffers, &priors, registry))
+            Cow::Owned(project_factory_buffers(
+                cached_buffers,
+                buffer_entry.slot_limit_config_id(),
+                &priors,
+                registry,
+            ))
         };
         let (pending_recipe, ticks_per_cycle) = project_factory_recipe(&priors, base_ticks);
         Some(ProjectedFactory {

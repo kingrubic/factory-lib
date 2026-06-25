@@ -46,9 +46,14 @@
 //! at the **batch grain** that matches the registry's lifecycle:
 //!
 //! - [`crate::ClientOutput::SegmentMutationApplied`] →
-//!   drop every entry where `key.request_id == applied.request_id`.
+//!   drop every entry whose bound `handle` field matches `applied.handle`
+//!   (handle-matched, **not** `request_id`: `request_id` is client-local,
+//!   so a broadcast from another originator routinely shares ours — only
+//!   the globally-unique handle identifies our entry. The handle is bound
+//!   by apply time, since schedule precedes apply).
 //! - [`crate::ClientOutput::SegmentMutationRejected { request_id, .. }`] →
-//!   same key.
+//!   drop every entry with that `request_id` (a reject can land before the
+//!   schedule broadcast binds a handle).
 //! - [`crate::ClientOutput::Cancelled { handle, .. }`] →
 //!   drop every entry whose `handle` field matches.
 //! - [`crate::ClientOutput::Ready`] following a
