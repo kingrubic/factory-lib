@@ -955,6 +955,7 @@ mod tests {
     use factory_core::world::FactoryIdRef;
     use factory_core::world::SegmentOp;
     use factory_core::world::WorldIdMappings;
+    use factory_core::world::wire_ops::WireRefKind;
     use factory_types::{FactoryId, ScheduledMutationHandle, SegmentId, WorldId};
 
     fn make_set_recipe_ref(handle: ScheduledMutationHandle) -> SegmentOp {
@@ -1088,14 +1089,19 @@ mod tests {
         let mut ops = vec![make_set_recipe_ref(handle)];
         let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
         assert_eq!(failures.len(), 1, "expected one failure, got {failures:?}");
-        let (op_idx, kind) = &failures[0];
+        let (op_idx, err) = &failures[0];
         assert_eq!(*op_idx, 0);
-        match kind {
+        match err {
             SegmentMutationErrorKind::CrossSegmentRef {
+                handle: h,
+                op_index,
+                kind,
                 ref_segment,
                 request_segment: rs,
-                ..
             } => {
+                assert_eq!(*h, handle);
+                assert_eq!(*op_index, 0);
+                assert!(matches!(kind, WireRefKind::Factory));
                 assert_eq!(*ref_segment, other_segment);
                 assert_eq!(*rs, request_segment);
             }
@@ -1127,10 +1133,20 @@ mod tests {
         let mut ops = vec![make_set_recipe_ref(handle)];
         let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
         assert_eq!(failures.len(), 1, "expected one failure, got {failures:?}");
-        assert!(matches!(
-            failures[0].1,
-            SegmentMutationErrorKind::CrossScopeRef { .. }
-        ));
+        let (op_idx, err) = &failures[0];
+        assert_eq!(*op_idx, 0);
+        match err {
+            SegmentMutationErrorKind::CrossScopeRef {
+                handle: h,
+                op_index,
+                kind,
+            } => {
+                assert_eq!(*h, handle);
+                assert_eq!(*op_index, 0);
+                assert!(matches!(kind, WireRefKind::Factory));
+            }
+            other => panic!("expected CrossScopeRef, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1142,9 +1158,138 @@ mod tests {
         let mut ops = vec![make_set_recipe_ref(handle)];
         let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
         assert_eq!(failures.len(), 1);
+        let (op_idx, err) = &failures[0];
+        assert_eq!(*op_idx, 0);
+        match err {
+            SegmentMutationErrorKind::UnresolvedHandle {
+                handle: h,
+                op_index,
+                kind,
+            } => {
+                assert_eq!(*h, handle);
+                assert_eq!(*op_index, 0);
+                assert!(matches!(kind, WireRefKind::Factory));
+            }
+            other => panic!("expected UnresolvedHandle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn universe_scope_ref_rejects_with_cross_scope_ref() {
+        // A segment-tier cross-batch ref whose handle applied at the
+        // *universe* scope is a scope mismatch — `CrossScopeRef`, same as
+        // the world-scope case. The resolver folds World | Universe |
+        // SpatialSegment into one `CrossScopeRef` arm; this pins the
+        // Universe variant explicitly (only World was covered before).
+        let request_segment = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(handle, AppliedMappings::Universe);
+
+        let mut ops = vec![make_set_recipe_ref(handle)];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
+        assert_eq!(failures.len(), 1, "expected one failure, got {failures:?}");
+        let (op_idx, err) = &failures[0];
+        assert_eq!(*op_idx, 0);
+        match err {
+            SegmentMutationErrorKind::CrossScopeRef {
+                handle: h,
+                op_index,
+                kind,
+            } => {
+                assert_eq!(*h, handle);
+                assert_eq!(*op_index, 0);
+                assert!(matches!(kind, WireRefKind::Factory));
+            }
+            other => panic!("expected CrossScopeRef, got {other:?}"),
+        }
+        // Ref left unchanged on failure.
+        assert!(matches!(
+            ops[0],
+            SegmentOp::SetFactoryRecipe {
+                factory: FactoryIdRef::PendingInScheduled { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn spatial_segment_scope_ref_rejects_with_cross_scope_ref() {
+        // The `SpatialSegment` terminal marker is also a scope mismatch
+        // for a segment-tier ref — even when its `segment_id` matches the
+        // request segment, it is the wrong *scope*, so `CrossScopeRef`.
+        let request_segment = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::SpatialSegment {
+                segment_id: request_segment,
+            },
+        );
+
+        let mut ops = vec![make_set_recipe_ref(handle)];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
+        assert_eq!(failures.len(), 1, "expected one failure, got {failures:?}");
         assert!(matches!(
             failures[0].1,
-            SegmentMutationErrorKind::UnresolvedHandle { .. }
+            SegmentMutationErrorKind::CrossScopeRef { .. }
+        ));
+    }
+
+    #[test]
+    fn multi_ref_op_short_circuits_to_one_failure() {
+        // An op carrying two cross-batch refs (here `ConnectFluidNodes`,
+        // standing in for `ConnectBeltToRouter` / `AddEdge` — same
+        // `rewrite_ref!` short-circuit path) must yield exactly ONE
+        // `operation_failures` entry, not one per ref. The handle resolves
+        // at a *different* segment, so the first ref fails `CrossSegmentRef`
+        // and sets the `failed` flag, which skips the second ref.
+        use factory_core::world::FluidNodeIdRef;
+        let request_segment = SegmentId::new(1, 0);
+        let other_segment = SegmentId::new(2, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::Segment {
+                segment_id: other_segment,
+                mappings: SegmentIdMappings {
+                    fluid_nodes: vec![(0, factory_types::FluidNodeId(1), 0)],
+                    ..Default::default()
+                },
+            },
+        );
+
+        let mut ops = vec![SegmentOp::ConnectFluidNodes {
+            a: FluidNodeIdRef::PendingInScheduled {
+                handle,
+                op_index: 0,
+            },
+            b: FluidNodeIdRef::PendingInScheduled {
+                handle,
+                op_index: 0,
+            },
+        }];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
+        assert_eq!(
+            failures.len(),
+            1,
+            "two failing refs on one op must short-circuit to a single failure, got {failures:?}"
+        );
+        let (op_idx, err) = &failures[0];
+        assert_eq!(*op_idx, 0);
+        assert!(
+            matches!(err, SegmentMutationErrorKind::CrossSegmentRef { .. }),
+            "expected CrossSegmentRef from the first ref, got {err:?}"
+        );
+        // Both refs left unchanged — the op is destined to be filtered.
+        assert!(matches!(
+            ops[0],
+            SegmentOp::ConnectFluidNodes {
+                a: FluidNodeIdRef::PendingInScheduled { .. },
+                b: FluidNodeIdRef::PendingInScheduled { .. },
+            }
         ));
     }
 
