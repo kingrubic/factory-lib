@@ -8275,6 +8275,143 @@ mod multi_world_state_hash_tests {
             "post-traffic world-A hashes must match",
         );
     }
+
+    /// #146 research-bitmap cross-world: a research-blocked flip **driven by
+    /// production in an UNSUBSCRIBED world** rides the universe-tier
+    /// `UniverseOp::UpdateResearchBlocked` lifecycle to a partial-subscription
+    /// client in lockstep.
+    ///
+    /// The server's `execute_tick_impl` detection (server-only,
+    /// `!is_client_mirror`) computes `proposed_research_blocked_bitmap()` from
+    /// caps + the (production-fed) accumulator; when it diverges it schedules
+    /// `UpdateResearchBlocked`, which broadcasts to EVERY connected client
+    /// (universe ops are not world-scoped). The client **trusts** the wire
+    /// bitmap (no revalidation — a partial subscriber lacks the full
+    /// accumulator). This is the first integration coverage of that wire
+    /// lifecycle: the existing multi-world traffic test only issues a *manual*
+    /// `SetResearchCap` on storage-only segments (accumulator stays 0, so the
+    /// bitmap never flips), and the core research tests flip it via the
+    /// single-player `sync_research_blocked_bitmap` helper, not the wire.
+    #[test]
+    fn research_bitmap_flip_from_unsubscribed_world_propagates_to_partial_subscriber() {
+        use factory_core::utils::builders::FactoryBuilder;
+        const RESEARCH_RED: ResearchTypeId = ResearchTypeId(0);
+        const ITEM_A: factory_types::ItemType = 1;
+        const CYCLE_TICKS: u16 = 5;
+        const WATTS: u64 = 100;
+
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // World A — a plain storage segment; the client subscribes HERE.
+        let world_a = universe.add_world(WorldCoords::new(0, 0, 0));
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let _seg_a = universe.add_segment(world_a, seg_a).unwrap();
+
+        // World B — a research-producing source factory (powered). The client
+        // is NOT subscribed here; world_B's production drives the universe-tier
+        // research-blocked flip the partial subscriber must still observe.
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        let power_node = factory_types::PowerNodeRef::new(
+            world_b,
+            universe.world_mut(world_b).unwrap().add_power_node(),
+        );
+        let _net = universe.network_for_node(power_node).unwrap();
+        let generator = universe
+            .world_mut(world_b)
+            .unwrap()
+            .add_passive_generator(WATTS as u32);
+        universe
+            .world_mut(world_b)
+            .unwrap()
+            .attach_passive_generator(generator, power_node)
+            .unwrap();
+        let seg_b = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, CYCLE_TICKS)
+                    .with_power_consumer(power_node, WATTS)
+                    .with_research(RESEARCH_RED, 10),
+            )
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world_b);
+        let _seg_b = universe.add_segment(world_b, seg_b).unwrap();
+
+        // Low cap (2 cycles' worth at 10 pts/cycle) so production trips it
+        // quickly, flipping the RESEARCH_RED bit.
+        universe.set_research_cap(RESEARCH_RED, 20);
+
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let mut client = NetworkedClient::new();
+
+        // Subscribe to world_A ONLY, then resync to populate it.
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a]);
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // Both start unblocked.
+        assert!(
+            !server.universe().research_blocked_bitmap().any(),
+            "server should start with nothing research-blocked",
+        );
+        assert!(
+            !client.universe().research_blocked_bitmap().any(),
+            "client should start with nothing research-blocked",
+        );
+
+        // Drive ticks: world_B's factory accumulates research; at the cap the
+        // server detects the divergence and emits UpdateResearchBlocked, which
+        // broadcasts to the partial subscriber (universe-tier) and applies
+        // ~min_apply_latency ticks later on both peers.
+        for _ in 0..60 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+        }
+
+        // Non-vacuity: production actually tripped the cap on the server,
+        // flipping the RESEARCH_RED bit (this is what makes the convergence
+        // assert meaningful — a never-flipped bitmap would be trivially equal).
+        let server_bitmap = server.universe().research_blocked_bitmap();
+        assert!(
+            server_bitmap.any(),
+            "server research-blocked bitmap never flipped — world_B's production \
+             never hit the cap (tune cap / tick count)",
+        );
+        assert!(
+            server_bitmap.get(RESEARCH_RED.0 as usize),
+            "expected the RESEARCH_RED bit set on the server",
+        );
+
+        // Propagation: the partial subscriber (world_A only) tracks the
+        // universe-tier flip driven entirely by world_B — a world it never
+        // subscribed to and has no segments for.
+        assert_eq!(
+            client.universe().research_blocked_bitmap(),
+            server.universe().research_blocked_bitmap(),
+            "partial subscriber's research-blocked bitmap did not converge with the \
+             server's after a production-driven flip in an unsubscribed world",
+        );
+
+        // world_A stays in lockstep through the universe-op traffic.
+        assert_eq!(
+            client.universe().world_state_hash(world_a),
+            server.universe().world_state_hash(world_a),
+            "subscribed world_A hash diverged across the research-bitmap propagation",
+        );
+    }
 }
 
 #[cfg(test)]
