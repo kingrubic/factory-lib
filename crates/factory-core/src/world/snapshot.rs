@@ -601,7 +601,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   reshapes, so the rkyv archive changes; the fixed-point metric also
 ///   re-values the f32-derived trip costs. `PROTOCOL_VERSION` and
 ///   `SPATIAL_PROTOCOL_VERSION` bump in parallel.
-pub const SAVE_VERSION: u32 = 25;
+/// - `26`: GH #189 G0 — construction-request (ghost) subsystem types + storage.
+///   `SegmentSpatialState` gains a per-segment `GhostArrays` SoA (empty), and
+///   `SpatialSim` gains a cross-segment `ConstructionSubsystem` (per-world
+///   build queue + drone pool, empty). Both ride the spatial save via
+///   `SpatialSnapshot` (`SegmentSpatialState.segment_spatial` + the new
+///   `construction` field), so the rkyv archive shape changes.
+///   `SPATIAL_PROTOCOL_VERSION 21 → 22` bumps in parallel (the state also rides
+///   the resync carriers + per-world checksum); `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (the born-config `Add` reuses the existing `SegmentOp::Add*`
+///   wire; all construction-drone capacity stays spatial-tier).
+pub const SAVE_VERSION: u32 = 26;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

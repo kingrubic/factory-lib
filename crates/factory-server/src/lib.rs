@@ -2907,6 +2907,16 @@ pub fn build_spatial_world_bundle(
         .map(|m| m.wire.clone())
         .collect();
 
+    // Per-world bucket of the construction subsystem (GH #189): the
+    // Intent build queue + construction-drone pool for this world, so a
+    // subscribe-driven resync (which skips `SpatialUniverseContext`)
+    // rehydrates the world's construction state.
+    let construction_build_queue = spatial_sim
+        .construction()
+        .world_build_queue(world_id)
+        .to_vec();
+    let construction_drone_pool = spatial_sim.construction().world_drone_pool(world_id);
+
     Some(SpatialWorldBundle {
         world_id,
         at_tick: universe.current_tick(),
@@ -2914,6 +2924,8 @@ pub fn build_spatial_world_bundle(
         pending_demand_expired_applies_touching_world,
         segment_spatial_touching_world,
         pending_spatial_segment_mutations,
+        construction_build_queue,
+        construction_drone_pool,
     })
 }
 
@@ -7083,6 +7095,8 @@ mod tests {
             &existing,
             spatial_bundle.active_flights_touching_world.clone(),
             spatial_bundle.segment_spatial_touching_world.clone(),
+            spatial_bundle.construction_build_queue.clone(),
+            spatial_bundle.construction_drone_pool,
         );
 
         // Per-world state hashes match — the lockstep oracle for
@@ -7135,6 +7149,8 @@ mod tests {
             &existing,
             spatial_bundle.active_flights_touching_world.clone(),
             spatial_bundle.segment_spatial_touching_world.clone(),
+            spatial_bundle.construction_build_queue.clone(),
+            spatial_bundle.construction_drone_pool,
         );
 
         // Re-apply the *same* bundle: still REPLACE — segments end up
@@ -7148,6 +7164,8 @@ mod tests {
             &existing,
             spatial_bundle.active_flights_touching_world.clone(),
             spatial_bundle.segment_spatial_touching_world.clone(),
+            spatial_bundle.construction_build_queue.clone(),
+            spatial_bundle.construction_drone_pool,
         );
         assert_eq!(
             client_universe.world_state_hash(world_id),

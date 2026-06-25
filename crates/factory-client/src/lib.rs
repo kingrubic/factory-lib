@@ -3173,6 +3173,8 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         &existing_segments,
         spatial.active_flights_touching_world,
         spatial.segment_spatial_touching_world,
+        spatial.construction_build_queue,
+        spatial.construction_drone_pool,
     );
     // Merge the bundle's filtered self-contained CancelOp queue into
     // the client's universe. Each op's

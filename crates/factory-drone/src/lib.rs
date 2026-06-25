@@ -19,6 +19,12 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+/// Construction-request (ghost) subsystem types + storage (GH #189). A
+/// server-authoritative layer on top of the closed core owning ghost
+/// entities (`Intent | Construction`), the per-world build queue, and the
+/// construction-drone pool. Kept a self-contained module with a narrow
+/// `SpatialSim` seam (promote-to-`Addon`-later).
+pub mod construction;
 pub mod drone_coord;
 pub mod flight;
 /// The drone/spatial IPC wire enums (`FlightInfo`, `CancelOp`,
@@ -51,6 +57,9 @@ pub mod composition {
 
 pub use cache::{SlotCapacity, StationMeta, SupplierCache, SupplierCandidate};
 pub use composition::{Addon, CompositionDriver};
+pub use construction::{
+    ConstructionDronePool, ConstructionSubsystem, GhostArrays, GhostId, GhostState,
+};
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,

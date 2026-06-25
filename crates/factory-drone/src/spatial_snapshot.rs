@@ -25,6 +25,7 @@
 //! [`SpatialSim::apply_spatial_universe_context`]: crate::sim::SpatialSim::apply_spatial_universe_context
 //! [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 
+use crate::construction::{ConstructionDronePool, ConstructionSubsystem, GhostId};
 use crate::drone_coord::NetworkOutputs;
 use crate::messages::CancelOp;
 use crate::network::DroneNetwork;
@@ -94,6 +95,13 @@ pub struct SpatialSnapshot {
     /// state: it does NOT ride `SpatialUniverseContext` /
     /// `SpatialWorldBundle` resync.
     pub pending_scheduler_outputs: Option<NetworkOutputs>,
+
+    /// Cross-segment construction-request (ghost) state (GH #189): the
+    /// per-world build queue + construction-drone pool. The whole
+    /// (universe-scoped) subsystem rides the save; per-ghost rows ride
+    /// the per-segment `segment_spatial`. Empty until ghost mutation
+    /// lands (GH #189).
+    pub construction: ConstructionSubsystem,
 }
 
 /// Resync-wire spatial sibling of
@@ -172,6 +180,13 @@ pub struct SpatialUniverseContext {
     /// [`Self::active_flights_projection`] because it is the
     /// per-recipient filter key for the projection.
     pub assigned_worlds: Vec<WorldId>,
+
+    /// Cross-segment construction-request (ghost) state (GH #189),
+    /// carried in full (universe-scoped, no per-recipient filter) so a
+    /// resyncing / late-joining client rehydrates the complete build
+    /// queue + construction-drone pool — the disconnect-safety
+    /// guarantee. Empty until ghost mutation lands (GH #189).
+    pub construction: ConstructionSubsystem,
 }
 
 impl fmt::Debug for SpatialUniverseContext {
@@ -232,6 +247,17 @@ pub struct SpatialWorldBundle {
     /// Client rehydrates its `scheduled_spatial` queue from this list
     /// on resync (full or subscribe-driven).
     pub pending_spatial_segment_mutations: Vec<crate::mutation::SpatialSegmentMutationScheduled>,
+    /// This world's construction build queue (GH #189): the Intent
+    /// ghosts awaiting a drone, in canonical ascending [`GhostId`]
+    /// order. The per-world bucket of `ConstructionSubsystem`, shipped
+    /// so a subscribe-driven resync (which skips `SpatialUniverseContext`)
+    /// rehydrates this world's queue. Empty until ghost mutation lands
+    /// (GH #189).
+    pub construction_build_queue: Vec<GhostId>,
+    /// This world's construction-drone pool (GH #189), or `None` when
+    /// the world has none. The per-world bucket of
+    /// `ConstructionSubsystem`. Empty until ghost mutation lands (GH #189).
+    pub construction_drone_pool: Option<ConstructionDronePool>,
 }
 
 impl fmt::Debug for SpatialWorldBundle {
@@ -255,6 +281,11 @@ impl fmt::Debug for SpatialWorldBundle {
                 "pending_spatial_segment_mutations",
                 &self.pending_spatial_segment_mutations.len(),
             )
+            .field(
+                "construction_build_queue",
+                &self.construction_build_queue.len(),
+            )
+            .field("construction_drone_pool", &self.construction_drone_pool)
             .finish()
     }
 }

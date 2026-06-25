@@ -99,74 +99,16 @@
 
 use std::collections::BTreeMap;
 
-use factory_core::world::{
-    FactorySpec, FluidNodeIdRef, PendingEdgeSpec, RouterSpec, StationSpec, StorageSpec,
-};
 use factory_protocol::ScheduledMutationHandle;
-use factory_protocol::mutation::SegmentOp;
-use factory_types::{FluidRate, FluidVolume, SegmentId};
+use factory_types::SegmentId;
 
 use crate::overlay::RequestKey;
 
-/// Owned spec data for an in-flight `SegmentOp::Add*`. Captured at
-/// submit time so the embedder can render the placeholder without
-/// maintaining a parallel "what did I just submit" cache.
-#[derive(Debug, Clone)]
-pub enum ConstructionSpec {
-    Factory(FactorySpec),
-    Storage(StorageSpec),
-    Router(RouterSpec),
-    Station(StationSpec),
-    Belt(PendingEdgeSpec),
-    Tank {
-        node: FluidNodeIdRef,
-        capacity: FluidVolume,
-    },
-    FluidNode,
-    PassiveFluidSource {
-        rate: FluidRate,
-    },
-}
-
-impl ConstructionSpec {
-    /// Static name of the variant — used by tracing without pulling
-    /// the full payload into the log line. Match-on-spec is the
-    /// preferred way to dispatch on kind in production code; this is
-    /// for diagnostics.
-    fn variant_name(&self) -> &'static str {
-        match self {
-            Self::Factory(_) => "Factory",
-            Self::Storage(_) => "Storage",
-            Self::Router(_) => "Router",
-            Self::Station(_) => "Station",
-            Self::Belt(_) => "Belt",
-            Self::Tank { .. } => "Tank",
-            Self::FluidNode => "FluidNode",
-            Self::PassiveFluidSource { .. } => "PassiveFluidSource",
-        }
-    }
-
-    /// Build a spec from a wire op. Returns `None` for non-`Add*`
-    /// variants — callers filter the batch by matching on the result.
-    pub fn from_op(op: &SegmentOp) -> Option<Self> {
-        match op {
-            SegmentOp::AddFactory { spec } => Some(Self::Factory(spec.clone())),
-            SegmentOp::AddStorage { spec } => Some(Self::Storage(spec.clone())),
-            SegmentOp::AddRouter { spec } => Some(Self::Router(spec.clone())),
-            SegmentOp::AddStation { spec } => Some(Self::Station(spec.clone())),
-            SegmentOp::AddEdge { spec } => Some(Self::Belt(spec.clone())),
-            SegmentOp::AddFluidNode => Some(Self::FluidNode),
-            SegmentOp::AddTank { node, capacity } => Some(Self::Tank {
-                node: *node,
-                capacity: *capacity,
-            }),
-            SegmentOp::AddPassiveFluidSource { rate } => {
-                Some(Self::PassiveFluidSource { rate: *rate })
-            }
-            _ => None,
-        }
-    }
-}
+/// Owned spec data for an in-flight `SegmentOp::Add*`, defined in
+/// `factory-core` so the client overlay and the server-authoritative
+/// construction subsystem (GH #189) share the one type; see
+/// [`factory_core::world::ConstructionSpec`].
+pub use factory_core::world::ConstructionSpec;
 
 /// A single in-flight construction op, queryable via
 /// [`PendingConstructions::iter`].
@@ -362,6 +304,8 @@ impl PendingConstructions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::world::StorageSpec;
+    use factory_protocol::mutation::SegmentOp;
     use factory_types::SlotLimitConfigId;
 
     fn key(request_id: u64, op_index: u32) -> RequestKey {

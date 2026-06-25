@@ -4,6 +4,7 @@
 //! client and server execute identically for deterministic simulation.
 
 pub mod compiled_state;
+pub mod construction_spec;
 mod fluid_api;
 pub mod graph;
 
@@ -27,6 +28,7 @@ pub mod wire_ops;
 // re-exports the `Spatial*` carriers from there). No `core → spatial`
 // Cargo edge.
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
+pub use construction_spec::ConstructionSpec;
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderStationRef, CommitFailures,

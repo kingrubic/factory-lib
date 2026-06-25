@@ -35,6 +35,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
 
 use crate::cache::SupplierCache;
+use crate::construction::{ConstructionDronePool, ConstructionSubsystem, GhostId};
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::DroneNetwork;
 use crate::segment_spatial_state::{
@@ -651,6 +652,14 @@ pub struct SpatialSim {
     /// per-segment supplier caches inside `pre_core` and cleared there.
     /// Excluded from snapshot/hash/save by construction. Empty on the server.
     pending_wire_evictions: Vec<StationRef>,
+    /// Cross-segment construction-request (ghost) state (GH #189): the
+    /// per-world build queue + construction-drone pool. Per-ghost rows
+    /// live per-segment on [`SegmentSpatialState`]'s `GhostArrays`.
+    /// Canonical, replicated state — rides `spatial_snapshot` /
+    /// `state_hash` / `to_save_bytes`, the resync carriers, and the
+    /// per-world checksum (bucketed by owning world). Empty until ghost
+    /// mutation behavior lands (GH #189).
+    construction: ConstructionSubsystem,
 }
 
 impl SpatialSim {
@@ -678,6 +687,7 @@ impl SpatialSim {
             pending_wire_capacity: Vec::new(),
             last_supplier_evictions: Vec::new(),
             pending_wire_evictions: Vec::new(),
+            construction: ConstructionSubsystem::new(),
         }
     }
 
@@ -996,6 +1006,14 @@ impl SpatialSim {
     /// [`FlightStatus`] for lifecycle states.
     pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
         self.active_flights.values()
+    }
+
+    /// The cross-segment construction-request (ghost) subsystem state
+    /// (GH #189): per-world build queue + construction-drone pool. Read
+    /// access for the server's per-world resync bundle producer
+    /// (`build_spatial_world_bundle`).
+    pub fn construction(&self) -> &ConstructionSubsystem {
+        &self.construction
     }
 
     /// Looks up a single flight by `(network_id, flight_id)`. Returns
@@ -4133,6 +4151,7 @@ impl SpatialSim {
             // between-tick snapshot never has an in-flight job; the
             // field is the complete pipeline state.
             pending_scheduler_outputs: self.pending_outputs.clone(),
+            construction: self.construction.clone(),
         }
     }
 
@@ -4182,6 +4201,7 @@ impl SpatialSim {
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
             active_flights_projection,
             assigned_worlds: Vec::new(),
+            construction: self.construction.clone(),
         }
     }
 
@@ -4236,6 +4256,11 @@ impl SpatialSim {
             self.active_flights
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
+
+        // REPLACE-apply the cross-segment construction state (GH #189):
+        // a resyncing / late-joining client rehydrates the full build
+        // queue + construction-drone pool (disconnect-safety).
+        self.construction = spatial.construction;
     }
 
     /// Spatial-tier sibling of `Universe::apply_world_snapshot`.
@@ -4253,6 +4278,16 @@ impl SpatialSim {
     /// The bundle's `pending_demand_expired_applies_touching_world` is
     /// **not** consumed here — the client forwards each self-contained
     /// `CancelOp` to [`Self::queue_cancel`].
+    ///
+    /// `construction_build_queue` / `construction_drone_pool` are this
+    /// world's bucket of the construction subsystem (GH #189), applied
+    /// as a per-world REPLACE so a subscribe-driven resync (which skips
+    /// `SpatialUniverseContext`) rehydrates the world's queue + pool.
+    // The args mirror the destructured `SpatialWorldBundle` per-world
+    // fields (active-flights + segment-spatial + the construction
+    // bucket) one-for-one; grouping them would diverge from that 1:1
+    // shape without aiding the caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_spatial_world_bundle(
         &mut self,
         core: &Universe,
@@ -4260,6 +4295,8 @@ impl SpatialSim {
         existing_segments: &[SegmentId],
         active_flights_touching_world: Vec<ActiveFlight>,
         segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
+        construction_build_queue: Vec<GhostId>,
+        construction_drone_pool: Option<ConstructionDronePool>,
     ) {
         // Drop the old segments' scheduler-facing spatial entries in
         // lockstep with the `world.segments.clear()` that
@@ -4311,6 +4348,14 @@ impl SpatialSim {
             self.active_flights
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
+
+        // Per-world REPLACE of this world's construction subsystem bucket
+        // (GH #189), in lockstep with the segment/flight installs above.
+        self.construction.install_world_bundle(
+            world_id,
+            construction_build_queue,
+            construction_drone_pool,
+        );
     }
 
     /// Spatial-tier sibling of `Universe::from_snapshot`.
@@ -4353,6 +4398,9 @@ impl SpatialSim {
             segment_spatial.insert(id, Mutex::new(sp));
         }
         self.segment_spatial = segment_spatial;
+
+        // REPLACE-apply the cross-segment construction state (GH #189).
+        self.construction = spatial.construction;
     }
 
     /// Returns a 64-bit hash of the canonical universe + spatial state.
@@ -4387,12 +4435,14 @@ impl SpatialSim {
     /// `handle_tick_post_sync_phase_inner`.
     ///
     /// Recipe mirrors [`Self::state_hash`] / [`factory_core::world::
-    /// World::state_hash`]: builds one canonical per-world repr
-    /// (`Vec<(SegmentId, SegmentSpatialState)>`, ascending
-    /// `SegmentId`), serializes once via rkyv, hashes with xxh3.
-    /// For a world that exists but has zero owned segments, the empty
-    /// `Vec` serializes to a stable byte pattern → stable hash (both
-    /// sides agree, no false desync).
+    /// World::state_hash`]: builds one canonical per-world repr (the
+    /// ascending-`SegmentId` `Vec<(SegmentId, SegmentSpatialState)>`
+    /// paired with this world's cross-segment construction bucket — the
+    /// build queue + drone pool, GH #189), serializes once via rkyv,
+    /// hashes with xxh3. For a world that exists but has zero owned
+    /// segments / no construction state, the empty repr serializes to a
+    /// stable byte pattern → stable hash (both sides agree, no false
+    /// desync).
     ///
     /// *Canonical-but-slow*: allocates the per-world repr + the full
     /// serialized buffer on every call. At `CHECKSUM_INTERVAL_TICKS`
@@ -4420,7 +4470,7 @@ impl SpatialSim {
         // state out individually; the resulting Vec is the rkyv repr
         // (one serialize, one hash — mirrors `World::state_hash`'s
         // `WorldHashRepr` pattern).
-        let repr: Vec<(SegmentId, SegmentSpatialState)> = world
+        let segment_repr: Vec<(SegmentId, SegmentSpatialState)> = world
             .segments()
             .filter_map(|seg_id| {
                 self.segment_spatial.get(&seg_id).map(|spatial_arc| {
@@ -4429,8 +4479,19 @@ impl SpatialSim {
                 })
             })
             .collect();
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&repr)
-            .expect("per-world SegmentSpatialState repr rkyv serialization is infallible");
+        // Fold the cross-segment construction state for this world (GH
+        // #189): the per-world build queue + construction-drone pool.
+        // Per-ghost rows already ride `segment_repr` via `GhostArrays`;
+        // the queue/pool are not per-segment, so they must be bucketed by
+        // owning world here for the per-world hash to cover all
+        // construction state. Empty for a world with no construction
+        // state → stable bytes, both sides agree.
+        let construction_repr: (Vec<GhostId>, Option<ConstructionDronePool>) = (
+            self.construction.world_build_queue(world_id).to_vec(),
+            self.construction.world_drone_pool(world_id),
+        );
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&(segment_repr, construction_repr))
+            .expect("per-world spatial repr rkyv serialization is infallible");
         Some(xxhash_rust::xxh3::xxh3_64(&bytes))
     }
 

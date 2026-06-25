@@ -434,7 +434,18 @@ impl SpatialTick {
 ///   world evicts the carrier-fed phantom (`drop_supplier_entries`) and stays
 ///   converged. New wire field only; `factory_core::world::SAVE_VERSION` and
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 21;
+/// - `22`: GH #189 G0 — construction-request (ghost) subsystem types + storage.
+///   The (empty) construction state rides the resync carriers:
+///   `SegmentSpatialState.ghosts` (`GhostArrays`) flows via the per-segment
+///   `segment_spatial` on `SpatialUniverseContext` / `SpatialWorldBundle`, the
+///   cross-segment `ConstructionSubsystem` rides `SpatialUniverseContext.construction`
+///   (full) + the per-world `SpatialWorldBundle.{construction_build_queue,
+///   construction_drone_pool}`, so the archive shape changes. The per-world
+///   spatial checksum folds the bucketed queue/pool too.
+///   `factory_core::world::SAVE_VERSION 25 → 26` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged (born-config `Add` reuses
+///   the existing `SegmentOp::Add*` wire; capacity stays spatial-tier).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 22;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

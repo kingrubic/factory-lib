@@ -22,6 +22,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
+use crate::construction::GhostArrays;
 use crate::messages::{CapacityUpdate, DemandRequest};
 use crate::policy::{
     DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS,
@@ -210,6 +211,12 @@ pub struct SegmentSpatialState {
     /// rationale as `pending_requests`). rkyv'd so save/load preserves
     /// pending dispatches/returns across snapshots.
     scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>,
+    /// Per-segment construction-ghost SoA storage (GH #189). Holds the
+    /// renderable row for each ghost this segment originated. Rides the
+    /// existing `segment_spatial` snapshot / resync / per-world-checksum
+    /// plumbing. Read-only storage for now — no allocation behavior yet
+    /// (tracked in GH #189).
+    ghosts: GhostArrays,
     /// Channel-ownership debug counter for
     /// [`Self::drain_scheduler_events_at`].
     /// Counts per-tick drains; reset by
@@ -247,6 +254,7 @@ impl PartialEq for SegmentSpatialState {
             && self.pending_requests == other.pending_requests
             && self.station_index == other.station_index
             && self.scheduler_apply_queue == other.scheduler_apply_queue
+            && self.ghosts == other.ghosts
     }
 }
 
@@ -258,6 +266,7 @@ impl SegmentSpatialState {
             pending_requests: BTreeMap::new(),
             station_index: SegmentStationSpatialIndex::new(),
             scheduler_apply_queue: BTreeMap::new(),
+            ghosts: GhostArrays::new(),
             #[cfg(debug_assertions)]
             scheduler_events_drain_count: 0,
         }
