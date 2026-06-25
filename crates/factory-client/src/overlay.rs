@@ -53,6 +53,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use factory_core::drone::{SlotMode, StationInfo};
 use factory_core::logistics::{
     MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode,
 };
@@ -94,11 +95,11 @@ pub struct RequestKey {
 /// (`SetFactoryRecipe`, `ResizeFactoryBuffers`, …) all share state (the
 /// recipe reshapes the very buffers the value ops target), so they must
 /// compose in one replay — keyed by `Factory(FactoryId)`, with the port
-/// a replay attribute. `Storage(StorageId)` was already entity-grain.
-/// `StationSlot` is still keyed per `(station, slot)` — slots on the
-/// same station hold disjoint item-count state, and the station config
-/// ops that would force the entity-grain re-key are not yet folded
-/// (that re-key lands with the station slice).
+/// a replay attribute. A station's per-slot value ops
+/// (`StationSlotAddItems`/`RemoveItems`) AND its slot-config ops
+/// (`SetStationSlotItemType`/`Mode`, `SetStationSlotLimitConfigId`) share
+/// state, so they compose under `Station(StationId)` with the slot a
+/// replay attribute. `Storage(StorageId)` was already entity-grain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainKey {
     Storage(StorageId),
@@ -106,9 +107,10 @@ pub enum DomainKey {
     /// config. Push/pull on any port and recipe/resize ops on the same
     /// factory all compose; the port is a replay attribute, not a key.
     Factory(FactoryId),
-    /// One station slot. Add and remove on the same `(station, slot)`
-    /// chain; ops on different slots of the same station don't.
-    StationSlot(StationId, StationSlotId),
+    /// One station (all slots) + its slot config. Add/remove on any slot
+    /// and the slot-config ops on the same station all compose; the slot
+    /// is a replay attribute, not a key.
+    Station(StationId),
 }
 
 /// Predicted return value for a **value-class** overlayable op. Mirrors
@@ -259,6 +261,29 @@ pub enum PendingOpInputs {
         station_id: StationId,
         slot: StationSlotId,
         quantity: u16,
+    },
+    /// Config op: set a station slot's item-type filter. No return value
+    /// (config-class). Replayed into the projected `StationInfo` so the
+    /// new filter shows (and later same-slot value ops compose against
+    /// the new config). Mirrors core `set_station_slot_item_type`.
+    SetStationSlotItemType {
+        station_id: StationId,
+        slot: StationSlotId,
+        item_type: Option<ItemType>,
+    },
+    /// Config op: set a station slot's mode (supply/demand). No return
+    /// value. Mirrors core `set_station_slot_mode`.
+    SetStationSlotMode {
+        station_id: StationId,
+        slot: StationSlotId,
+        mode: SlotMode,
+    },
+    /// Config op: set a station's slot-limit config id (station-level,
+    /// all slots). No return value. Mirrors core
+    /// `set_station_slot_limit_config_id`.
+    SetStationSlotLimitConfigId {
+        station_id: StationId,
+        config_id: SlotLimitConfigId,
     },
 }
 
@@ -1062,78 +1087,111 @@ pub fn project_factory_recipe<'a>(
 // constructor would be ceremony — we duplicate the two-line
 // arithmetic (see `docs/claude/overlay.md`).
 
-/// Walks priors that touch the same `(station, slot)` domain and
-/// computes the predicted item count after replaying them, starting
-/// from `cached_count`. Each prior either adds its quantity (Add) or
-/// subtracts what was actually removed (Remove).
+/// Apply one in-flight op to a mutable `StationInfo`, routing per-slot
+/// value/config ops by slot. The whole-station fold for the
+/// `Station(StationId)` domain — composes the per-slot add/remove value
+/// ops with the slot-config ops in submission order.
 ///
-/// A Remove prior subtracts `min(qty, available)` where
-/// `available = running_count - cached_reserved_outgoing`, mirroring the
-/// authoritative `apply_station_slot_remove_items` clamp against
-/// `available_to_supply` (a supply slot's items committed to a drone
-/// flight are NOT externally removable). `reserved_outgoing` is constant
-/// through the replay — priors only mutate `item_count` (the drone
-/// reserve/release is a server-authoritative sync, not a client-predicted
-/// op) — so the cached value is the correct basis at every step.
-/// Saturating arithmetic handles `running_count < reserved` (⇒ 0 removed,
-/// matching the server). For demand slots (`reserved_outgoing == 0`) this
-/// is byte-identical to clamping against the raw running count.
-fn replayed_station_slot_count(
-    cached_count: u16,
-    cached_reserved_outgoing: u16,
-    priors: &[&PendingOp],
-) -> u16 {
-    let mut count = cached_count;
-    for prior in priors {
-        match &prior.op_inputs {
-            PendingOpInputs::StationSlotAddItems { quantity, .. } => {
-                count = count.saturating_add(*quantity);
+/// Mirrors the authoritative arithmetic: add is unchecked
+/// (`count + quantity`); remove clamps against
+/// `available = item_count - reserved_outgoing` (a supply slot's items
+/// committed to a drone flight are NOT externally removable —
+/// `apply_station_slot_remove_items`). `reserved_outgoing` is never
+/// mutated by an overlay op (the drone reserve/release is a
+/// server-authoritative sync, not a client-predicted op), so the cached
+/// value is the correct clamp basis at every step. Saturating arithmetic
+/// handles `count < reserved` (⇒ 0 removed, matching the server).
+fn apply_station_op(info: &mut StationInfo, prior: &PendingOp) {
+    match &prior.op_inputs {
+        PendingOpInputs::StationSlotAddItems { slot, quantity, .. } => {
+            if let Some(s) = info.slots.get_mut(slot.0 as usize) {
+                s.item_count = s.item_count.saturating_add(*quantity);
             }
-            PendingOpInputs::StationSlotRemoveItems { quantity, .. } => {
-                let available = count.saturating_sub(cached_reserved_outgoing);
-                count = count.saturating_sub((*quantity).min(available));
-            }
-            // Other PendingOpInputs variants only touch storage / factory
-            // domains — they should never appear on a StationSlot-keyed
-            // prior list.
-            _ => {}
         }
+        PendingOpInputs::StationSlotRemoveItems { slot, quantity, .. } => {
+            if let Some(s) = info.slots.get_mut(slot.0 as usize) {
+                let available = s.item_count.saturating_sub(s.reserved_outgoing);
+                s.item_count = s.item_count.saturating_sub((*quantity).min(available));
+            }
+        }
+        PendingOpInputs::SetStationSlotItemType {
+            slot, item_type, ..
+        } => {
+            if let Some(s) = info.slots.get_mut(slot.0 as usize) {
+                s.config.item_type = *item_type;
+            }
+        }
+        PendingOpInputs::SetStationSlotMode { slot, mode, .. } => {
+            if let Some(s) = info.slots.get_mut(slot.0 as usize) {
+                s.config.mode = *mode;
+            }
+        }
+        PendingOpInputs::SetStationSlotLimitConfigId { config_id, .. } => {
+            info.config.slot_limit_config_id = *config_id;
+        }
+        // Storage / factory priors never appear on a Station-keyed prior
+        // list — the per-domain index is the source of truth.
+        _ => {}
     }
-    count
 }
 
-/// Predict `station_slot_add_items` against the cached slot count plus
-/// priors. Returns the new item count after the add. Mirrors the sim
-/// path's unchecked `count + quantity` (no capacity clamp at apply
-/// time). `cached_reserved_outgoing` is threaded only so the prior
-/// replay clamps Remove priors against available; the add itself is
-/// unaffected by outgoing reservations.
+/// Clone the cached `StationInfo` and replay every in-flight op on the
+/// `Station` domain (submission order). The shared fold for the
+/// submit-time value resolvers and the read-side projection.
+fn build_replayed_station(cached: &StationInfo, priors: &[&PendingOp]) -> StationInfo {
+    let mut info = cached.clone();
+    for prior in priors {
+        apply_station_op(&mut info, prior);
+    }
+    info
+}
+
+/// Predict `station_slot_add_items` on `slot` against the cached station
+/// plus priors. Returns the new item count after the add. Mirrors the
+/// sim path's unchecked `count + quantity` (no capacity clamp at apply
+/// time).
 pub fn predict_station_slot_add_items(
-    cached_count: u16,
-    cached_reserved_outgoing: u16,
+    cached: &StationInfo,
     priors: &[&PendingOp],
+    slot: StationSlotId,
     quantity: u16,
 ) -> u16 {
-    let count = replayed_station_slot_count(cached_count, cached_reserved_outgoing, priors);
+    let info = build_replayed_station(cached, priors);
+    let count = info
+        .slots
+        .get(slot.0 as usize)
+        .map(|s| s.item_count)
+        .unwrap_or(0);
     count.saturating_add(quantity)
 }
 
-/// Predict `station_slot_remove_items` against the cached slot count
-/// plus priors. Returns the count actually removed. Clamps against
-/// `available = running_count - cached_reserved_outgoing`, mirroring the
-/// sim path's `quantity.min(available_to_supply)` — so a predicted
-/// removal on a supply slot with committed drone cargo matches the
-/// authoritative result (otherwise `PendingResultMismatch` fires on
-/// reconciliation).
+/// Predict `station_slot_remove_items` on `slot` against the cached
+/// station plus priors. Returns the count actually removed, clamped
+/// against `available = item_count - reserved_outgoing` (mirrors the sim
+/// path's `quantity.min(available_to_supply)`).
 pub fn predict_station_slot_remove_items(
-    cached_count: u16,
-    cached_reserved_outgoing: u16,
+    cached: &StationInfo,
     priors: &[&PendingOp],
+    slot: StationSlotId,
     quantity: u16,
 ) -> u16 {
-    let count = replayed_station_slot_count(cached_count, cached_reserved_outgoing, priors);
-    let available = count.saturating_sub(cached_reserved_outgoing);
+    let info = build_replayed_station(cached, priors);
+    let (count, reserved) = info
+        .slots
+        .get(slot.0 as usize)
+        .map(|s| (s.item_count, s.reserved_outgoing))
+        .unwrap_or((0, 0));
+    let available = count.saturating_sub(reserved);
     quantity.min(available)
+}
+
+/// Project the full **new** station state by folding every in-flight op
+/// on the `Station` domain over the cached base state. The renderer
+/// draws this; authoritative reads (the unfolded cache entry) give the
+/// old state side by side. Read-side half of the fold — see
+/// [`project_storage`] / [`project_factory_buffers`] for the analogues.
+pub fn project_station(cached: &StationInfo, priors: &[&PendingOp]) -> StationInfo {
+    build_replayed_station(cached, priors)
 }
 
 #[cfg(test)]

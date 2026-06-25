@@ -4465,3 +4465,341 @@ fn projected_factory_no_inflight_recipe_uses_base() {
     // The value push still shows in the unified query's buffer half.
     assert_eq!(projected.buffers.inputs[0].item_count, 5);
 }
+
+// =============================================================================
+// Render-side state projection (#176 Phase 1 — station domain).
+//
+// `RenderView::projected_station` folds the `Station(StationId)` domain's
+// in-flight overlay ops over the cached `StationInfo`: per-slot add/remove
+// value ops compose with the whole-station config ops (SetStationSlotItemType /
+// Mode / LimitConfigId). Render-only.
+// =============================================================================
+
+/// Build a one-segment client with one observed supply station (one slot of
+/// item type 1, capacity 1000) optionally preloaded with `initial_items`.
+/// Returns `(client, segment_id, station_id, config_id)`.
+fn setup_station_projection_client(
+    initial_items: u16,
+) -> (
+    NetworkedClient,
+    SegmentId,
+    factory_types::StationId,
+    SlotLimitConfigId,
+) {
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::utils::builders::SegmentBuilder;
+    use factory_client::factory_core::world::StationSpec;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+    use factory_spatial::{DroneModeConfig, GlobalPosition};
+
+    let mut client = NetworkedClient::new();
+    let world_id = WorldId(0);
+    client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![world_id],
+        initial_tick: 0,
+    });
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
+    let drone_net = client.add_drone_network();
+    // Stations carry spatial state, so the segment must be attached through
+    // the client (seeds the paired SegmentSpatialState) and the station added
+    // via the paired commit_segment_batch (a bare insert + commit panics
+    // under sanity-check).
+    let dest_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let segment_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(dest_seg)
+        .unwrap();
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(StationSpec {
+        config: StationConfig::new(vec![StationSlotConfig::supply(1, 1000, false)], cfg)
+            .with_energy_buffer_capacity(1000),
+        coordinates: GlobalPosition::at_origin(0, 0),
+        network_id: drone_net,
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
+    });
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+
+    let station_id = factory_types::StationId::new(0);
+    if initial_items > 0 {
+        let mut batch = SegmentMutationBatch::new();
+        batch.station_slot_add_items(station_id, factory_types::StationSlotId(0), initial_items);
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .commit_segment_batch(segment_id, batch)
+            .unwrap()
+            .unwrap();
+    }
+    client
+        .observation_mut(world_id)
+        .unwrap()
+        .observe_station(segment_id, station_id);
+    (client, segment_id, station_id, cfg)
+}
+
+/// `StationIdRef` for `id` at the zero generation.
+fn ext_station(id: factory_types::StationId) -> factory_client::factory_core::world::StationIdRef {
+    factory_client::factory_core::world::StationIdRef::existing(id, StationGeneration::ZERO)
+}
+
+#[test]
+fn projected_station_reflects_add_and_remove() {
+    let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(100);
+    let world_id = WorldId(0);
+    let slot = factory_types::StationSlotId(0);
+
+    // Compose an add then a remove: 100 + 20 - 50 = 70.
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::StationSlotAddItems {
+                    station: ext_station(station_id),
+                    slot,
+                    quantity: 20,
+                },
+                SegmentOp::StationSlotRemoveItems {
+                    station: ext_station(station_id),
+                    slot,
+                    quantity: 50,
+                },
+            ],
+        )
+        .unwrap();
+
+    let view = client.render_view();
+    assert_eq!(
+        view.station_cache(segment_id)
+            .unwrap()
+            .get(station_id)
+            .unwrap()
+            .slots()[0]
+            .item_count,
+        100,
+        "authoritative cache keeps the old count",
+    );
+    let projected = view
+        .projected_station(segment_id, station_id)
+        .expect("station observed");
+    assert_eq!(
+        projected.slots[0].item_count, 70,
+        "add then remove compose in the projection",
+    );
+}
+
+#[test]
+fn projected_station_reflects_config_ops() {
+    use factory_client::factory_core::drone::SlotMode;
+
+    let (mut client, segment_id, station_id, cfg) = setup_station_projection_client(0);
+    let world_id = WorldId(0);
+    let slot = factory_types::StationSlotId(0);
+    // A second slot-limit config to retype the station to.
+    let cfg2 = client.add_slot_limit_config(SlotLimitConfig::new(50));
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::SetStationSlotItemType {
+                    station: ext_station(station_id),
+                    slot,
+                    item_type: Some(9),
+                },
+                SegmentOp::SetStationSlotMode {
+                    station: ext_station(station_id),
+                    slot,
+                    mode: SlotMode::Demand,
+                },
+                SegmentOp::SetStationSlotLimitConfigId {
+                    station: ext_station(station_id),
+                    config_id: cfg2,
+                },
+            ],
+        )
+        .unwrap();
+
+    let view = client.render_view();
+    // Authoritative: original supply config, item type 1, cfg.
+    let cached = view
+        .station_cache(segment_id)
+        .unwrap()
+        .get(station_id)
+        .unwrap();
+    assert_eq!(cached.slots()[0].config.item_type, Some(1));
+    assert_eq!(cached.config().slot_limit_config_id, cfg);
+
+    let projected = view
+        .projected_station(segment_id, station_id)
+        .expect("station observed");
+    assert_eq!(
+        projected.slots[0].config.item_type,
+        Some(9),
+        "projected slot item type reflects the in-flight config op",
+    );
+    assert_eq!(projected.slots[0].config.mode, SlotMode::Demand);
+    assert_eq!(
+        projected.config.slot_limit_config_id, cfg2,
+        "projected station slot-limit config reflects the in-flight op",
+    );
+}
+
+#[test]
+fn projected_station_miss_path_and_unobserved() {
+    let (client, segment_id, station_id, _cfg) = setup_station_projection_client(40);
+
+    let view = client.render_view();
+    let cached = view
+        .station_cache(segment_id)
+        .unwrap()
+        .get(station_id)
+        .unwrap();
+    let projected = view
+        .projected_station(segment_id, station_id)
+        .expect("station observed");
+    // Miss path: field-by-field equality with the authoritative slot
+    // (StationInfo isn't PartialEq, so compare the rendered fields).
+    assert_eq!(projected.slots[0].item_count, cached.slots()[0].item_count);
+    assert_eq!(projected.slots[0].config, cached.slots()[0].config);
+    assert_eq!(
+        projected.config.slot_limit_config_id,
+        cached.config().slot_limit_config_id
+    );
+
+    assert!(
+        view.projected_station(segment_id, factory_types::StationId::new(99))
+            .is_none(),
+        "unobserved station projects to None",
+    );
+}
+
+#[test]
+fn projection_does_not_affect_state_hash_station() {
+    use factory_client::factory_core::drone::SlotMode;
+
+    let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(100);
+    let world_id = WorldId(0);
+    let slot = factory_types::StationSlotId(0);
+
+    let hash_before = client.universe().world_state_hash(world_id);
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                SegmentOp::StationSlotRemoveItems {
+                    station: ext_station(station_id),
+                    slot,
+                    quantity: 30,
+                },
+                SegmentOp::SetStationSlotMode {
+                    station: ext_station(station_id),
+                    slot,
+                    mode: SlotMode::Demand,
+                },
+            ],
+        )
+        .unwrap();
+    {
+        let view = client.render_view();
+        let _ = view.projected_station(segment_id, station_id);
+    }
+    assert_eq!(
+        hash_before,
+        client.universe().world_state_hash(world_id),
+        "station projection must not influence the sim state_hash",
+    );
+}
+
+#[test]
+fn station_config_op_reconfig_rejected_snaps_back() {
+    use factory_client::factory_core::drone::SlotMode;
+
+    let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(0);
+    let world_id = WorldId(0);
+    let slot = factory_types::StationSlotId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::SetStationSlotMode {
+                station: ext_station(station_id),
+                slot,
+                mode: SlotMode::Demand,
+            }],
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(client.services().overlay().pending_count(), 1);
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 41);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+
+    let applied = AppliedSegmentMutation {
+        request_id,
+        handle,
+        segment_id,
+        operations: vec![SegmentOp::SetStationSlotMode {
+            station: ext_station(station_id),
+            slot,
+            mode: SlotMode::Demand,
+        }],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![(
+            0,
+            factory_protocol::mutation::OperationFailureInfo {
+                reason: "reconfig_rejected".to_string(),
+                is_dependency_failure: false,
+            },
+        )],
+        op_results: vec![None],
+    };
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::PendingOpFailedAtApply { request_id: r, op_index: 0, .. } if *r == request_id
+        )),
+        "a rejected station config op snaps back via PendingOpFailedAtApply",
+    );
+    assert_eq!(client.services().overlay().pending_count(), 0);
+}

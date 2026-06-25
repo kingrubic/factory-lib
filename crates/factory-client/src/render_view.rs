@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 
+use factory_core::drone::StationInfo;
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
 use factory_types::{
@@ -26,7 +27,7 @@ use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::overlay::{
     DomainKey, PendingOp, PendingRecipeChange, project_factory_buffers, project_factory_recipe,
-    project_storage,
+    project_station, project_storage,
 };
 use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
@@ -105,12 +106,49 @@ impl<'a> RenderView<'a> {
         self.services.fluid_network_pool_cache(world)
     }
 
-    /// Per-segment station cache.
+    /// Per-segment station cache (authoritative — the **old** state).
     pub fn station_cache(
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<StationId, StationCacheEntry>> {
         self.services.station_cache(segment)
+    }
+
+    /// **Projected** station state for `(segment, station)` — the
+    /// render-side state projection layered on top of the authoritative
+    /// [`Self::station_cache`] read.
+    ///
+    /// Returns the full **new** [`StationInfo`] after folding every
+    /// in-flight overlay op on the `Station` domain over the cached base
+    /// state: per-slot `StationSlotAddItems`/`RemoveItems` plus the
+    /// config ops (`SetStationSlotItemType`, `SetStationSlotMode`,
+    /// `SetStationSlotLimitConfigId`) — so a slot's item count, item-type
+    /// filter, mode, and the station's slot-limit config all reflect the
+    /// player's not-yet-applied mutations. The renderer draws this; the
+    /// authoritative [`Self::station_cache`] read still gives the **old**
+    /// state side by side (transition rendering is the embedder's choice
+    /// — see `docs/claude/overlay.md`).
+    ///
+    /// Replay-on-read; **miss path** (station observed, no in-flight op)
+    /// returns the cache entry verbatim as a zero-copy [`Cow::Borrowed`]
+    /// (O(1)); the hit path is O(in-flight on the station). `None` if the
+    /// station isn't observed. No registry param — the station fold is
+    /// direct field arithmetic (no per-item-type limit resolution).
+    pub fn projected_station(
+        &self,
+        segment: SegmentId,
+        station: StationId,
+    ) -> Option<Cow<'_, StationInfo>> {
+        let cached = self.services.station_cache(segment)?.get(station)?.info();
+        let priors: Vec<&PendingOp> = self
+            .services
+            .overlay()
+            .pending_for_domain(DomainKey::Station(station))
+            .collect();
+        if priors.is_empty() {
+            return Some(Cow::Borrowed(cached));
+        }
+        Some(Cow::Owned(project_station(cached, &priors)))
     }
 
     /// Per-segment router cache.
