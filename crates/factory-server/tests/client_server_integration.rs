@@ -7417,6 +7417,123 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
+    /// #146 drone-multi-world coverage — the SPATIAL (drone-fleet) hash
+    /// converges client↔server over the wire under cross-world PULL traffic.
+    ///
+    /// Every other wire-lockstep test in this module asserts only the CORE
+    /// per-world hash (`universe().world_state_hash`); none assert
+    /// `SpatialSim::world_state_hash`, which folds the per-segment
+    /// `SegmentSpatialState` — the per-station `in_flight_*_drones` counters
+    /// and drone reservoir the core hash does NOT carry. A PULL fixture puts
+    /// the owner (the drone-owning demander) in world_b; a FULL subscriber
+    /// holds both worlds (not the #164 demander-only shape), so its spatial
+    /// fleet state must track the server's at every tick across a flight's
+    /// dispatch → deliver → return lifecycle: the owner's `in_flight` counter
+    /// rises on dispatch and decrements on the wire-routed `Return`, in
+    /// lockstep. Closes the spatial-hash gap the #146 deferred
+    /// drone-multi-world cases left — cases 1/2/4 (no-double-deliver,
+    /// per-flight partial-subscriber filter, sustained cross-world hash
+    /// lockstep) already ride the existing per-tick core-hash oracle here and
+    /// in `world_removal_cascade_wire_routing`.
+    #[test]
+    fn pull_owner_in_flight_spatial_hash_converges_via_wire() {
+        // PULL fixture: demander (world_b) owns 4 drones ⇒ it is the flight
+        // owner; the supplier (world_a) is the non-owner endpoint.
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server_pull(3, 4);
+
+        let full_handle = ClientHandle(1);
+        let mut full = NetworkedClient::new();
+        full.set_client_id(factory_protocol::ClientId(full_handle.0));
+        let mut full_stats = WireStats::default();
+        {
+            let outs = register_client(&mut server, full_handle, &[world_a, world_b]);
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: full_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: full_handle,
+                tick: current,
+            });
+        }
+
+        // Joined in lockstep on BOTH the core and the spatial (drone-fleet)
+        // hash, for both worlds.
+        for w in [world_a, world_b] {
+            assert_eq!(
+                full.universe().world_state_hash(w),
+                server.universe().world_state_hash(w),
+                "core hash mismatch on join for {w:?}",
+            );
+            assert_eq!(
+                full.spatial().world_state_hash(full.universe(), w),
+                server.spatial().world_state_hash(server.universe(), w),
+                "spatial (drone-fleet) hash mismatch on join for {w:?}",
+            );
+        }
+
+        let mut saw_dispatch = false;
+        for _ in 0..140 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: full_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let full_outputs = deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let tick = server.current_tick();
+
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+            assert_no_resync_request(&full_outputs, "full", tick);
+
+            for w in [world_a, world_b] {
+                // Baseline: the core oracle every other test in this module
+                // already pins.
+                assert_eq!(
+                    full.universe().world_state_hash(w),
+                    server.universe().world_state_hash(w),
+                    "core hash diverged for {w:?} at tick {tick}",
+                );
+                // The new oracle: the spatial (drone-fleet) hash — folds the
+                // per-station in_flight_*_drones counters + reservoir the core
+                // hash omits. A flight effect (dispatch increment / wire-routed
+                // Return decrement) applying off-by-a-tick on the client, or a
+                // dropped Return, diverges this at that tick.
+                assert_eq!(
+                    full.spatial().world_state_hash(full.universe(), w),
+                    server.spatial().world_state_hash(server.universe(), w),
+                    "spatial (drone-fleet) hash diverged for {w:?} at tick {tick} — the \
+                     client's in_flight/reservoir state did not track the server's over the wire",
+                );
+            }
+        }
+
+        // Non-vacuity: a real cross-world PULL flight dispatched on the server
+        // (so the owner's in_flight counter actually moved through a full
+        // dispatch → return cycle) and the full subscriber received its
+        // FlightInfo over the wire — without which the spatial-hash equality
+        // above would be trivially true.
+        assert!(
+            saw_dispatch,
+            "no PULL flight dispatched — the fixture never fed the pipeline \
+             (check demander drones / energy / supplier stock)",
+        );
+        assert!(
+            full_stats.flights >= 1,
+            "the full subscriber received no FlightInfo over the wire (saw {}) — the \
+             spatial-hash convergence assert would be vacuous",
+            full_stats.flights,
+        );
+    }
+
     /// GH #180 (test #5): a DEMANDER-only partial subscriber that issues
     /// a MID-STREAM resync — taken *after* cross-world capacity is already
     /// flowing over the carrier — lands byte-identical world-B caches from the

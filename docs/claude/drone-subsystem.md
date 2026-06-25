@@ -525,27 +525,35 @@ otherwise leak the `active_flights` entry. The `DemandExpired`
 broadcast over the per-flight filter (any client whose
 `assigned_worlds` contains src.world OR dst.world) closes this gap.
 
-## Outstanding test coverage
+## Test coverage (multi-world / multi-client)
 
-Phase 1.5 landed without a multi-world / multi-client test harness, so
-four regression tests are deferred. None block further architectural
-work — the wire shape is settled — but they should land before any
-behaviour change in this area:
+The cross-world drone wire path is exercised by the
+`scheduler_pipeline_wire_lockstep` + `world_removal_cascade_wire_routing`
+modules (`crates/factory-server/tests/client_server_integration.rs`), which
+drive cross-world PUSH and PULL flights through the real protocol path
+(server `SpatialSim::take_outputs()` → `SpatialTick` → rkyv encode/decode →
+client ingest) and assert **per-tick** per-world `world_state_hash`
+convergence across a server, a fully-subscribed client, and partial
+(supplier-only / demander-only) subscribers. These subsume the four
+regression cases originally deferred with Phase 1.5 (which had no
+multi-world harness):
 
-- `multi_world_client_no_double_deliver` — a client subscribed to both
-  source and destination worlds of a cross-segment flight does not
-  observe the cargo twice.
-- `partial_world_subscriber_receives_only_owned_drone_outputs` —
-  per-flight broadcast filter rejects flights neither of whose
-  endpoint worlds is in `assigned_worlds`.
-- `pull_first_owner_local_in_flight_counter_decrements_via_wire` —
-  PULL-first deliveries that route the `DroneReturn` through the wire
-  decrement the owner station's local `in_flight_*_drones` counter
-  exactly once.
-- `multi_segment_drone_traffic_state_hash_matches_server` — sustained
-  cross-segment drone traffic across worlds A/B/C leaves
-  `client.world_state_hash(W) == server.world_state_hash(W)` for every
-  subscribed world at every checksum tick.
+- *no double-deliver* → `pipeline_wire_lockstep_with_mid_stream_station_swap`
+  replays a duplicate `(SpatialTick, ServerTick)` pair — a double-apply
+  diverges the per-tick hash.
+- *per-flight partial-subscriber filter* → the supplier-only subscriber in
+  that test + `cross_world_push_removal_routes_converted_to_supplier_only_client`,
+  which inspects the partial subscriber's `SendAddonTick` payload directly.
+- *sustained cross-world traffic hash lockstep* → the ~150-tick PUSH and
+  ~120-tick PULL convergence runs (per-tick — stronger than per-checksum).
+- *PULL owner in-flight counter via the wire* →
+  `pull_owner_in_flight_spatial_hash_converges_via_wire` asserts the
+  **spatial** hash (`SpatialSim::world_state_hash`, which folds the
+  per-station `in_flight_*_drones` counters + reservoir the **core**
+  `Universe::world_state_hash` omits) converges client↔server across a
+  flight's dispatch → deliver → return lifecycle.
 
-Track under the `drone-multi-world-test-coverage` follow-up issue
-(`server-roadmap.md` §9).
+A demander-world-only subscriber — formerly a known divergence — converges
+via the #164 M1 capacity-carrier + M2 held-deposit fixes
+(`pipeline_wire_lockstep_demander_only_converges`). Remaining drone
+test-coverage follow-ups, if any, live under #146.
