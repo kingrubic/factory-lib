@@ -26,6 +26,7 @@ use crate::overlay::{
     predict_storage_split_stack, predict_storage_take_slot,
 };
 use crate::pending_constructions::{ConstructionSpec, PendingConstruction, PendingConstructions};
+use crate::pending_removals::{PendingRemoval, PendingRemovals, RemovalSpec};
 use crate::services::OverlayCacheView;
 
 /// Per-subsystem request tracking shared by every wire family.
@@ -239,6 +240,7 @@ pub struct WorldMutator<'a> {
     requests: &'a mut ClientRequestBookkeeping,
     overlay: &'a mut OverlayService,
     pending_constructions: &'a mut PendingConstructions,
+    pending_removals: &'a mut PendingRemovals,
     cache_view: OverlayCacheView<'a>,
     /// Snapshot of `SimState.awaiting_resync` at WorldMutator
     /// construction. The top-of-method gates check this flag and reject
@@ -249,12 +251,14 @@ pub struct WorldMutator<'a> {
 }
 
 impl<'a> WorldMutator<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         world_id: WorldId,
         universe: &'a Universe,
         requests: &'a mut ClientRequestBookkeeping,
         overlay: &'a mut OverlayService,
         pending_constructions: &'a mut PendingConstructions,
+        pending_removals: &'a mut PendingRemovals,
         cache_view: OverlayCacheView<'a>,
         awaiting_resync: bool,
     ) -> Self {
@@ -264,6 +268,7 @@ impl<'a> WorldMutator<'a> {
             requests,
             overlay,
             pending_constructions,
+            pending_removals,
             cache_view,
             awaiting_resync,
         }
@@ -385,12 +390,25 @@ impl<'a> WorldMutator<'a> {
         // calls `rebind_to_handle` once the server-allocated handle
         // arrives.
         for (op_index, op) in operations.iter().enumerate() {
+            let key = RequestKey {
+                request_id,
+                op_index: op_index as u32,
+            };
             if let Some(spec) = ConstructionSpec::from_op(op) {
                 self.pending_constructions.push(PendingConstruction {
-                    key: RequestKey {
-                        request_id,
-                        op_index: op_index as u32,
-                    },
+                    key,
+                    segment_id: segment,
+                    spec,
+                    handle: None,
+                });
+            }
+            // Capture every `Remove*` op into the pending-removal
+            // registry — the twin of the construction capture above — so
+            // the embedder can render a "being torn down" affordance
+            // instantly. `handle` is bound on the scheduled broadcast.
+            if let Some(spec) = RemovalSpec::from_op(op) {
+                self.pending_removals.push(PendingRemoval {
+                    key,
                     segment_id: segment,
                     spec,
                     handle: None,

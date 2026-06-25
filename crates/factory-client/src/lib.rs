@@ -101,6 +101,7 @@ mod fluid_network_cache;
 mod mutation_pump;
 pub mod overlay;
 pub mod pending_constructions;
+pub mod pending_removals;
 mod render_tick;
 mod render_view;
 mod router_cache;
@@ -1582,11 +1583,13 @@ impl NetworkedClient {
         &mut self,
         scheduled: SegmentMutationScheduled,
     ) -> Vec<ClientOutput> {
-        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
+        let (overlay, pending_constructions, pending_removals) =
+            self.services.split_overlay_and_pending_mut();
         handle_segment_mutation_scheduled_inner(
             &mut self.sim_state,
             overlay,
             pending_constructions,
+            pending_removals,
             scheduled,
         )
     }
@@ -1595,11 +1598,13 @@ impl NetworkedClient {
         &mut self,
         rejected: SegmentMutationRejected,
     ) -> Vec<ClientOutput> {
-        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
+        let (overlay, pending_constructions, pending_removals) =
+            self.services.split_overlay_and_pending_mut();
         handle_segment_mutation_rejected_inner(
             &mut self.sim_state,
             overlay,
             pending_constructions,
+            pending_removals,
             rejected,
         )
     }
@@ -1731,8 +1736,15 @@ impl NetworkedClient {
     }
 
     fn handle_cancelled(&mut self, msg: Cancelled) -> Vec<ClientOutput> {
-        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
-        handle_cancelled_inner(&mut self.sim_state, overlay, pending_constructions, msg)
+        let (overlay, pending_constructions, pending_removals) =
+            self.services.split_overlay_and_pending_mut();
+        handle_cancelled_inner(
+            &mut self.sim_state,
+            overlay,
+            pending_constructions,
+            pending_removals,
+            msg,
+        )
     }
 
     fn handle_world_mutation_rejected(
@@ -1923,12 +1935,14 @@ impl NetworkedClient {
             &mut self.services,
             &self.spatial,
         );
-        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
+        let (overlay, pending_constructions, pending_removals) =
+            self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
             &self.host,
             &mut self.sim_state,
             overlay,
             pending_constructions,
+            pending_removals,
             segment_mutations_applied,
             world_mutations_applied,
             world_checksums,
@@ -2298,6 +2312,7 @@ pub fn handle_tick_post_sync_phase_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
     pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    pending_removals: &mut crate::pending_removals::PendingRemovals,
     segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
     world_mutations_applied: Arc<[AppliedWorldMutation]>,
     world_checksums: Arc<[(WorldId, u64)]>,
@@ -2316,6 +2331,7 @@ pub fn handle_tick_post_sync_phase_inner(
     outputs.extend(drain_pending_cancellations_post_sync_inner(
         overlay,
         pending_constructions,
+        pending_removals,
         drained,
     ));
 
@@ -2411,6 +2427,10 @@ pub fn handle_tick_post_sync_phase_inner(
         // desync, but visible). The handle is always bound by apply time
         // (schedule precedes apply; `rebind_to_handle`).
         let _dropped = pending_constructions.drop_by_handle(applied.handle);
+        // Same handle-matched teardown for the twin removal registry: on
+        // success the entity is gone from the cache; on per-op failure the
+        // affordance just disappears (the entity stays).
+        let _dropped_removals = pending_removals.drop_by_handle(applied.handle);
     }
 
     // Emit SegmentMutationApplied outputs for each applied mutation (ID mapping confirmation).
@@ -3142,9 +3162,11 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         .copied()
         .chain(post_replace_segments.iter().copied())
         .collect();
-    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+    let (overlay, pending_constructions, pending_removals) =
+        services.split_overlay_and_pending_mut();
     overlay.drop_for_segments(&affected_segments);
     pending_constructions.drop_for_segments(&affected_segments);
+    pending_removals.drop_for_segments(&affected_segments);
 
     // Apply the universe-side slice. The world bucket is minted
     // either by `apply_universe_context` (full resync) or by
@@ -3204,7 +3226,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     // only ever holds our own requests (inserted under the scheduled
     // handler's `is_ours` gate, removed at apply/reject/cancel —
     // exactly when the registry entry dies too).
-    let pending_constructions = services.pending_constructions_mut();
+    let (_, pending_constructions, pending_removals) = services.split_overlay_and_pending_mut();
     for s in bundle.pending_segment_mutations {
         let is_ours = match (s.origin, sim_state.my_client_id) {
             (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
@@ -3218,12 +3240,24 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         };
         if is_ours {
             for (op_index, op) in s.operations.iter().enumerate() {
+                let key = crate::overlay::RequestKey {
+                    request_id: s.request_id,
+                    op_index: op_index as u32,
+                };
                 if let Some(spec) = crate::pending_constructions::ConstructionSpec::from_op(op) {
                     pending_constructions.push(crate::pending_constructions::PendingConstruction {
-                        key: crate::overlay::RequestKey {
-                            request_id: s.request_id,
-                            op_index: op_index as u32,
-                        },
+                        key,
+                        segment_id: s.segment_id,
+                        spec,
+                        handle: Some(s.handle),
+                    });
+                }
+                // Re-push the twin removal registry from the bundle's
+                // Remove* ops (handle bound directly from the reshipped
+                // entry, same as constructions).
+                if let Some(spec) = crate::pending_removals::RemovalSpec::from_op(op) {
+                    pending_removals.push(crate::pending_removals::PendingRemoval {
+                        key,
                         segment_id: s.segment_id,
                         spec,
                         handle: Some(s.handle),
@@ -3347,9 +3381,11 @@ pub fn handle_universe_context_inner(
     // but entries for worlds that were dropped from `assigned_worlds`
     // (or whose segments don't appear in any incoming bundle) would
     // otherwise persist as dangling references.
-    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+    let (overlay, pending_constructions, pending_removals) =
+        services.split_overlay_and_pending_mut();
     overlay.clear();
     pending_constructions.clear();
+    pending_removals.clear();
     info!(
         "Applied UniverseContext (tick={}, assigned_worlds={})",
         universe.current_tick(),
@@ -3625,11 +3661,13 @@ pub fn on_world_removed_inner(
         sim_state.requests.handle_mapping_apply_ticks.remove(h);
     }
 
-    // 5 + 6. Overlay + pending-construction registries — drop entries
+    // 5 + 6. Overlay + the captured-intent registries — drop entries
     // targeting any segment in the removed world.
-    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+    let (overlay, pending_constructions, pending_removals) =
+        services.split_overlay_and_pending_mut();
     overlay.drop_for_segments(&removed_segments);
     pending_constructions.drop_for_segments(&removed_segments);
+    pending_removals.drop_for_segments(&removed_segments);
 
     // 7. Per-segment caches inside ClientServices.
     for seg_id in &removed.segments {
@@ -3642,10 +3680,12 @@ pub fn on_world_removed_inner(
 /// Free-fn body of [`NetworkedClient::handle_segment_mutation_scheduled`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn handle_segment_mutation_scheduled_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
     pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    pending_removals: &mut crate::pending_removals::PendingRemovals,
     scheduled: SegmentMutationScheduled,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
@@ -3684,6 +3724,8 @@ pub fn handle_segment_mutation_scheduled_inner(
         // get the server-allocated handle here so cancel-by-handle
         // teardown later can find them.
         pending_constructions.rebind_to_handle(request_id, handle);
+        // And the twin pending-removal registry.
+        pending_removals.rebind_to_handle(request_id, handle);
     }
 
     // Deduplicate by handle. Handles are unique across both
@@ -3716,10 +3758,12 @@ pub fn handle_segment_mutation_scheduled_inner(
 /// Free-fn body of [`NetworkedClient::handle_segment_mutation_rejected`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn handle_segment_mutation_rejected_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
     pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    pending_removals: &mut crate::pending_removals::PendingRemovals,
     rejected: SegmentMutationRejected,
 ) -> Vec<ClientOutput> {
     let request_id = rejected.request_id;
@@ -3753,6 +3797,9 @@ pub fn handle_segment_mutation_rejected_inner(
     // Same teardown for the pending-construction registry — embedder
     // sees the entry leave the query and stops drawing the placeholder.
     let _dropped_constructions = pending_constructions.drop_request(request_id);
+    // And the twin pending-removal registry — the teardown affordance
+    // reverts (the entity stays).
+    let _dropped_removals = pending_removals.drop_request(request_id);
 
     if was_ours {
         vec![ClientOutput::SegmentMutationRejected {
@@ -3994,6 +4041,7 @@ pub fn handle_cancelled_inner(
     sim_state: &mut SimState,
     _overlay: &mut crate::overlay::OverlayService,
     _pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    _pending_removals: &mut crate::pending_removals::PendingRemovals,
     msg: Cancelled,
 ) -> Vec<ClientOutput> {
     sim_state
@@ -4190,12 +4238,14 @@ pub fn drain_pending_cancellations_sim_inner(
 pub fn drain_pending_cancellations_post_sync_inner(
     overlay: &mut crate::overlay::OverlayService,
     pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    pending_removals: &mut crate::pending_removals::PendingRemovals,
     drained: Vec<(ScheduledMutationHandle, CancellationReason)>,
 ) -> Vec<ClientOutput> {
     let mut outputs = Vec::with_capacity(drained.len());
     for (handle, reason) in drained {
         let _dropped = overlay.drop_by_handle(handle);
         let _dropped_constructions = pending_constructions.drop_by_handle(handle);
+        let _dropped_removals = pending_removals.drop_by_handle(handle);
         outputs.push(ClientOutput::Cancelled { handle, reason });
     }
     outputs

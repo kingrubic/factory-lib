@@ -246,12 +246,14 @@ impl ConcurrentNetworkedClient {
                 // `op_results`, emits `PendingResultMismatch` etc.).
                 // Re-uses the outer services-write guard.
                 {
-                    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+                    let (overlay, pending_constructions, pending_removals) =
+                        services.split_overlay_and_pending_mut();
                     outputs.extend(handle_tick_post_sync_phase_inner(
                         host,
                         sim_state,
                         overlay,
                         pending_constructions,
+                        pending_removals,
                         segment_mutations_applied,
                         world_mutations_applied,
                         world_checksums,
@@ -374,22 +376,26 @@ impl ConcurrentNetworkedClient {
                 // services; mutation lifecycle hooks need both.
                 let mut sim = self.sim.lock();
                 let mut services = self.services.write();
-                let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+                let (overlay, pending_constructions, pending_removals) =
+                    services.split_overlay_and_pending_mut();
                 handle_segment_mutation_scheduled_inner(
                     &mut sim.sim_state,
                     overlay,
                     pending_constructions,
+                    pending_removals,
                     scheduled,
                 )
             }
             ClientInput::ReceiveSegmentMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
                 let mut services = self.services.write();
-                let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+                let (overlay, pending_constructions, pending_removals) =
+                    services.split_overlay_and_pending_mut();
                 handle_segment_mutation_rejected_inner(
                     &mut sim.sim_state,
                     overlay,
                     pending_constructions,
+                    pending_removals,
                     rejected,
                 )
             }
@@ -436,8 +442,15 @@ impl ConcurrentNetworkedClient {
             ClientInput::ReceiveCancelled(msg) => {
                 let mut sim = self.sim.lock();
                 let mut services = self.services.write();
-                let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
-                handle_cancelled_inner(&mut sim.sim_state, overlay, pending_constructions, msg)
+                let (overlay, pending_constructions, pending_removals) =
+                    services.split_overlay_and_pending_mut();
+                handle_cancelled_inner(
+                    &mut sim.sim_state,
+                    overlay,
+                    pending_constructions,
+                    pending_removals,
+                    msg,
+                )
             }
             ClientInput::ReceiveWorldSubscribed(ack) => {
                 let mut sim = self.sim.lock();

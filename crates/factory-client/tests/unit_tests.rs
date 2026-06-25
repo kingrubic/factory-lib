@@ -4892,3 +4892,224 @@ fn station_config_op_reconfig_rejected_snaps_back() {
     );
     assert_eq!(client.services().overlay().pending_count(), 0);
 }
+
+// =============================================================================
+// PendingRemovals registry (#176 Phase 1) — the twin of PendingConstructions
+// for `SegmentOp::Remove*`. Captured at submit; handle-matched apply-drop;
+// reject / cancel teardown.
+// =============================================================================
+
+fn remove_storage_op() -> SegmentOp {
+    SegmentOp::RemoveStorage {
+        storage: factory_client::factory_core::world::StorageIdRef::existing(
+            factory_types::StorageId::new(0),
+            factory_types::StorageGeneration::ZERO,
+        ),
+        cascade: false,
+    }
+}
+
+#[test]
+fn pending_removals_capture_at_submit() {
+    use factory_client::pending_removals::RemovalSpec;
+
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![remove_storage_op()])
+        .unwrap()
+        .request_id;
+
+    let entries: Vec<_> = client.services().pending_removals().iter().collect();
+    assert_eq!(entries.len(), 1, "the Remove* op is captured");
+    assert_eq!(entries[0].key.request_id, request_id);
+    assert_eq!(entries[0].handle, None, "no handle pre-broadcast");
+    assert!(matches!(entries[0].spec, RemovalSpec::Storage(_)));
+    // Non-Remove ops don't land in the removal registry.
+    assert!(
+        factory_client::pending_removals::RemovalSpec::from_op(&SegmentOp::AddFluidNode).is_none()
+    );
+}
+
+#[test]
+fn pending_removals_handle_bound_and_dropped_on_applied() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![remove_storage_op()])
+        .unwrap()
+        .request_id;
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 51);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+    assert_eq!(
+        client
+            .services()
+            .pending_removals()
+            .iter()
+            .next()
+            .unwrap()
+            .handle,
+        Some(handle),
+        "handle bound on the scheduled broadcast",
+    );
+
+    let applied = AppliedSegmentMutation {
+        request_id,
+        handle,
+        segment_id,
+        operations: vec![],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+        op_results: vec![],
+    };
+    client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert!(
+        client.services().pending_removals().is_empty(),
+        "the matching-handle apply drops the removal ghost",
+    );
+}
+
+#[test]
+fn pending_removals_not_dropped_by_cross_client_collision() {
+    // Handle-matched apply-drop: a foreign apply sharing our request_id but
+    // a different handle must not drop our removal ghost.
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![remove_storage_op()])
+        .unwrap()
+        .request_id;
+    let our_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 52);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle: our_handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+
+    let foreign = AppliedSegmentMutation {
+        request_id,
+        handle: ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 888),
+        segment_id,
+        operations: vec![],
+        id_mappings: SegmentIdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+        op_results: vec![],
+    };
+    client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        segment_mutations_applied: Arc::from(vec![foreign]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert_eq!(
+        client.services().pending_removals().iter().count(),
+        1,
+        "cross-client apply with a colliding request_id must NOT drop our removal ghost",
+    );
+}
+
+#[test]
+fn pending_removals_dropped_on_reject_and_cancel() {
+    // Reject drops the entry (keyed by request_id).
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![remove_storage_op()])
+        .unwrap()
+        .request_id;
+    client.process(ClientInput::ReceiveSegmentMutationRejected(
+        SegmentMutationRejected {
+            request_id,
+            error: SegmentMutationErrorKind::SegmentNotAssigned,
+        },
+    ));
+    assert!(
+        client.services().pending_removals().is_empty(),
+        "rejected request drops the removal ghost",
+    );
+
+    // Cancel drops the entry (keyed by handle).
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![remove_storage_op()])
+        .unwrap()
+        .request_id;
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 53);
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: Vec::new(),
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
+    let cancel_at_tick = client.current_tick() + 1;
+    client.process(ClientInput::ReceiveCancelled(Cancelled {
+        handle,
+        reason: CancellationReason::ClientRequested,
+        cancel_at_tick,
+    }));
+    client.process(ClientInput::ReceiveTick {
+        tick: cancel_at_tick,
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert!(
+        client.services().pending_removals().is_empty(),
+        "cancelled mutation drops the removal ghost",
+    );
+}

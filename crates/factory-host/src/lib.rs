@@ -663,9 +663,14 @@ impl ListenHost {
         // `factory_client::reconcile_overlay_with_applied` from
         // `handle_tick_post_sync_phase_inner`; listen-host calls it
         // here.
-        let (overlay, pending_constructions) =
+        let (overlay, pending_constructions, pending_removals) =
             self.client.services_mut().split_overlay_and_pending_mut();
-        dispatch_overlay_events(overlay, pending_constructions, &mut outputs);
+        dispatch_overlay_events(
+            overlay,
+            pending_constructions,
+            pending_removals,
+            &mut outputs,
+        );
         self.sync_render_caches();
         outputs
     }
@@ -1532,6 +1537,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
 pub fn dispatch_overlay_events(
     overlay: &mut factory_client::overlay::OverlayService,
     pending_constructions: &mut factory_client::pending_constructions::PendingConstructions,
+    pending_removals: &mut factory_client::pending_removals::PendingRemovals,
     events: &mut Vec<LocalClientEvent>,
 ) {
     use factory_client::ClientOutput;
@@ -1551,6 +1557,7 @@ pub fn dispatch_overlay_events(
                 // networked `handle_segment_mutation_scheduled_inner`.
                 overlay.rebind_to_handle(*request_id, *handle);
                 pending_constructions.rebind_to_handle(*request_id, *handle);
+                pending_removals.rebind_to_handle(*request_id, *handle);
             }
             LocalClientEvent::SegmentMutationApplied(applied) => {
                 factory_client::reconcile_overlay_with_applied(
@@ -1568,14 +1575,17 @@ pub fn dispatch_overlay_events(
                 // drop a still-in-flight ghost. The handle is bound at
                 // accept time (`SegmentMutationAccepted` → rebind).
                 let _dropped = pending_constructions.drop_by_handle(applied.handle);
+                let _dropped_removals = pending_removals.drop_by_handle(applied.handle);
             }
             LocalClientEvent::SegmentMutationRejected { request_id, .. } => {
                 let _dropped = overlay.drop_request(*request_id);
                 let _dropped_constructions = pending_constructions.drop_request(*request_id);
+                let _dropped_removals = pending_removals.drop_request(*request_id);
             }
             LocalClientEvent::Cancelled { handle, .. } => {
                 let _dropped = overlay.drop_by_handle(*handle);
                 let _dropped_constructions = pending_constructions.drop_by_handle(*handle);
+                let _dropped_removals = pending_removals.drop_by_handle(*handle);
             }
             // WorldMutationAccepted carries a handle for symmetry, but
             // overlay doesn't track power-topology ops today, so no

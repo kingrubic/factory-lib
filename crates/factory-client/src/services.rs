@@ -29,6 +29,7 @@ use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::overlay::OverlayService;
 use crate::pending_constructions::PendingConstructions;
+use crate::pending_removals::PendingRemovals;
 use crate::router_cache::RouterCacheEntry;
 use crate::station_cache::StationCacheEntry;
 use crate::storage_cache::StorageCacheEntry;
@@ -127,6 +128,12 @@ pub struct ClientServices {
     /// overlay but disjoint state. See
     /// [`crate::pending_constructions`] for the design.
     pending_constructions: PendingConstructions,
+    /// In-flight removal-op registry — the twin of
+    /// [`Self::pending_constructions`] for `SegmentOp::Remove*`. Captures
+    /// removals at submit time so the embedder can render a "being torn
+    /// down" affordance without a parallel cache. Same render-only
+    /// lifecycle; see [`crate::pending_removals`].
+    pending_removals: PendingRemovals,
 }
 
 impl ClientServices {
@@ -166,11 +173,13 @@ impl ClientServices {
     ) -> (
         &mut OverlayService,
         &mut PendingConstructions,
+        &mut PendingRemovals,
         OverlayCacheView<'_>,
     ) {
         let Self {
             overlay,
             pending_constructions,
+            pending_removals,
             storage_caches,
             factory_buffer_state_caches,
             station_caches,
@@ -179,6 +188,7 @@ impl ClientServices {
         (
             overlay,
             pending_constructions,
+            pending_removals,
             OverlayCacheView {
                 storage_caches: &*storage_caches,
                 factory_buffer_state_caches: &*factory_buffer_state_caches,
@@ -203,20 +213,37 @@ impl ClientServices {
         &mut self.pending_constructions
     }
 
-    /// Disjoint split of the two render-overlay-adjacent registries
-    /// (`OverlayService` and `PendingConstructions`). Used by the
+    /// Returns the in-flight removal registry. Embedders read this each
+    /// frame to render teardown affordances for player-submitted
+    /// `Remove*` ops that haven't yet been authoritatively applied.
+    pub fn pending_removals(&self) -> &PendingRemovals {
+        &self.pending_removals
+    }
+
+    /// Mutable accessor for the pending-removal registry.
+    pub fn pending_removals_mut(&mut self) -> &mut PendingRemovals {
+        &mut self.pending_removals
+    }
+
+    /// Disjoint split of the render-overlay-adjacent registries
+    /// (`OverlayService` + the two captured-intent registries,
+    /// `PendingConstructions` and `PendingRemovals`). Used by the
     /// per-broadcast lifecycle hooks (apply / reject / cancel /
-    /// scheduled) which mirror state across both registries within
-    /// the same call.
+    /// scheduled) which mirror state across all three within one call.
     pub fn split_overlay_and_pending_mut(
         &mut self,
-    ) -> (&mut OverlayService, &mut PendingConstructions) {
+    ) -> (
+        &mut OverlayService,
+        &mut PendingConstructions,
+        &mut PendingRemovals,
+    ) {
         let Self {
             overlay,
             pending_constructions,
+            pending_removals,
             ..
         } = self;
-        (overlay, pending_constructions)
+        (overlay, pending_constructions, pending_removals)
     }
 
     // === Factory Cache Operations ===

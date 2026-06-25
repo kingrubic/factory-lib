@@ -1,6 +1,6 @@
 # Eager-apply state projection ([#176](https://github.com/richkcho/factory-lib/issues/176))
 
-**Status: Phase 1 IN PROGRESS — storage + factory domains landed (value + config + recipe identity); station + removals remain.**
+**Status: Phase 1 COMPLETE — storage + factory + station projections, recipe identity, `PendingRemovals`, and the handle-match reconcile contract all landed. Phase 2 (pending-entity interaction) deferred as planned.**
 
 ## Implementation status
 
@@ -46,11 +46,32 @@
     mechanism than the plan's "separate registry sibling" framing (no duplicate
     `Recipe`, lifecycle for free). 9 factory tests; full gate green; no wire/protocol/
     save bump.
-- **Remaining fan-out (NOT yet built):** Station domain re-key + projected accessor +
-  config ops; `PendingRemovals` + the handle-match reconcile contract for the
-  *separate-registry* captured-intent/existence drops (`PendingConstructions` /
-  `PendingRemovals`; the recipe-identity overlay-view is already handle-correct) —
-  which also fixes the `PendingConstructions` `request_id`-only drop at `lib.rs:2402`.
+- **Slice 3 — station domain: DONE.** `DomainKey::StationSlot(StationId, slot)` re-keyed
+  to entity grain `Station(StationId)` (completes the re-key — storage/factory already
+  done). Whole-station fold clones the cached `StationInfo` and replays per-slot
+  add/remove value ops (mirroring the authoritative `available = item_count -
+  reserved_outgoing` clamp) + the slot-config ops (`SetStationSlotItemType`/`Mode`,
+  `SetStationSlotLimitConfigId`). `RenderView::projected_station` → `Cow<StationInfo>`
+  (no registry param — direct field arithmetic). 5 tests; config ops ride the existing
+  config-class reconcile.
+- **Slice 4 — handle-match apply-drop fix + `PendingRemovals`: DONE (two commits).**
+  - *Handle-match fix:* the `PendingConstructions` apply-drop keyed on
+    `applied.request_id` (the `lib.rs:2402` bug) → now `drop_by_handle(applied.handle)`
+    in both the networked (`handle_tick_post_sync_phase`) and listen-host
+    (`dispatch_overlay_events`) paths, so a colliding cross-client apply can't
+    prematurely tear down a ghost. Test: cross-client request_id collision.
+  - *`PendingRemovals`:* the twin of `PendingConstructions` for `SegmentOp::Remove*`
+    (`pending_removals.rs` — captures the submitted wire ref so the embedder can render
+    a "being torn down" affordance). Threaded through every lifecycle site alongside its
+    sibling (submit capture, scheduled rebind, **handle-matched** apply-drop, reject /
+    cancel / resync-clear / world-removal / resync-bundle-repopulate; networked +
+    listen-host + both concurrent wrappers). Born handle-correct. 7 tests (capture,
+    handle-bind + apply-drop, cross-client collision, reject + cancel teardown).
+  - Recipe identity needed no separate registry — it rides the overlay-view (slice 2b),
+    already handle-correct via the overlay's existing reconcile.
+
+Full gate green at each commit; pure factory-client (+ factory-host symmetry); no
+factory-core / wire / protocol / save change anywhere in Phase 1.
 
 ---
 
