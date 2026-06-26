@@ -32,7 +32,7 @@ use crate::network::DroneNetwork;
 use crate::segment_spatial_state::SegmentSpatialState;
 use crate::sim::ActiveFlight;
 use crate::transport_cost::TransportCostConfigRegistry;
-use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
+use factory_types::{DroneNetworkId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -266,6 +266,16 @@ pub struct SpatialWorldBundle {
     /// time still applies at the same `apply_at_tick` as every other peer.
     /// Empty until a client-origin ghost request is in flight.
     pub pending_ghost_mutations: Vec<crate::mutation::GhostMutationScheduled>,
+    /// Applied-handle ghost mappings a resyncing/late-joining client needs to
+    /// resolve the `PendingInScheduled` cross-batch refs in its reshipped
+    /// `pending_ghost_mutations` (GH #189 G3b). The spatial-tier sibling of the
+    /// segment family's `WorldSnapshotBundle.handle_id_mappings` — collected from
+    /// the reshipped mutations' referenced handles (see
+    /// `crate::mutation::collect_ghost_referenced_handles`). Carries
+    /// `factory_drone::mutation::GhostIdMappings`, NOT the wire-visible
+    /// `factory_protocol::AppliedMappings`, so `factory_protocol::PROTOCOL_VERSION`
+    /// stays 40. Empty unless a reshipped configure carries a pending ref.
+    pub ghost_handle_mappings: Vec<(ScheduledMutationHandle, crate::mutation::GhostIdMappings)>,
 }
 
 impl fmt::Debug for SpatialWorldBundle {
@@ -298,6 +308,7 @@ impl fmt::Debug for SpatialWorldBundle {
                 "pending_ghost_mutations",
                 &self.pending_ghost_mutations.len(),
             )
+            .field("ghost_handle_mappings", &self.ghost_handle_mappings.len())
             .finish()
     }
 }

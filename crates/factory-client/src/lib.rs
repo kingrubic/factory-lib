@@ -2175,6 +2175,8 @@ pub fn tick_sim_inner(
         addons.spatial_mut(),
         &mut sim_state.requests.scheduled_ghost,
         &mut sim_state.requests.request_to_handle,
+        &mut sim_state.requests.ghost_handle_mappings,
+        &mut sim_state.requests.ghost_handle_mapping_apply_ticks,
     );
     // Power-topology ops apply in the same pre-tick slot as segment
     // mutations. Segment mutations first so connect/disconnect ops
@@ -3559,6 +3561,21 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
             .push(s);
     }
 
+    // Install the ghost-tier handle mappings (GH #189 G3b): the applied
+    // placements a reshipped `ConfigureGhost { ghost: PendingInScheduled }`
+    // needs to resolve locally. Track the resync tick as the apply tick so the
+    // normal `gc_handle_mappings` sweep reclaims them.
+    for (handle, mappings) in spatial.ghost_handle_mappings {
+        sim_state
+            .requests
+            .ghost_handle_mappings
+            .insert(handle, mappings);
+        sim_state
+            .requests
+            .ghost_handle_mapping_apply_ticks
+            .insert(handle, spatial.at_tick);
+    }
+
     // Install handle mappings (terminal Applied entries for
     // pre-snapshot handles referenced by cross-batch refs).
     for (handle, mappings) in bundle.handle_id_mappings {
@@ -4710,6 +4727,9 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     sim_state.requests.request_to_handle.clear();
     sim_state.requests.handle_mappings.clear();
     sim_state.requests.handle_mapping_apply_ticks.clear();
+    // GH #189 G3b: the ghost-tier mapping mirror is per-session too.
+    sim_state.requests.ghost_handle_mappings.clear();
+    sim_state.requests.ghost_handle_mapping_apply_ticks.clear();
     // Drop any stashed drone bundle — it is per-session
     // state referencing the disconnecting session's universe. A disconnect
     // can land between a `ReceiveAddonTick` (stash) and its paired

@@ -16,12 +16,15 @@
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::{ConstructionSpec, Universe};
-use factory_drone::mutation::{GhostIdRef, GhostOp, GhostWireApplyError, apply_wire_ghost_batch};
+use factory_drone::mutation::{
+    GhostIdMappings, GhostIdRef, GhostOp, GhostRefResolutionError, GhostWireApplyError,
+    apply_wire_ghost_batch, collect_ghost_referenced_handles, resolve_ghost_cross_batch_refs,
+};
 use factory_drone::{
     CONSTRUCTION_BUILD_TICKS, ConstructionEvent, GhostArrays, GhostId, GhostState, SpatialSim,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{SegmentId, WorldId};
+use factory_types::{ScheduledMutationHandle, SegmentId, WorldId};
 
 /// A storage-only segment + a freshly-`new()` server `SpatialSim` (no
 /// drone networks ⇒ the scheduler is a pure no-op, so a server and a
@@ -268,7 +271,8 @@ fn apply_wire_ghost_batch_places_and_enqueues() {
             4,
         ),
     ];
-    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, world, ops, apply_tick).unwrap();
+    let outcome =
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, ops, apply_tick).unwrap();
 
     assert!(outcome.operation_failures.is_empty());
     let g0 = GhostId::from_segment(segment, 0);
@@ -310,7 +314,7 @@ fn apply_wire_ghost_batch_unknown_segment_is_per_op_failure() {
         place(ConstructionSpec::FluidNode, bogus, 1, 1), // op 0: unknown segment
         place(ConstructionSpec::FluidNode, segment, 2, 2), // op 1: valid
     ];
-    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, world, ops, 5).unwrap();
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, ops, 5).unwrap();
 
     assert_eq!(outcome.operation_failures.len(), 1);
     assert_eq!(outcome.operation_failures[0].0, 0, "op 0 failed");
@@ -334,7 +338,8 @@ fn apply_wire_ghost_batch_world_missing_aborts() {
     let mut spatial = SpatialSim::new();
     let (universe, _world, segment) = build_universe_with_segment(&mut spatial);
     let ops = vec![place(ConstructionSpec::FluidNode, segment, 1, 1)];
-    let err = apply_wire_ghost_batch(&universe, &mut spatial, WorldId(999), ops, 5).unwrap_err();
+    let err =
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), WorldId(999), ops, 5).unwrap_err();
     assert_eq!(err, GhostWireApplyError::WorldMissing);
     // Nothing placed.
     assert!(
@@ -376,8 +381,8 @@ fn apply_wire_ghost_batch_deterministic_across_peers() {
             4,
         ),
     ];
-    let out_s = apply_wire_ghost_batch(&u_server, &mut server, world, ops.clone(), 7).unwrap();
-    let out_m = apply_wire_ghost_batch(&u_mirror, &mut mirror, world, ops, 7).unwrap();
+    let out_s = apply_wire_ghost_batch(&u_server, &mut server, &(), world, ops.clone(), 7).unwrap();
+    let out_m = apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, ops, 7).unwrap();
 
     assert_eq!(
         out_s.id_mappings.placements, out_m.id_mappings.placements,
@@ -412,12 +417,12 @@ fn apply_wire_ghost_batch_configure_replaces_spec() {
     let mut spatial = SpatialSim::new();
     let (universe, world, segment) = build_universe_with_segment(&mut spatial);
     let place_ops = vec![place(ConstructionSpec::FluidNode, segment, 1, 2)];
-    apply_wire_ghost_batch(&universe, &mut spatial, world, place_ops, 5).unwrap();
+    apply_wire_ghost_batch(&universe, &mut spatial, &(), world, place_ops, 5).unwrap();
     let g0 = GhostId::from_segment(segment, 0);
 
     let new_spec = ConstructionSpec::PassiveFluidSource { rate: 42 };
     let cfg_ops = vec![configure(g0, 0, new_spec.clone())];
-    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, world, cfg_ops, 6).unwrap();
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, cfg_ops, 6).unwrap();
 
     assert!(outcome.operation_failures.is_empty(), "configure succeeded");
     assert!(
@@ -451,6 +456,7 @@ fn apply_wire_ghost_batch_configure_stale_generation_fails() {
     apply_wire_ghost_batch(
         &universe,
         &mut spatial,
+        &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
         5,
@@ -462,6 +468,7 @@ fn apply_wire_ghost_batch_configure_stale_generation_fails() {
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,
+        &(),
         world,
         vec![configure(g0, 1, ConstructionSpec::FluidNode)],
         6,
@@ -489,6 +496,7 @@ fn apply_wire_ghost_batch_configure_unknown_ghost_fails() {
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,
+        &(),
         world,
         vec![configure(phantom, 0, ConstructionSpec::FluidNode)],
         5,
@@ -516,6 +524,7 @@ fn apply_wire_ghost_batch_configure_locked_on_construction() {
     apply_wire_ghost_batch(
         &universe,
         &mut spatial,
+        &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
         5,
@@ -529,6 +538,7 @@ fn apply_wire_ghost_batch_configure_locked_on_construction() {
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,
+        &(),
         world,
         vec![configure(g0, 0, new_spec)],
         6,
@@ -562,6 +572,7 @@ fn apply_wire_ghost_batch_configure_copy_paste_deterministic_across_peers() {
         apply_wire_ghost_batch(
             &u,
             spatial,
+            &(),
             world,
             vec![
                 place(ConstructionSpec::FluidNode, seg, 1, 1),
@@ -588,12 +599,202 @@ fn apply_wire_ghost_batch_configure_copy_paste_deterministic_across_peers() {
         configure(g0, 0, ConstructionSpec::PassiveFluidSource { rate: 1 }),
         configure(g1, 0, ConstructionSpec::PassiveFluidSource { rate: 1 }),
     ];
-    let os = apply_wire_ghost_batch(&u_server, &mut server, world, paste.clone(), 9).unwrap();
-    let om = apply_wire_ghost_batch(&u_mirror, &mut mirror, world, paste, 9).unwrap();
+    let os = apply_wire_ghost_batch(&u_server, &mut server, &(), world, paste.clone(), 9).unwrap();
+    let om = apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, paste, 9).unwrap();
     assert!(os.operation_failures.is_empty() && om.operation_failures.is_empty());
     assert_eq!(
         server.state_hash(&u_server),
         mirror.state_hash(&u_mirror),
         "peers converge byte-identical after the same copy-paste configure batch"
+    );
+}
+
+// =============================================================================
+// Cross-batch ghost refs — the spatial-tier resolver (GH #189 G3b)
+// =============================================================================
+
+const H1: ScheduledMutationHandle = ScheduledMutationHandle(1);
+
+fn configure_pending(
+    handle: ScheduledMutationHandle,
+    op_index: u16,
+    spec: ConstructionSpec,
+) -> GhostOp {
+    GhostOp::ConfigureGhost {
+        ghost: GhostIdRef::PendingInScheduled { handle, op_index },
+        spec,
+    }
+}
+
+/// `resolve_ghost_cross_batch_refs` rewrites a `PendingInScheduled` ref to
+/// `External` against the handle's applied placements, leaving `PlaceGhost`
+/// (no ref) untouched and returning no failures.
+#[test]
+fn resolve_ghost_cross_batch_refs_rewrites_pending_to_external() {
+    let seg = SegmentId::new(0, 0);
+    let g = GhostId::from_segment(seg, 4);
+    let mut lookup = std::collections::HashMap::new();
+    lookup.insert(
+        H1,
+        GhostIdMappings {
+            placements: vec![(0, g, 7)], // op_index 0 -> ghost g, generation 7
+        },
+    );
+    let mut ops = vec![
+        place(ConstructionSpec::FluidNode, seg, 1, 1),
+        configure_pending(H1, 0, ConstructionSpec::FluidNode),
+    ];
+    let failures = resolve_ghost_cross_batch_refs(&mut ops, &lookup);
+    assert!(failures.is_empty(), "the ref resolved");
+    assert_eq!(
+        ops[1],
+        GhostOp::ConfigureGhost {
+            ghost: GhostIdRef::External {
+                id: g,
+                generation: 7
+            },
+            spec: ConstructionSpec::FluidNode,
+        },
+        "PendingInScheduled rewritten to External{{g, 7}}"
+    );
+}
+
+/// An unresolvable ref (unknown handle, or `op_index` past the handle's
+/// placements) is left unrewritten and reported as `UnresolvedHandle`.
+#[test]
+fn resolve_ghost_cross_batch_refs_unresolved_handle() {
+    let seg = SegmentId::new(0, 0);
+    // Empty lookup ⇒ H1 is unknown.
+    let lookup: std::collections::HashMap<ScheduledMutationHandle, GhostIdMappings> =
+        std::collections::HashMap::new();
+    let mut ops = vec![configure_pending(H1, 0, ConstructionSpec::FluidNode)];
+    let failures = resolve_ghost_cross_batch_refs(&mut ops, &lookup);
+    assert_eq!(
+        failures,
+        vec![(
+            0,
+            GhostRefResolutionError::UnresolvedHandle {
+                handle: H1,
+                op_index: 0
+            }
+        )]
+    );
+    // op_index past the placements is also unresolved.
+    let mut lookup2 = std::collections::HashMap::new();
+    lookup2.insert(
+        H1,
+        GhostIdMappings {
+            placements: vec![(0, GhostId::from_segment(seg, 0), 0)],
+        },
+    );
+    let mut ops2 = vec![configure_pending(H1, 5, ConstructionSpec::FluidNode)];
+    let failures2 = resolve_ghost_cross_batch_refs(&mut ops2, &lookup2);
+    assert_eq!(failures2.len(), 1, "op_index 5 not in the placements");
+}
+
+/// `collect_ghost_referenced_handles` finds every `PendingInScheduled` handle
+/// (for the resync reship), ignoring `External` + `PlaceGhost`.
+#[test]
+fn collect_ghost_referenced_handles_finds_pending() {
+    let seg = SegmentId::new(0, 0);
+    let ops = vec![
+        place(ConstructionSpec::FluidNode, seg, 1, 1),
+        configure_pending(H1, 0, ConstructionSpec::FluidNode),
+        configure(
+            GhostId::from_segment(seg, 0),
+            0,
+            ConstructionSpec::FluidNode,
+        ), // External
+    ];
+    let mut out = Vec::new();
+    collect_ghost_referenced_handles(&ops, &mut out);
+    assert_eq!(out, vec![H1]);
+}
+
+/// End-to-end through `apply_wire_ghost_batch`: a `ConfigureGhost` carrying a
+/// `PendingInScheduled` ref resolves against the lookup and applies (the spec is
+/// replaced on the referenced ghost). Both peers run the same fn ⇒ lockstep.
+#[test]
+fn apply_wire_ghost_batch_configure_via_pending_in_scheduled() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    // Place a ghost (slot 0, gen 0) via a prior "batch"; stash its mappings
+    // under H1 (what the server's AppliedGhost terminal / client mirror holds).
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+        5,
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+    let mut lookup = std::collections::HashMap::new();
+    lookup.insert(
+        H1,
+        GhostIdMappings {
+            placements: vec![(0, g0, 0)],
+        },
+    );
+
+    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 11 };
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &lookup,
+        world,
+        vec![configure_pending(H1, 0, new_spec.clone())],
+        6,
+    )
+    .unwrap();
+    assert!(
+        outcome.operation_failures.is_empty(),
+        "the pending ref resolved + the configure applied"
+    );
+    // The broadcast echo keeps the PRE-rewrite PendingInScheduled form (so every
+    // recipient re-runs the resolver).
+    assert_eq!(
+        outcome.operations[0],
+        configure_pending(H1, 0, new_spec.clone()),
+        "echo is the pre-rewrite op"
+    );
+    let arc = spatial.segment_spatial(segment).unwrap();
+    assert_eq!(
+        arc.lock().unwrap().ghosts().spec(0),
+        Some(&new_spec),
+        "the resolved ghost's spec was replaced"
+    );
+}
+
+/// An unresolvable `PendingInScheduled` at apply time is a per-op
+/// `UnresolvedHandle` failure (the op is skipped), surfaced with
+/// `is_dependency_failure = true`.
+#[test]
+fn apply_wire_ghost_batch_configure_unresolved_pending_fails() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, _segment) = build_universe_with_segment(&mut spatial);
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(), // empty store ⇒ H1 unresolved
+        world,
+        vec![configure_pending(H1, 0, ConstructionSpec::FluidNode)],
+        6,
+    )
+    .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert_eq!(outcome.operation_failures[0].0, 0);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("UnresolvedHandle"),
+        "got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+    assert!(
+        outcome.operation_failures[0].1.is_dependency_failure,
+        "a cross-batch resolution failure is a dependency failure"
     );
 }

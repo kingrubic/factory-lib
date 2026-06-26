@@ -79,8 +79,8 @@ pub(crate) fn apply_dirty_segment_effects(
 /// the server's liveness-timeout disconnect window, so anything older
 /// can't be reached by any still-connected participant's in-flight
 /// cross-batch ref.
-fn gc_handle_mappings(
-    handle_mappings: &mut HashMap<ScheduledMutationHandle, AppliedMappings>,
+fn gc_handle_mappings<V>(
+    handle_mappings: &mut HashMap<ScheduledMutationHandle, V>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
     current_tick: Ticks,
 ) {
@@ -341,17 +341,30 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
 /// `WorldMissing` (the request's world removed between schedule and apply)
 /// the local apply no-ops — the server emits
 /// `BroadcastCancelled(ApplyFailed)` for the same case.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_scheduled_ghost_mutations_impl(
     universe: &mut Universe,
     spatial: &mut SpatialSim,
     scheduled: &mut BTreeMap<Ticks, Vec<factory_drone::mutation::GhostMutationScheduled>>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
+    ghost_handle_mappings: &mut HashMap<
+        ScheduledMutationHandle,
+        factory_drone::mutation::GhostIdMappings,
+    >,
+    ghost_handle_mapping_apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
 ) {
     let apply_tick = universe.current_tick() + 1;
     let mutations = drain_due_scheduled(scheduled, apply_tick, "ghost mutations");
     if mutations.is_empty() {
         return;
     }
+    // GC stale mapping entries (same liveness window as the segment family),
+    // mirroring `apply_scheduled_mutations_impl`.
+    gc_handle_mappings(
+        ghost_handle_mappings,
+        ghost_handle_mapping_apply_ticks,
+        apply_tick,
+    );
 
     for mutation in mutations {
         let request_id = mutation.request_id;
@@ -370,12 +383,15 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
         }
 
         // Single source of truth: same function the server's
-        // `apply_pending_ghost_mutations_impl` calls. NOTE: pass
+        // `apply_pending_ghost_mutations_impl` calls — with this client's
+        // `ghost_handle_mappings` mirror so the cross-batch resolver resolves
+        // `PendingInScheduled` refs locally (GH #189 G3b). NOTE: pass
         // `apply_tick` (sets each placed ghost's wake_at_tick). Load-bearing
         // for lockstep determinism.
         match factory_drone::mutation::apply_wire_ghost_batch(
             universe,
             spatial,
+            &*ghost_handle_mappings,
             world_id,
             mutation.operations,
             apply_tick,
@@ -393,6 +409,13 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
                         outcome.operation_failures.len(),
                     );
                 }
+                // Record this batch's allocated GhostIds so a same-tick / later
+                // `PendingInScheduled` ref resolves against this handle (the
+                // mirror of the server's `index_transition_applied_ghost`).
+                // Insert even on partial failure — any op that placed got a
+                // real id later cross-batch refs need.
+                ghost_handle_mappings.insert(handle, outcome.id_mappings);
+                ghost_handle_mapping_apply_ticks.insert(handle, apply_tick);
             }
             Err(factory_drone::mutation::GhostWireApplyError::WorldMissing) => {
                 tracing::warn!(

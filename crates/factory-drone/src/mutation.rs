@@ -401,9 +401,11 @@ pub fn apply_wire_spatial_segment_batch(
 /// `ConfigureGhost` / `CancelGhost` self-locates the segment + the per-segment
 /// [`GhostArrays`](crate::GhostArrays) slot with no cross-segment ambiguity.
 ///
-/// **G3a is `External`-only** — the cross-batch `PendingInScheduled`
-/// variant (a ref to a ghost placed by an earlier still-pending batch, resolved
-/// by the spatial-tier resolver pre-pass) lands in GH #189 G3b.
+/// Two variants (the **non-removal** subset of the segment family's `*IdRef`
+/// contract — there is no in-batch `Pending`, §3.3 of the design): `External`
+/// for an already-applied ghost, `PendingInScheduled` for a ghost placed by an
+/// earlier **still-pending** batch (resolved to `External` by
+/// [`resolve_ghost_cross_batch_refs`] before apply).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GhostIdRef {
     /// Ref to an already-applied ghost. `generation` is the
@@ -411,6 +413,18 @@ pub enum GhostIdRef {
     /// apply against the live slot (`is_active_slot && generations[seq] ==
     /// generation`) — a stale ref (slot reused) fails the op.
     External { id: GhostId, generation: u16 },
+    /// Cross-batch ref to a ghost placed by an earlier **still-pending**
+    /// `PlaceGhost` batch (GH #189 G3b): the `handle` of that scheduled batch +
+    /// the 0-based `op_index` of the `PlaceGhost` within it. The spatial-tier
+    /// resolver pre-pass ([`resolve_ghost_cross_batch_refs`]) rewrites this to
+    /// `External { id, generation }` by projecting the handle's
+    /// [`GhostIdMappings`] before apply; an unresolvable ref (unknown /
+    /// not-yet-applied / failed handle, or `op_index` out of range) surfaces as
+    /// a per-op failure and the op is skipped.
+    PendingInScheduled {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
+    },
 }
 
 /// Ghost-tier player mutation wire op family (GH #189). **World-scoped** —
@@ -607,6 +621,147 @@ pub enum SpatialAddonRejected {
 }
 
 // =============================================================================
+// Ghost cross-batch ref resolver (GH #189 G3b) — the spatial-tier analog of
+// `factory_protocol::resolver`, kept ENTIRELY off the segment tier so
+// `factory_protocol::PROTOCOL_VERSION` stays 40 (the wire-visible
+// `AppliedMappings` enum gains no `Ghost` variant).
+// =============================================================================
+
+/// Read-only view over a participant's ghost-handle-mappings mirror. The
+/// resolver projects a [`GhostIdRef::PendingInScheduled`] ref's
+/// `(handle, op_index)` against the applied placements of `handle`. Sibling of
+/// `factory_protocol::resolver::HandleMappingLookup`, narrower (ghosts are a
+/// single world-scoped tier — no cross-segment / cross-scope contract; a
+/// foreign-world ref is caught at apply by the `External` segment-in-world
+/// check, §4.2 of the design).
+pub trait GhostHandleMappingLookup {
+    /// The applied placements for a ghost handle whose apply succeeded, else
+    /// `None` (unknown / still-scheduled / failed handle).
+    fn get_applied_ghost_mapping(
+        &self,
+        handle: ScheduledMutationHandle,
+    ) -> Option<&GhostIdMappings>;
+}
+
+/// Empty-store impl — for callers with no cross-batch refs to resolve (tests,
+/// parity scenarios, and any `External`-only batch). Every `PendingInScheduled`
+/// ref resolves to `UnresolvedHandle`.
+impl GhostHandleMappingLookup for () {
+    fn get_applied_ghost_mapping(
+        &self,
+        _handle: ScheduledMutationHandle,
+    ) -> Option<&GhostIdMappings> {
+        None
+    }
+}
+
+/// Bare-map impl on the client's wire-shape mirror
+/// (`HashMap<ScheduledMutationHandle, GhostIdMappings>`), populated at local
+/// ghost-apply time. The server uses a `HandleIndexView`-style adapter instead
+/// (its mappings live in the per-handle lifecycle entry).
+impl GhostHandleMappingLookup
+    for std::collections::HashMap<ScheduledMutationHandle, GhostIdMappings>
+{
+    fn get_applied_ghost_mapping(
+        &self,
+        handle: ScheduledMutationHandle,
+    ) -> Option<&GhostIdMappings> {
+        self.get(&handle)
+    }
+}
+
+/// Per-op cross-batch ref resolution failure (GH #189 G3b). Rendered into a
+/// [`GhostOperationFailureInfo`] (`is_dependency_failure = true`) by
+/// `apply_wire_ghost_batch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GhostRefResolutionError {
+    /// The referenced handle is unknown / still-scheduled / failed, or its
+    /// applied placements have no entry at `op_index` (the referenced
+    /// `PlaceGhost` op itself failed).
+    UnresolvedHandle {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
+    },
+}
+
+/// Rewrites every [`GhostIdRef::PendingInScheduled`] ref on `ops` to
+/// [`GhostIdRef::External`] where the referenced handle applied successfully
+/// (GH #189 G3b). Rewrites in place; returns the per-op `(op_index, error)` for
+/// refs that could not be resolved — the caller skips those ops. A single
+/// shallow pass (each [`GhostOp`] carries at most one ref, checked directly), so
+/// unlike the segment resolver there is no deep nested-ref structure and no
+/// `has_cross_batch_refs` pre-scan; an all-`External` / `PlaceGhost`-only batch
+/// returns an empty `Vec` after the trivial walk. Mirrors
+/// `factory_protocol::resolver::resolve_cross_batch_refs`; run by **both** server
+/// and client (against a byte-identical mapping set) so the effective ops are
+/// identical — load-bearing for lockstep.
+///
+/// **Same-tick** cross-batch resolution works because the apply drains its tick
+/// bucket handle-sorted and records each applied handle's mappings into the
+/// lookup *before* the next handle's resolver runs (the place batch has the
+/// lower handle, so its mappings are visible to a same-tick configure batch).
+pub fn resolve_ghost_cross_batch_refs<H: GhostHandleMappingLookup>(
+    ops: &mut [GhostOp],
+    lookup: &H,
+) -> Vec<(u32, GhostRefResolutionError)> {
+    let mut failures: Vec<(u32, GhostRefResolutionError)> = Vec::new();
+    for (i, op) in ops.iter_mut().enumerate() {
+        let op_index = i as u32;
+        // Only ops carrying a ref participate; `PlaceGhost` has none.
+        let ghost_ref: Option<&mut GhostIdRef> = match op {
+            GhostOp::PlaceGhost { .. } => None,
+            GhostOp::ConfigureGhost { ghost, .. } => Some(ghost),
+        };
+        let Some(r) = ghost_ref else { continue };
+        if let GhostIdRef::PendingInScheduled {
+            handle,
+            op_index: ref_op,
+        } = *r
+        {
+            match resolve_one_ghost_ref(lookup, handle, ref_op) {
+                Ok((id, generation)) => *r = GhostIdRef::External { id, generation },
+                Err(e) => failures.push((op_index, e)),
+            }
+        }
+    }
+    failures
+}
+
+/// Projects a single `(handle, op_index)` against `handle`'s applied placements.
+fn resolve_one_ghost_ref<H: GhostHandleMappingLookup>(
+    lookup: &H,
+    handle: ScheduledMutationHandle,
+    op_index: u16,
+) -> Result<(GhostId, u16), GhostRefResolutionError> {
+    if let Some(mappings) = lookup.get_applied_ghost_mapping(handle) {
+        for (pi, ghost_id, generation) in &mappings.placements {
+            if *pi == op_index as u32 {
+                return Ok((*ghost_id, *generation));
+            }
+        }
+    }
+    Err(GhostRefResolutionError::UnresolvedHandle { handle, op_index })
+}
+
+/// Walks `ops` and extends `out` with every [`ScheduledMutationHandle`] named by
+/// a [`GhostIdRef::PendingInScheduled`] ref (GH #189 G3b). The server's spatial
+/// resync path uses this to decide which applied-handle [`GhostIdMappings`] to
+/// reship so a resyncing client resolves its pending cross-batch refs locally
+/// (the `SpatialWorldBundle.ghost_handle_mappings` analog of the segment
+/// family's `collect_referenced_handles` → `handle_id_mappings`).
+pub fn collect_ghost_referenced_handles(ops: &[GhostOp], out: &mut Vec<ScheduledMutationHandle>) {
+    for op in ops {
+        if let GhostOp::ConfigureGhost {
+            ghost: GhostIdRef::PendingInScheduled { handle, .. },
+            ..
+        } = op
+        {
+            out.push(*handle);
+        }
+    }
+}
+
+// =============================================================================
 // apply_wire_ghost_batch — the ghost apply pipeline
 // =============================================================================
 
@@ -659,18 +814,47 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 /// `wake_at_tick` is set at apply time to `apply_tick + CONSTRUCTION_BUILD_TICKS`
 /// — identical on every peer (`apply_tick` is identical) — and the unchanged G1
 /// server-only timer scan fires the build.
-pub fn apply_wire_ghost_batch(
+pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
     universe: &Universe,
     spatial: &mut SpatialSim,
+    ghost_handle_lookup: &H,
     world_id: WorldId,
-    operations: Vec<GhostOp>,
+    mut operations: Vec<GhostOp>,
     apply_tick: Ticks,
 ) -> Result<AppliedGhostOutcome, GhostWireApplyError> {
     if universe.world(world_id).is_none() {
         return Err(GhostWireApplyError::WorldMissing);
     }
     let wake_at_tick = apply_tick.saturating_add(CONSTRUCTION_BUILD_TICKS);
-    let mut failures: Vec<(u32, GhostOperationFailureInfo)> = Vec::new();
+    // Echo the PRE-rewrite ops back to the broadcast caller so each participant
+    // can run the resolver independently against its own mirror (lockstep) —
+    // mirrors the segment family's `broadcast_operations` (lib.rs apply path).
+    let broadcast_operations = operations.clone();
+    // Cross-batch resolver pre-pass (GH #189 G3b): rewrite resolvable
+    // `PendingInScheduled` refs to `External` in place; unresolved refs become
+    // per-op `UnresolvedHandle` failures (the op stays `PendingInScheduled` and
+    // is skipped by the walk below). Seeds `failures` in op order.
+    let mut failures: Vec<(u32, GhostOperationFailureInfo)> =
+        resolve_ghost_cross_batch_refs(&mut operations, ghost_handle_lookup)
+            .into_iter()
+            .map(
+                |(
+                    op_index,
+                    GhostRefResolutionError::UnresolvedHandle {
+                        handle,
+                        op_index: ref_op,
+                    },
+                )| {
+                    (
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnresolvedHandle({:?}, op_index={})", handle, ref_op),
+                            is_dependency_failure: true,
+                        },
+                    )
+                },
+            )
+            .collect();
     let mut placements: Vec<(u32, GhostId, u16)> = Vec::new();
     for (op_index, op) in operations.iter().enumerate() {
         let op_index = op_index as u32;
@@ -708,10 +892,14 @@ pub fn apply_wire_ghost_batch(
                     spatial.place_ghost(world_id, *segment, spec.clone(), *coords, wake_at_tick);
                 placements.push((op_index, ghost_id, generation));
             }
-            GhostOp::ConfigureGhost {
-                ghost: GhostIdRef::External { id, generation },
-                spec,
-            } => {
+            GhostOp::ConfigureGhost { ghost, spec } => {
+                // After the resolver pre-pass an unresolved `PendingInScheduled`
+                // ref stays unrewritten; its `UnresolvedHandle` failure is
+                // already in `failures`, so skip (no double-report).
+                let (id, generation) = match ghost {
+                    GhostIdRef::External { id, generation } => (id, generation),
+                    GhostIdRef::PendingInScheduled { .. } => continue,
+                };
                 // (1) Segment live AND in this world — covers a tombstoned
                 // segment and a cross-world ref uniformly (the `GhostId`
                 // self-locates its segment; a foreign-world ghost's segment is
@@ -788,8 +976,17 @@ pub fn apply_wire_ghost_batch(
             }
         }
     }
+    // Resolver failures (seeded first, in op order) + walk failures (appended
+    // in op order) are each op-ordered but interleaved; a stable sort by
+    // `op_index` restores the global op order (deterministic ⇒ byte-identical
+    // on every peer). An op is either resolver-failed or walk-processed, never
+    // both, so there are no duplicate keys.
+    failures.sort_by_key(|(op_index, _)| *op_index);
     Ok(AppliedGhostOutcome {
-        operations,
+        // Echo the PRE-rewrite ops (with `PendingInScheduled` intact) so the
+        // broadcast caller's recipients re-run the resolver against their own
+        // mirror — the segment family's `broadcast_operations` contract.
+        operations: broadcast_operations,
         operation_failures: failures,
         id_mappings: GhostIdMappings { placements },
     })

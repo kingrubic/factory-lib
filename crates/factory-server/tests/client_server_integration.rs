@@ -9594,3 +9594,157 @@ fn client_origin_ghost_configure_locked_out_after_build_start_two_clients() {
         );
     }
 }
+
+/// GH #189 G3b cross-batch — a client places a ghost and, **before that place
+/// applies**, submits a `ConfigureGhost` referencing it by
+/// `GhostIdRef::PendingInScheduled { handle }`. Both batches apply at the same
+/// tick (handle-sorted: the place's lower handle records its `GhostIdMappings`
+/// first, so the configure's resolver resolves the ref that same tick) on the
+/// server AND both clients. The reconfigured Router builds (not the placed
+/// Storage); `world_state_hash` converges every tick — the lockstep bar for the
+/// cross-batch resolver.
+#[test]
+fn client_origin_ghost_cross_batch_configure_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+    let router_before = server.universe().router_count(segment_id).unwrap();
+
+    // Place batch (request 0). Read the server-allocated handle back from the
+    // ghost scheduled broadcast so the configure batch can name it.
+    let place = factory_drone::mutation::GhostMutationRequest {
+        request_id: 0,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
+            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(7, 7),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(place)),
+    });
+    let place_handle = outs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastAddonScheduled { payload, .. } => {
+                match decode_addon_frame::<factory_drone::mutation::SpatialAddonScheduled>(payload)
+                {
+                    Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(s))
+                        if s.request_id == 0 =>
+                    {
+                        Some(s.handle)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .expect("place broadcast carries the server-allocated handle");
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+
+    // Configure batch (request 1), SAME tick (before any force_tick), referencing
+    // the still-pending place via PendingInScheduled. Same `apply_at_tick` as the
+    // place ⇒ resolved same-tick via the handle-sorted incremental mappings.
+    let configured = ConstructionSpec::Router(factory_core::world::mutation::RouterSpec {
+        priority_input_count: 1,
+        rr_input_count: 0,
+        priority_output_count: 1,
+        rr_output_count: 0,
+    });
+    let cfg_req = factory_drone::mutation::GhostMutationRequest {
+        request_id: 1,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::ConfigureGhost {
+            ghost: factory_drone::mutation::GhostIdRef::PendingInScheduled {
+                handle: place_handle,
+                op_index: 0,
+            },
+            spec: configured.clone(),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+            cfg_req,
+        )),
+    });
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+    assert_two_client_converge(&server, &a, &b, world, "after cross-batch schedule");
+
+    let spec_of = |s: &factory_drone::SpatialSim| -> Option<ConstructionSpec> {
+        s.segment_spatial(segment_id)
+            .and_then(|arc| arc.lock().unwrap().ghosts().spec(0).cloned())
+    };
+    let mut replicated_seen = false;
+    let mut built_tick = None;
+    for i in 0..60 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        // Once placed+configured, the resolved Router spec is replicated to every
+        // peer (the cross-batch ref resolved identically on all three).
+        if !replicated_seen && spec_of(server.spatial()).as_ref() == Some(&configured) {
+            assert_eq!(
+                spec_of(a.spatial()).as_ref(),
+                Some(&configured),
+                "A (tick {i})"
+            );
+            assert_eq!(
+                spec_of(b.spatial()).as_ref(),
+                Some(&configured),
+                "B (tick {i})"
+            );
+            replicated_seen = true;
+        }
+        if server.universe().router_count(segment_id).unwrap() > router_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+    assert!(
+        replicated_seen,
+        "the cross-batch-resolved Router spec replicated to every peer"
+    );
+    assert!(built_tick.is_some(), "the configured born-config Add built");
+    for (name, rc, sc) in [
+        (
+            "server",
+            server.universe().router_count(segment_id).unwrap(),
+            server.universe().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "A",
+            a.world(world).unwrap().router_count(segment_id).unwrap(),
+            a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "B",
+            b.world(world).unwrap().router_count(segment_id).unwrap(),
+            b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            rc,
+            router_before + 1,
+            "{name} built the cross-batch-configured Router"
+        );
+        assert_eq!(
+            sc, storage_before,
+            "{name} did NOT build the placed Storage"
+        );
+    }
+}

@@ -102,6 +102,19 @@ pub struct ClientRequestBookkeeping {
     /// alongside rather than on `SegmentIdMappings` so the wire-format type
     /// stays untouched.
     pub handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
+    /// Ghost-tier sibling of [`Self::handle_mappings`] (GH #189 G3b): mirrors the
+    /// server's `HandleIndexEntry::AppliedGhost { mappings }`, populated at local
+    /// ghost-apply time from each batch's allocated
+    /// [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings). Read by the
+    /// spatial-tier `factory_drone::mutation::resolve_ghost_cross_batch_refs`
+    /// pre-pass so a client resolves a `PendingInScheduled` ghost ref locally
+    /// (lockstep). Rehydrated on resync from
+    /// `SpatialWorldBundle.ghost_handle_mappings`.
+    pub ghost_handle_mappings:
+        HashMap<ScheduledMutationHandle, factory_drone::mutation::GhostIdMappings>,
+    /// Apply tick per entry in [`Self::ghost_handle_mappings`] for the same GC
+    /// sweep as [`Self::handle_mapping_apply_ticks`].
+    pub ghost_handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
 }
 
 /// Ack for a submission that made it to the wire. Carries the

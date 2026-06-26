@@ -601,21 +601,23 @@ enum HandleIndexEntry {
         applied_at_tick: Ticks,
         originator: Option<ClientHandle>,
     },
-    /// A ghost-tier mutation applied (GH #189 G2). Server-internal terminal
-    /// marker — it carries **no** [`AppliedMappings`] because G2 has no
-    /// cross-batch ghost refs (`PlaceGhost` references nothing), so the
-    /// cross-batch resolver never needs ghost mappings and ghost handles
-    /// are never reshipped in the resync `handle_id_mappings`. The wire
-    /// `AppliedGhostMutation.id_mappings` is the originator's id-learning +
-    /// cross-check channel instead. Kept distinct from [`Self::Applied`]
-    /// (no `AppliedMappings` to store) and [`Self::Failed`] (a successful
-    /// apply, not a failure); GC + cancel-ownership treat it like any other
-    /// terminal entry. Avoiding an `AppliedMappings::Ghost` variant keeps
-    /// `factory_protocol::PROTOCOL_VERSION` untouched (that enum is
-    /// wire-visible via `WorldSnapshotBundle.handle_id_mappings`).
+    /// A ghost-tier mutation applied (GH #189 G2/G3b). Server-internal terminal
+    /// marker carrying the allocated [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings)
+    /// (GH #189 G3b — a `factory-drone` type, **not** the wire-visible
+    /// `factory_protocol::AppliedMappings`, so `factory_protocol::PROTOCOL_VERSION`
+    /// stays 40). The ghost cross-batch resolver
+    /// (`factory_drone::mutation::resolve_ghost_cross_batch_refs`) projects these
+    /// for a `PendingInScheduled` ref via the [`GhostHandleIndexView`] adapter;
+    /// the spatial resync reships them in
+    /// `SpatialWorldBundle.ghost_handle_mappings` (the spatial-tier sibling of the
+    /// segment family's `handle_id_mappings`). Mirrors [`Self::Applied`] (which
+    /// carries `AppliedMappings`); kept distinct from [`Self::Failed`] (a
+    /// successful apply, not a failure); GC + cancel-ownership treat it like any
+    /// other terminal entry.
     AppliedGhost {
         applied_at_tick: Ticks,
         originator: Option<ClientHandle>,
+        mappings: factory_drone::mutation::GhostIdMappings,
     },
 }
 
@@ -2212,13 +2214,17 @@ impl ServerSubsystem {
     }
 
     /// Transitions a ghost-tier entry from `Scheduled` to `AppliedGhost`
-    /// (GH #189 G2). The ghost sibling of [`Self::index_transition_applied`]
-    /// — no [`AppliedMappings`] is stored (G2 has no cross-batch ghost
-    /// refs; the wire `AppliedGhostMutation.id_mappings` carries the ids).
+    /// (GH #189 G2/G3b). The ghost sibling of [`Self::index_transition_applied`],
+    /// storing the allocated [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings)
+    /// so a same-tick / later `PendingInScheduled` ref resolves against this
+    /// handle (GH #189 G3b). Called per-mutation in the handle-sorted apply
+    /// drain, so a lower-handle place batch's mappings are recorded before a
+    /// higher-handle configure batch's resolver runs that same tick.
     fn index_transition_applied_ghost(
         &mut self,
         handle: ScheduledMutationHandle,
         applied_at_tick: Ticks,
+        mappings: factory_drone::mutation::GhostIdMappings,
     ) {
         let Some(entry) = self.handle_index.get_mut(&handle) else {
             debug_assert!(
@@ -2231,6 +2237,7 @@ impl ServerSubsystem {
         *entry = HandleIndexEntry::AppliedGhost {
             applied_at_tick,
             originator,
+            mappings,
         };
     }
 
@@ -3085,6 +3092,35 @@ pub fn build_spatial_world_bundle(
         .map(|m| m.wire.clone())
         .collect();
 
+    // A reshipped `ConfigureGhost { ghost: PendingInScheduled { handle } }` needs
+    // `handle`'s applied ghost mappings to resolve locally on the resync client
+    // (GH #189 G3b) — the spatial-tier analog of the segment family's
+    // `handle_id_mappings`. Collect the referenced handles, dedup, and project
+    // the `AppliedGhost { mappings }` terminal for each.
+    let mut ghost_referenced_handles: Vec<ScheduledMutationHandle> = Vec::new();
+    for m in &pending_ghost_mutations {
+        factory_drone::mutation::collect_ghost_referenced_handles(
+            &m.operations,
+            &mut ghost_referenced_handles,
+        );
+    }
+    ghost_referenced_handles.sort();
+    ghost_referenced_handles.dedup();
+    let ghost_handle_mappings: Vec<(
+        ScheduledMutationHandle,
+        factory_drone::mutation::GhostIdMappings,
+    )> = ghost_referenced_handles
+        .into_iter()
+        .filter_map(|h| {
+            if let Some(HandleIndexEntry::AppliedGhost { mappings, .. }) =
+                server.handle_index.get(&h)
+            {
+                return Some((h, mappings.clone()));
+            }
+            None
+        })
+        .collect();
+
     Some(SpatialWorldBundle {
         world_id,
         at_tick: universe.current_tick(),
@@ -3095,6 +3131,7 @@ pub fn build_spatial_world_bundle(
         construction_build_queue,
         construction_drone_pool,
         pending_ghost_mutations,
+        ghost_handle_mappings,
     })
 }
 
@@ -5410,8 +5447,21 @@ fn apply_pending_ghost_mutations_impl(
         let operations = mutation.wire.operations;
         let originator = mutation.originator;
         let owning_world = mutation.owning_world;
+        // The cross-batch resolver (inside `apply_wire_ghost_batch`) reads the
+        // per-handle mappings via this view; the same-tick lower-handle place
+        // batch's mappings were already recorded by `index_transition_applied_ghost`
+        // earlier in this handle-sorted drain. The view's immutable borrow of
+        // `server.handle_index` ends when the call returns, before the mutable
+        // `index_transition_applied_ghost` below.
         match factory_drone::mutation::apply_wire_ghost_batch(
-            universe, spatial, world_id, operations, apply_tick,
+            universe,
+            spatial,
+            &GhostHandleIndexView {
+                index: &server.handle_index,
+            },
+            world_id,
+            operations,
+            apply_tick,
         ) {
             Ok(outcome) => {
                 debug!(
@@ -5424,7 +5474,11 @@ fn apply_pending_ghost_mutations_impl(
                     outcome.id_mappings.placements.len(),
                     outcome.operation_failures.len(),
                 );
-                server.index_transition_applied_ghost(handle, apply_tick);
+                server.index_transition_applied_ghost(
+                    handle,
+                    apply_tick,
+                    outcome.id_mappings.clone(),
+                );
                 applied.push(factory_drone::mutation::AppliedGhostMutation {
                     request_id,
                     handle,
@@ -5487,6 +5541,30 @@ impl factory_protocol::resolver::HandleMappingLookup for HandleIndexView<'_> {
         handle: ScheduledMutationHandle,
     ) -> Option<&AppliedMappings> {
         if let Some(HandleIndexEntry::Applied { mappings, .. }) = self.index.get(&handle) {
+            return Some(mappings);
+        }
+        None
+    }
+}
+
+/// The ghost-tier sibling of [`HandleIndexView`] (GH #189 G3b): adapts the
+/// server's handle index to `factory_drone::mutation::GhostHandleMappingLookup`,
+/// projecting the [`HandleIndexEntry::AppliedGhost`] terminal's
+/// [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings) for the
+/// ghost cross-batch resolver. A distinct type (not the segment `HandleIndexView`)
+/// because the two resolvers project different mapping enums onto different
+/// traits — the ghost path never touches the wire-visible
+/// `factory_protocol::AppliedMappings`.
+struct GhostHandleIndexView<'a> {
+    index: &'a HashMap<ScheduledMutationHandle, HandleIndexEntry>,
+}
+
+impl factory_drone::mutation::GhostHandleMappingLookup for GhostHandleIndexView<'_> {
+    fn get_applied_ghost_mapping(
+        &self,
+        handle: ScheduledMutationHandle,
+    ) -> Option<&factory_drone::mutation::GhostIdMappings> {
+        if let Some(HandleIndexEntry::AppliedGhost { mappings, .. }) = self.index.get(&handle) {
             return Some(mappings);
         }
         None

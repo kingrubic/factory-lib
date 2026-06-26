@@ -501,7 +501,21 @@ impl SpatialTick {
 ///   G1), so writing `Construction` mid-build is a behavior change, not a
 ///   format change; `factory_protocol::PROTOCOL_VERSION` unchanged (spatial-tier
 ///   only).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 25;
+/// - `26`: GH #189 G3b — ghost cross-batch refs. `GhostIdRef` gains
+///   `PendingInScheduled { handle, op_index }` (a ref to a ghost placed by an
+///   earlier still-pending batch); the spatial-tier resolver
+///   (`mutation::resolve_ghost_cross_batch_refs`) rewrites it to `External`
+///   before apply against a `GhostHandleMappingLookup` (server: the
+///   `HandleIndexEntry::AppliedGhost { mappings }` terminal now carries the
+///   `GhostIdMappings`; client: a `ghost_handle_mappings` mirror). `SpatialWorldBundle`
+///   gains `ghost_handle_mappings: Vec<(ScheduledMutationHandle, GhostIdMappings)>`
+///   (the resync reship so a late-joiner resolves its reshipped pending refs —
+///   the spatial-tier sibling of `WorldSnapshotBundle.handle_id_mappings`).
+///   `factory_core::world::SAVE_VERSION` unchanged (27) — the mappings ride the
+///   resync bundle, never the save; `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (40) — the ghost cross-batch machinery is entirely spatial-tier
+///   (the wire-visible `factory_protocol::AppliedMappings` gains no `Ghost` variant).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 26;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

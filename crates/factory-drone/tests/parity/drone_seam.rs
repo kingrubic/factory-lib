@@ -650,6 +650,7 @@ fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
             let outcome = factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
+                &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
                     spec: ConstructionSpec::FluidNode,
@@ -714,6 +715,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
             factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
+                &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
                     spec: ConstructionSpec::FluidNode,
@@ -730,6 +732,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
             let outcome = factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
+                &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::ConfigureGhost {
                     ghost: factory_drone::mutation::GhostIdRef::External {
@@ -774,6 +777,97 @@ fn ghost_configure_sequential() {
 #[test]
 fn ghost_configure_parallel4() {
     run_ghost_configure(4, "ghost_configure_par4");
+}
+
+/// Client-origin cross-batch `ConfigureGhost` parity (GH #189 G3b): place a
+/// ghost, then reconfigure it via a `GhostIdRef::PendingInScheduled` ref that the
+/// spatial-tier resolver rewrites to `External` (against a hand-built mappings
+/// lookup, standing in for the server handle index / client mirror) before the
+/// `specs`-column replace. The resolver is a pure pre-pass and the apply runs in
+/// the pre-tick slot, so seq and par4 must match byte-for-byte.
+fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let segment = SegmentId::new(0, 0);
+    let place_handle = ScheduledMutationHandle::new(0, 1);
+    let mut placed = false;
+    let mut configured = false;
+    let traj = record(u, s, 40, |u, s, tick| {
+        if tick == 5 && !placed {
+            let apply_tick = u.current_tick() + 1;
+            factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                &(),
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::PlaceGhost {
+                    spec: ConstructionSpec::FluidNode,
+                    segment,
+                    coords: GlobalPosition::at_origin(0, 0),
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            placed = true;
+        }
+        if tick == 7 && !configured {
+            let apply_tick = u.current_tick() + 1;
+            // The mappings a participant would hold for `place_handle` (the place
+            // allocated ghost slot 0, generation 0 on `segment`).
+            let mut lookup = std::collections::HashMap::new();
+            lookup.insert(
+                place_handle,
+                factory_drone::mutation::GhostIdMappings {
+                    placements: vec![(0, factory_drone::GhostId::from_segment(segment, 0), 0)],
+                },
+            );
+            let outcome = factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                &lookup,
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::ConfigureGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::PendingInScheduled {
+                        handle: place_handle,
+                        op_index: 0,
+                    },
+                    spec: ConstructionSpec::PassiveFluidSource { rate: 5 },
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            assert!(
+                outcome.operation_failures.is_empty(),
+                "the cross-batch ref resolved + configured"
+            );
+            configured = true;
+        }
+    });
+    assert!(
+        placed && configured,
+        "place + cross-batch configure both applied"
+    );
+    assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential client-origin cross-batch `ConfigureGhost` parity (GH #189 G3b).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_cross_batch_configure_sequential() {
+    run_ghost_cross_batch_configure(1, "ghost_cross_batch_configure_seq");
+}
+
+/// Parallel-4 client-origin cross-batch `ConfigureGhost` parity (GH #189 G3b).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_cross_batch_configure_parallel4() {
+    run_ghost_cross_batch_configure(4, "ghost_cross_batch_configure_par4");
 }
 
 /// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
