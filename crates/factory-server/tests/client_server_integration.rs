@@ -85,37 +85,76 @@ impl TestHarness {
 
         let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
 
+        // Build each client through the real welcome + full-resync handshake
+        // (`join_client_via_snapshot`: register → resync at tick 0 → ack), so
+        // it is BYTE-IDENTICAL to the server — the full core (power nodes,
+        // generator, config registry, segment) plus the seeded per-segment
+        // spatial state. GH #190: a hand-rolled `new_standalone` +
+        // `insert_segment` client mirrors only a subset (it misses the power/
+        // generator/config state), so its `state_hash` silently diverges from
+        // the server until the first `CHECKSUM_INTERVAL_TICKS` (32) checksum —
+        // a test running <32 ticks passes on false confidence. Resync-built
+        // clients converge from tick 0, asserted by `assert_clients_converged`
+        // here and after every `tick`. (Explicitly-divergent fixtures that
+        // test desync detection itself should build clients by hand instead.)
         let mut clients = Vec::new();
         for i in 0..num_clients {
             let handle = ClientHandle(i as u64 + 1);
-
-            // Assign client on server side
-            register_client(&mut server, handle, &[factory_types::WorldId(0)]);
-
-            // Set up client with matching initial state (manually driven,
-            // bypassing the welcome handshake — this is NOT a listen-host,
-            // just a detached networked client stub for harness testing).
-            let mut client = NetworkedClient::new_standalone();
-            client.add_slot_limit_config(SlotLimitConfig::unlimited());
-            let client_world = factory_types::WorldId(0);
-            let client_segment = SegmentBuilder::new()
-                .storage(100, cfg)
-                .build_for_world(client.universe(), client_world);
-            client
-                .world_mut(client_world)
-                .unwrap()
-                .insert_segment(segment_id, client_segment)
-                .unwrap();
-
+            let client = join_client_via_snapshot(&mut server, handle, segment_id);
             clients.push((handle, client));
         }
 
-        Self {
+        let harness = Self {
             server,
             clients,
             segment_id,
             cfg,
             next_request_id: 0,
+        };
+        // Tick-0 byte-identity guard. This is exactly where GH #190 Defect 2
+        // manifested: the server's per-world *spatial* checksum must already
+        // cover the segment the resync seeded into the client, even though
+        // the segment was added core-only (`universe.add_segment`) and the
+        // server's `segment_spatial` entry is not materialized until the
+        // first tick's reconcile. Fails loudly if a future change reintroduces
+        // a non-byte-identical join.
+        harness.assert_clients_converged("tick 0 (post-resync)");
+        harness
+    }
+
+    /// Asserts every client is BYTE-IDENTICAL to the server: the combined
+    /// determinism `state_hash` (the real oracle), plus the per-world core
+    /// ([`Universe::world_state_hash`]) and spatial
+    /// ([`SpatialSim::world_state_hash`]) checksums for the harness world —
+    /// the per-world hashes sharpen the failure message to core-vs-spatial.
+    /// Resync-built clients (see the constructor) converge from tick 0, so
+    /// this runs unconditionally as the harness's standing invariant (GH
+    /// #190): a desynced client fails here, not silently at the tick-32
+    /// checksum interval.
+    fn assert_clients_converged(&self, label: &str) {
+        let world = factory_types::WorldId(0);
+        let server_state = self.server.spatial().state_hash(self.server.universe());
+        let server_core = self.server.universe().world_state_hash(world);
+        let server_spatial = self
+            .server
+            .spatial()
+            .world_state_hash(self.server.universe(), world);
+        for (handle, client) in &self.clients {
+            assert_eq!(
+                server_state,
+                client.spatial().state_hash(client.universe()),
+                "{label}: combined state_hash diverged on client {handle:?}"
+            );
+            assert_eq!(
+                server_core,
+                client.universe().world_state_hash(world),
+                "{label}: core world_state_hash diverged on client {handle:?}"
+            );
+            assert_eq!(
+                server_spatial,
+                client.spatial().world_state_hash(client.universe(), world),
+                "{label}: spatial world_state_hash diverged on client {handle:?}"
+            );
         }
     }
 
@@ -124,6 +163,11 @@ impl TestHarness {
         let server_outputs = self.server.force_tick();
         let client_outputs = self.dispatch_server_outputs(&server_outputs);
         self.forward_client_acks(&client_outputs);
+        // Byte-identity is the harness's standing invariant (GH #190): every
+        // client tracks the server's state_hash exactly, every tick. A
+        // regression that desyncs a client fails here, on the offending tick,
+        // instead of silently surviving until the tick-32 checksum interval.
+        self.assert_clients_converged("after tick");
     }
 
     /// Submit a mutation from a client to the server, dispatch server responses.
@@ -8922,14 +8966,13 @@ fn assert_two_client_converge(
 fn construction_ghost_places_builds_and_converges_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // Advance a few ticks first: the segment was added via
-    // `universe.add_segment` (core-only), so the server's spatial
-    // `segment_spatial` entry is materialized by the first tick's reconcile.
-    // Joining clients afterwards resyncs that entry into them too, so the
-    // spatial baseline is byte-identical.
-    for _ in 0..5 {
-        server.force_tick();
-    }
+    // GH #190: clients resync byte-identical from tick 0 — no warm-up ticks.
+    // The segment was added core-only (`universe.add_segment`), so the
+    // server's `segment_spatial` entry is not materialized until the first
+    // tick's reconcile; but `SpatialSim::world_state_hash` now SEEDS that
+    // missing entry (matching the snapshot the resync ships into the client),
+    // so the spatial baseline converges immediately. The old `force_tick(×5)`
+    // workaround for this exact asymmetry is no longer needed.
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
