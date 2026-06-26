@@ -559,6 +559,12 @@ enum HandleFamily {
     /// `next_server_handle_seq`); the family discriminator is what
     /// `cancel_scheduled` dispatches on to pick the right pending map.
     SpatialSegment,
+    /// Ghost-tier (construction) mutation lifecycle (GH #189 G2). Holds
+    /// the handle for entries in `pending_ghost_mutations` and the
+    /// corresponding cancel / apply transitions. Shares the single handle
+    /// allocator with the other families; the discriminator routes
+    /// `cancel_scheduled` + disconnect cleanup to `pending_ghost_mutations`.
+    Ghost,
 }
 
 // `AppliedMappings` lives in `factory_protocol` (wire-visible) —
@@ -595,6 +601,22 @@ enum HandleIndexEntry {
         applied_at_tick: Ticks,
         originator: Option<ClientHandle>,
     },
+    /// A ghost-tier mutation applied (GH #189 G2). Server-internal terminal
+    /// marker — it carries **no** [`AppliedMappings`] because G2 has no
+    /// cross-batch ghost refs (`PlaceGhost` references nothing), so the
+    /// cross-batch resolver never needs ghost mappings and ghost handles
+    /// are never reshipped in the resync `handle_id_mappings`. The wire
+    /// `AppliedGhostMutation.id_mappings` is the originator's id-learning +
+    /// cross-check channel instead. Kept distinct from [`Self::Applied`]
+    /// (no `AppliedMappings` to store) and [`Self::Failed`] (a successful
+    /// apply, not a failure); GC + cancel-ownership treat it like any other
+    /// terminal entry. Avoiding an `AppliedMappings::Ghost` variant keeps
+    /// `factory_protocol::PROTOCOL_VERSION` untouched (that enum is
+    /// wire-visible via `WorldSnapshotBundle.handle_id_mappings`).
+    AppliedGhost {
+        applied_at_tick: Ticks,
+        originator: Option<ClientHandle>,
+    },
 }
 
 impl HandleIndexEntry {
@@ -602,7 +624,8 @@ impl HandleIndexEntry {
         match self {
             Self::Scheduled { originator, .. }
             | Self::Applied { originator, .. }
-            | Self::Failed { originator, .. } => *originator,
+            | Self::Failed { originator, .. }
+            | Self::AppliedGhost { originator, .. } => *originator,
         }
     }
 
@@ -613,6 +636,9 @@ impl HandleIndexEntry {
                 applied_at_tick, ..
             }
             | Self::Failed {
+                applied_at_tick, ..
+            }
+            | Self::AppliedGhost {
                 applied_at_tick, ..
             } => Some(*applied_at_tick),
         }
@@ -671,6 +697,29 @@ struct ScheduledSpatialMutation {
     /// would return `None` and the recipient list would be empty.
     /// Capturing world_id at schedule time gives a stable handle to
     /// the world for the cancel broadcast.
+    owning_world: WorldId,
+}
+
+/// A ghost-tier mutation accepted by the server and awaiting apply
+/// (GH #189 G2). Parallel to [`ScheduledSpatialMutation`] for the ghost
+/// wire family. The wire payload is reshipped verbatim in
+/// [`ServerOutput::BroadcastAddonScheduled`] (wrapped as
+/// `SpatialAddonScheduled::Ghost`) and re-applied at `apply_at_tick` via
+/// `factory_drone::mutation::apply_wire_ghost_batch` — the single source of
+/// truth both server and client invoke for lockstep determinism.
+struct ScheduledGhostMutation {
+    /// Wire payload reshipped on broadcast and re-applied at `apply_at_tick`.
+    wire: factory_drone::mutation::GhostMutationScheduled,
+    /// Originating client (always `Some` in G2 — ghost requests are
+    /// client-origin). Read by [`ServerSubsystem::find_handle_originator`]
+    /// for the wire-cancel originator-ownership gate + disconnect cleanup.
+    originator: Option<ClientHandle>,
+    /// Owning world of the request, captured at schedule time so the
+    /// apply-time `BroadcastCancelled(ApplyFailed)` for a removed world
+    /// still routes to the world's subscribers (the world is gone at
+    /// apply, so re-resolving would yield an empty recipient list — the
+    /// same hazard the [`ScheduledSpatialMutation::owning_world`] capture
+    /// addresses for a tombstoned segment).
     owning_world: WorldId,
 }
 
@@ -807,6 +856,17 @@ pub struct ServerSubsystem {
     /// pre-filtered by the segment's owning world against each client's
     /// `assigned_worlds`).
     pending_spatial_segment_mutations: BTreeMap<Ticks, Vec<ScheduledSpatialMutation>>,
+    /// Ghost-tier (construction) mutations queued for future application,
+    /// keyed by apply tick (GH #189 G2). Parallel to
+    /// [`Self::pending_spatial_segment_mutations`] for the ghost wire
+    /// family (`factory_drone::mutation::GhostOp`). Drained in the same
+    /// pre-tick slot via `apply_pending_ghost_mutations_impl`, slotted
+    /// after SpatialSegment and before PowerTopology so the apply order is:
+    /// Universe → Segment → SpatialSegment → Ghost → PowerTopology (server
+    /// and client identical). Per-world filtered broadcast (the request is
+    /// world-scoped; recipients filtered by the owning world against each
+    /// client's `assigned_worlds`).
+    pending_ghost_mutations: BTreeMap<Ticks, Vec<ScheduledGhostMutation>>,
     /// Minimum latency floor applied to every scheduled mutation, in
     /// ticks. Construction-only: set on [`DedicatedServer::new`] /
     /// [`DedicatedServer::with_min_apply_latency`] /
@@ -974,12 +1034,16 @@ impl<'a> ServerAddons<'a> {
     /// tag 0). The per-client `Vec` is written for N so the P4 multi-addon
     /// fold is a no-op extension (one frame per registered in-band addon, in
     /// registration order).
+    #[allow(clippy::too_many_arguments)] // per-tick frame encoder threads many
+    // independent per-family inputs (drone/spatial/ghost applied + hashes +
+    // construction buckets); bundling them would only obscure the call site.
     fn encode_per_client_tick_frames(
         &mut self,
         universe: &Universe,
         server: &ServerSubsystem,
         current: Ticks,
         spatial_applied: &[factory_drone::mutation::AppliedSpatialSegmentMutation],
+        ghost_applied: &[factory_drone::mutation::AppliedGhostMutation],
         world_hashes: &BTreeMap<WorldId, u64>,
         construction_buckets: &BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>>,
     ) -> BTreeMap<ClientHandle, Vec<(AddonTag, AlignedVec)>> {
@@ -1035,6 +1099,23 @@ impl<'a> ServerAddons<'a> {
             .map(|(w, v)| (w, Arc::<[_]>::from(v)))
             .collect();
 
+        // Per-world bucketing for the ghost-wire applied results (GH #189 G2),
+        // mirroring `spatial_buckets`. The ghost request is world-scoped, so
+        // the bucket key is the applied mutation's own `world_id` directly (no
+        // segment→world resolution).
+        let mut ghost_buckets: BTreeMap<
+            WorldId,
+            Vec<factory_drone::mutation::AppliedGhostMutation>,
+        > = BTreeMap::new();
+        for m in ghost_applied {
+            ghost_buckets.entry(m.world_id).or_default().push(m.clone());
+        }
+        let ghost_buckets: BTreeMap<WorldId, Arc<[factory_drone::mutation::AppliedGhostMutation]>> =
+            ghost_buckets
+                .into_iter()
+                .map(|(w, v)| (w, Arc::<[_]>::from(v)))
+                .collect();
+
         // Pre-bucket drone outputs by owning world once per tick. Per-client
         // fan-out below just flattens the buckets for each client's
         // `assigned_worlds`.
@@ -1083,6 +1164,11 @@ impl<'a> ServerAddons<'a> {
             let construction_for_client: Arc<[factory_drone::ConstructionEvent]> =
                 arc_for_assigned_worlds(construction_buckets, &state.assigned_worlds);
 
+            // Per-client ghost-mutation applies (GH #189 G2), same per-world
+            // bucket/filter shape as the spatial mutations.
+            let ghost_for_client: Arc<[factory_drone::mutation::AppliedGhostMutation]> =
+                arc_for_assigned_worlds(&ghost_buckets, &state.assigned_worlds);
+
             let spatial_tick = SpatialTick {
                 tick: current,
                 drone_outputs,
@@ -1091,9 +1177,7 @@ impl<'a> ServerAddons<'a> {
                 capacity_updates: capacity_for_client,
                 evicted_suppliers: evictions_for_client,
                 construction_events: construction_for_client,
-                // GH #189 G2: client-origin ghost applies are populated by the
-                // server apply path (G2b); empty until that path lands.
-                ghost_mutations_applied: Arc::from(Vec::new()),
+                ghost_mutations_applied: ghost_for_client,
             };
             frames.insert(
                 client,
@@ -1125,15 +1209,8 @@ impl<'a> ServerAddons<'a> {
                 Ok(factory_drone::mutation::SpatialAddonRequest::Segment(request)) => {
                     handle_client_spatial_mutation_impl(universe, server, client, request)
                 }
-                Ok(factory_drone::mutation::SpatialAddonRequest::Ghost(_request)) => {
-                    // GH #189 G2: the ghost schedule path is wired in G2b. No
-                    // client sends a ghost request until the client API (G2c)
-                    // exists, so this arm is unreachable in the current slice.
-                    warn!(
-                        "ghost mutation request from {:?} dropped: handler not yet wired (G2b)",
-                        client
-                    );
-                    vec![]
+                Ok(factory_drone::mutation::SpatialAddonRequest::Ghost(request)) => {
+                    handle_client_ghost_mutation_impl(universe, server, client, request)
                 }
                 Err(e) => {
                     warn!(
@@ -1353,6 +1430,7 @@ impl DedicatedServer {
                 pending_world_mutations: BTreeMap::new(),
                 pending_universe_mutations: BTreeMap::new(),
                 pending_spatial_segment_mutations: BTreeMap::new(),
+                pending_ghost_mutations: BTreeMap::new(),
                 min_apply_latency,
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
@@ -1709,6 +1787,7 @@ impl ServerSubsystem {
             pending_world_mutations: BTreeMap::new(),
             pending_universe_mutations: BTreeMap::new(),
             pending_spatial_segment_mutations: BTreeMap::new(),
+            pending_ghost_mutations: BTreeMap::new(),
             min_apply_latency,
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
@@ -2059,9 +2138,9 @@ impl ServerSubsystem {
                 Some(c) => HandleLookup::ClientOrigin(*c),
                 None => HandleLookup::ServerOrigin,
             },
-            HandleIndexEntry::Applied { .. } | HandleIndexEntry::Failed { .. } => {
-                HandleLookup::NotFound
-            }
+            HandleIndexEntry::Applied { .. }
+            | HandleIndexEntry::Failed { .. }
+            | HandleIndexEntry::AppliedGhost { .. } => HandleLookup::NotFound,
         }
     }
 
@@ -2127,6 +2206,29 @@ impl ServerSubsystem {
         };
         let originator = entry.originator();
         *entry = HandleIndexEntry::Failed {
+            applied_at_tick,
+            originator,
+        };
+    }
+
+    /// Transitions a ghost-tier entry from `Scheduled` to `AppliedGhost`
+    /// (GH #189 G2). The ghost sibling of [`Self::index_transition_applied`]
+    /// — no [`AppliedMappings`] is stored (G2 has no cross-batch ghost
+    /// refs; the wire `AppliedGhostMutation.id_mappings` carries the ids).
+    fn index_transition_applied_ghost(
+        &mut self,
+        handle: ScheduledMutationHandle,
+        applied_at_tick: Ticks,
+    ) {
+        let Some(entry) = self.handle_index.get_mut(&handle) else {
+            debug_assert!(
+                false,
+                "apply-time ghost transition for unknown handle {handle:?}"
+            );
+            return;
+        };
+        let originator = entry.originator();
+        *entry = HandleIndexEntry::AppliedGhost {
             applied_at_tick,
             originator,
         };
@@ -2268,7 +2370,9 @@ impl ServerSubsystem {
                 apply_at_tick,
                 ..
             } => (*family, *apply_at_tick),
-            HandleIndexEntry::Applied { .. } | HandleIndexEntry::Failed { .. } => {
+            HandleIndexEntry::Applied { .. }
+            | HandleIndexEntry::Failed { .. }
+            | HandleIndexEntry::AppliedGhost { .. } => {
                 return Err(CancelError::NotFound { handle });
             }
         };
@@ -2396,6 +2500,27 @@ impl ServerSubsystem {
                 // fix: spatial-segment cancels for a tombstoned
                 // segment would otherwise route to an empty recipient
                 // list.
+                recipients_for_world(self, entry.owning_world)
+            }
+            HandleFamily::Ghost => {
+                // Ghost-tier cancellation (GH #189 G2). Mirrors the
+                // SpatialSegment arm — recipients filtered by the request's
+                // owning world (captured at schedule time so a removed world
+                // still routes to its subscribers). The player-facing
+                // CancelGhost wire op is G3; this arm is the internal cancel
+                // primitive the disconnect-cleanup pass already requires.
+                let queue = self
+                    .pending_ghost_mutations
+                    .get_mut(&tick)
+                    .expect("index says handle is scheduled at this tick");
+                let idx = queue
+                    .iter()
+                    .position(|m| m.wire.handle == handle)
+                    .expect("index says handle is in this queue");
+                let entry = queue.remove(idx);
+                if queue.is_empty() {
+                    self.pending_ghost_mutations.remove(&tick);
+                }
                 recipients_for_world(self, entry.owning_world)
             }
         };
@@ -2947,6 +3072,19 @@ pub fn build_spatial_world_bundle(
         .to_vec();
     let construction_drone_pool = spatial_sim.construction().world_drone_pool(world_id);
 
+    // Client-origin pending ghost mutations scheduled for this world but not yet
+    // applied (GH #189 G2). Reshipped so a resyncing/late-joining client applies
+    // them at the same `apply_at_tick` as every other peer (the spatial-family
+    // `pending_spatial_segment_mutations` sibling). The request is world-scoped,
+    // so the filter is the wire's own `world_id`.
+    let pending_ghost_mutations: Vec<factory_drone::mutation::GhostMutationScheduled> = server
+        .pending_ghost_mutations
+        .values()
+        .flat_map(|mutations| mutations.iter())
+        .filter(|m| m.wire.world_id == world_id)
+        .map(|m| m.wire.clone())
+        .collect();
+
     Some(SpatialWorldBundle {
         world_id,
         at_tick: universe.current_tick(),
@@ -2956,9 +3094,7 @@ pub fn build_spatial_world_bundle(
         pending_spatial_segment_mutations,
         construction_build_queue,
         construction_drone_pool,
-        // GH #189 G2: client-origin pending ghost mutations are reshipped by the
-        // server resync path (G2b, filtered to this world); empty until then.
-        pending_ghost_mutations: Vec::new(),
+        pending_ghost_mutations,
     })
 }
 
@@ -4013,6 +4149,124 @@ fn handle_client_spatial_mutation_impl(
     }]
 }
 
+/// Build a generic [`ServerOutput::RejectAddonMutation`] frame (tag 0,
+/// wrapped `SpatialAddonRejected::Ghost`) from a schedule-time ghost
+/// rejection reason (GH #189 G2). The ghost sibling of
+/// [`reject_spatial_mutation`].
+fn reject_ghost_mutation(
+    client: ClientHandle,
+    request_id: u64,
+    error: factory_drone::mutation::GhostMutationRejectionReason,
+) -> ServerOutput {
+    let rejection = factory_drone::mutation::GhostMutationRejected { request_id, error };
+    ServerOutput::RejectAddonMutation {
+        client,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRejected::Ghost(
+            rejection,
+        )),
+    }
+}
+
+/// Validate + schedule a client-originated ghost mutation (GH #189 G2). The
+/// ghost sibling of [`handle_client_spatial_mutation_impl`], **world-scoped**
+/// (each op carries its own segment; the request carries `world_id`). Validates
+/// **well-formedness only** at schedule time (whole-request): not awaiting
+/// resync, client owns the world, world exists, no delay overflow. Per-op
+/// segment/spec failures are NOT schedule-time rejects — they surface at apply
+/// in `AppliedGhostMutation::operation_failures` (the spatial family's
+/// schedule-reject-vs-apply-failure split). Footprint/legality stay upper-layer.
+fn handle_client_ghost_mutation_impl(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    client: ClientHandle,
+    request: factory_drone::mutation::GhostMutationRequest,
+) -> Vec<ServerOutput> {
+    use factory_drone::mutation::GhostMutationRejectionReason as Reason;
+
+    let Some(client_state) = server.clients.get(&client) else {
+        warn!(
+            "Ghost mutation request from unknown client {:?}, request_id={}",
+            client, request.request_id
+        );
+        return vec![];
+    };
+    // Reject every ingress while AwaitingResync (belt-and-suspenders gate;
+    // mirrors the spatial / segment families).
+    if client_state.sync_state == ClientSyncState::AwaitingResync {
+        return vec![reject_ghost_mutation(
+            client,
+            request.request_id,
+            Reason::AwaitingResync,
+        )];
+    }
+    // World-scoped ownership: world-level subscription is the source of truth.
+    if !client_state.assigned_worlds.contains(&request.world_id) {
+        return vec![reject_ghost_mutation(
+            client,
+            request.request_id,
+            Reason::Unauthorized,
+        )];
+    }
+    if universe.world(request.world_id).is_none() {
+        return vec![reject_ghost_mutation(
+            client,
+            request.request_id,
+            Reason::UnknownWorld,
+        )];
+    }
+
+    let current = universe.current_tick();
+    let delay = server.effective_floor();
+    let apply_at_tick = match current.checked_add(delay) {
+        Some(t) => t,
+        None => {
+            return vec![reject_ghost_mutation(
+                client,
+                request.request_id,
+                Reason::DelayOverflow,
+            )];
+        }
+    };
+
+    let handle = server.allocate_handle();
+    let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
+    let wire = factory_drone::mutation::GhostMutationScheduled {
+        request_id: request.request_id,
+        handle,
+        origin,
+        world_id: request.world_id,
+        operations: request.operations,
+        accepted_at_tick: current,
+        apply_at_tick,
+    };
+    let broadcast = wire.clone();
+    server
+        .pending_ghost_mutations
+        .entry(apply_at_tick)
+        .or_default()
+        .push(ScheduledGhostMutation {
+            wire,
+            originator: Some(client),
+            owning_world: request.world_id,
+        });
+    server.index_scheduled(handle, HandleFamily::Ghost, apply_at_tick, Some(client));
+
+    debug!(
+        "Ghost mutation request_id={} handle={:?} from {:?} scheduled for tick {} (delay={})",
+        broadcast.request_id, handle, client, apply_at_tick, delay
+    );
+
+    let recipients = recipients_for_world(server, broadcast.world_id);
+    vec![ServerOutput::BroadcastAddonScheduled {
+        recipients,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonScheduled::Ghost(
+            broadcast,
+        )),
+    }]
+}
+
 /// Free-function helper: validate and process a client cancel request.
 ///
 /// Gates the wire `CancelScheduledMutation` ingress on originator
@@ -4483,14 +4737,20 @@ fn execute_tick_impl(
 
     // Apply pending spatial-segment
     // mutations in the same pre-tick slot. Order is
-    // Universe → Segment → SpatialSegment → PowerTopology — SpatialSegment
-    // slots between Segment and PowerTopology so any same-tick
+    // Universe → Segment → SpatialSegment → Ghost → PowerTopology —
+    // SpatialSegment slots between Segment and PowerTopology so any same-tick
     // Segment+SpatialSegment interleave keeps Segment-adjacent
     // relative ordering. The applied results + apply-time reject outputs
     // are held in `spatial_apply` (an addon-typed value, not named here)
     // and fed to the per-tick frame encoder below.
     let spatial_apply =
         apply_pending_spatial_mutations_impl(universe, server, addons.spatial_mut());
+
+    // Apply pending client-originated ghost mutations (GH #189 G2) in the same
+    // pre-tick slot, after SpatialSegment and before PowerTopology — the same
+    // phase position the client's `tick_sim_inner` uses, so the shared
+    // `apply_wire_ghost_batch` runs against byte-identical state on every peer.
+    let ghost_apply = apply_pending_ghost_mutations_impl(universe, server, addons.spatial_mut());
 
     // Apply pending power-topology requests in the same pre-tick slot so
     // both wire families observe a deterministic apply order across
@@ -4661,6 +4921,7 @@ fn execute_tick_impl(
         server,
         current,
         &spatial_apply.applied,
+        &ghost_apply.applied,
         &world_hashes,
         &construction_buckets,
     );
@@ -4739,6 +5000,10 @@ fn execute_tick_impl(
     // Empty on the happy path. (`BroadcastCancelled` is a core wire
     // variant, so these stay generic — no envelope change needed.)
     outputs.extend(spatial_apply.rejections);
+    // Ghost apply-time `BroadcastCancelled(ApplyFailed)` for any scheduled
+    // ghost mutation whose target world was removed between schedule and apply
+    // (GH #189 G2). Empty on the happy path.
+    outputs.extend(ghost_apply.rejections);
     // Power-topology apply path has no "whole-batch reject" signal anymore;
     // `power_topology_rejections` is always empty on this path. Kept for
     // future use (e.g., if a request targets a missing world at apply
@@ -5073,6 +5338,115 @@ fn apply_pending_spatial_mutations_impl(
     }
 
     AppliedSpatialSegmentMutationsOutcome {
+        applied,
+        rejections,
+    }
+}
+
+/// Outcome of [`apply_pending_ghost_mutations_impl`] (GH #189 G2). The ghost
+/// sibling of [`AppliedSpatialSegmentMutationsOutcome`]. `applied` carries the
+/// per-mutation outcome (request_id + handle + world_id + operations + per-op
+/// failures + the allocated-`GhostId` `id_mappings`) bundled into the per-client
+/// `SpatialTick.ghost_mutations_applied` via the per-world fan-out below
+/// `execute_tick_impl`. `rejections` carries any `BroadcastCancelled(ApplyFailed)`
+/// outputs for a removed-world whole-request abort.
+struct AppliedGhostMutationsOutcome {
+    applied: Vec<factory_drone::mutation::AppliedGhostMutation>,
+    rejections: Vec<ServerOutput>,
+}
+
+/// Apply all client-originated ghost mutations scheduled for the current tick
+/// (before `spatial.tick()` runs), in the pre-tick slot after SpatialSegment and
+/// before PowerTopology (GH #189 G2). Parallel to
+/// [`apply_pending_spatial_mutations_impl`] for the ghost wire family.
+///
+/// Drains `server.pending_ghost_mutations` for the current apply tick; for each,
+/// calls [`factory_drone::mutation::apply_wire_ghost_batch`] — the single source
+/// of truth the client's `apply_scheduled_ghost_mutations_impl` also calls,
+/// load-bearing for lockstep determinism. Each successful apply transitions the
+/// handle index entry to the server-internal `AppliedGhost` terminal (no
+/// `AppliedMappings` — the wire `id_mappings` carries the allocated `GhostId`s;
+/// G2 has no cross-batch ghost refs). Apply-time
+/// `GhostWireApplyError::WorldMissing` (the request's world is gone) is a
+/// whole-request abort → `BroadcastCancelled(ApplyFailed)`, routed via the
+/// schedule-time-captured `owning_world` (re-resolving the now-removed world
+/// would yield an empty recipient list), mirroring the spatial-family
+/// `SegmentMissing` path.
+fn apply_pending_ghost_mutations_impl(
+    universe: &mut Universe,
+    server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
+) -> AppliedGhostMutationsOutcome {
+    let apply_tick = universe.current_tick() + 1;
+    let mut mutations = match server.pending_ghost_mutations.remove(&apply_tick) {
+        Some(m) => m,
+        None => {
+            return AppliedGhostMutationsOutcome {
+                applied: vec![],
+                rejections: vec![],
+            };
+        }
+    };
+    // (#175) Deterministic same-tick apply order — identical sort key on
+    // server + client (the client's `drain_due_scheduled` sorts the same).
+    mutations.sort_unstable_by_key(|m| m.wire.scheduled_handle());
+
+    let mut applied = Vec::with_capacity(mutations.len());
+    let mut rejections: Vec<ServerOutput> = Vec::new();
+
+    for mutation in mutations {
+        let handle = mutation.wire.handle;
+        let request_id = mutation.wire.request_id;
+        let world_id = mutation.wire.world_id;
+        let operations = mutation.wire.operations;
+        let originator = mutation.originator;
+        let owning_world = mutation.owning_world;
+        match factory_drone::mutation::apply_wire_ghost_batch(
+            universe, spatial, world_id, operations, apply_tick,
+        ) {
+            Ok(outcome) => {
+                debug!(
+                    "Applied ghost mutation request_id={} handle={:?} in world {:?} \
+                     at tick {} ({} placed, {} per-op failures)",
+                    request_id,
+                    handle,
+                    world_id,
+                    apply_tick,
+                    outcome.id_mappings.placements.len(),
+                    outcome.operation_failures.len(),
+                );
+                server.index_transition_applied_ghost(handle, apply_tick);
+                applied.push(factory_drone::mutation::AppliedGhostMutation {
+                    request_id,
+                    handle,
+                    world_id,
+                    operations: outcome.operations,
+                    operation_failures: outcome.operation_failures,
+                    id_mappings: outcome.id_mappings,
+                });
+            }
+            Err(factory_drone::mutation::GhostWireApplyError::WorldMissing) => {
+                debug!(
+                    "Scheduled ghost mutation request_id={} handle={:?} in world {:?} \
+                     rejected at apply time: WorldMissing",
+                    request_id, handle, world_id
+                );
+                server.index_transition_failed(handle, apply_tick);
+                let _ = originator; // no server-routed reject; cancel broadcast is the only signal
+                let recipients = recipients_for_world(server, owning_world);
+                rejections.push(ServerOutput::BroadcastCancelled {
+                    recipients,
+                    cancelled: Cancelled {
+                        handle,
+                        reason: CancellationReason::ApplyFailed,
+                        cancel_at_tick: apply_tick,
+                    },
+                });
+            }
+        }
+    }
+
+    AppliedGhostMutationsOutcome {
         applied,
         rejections,
     }
