@@ -22,7 +22,7 @@ use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DroneError, StationInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
-    CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
+    CommitFailures, CommitResult, ConstructionSpec, DroneCountChange, PendingStationId, Segment,
     SegmentMutationBatch, Universe,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
@@ -35,7 +35,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
 
 use crate::cache::SupplierCache;
-use crate::construction::{ConstructionDronePool, ConstructionSubsystem, GhostId};
+use crate::construction::{
+    CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
+    ConstructionOutputs, ConstructionSubsystem, GhostId, PendingGhostPlacement,
+};
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::DroneNetwork;
 use crate::segment_spatial_state::{
@@ -657,9 +660,34 @@ pub struct SpatialSim {
     /// live per-segment on [`SegmentSpatialState`]'s `GhostArrays`.
     /// Canonical, replicated state — rides `spatial_snapshot` /
     /// `state_hash` / `to_save_bytes`, the resync carriers, and the
-    /// per-world checksum (bucketed by owning world). Empty until ghost
-    /// mutation behavior lands (GH #189).
+    /// per-world checksum (bucketed by owning world).
     construction: ConstructionSubsystem,
+    /// **Server-only request buffer** (GH #189 G1): server-origin ghost
+    /// placements enqueued by [`Self::request_ghost_placement`], drained
+    /// by the construction decider at the next `pre_core`. Transient —
+    /// excluded from `spatial_snapshot` / `state_hash` / the wire by
+    /// construction (same rationale as `last_outputs`); always empty on a
+    /// client mirror (placement is server-decided; mirrors learn it via
+    /// the broadcast [`ConstructionEvent::GhostPlaced`]).
+    pending_ghost_placements: Vec<PendingGhostPlacement>,
+    /// **Server-only "build in progress" set** (GH #189 G1): ghosts whose
+    /// fixed-timer build has fired and whose born-config `Add` the bridge
+    /// has been asked to schedule. Gates the timer scan so a ghost commits
+    /// exactly once while it waits in the build queue for its `Add` to
+    /// apply. Transient/server-only — excluded from
+    /// `spatial_snapshot` / `state_hash` / the per-world checksum by
+    /// construction; always empty on a client mirror (no decider). Cleared
+    /// per ghost by [`Self::remove_ghost`] at teardown.
+    building_ghosts: BTreeSet<GhostId>,
+    /// **Non-projected transient scratch** (GH #189 G1): this driver
+    /// tick's construction decisions (placements + build-completions),
+    /// assigned by the decider in `pre_core` and drained by
+    /// [`Self::take_construction_outputs`] — the server bridge's
+    /// output-recovery path (the `last_outputs` / `take_outputs` pattern).
+    /// Never crosses a tick boundary; excluded from `spatial_snapshot` /
+    /// `state_hash` / `to_save_bytes` / the wire by construction. Empty on
+    /// a client mirror.
+    last_construction_outputs: ConstructionOutputs,
 }
 
 impl SpatialSim {
@@ -688,6 +716,9 @@ impl SpatialSim {
             last_supplier_evictions: Vec::new(),
             pending_wire_evictions: Vec::new(),
             construction: ConstructionSubsystem::new(),
+            pending_ghost_placements: Vec::new(),
+            building_ghosts: BTreeSet::new(),
+            last_construction_outputs: ConstructionOutputs::default(),
         }
     }
 
@@ -1014,6 +1045,220 @@ impl SpatialSim {
     /// (`build_spatial_world_bundle`).
     pub fn construction(&self) -> &ConstructionSubsystem {
         &self.construction
+    }
+
+    /// Enqueues a server-origin ghost placement (GH #189 G1). The
+    /// construction decider drains it at the next `pre_core`, allocating
+    /// the [`GhostId`], pushing the per-segment
+    /// [`GhostArrays`](crate::construction::GhostArrays) row, adding
+    /// it to the world's build queue, and emitting a
+    /// [`ConstructionEvent::GhostPlaced`] for the server bridge to
+    /// broadcast.
+    ///
+    /// **Server-only** (a no-op + debug-assert on a client mirror; mirrors
+    /// learn placements from the broadcast). For G1 the ghost is stored in
+    /// and built into `segment` (target == originating segment).
+    /// Client-origin placement with wire-ingress validation is GH #189 G2.
+    pub fn request_ghost_placement(
+        &mut self,
+        world: WorldId,
+        segment: SegmentId,
+        spec: ConstructionSpec,
+        coords: GlobalPosition,
+    ) {
+        if self.is_client_mirror {
+            debug_assert!(false, "request_ghost_placement called on a client mirror");
+            return;
+        }
+        self.pending_ghost_placements.push(PendingGhostPlacement {
+            world,
+            segment,
+            spec,
+            coords,
+        });
+    }
+
+    /// The construction decider (GH #189 G1), run once per tick from
+    /// `pre_core` on the **server only**: (1) drains buffered placement
+    /// requests — allocating each ghost row + build-queue entry and a
+    /// `GhostPlaced` event; (2) scans the build queue for ghosts whose
+    /// fixed build timer is due and emits a born-config commit-request for
+    /// each (marking it `building` so it fires exactly once). Decisions are
+    /// stashed in `last_construction_outputs` for the bridge to recover via
+    /// [`Self::take_construction_outputs`].
+    ///
+    /// Reads the pre-advance `core.current_tick()` (the tick being
+    /// processed). The hashed effects (row push, build-queue insert) are
+    /// replayed byte-identically on client mirrors via the broadcast
+    /// `GhostPlaced`; the timer scan + `building_ghosts` are server-only.
+    fn run_construction_decider(&mut self, core: &Universe) {
+        debug_assert!(
+            !self.is_client_mirror,
+            "construction decider must not run on a client mirror"
+        );
+        let current = core.current_tick();
+        let mut outputs = ConstructionOutputs::default();
+
+        // (1) Drain placement requests: allocate the row + queue entry and
+        // emit the GhostPlaced event the bridge broadcasts.
+        for placement in std::mem::take(&mut self.pending_ghost_placements) {
+            let wake_at_tick = current.saturating_add(CONSTRUCTION_BUILD_TICKS);
+            let Some(arc) = self.segment_spatial.get(&placement.segment) else {
+                // Segment tombstoned between request and drain — drop the
+                // request (no row to place). G2 surfaces this as a
+                // wire-ingress rejection; for server-origin G1 it is inert.
+                continue;
+            };
+            let sequence = arc
+                .lock()
+                .expect("spatial lock poisoned")
+                .ghosts_mut()
+                .push(
+                    placement.spec.clone(),
+                    placement.coords,
+                    placement.segment,
+                    wake_at_tick,
+                );
+            let ghost_id = GhostId::from_segment(placement.segment, sequence);
+            self.construction.enqueue_build(placement.world, ghost_id);
+            outputs.placements.push(ConstructionEvent::GhostPlaced {
+                ghost_id,
+                world: placement.world,
+                spec: Box::new(placement.spec),
+                coords: placement.coords,
+                target_segment: placement.segment,
+                wake_at_tick,
+            });
+        }
+
+        // (2) Scan the build queue for ghosts whose timer is due and not
+        // already building. Collect the queue first (releases the
+        // `construction` borrow) so the per-ghost row lookups + the
+        // `building_ghosts` insert below don't alias it.
+        let queued: Vec<(WorldId, GhostId)> = self
+            .construction
+            .iter_build_queue()
+            .flat_map(|(w, ghosts)| ghosts.iter().map(move |&g| (w, g)))
+            .collect();
+        for (world, ghost) in queued {
+            if self.building_ghosts.contains(&ghost) {
+                continue;
+            }
+            let Some(arc) = self.segment_spatial.get(&ghost.originating_segment()) else {
+                continue;
+            };
+            let row = {
+                let st = arc.lock().expect("spatial lock poisoned");
+                let ghosts = st.ghosts();
+                match (
+                    ghosts.wake_at_tick(ghost.sequence),
+                    ghosts.spec(ghost.sequence),
+                    ghosts.target_segment(ghost.sequence),
+                ) {
+                    (Some(wake_at), Some(spec), Some(target)) => {
+                        Some((wake_at, spec.clone(), target))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((wake_at, spec, target_segment)) = row else {
+                continue;
+            };
+            // Due iff the timer tick is at or before the current tick
+            // (wrap-safe: not strictly after).
+            if factory_types::tick_is_after(wake_at, current) {
+                continue;
+            }
+            self.building_ghosts.insert(ghost);
+            outputs.commits.push(ConstructionCommitRequest {
+                ghost_id: ghost,
+                world,
+                target_segment,
+                spec,
+            });
+        }
+
+        self.last_construction_outputs = outputs;
+    }
+
+    /// Takes this tick's construction decisions (GH #189 G1). The server
+    /// bridge calls this after `CompositionDriver::run` to broadcast the
+    /// placements and schedule each born-config `Add`. `mem::take` of the
+    /// non-projected `last_construction_outputs` scratch — empty on a
+    /// mirror and if called twice. See the field doc.
+    pub fn take_construction_outputs(&mut self) -> ConstructionOutputs {
+        std::mem::take(&mut self.last_construction_outputs)
+    }
+
+    /// Mirror-side application of a broadcast
+    /// [`ConstructionEvent::GhostPlaced`] (GH #189 G1): pushes the
+    /// identical per-segment row + build-queue entry the server's decider
+    /// produced. The deterministic free-list (both sides replay the same
+    /// placement/teardown order) makes the resulting slot match
+    /// `ghost_id.sequence` — debug-asserted as a lockstep cross-check.
+    /// No-op if the originating segment is absent on this mirror.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mirror_apply_ghost_placed(
+        &mut self,
+        ghost_id: GhostId,
+        world: WorldId,
+        spec: ConstructionSpec,
+        coords: GlobalPosition,
+        target_segment: SegmentId,
+        wake_at_tick: Ticks,
+    ) {
+        let Some(arc) = self.segment_spatial.get(&ghost_id.originating_segment()) else {
+            return;
+        };
+        let sequence = arc
+            .lock()
+            .expect("spatial lock poisoned")
+            .ghosts_mut()
+            .push(spec, coords, target_segment, wake_at_tick);
+        debug_assert_eq!(
+            sequence, ghost_id.sequence,
+            "mirror ghost slot {sequence} diverged from server-allocated {} \
+             — the deterministic free-list desynced",
+            ghost_id.sequence
+        );
+        self.construction.enqueue_build(world, ghost_id);
+    }
+
+    /// Tears down a construction ghost (GH #189 G1): removes its
+    /// per-segment row and its build-queue entry. Called at the born-config
+    /// `Add`'s apply tick on **both** server (the bridge, on a tracked
+    /// `add_handle` applying) and client (handle-match) — the same op on
+    /// both sides at the same tick, so the row + queue removal is lockstep
+    /// (and the real entity from the `Add` appears the same tick → no
+    /// flicker). Returns `true` if a live row was removed. The server-only
+    /// `building_ghosts` entry (if any) is cleared too (a no-op on a
+    /// mirror).
+    pub fn remove_ghost(&mut self, core: &Universe, ghost_id: GhostId) -> bool {
+        let segment = ghost_id.originating_segment();
+        let removed = self
+            .segment_spatial
+            .get(&segment)
+            .map(|arc| {
+                arc.lock()
+                    .expect("spatial lock poisoned")
+                    .ghosts_mut()
+                    .remove(ghost_id.sequence)
+            })
+            .unwrap_or(false);
+        if let Some(world) = core.world_for_segment(segment) {
+            self.construction.remove_build(world, ghost_id);
+        }
+        self.building_ghosts.remove(&ghost_id);
+        removed
+    }
+
+    /// Clears a ghost's server-only `building` mark without tearing it down
+    /// (GH #189 G1). The bridge calls this when scheduling the born-config
+    /// `Add` fails, so the still-queued ghost's timer re-fires next tick
+    /// instead of stranding. No-op on a client mirror. Returns `true` if
+    /// the ghost was marked building.
+    pub fn unmark_building(&mut self, ghost_id: GhostId) -> bool {
+        self.building_ghosts.remove(&ghost_id)
     }
 
     /// Looks up a single flight by `(network_id, flight_id)`. Returns
@@ -5530,6 +5775,18 @@ impl crate::composition::Addon for SpatialSim {
         // no-direct-add path (explicit hooks held the counts equal);
         // only the bare-embedder-add/remove path pays the slow scan.
         self.reconcile_segment_spatial(core);
+
+        // Construction decider (GH #189 G1), server-only: drain buffered
+        // ghost placements (allocate row + queue + GhostPlaced event) and
+        // fire any due fixed-timer builds (emit born-config commit-requests).
+        // Independent of the drone scheduler below — ghosts touch only
+        // `GhostArrays` / the build queue, never `DroneNetwork` state. The
+        // bridge recovers the decisions via `take_construction_outputs`
+        // after the run. Mirrors skip it and replay placements from the
+        // broadcast `ConstructionEvent`s instead.
+        if !self.is_client_mirror {
+            self.run_construction_decider(core);
+        }
 
         // (#180) Apply wire-carried supplier evictions BEFORE this tick's
         // demand-gen (`post_core`). The removal dual of the capacity carrier,

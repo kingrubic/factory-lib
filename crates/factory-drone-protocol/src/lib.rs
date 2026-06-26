@@ -30,7 +30,7 @@
 pub use factory_drone::mutation;
 
 pub use factory_drone::{CancelFlightRef, CancelOp};
-pub use factory_drone::{CapacityUpdate, DemandExpired, FlightInfo};
+pub use factory_drone::{CapacityUpdate, ConstructionEvent, DemandExpired, FlightInfo};
 pub use factory_drone::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 
 use factory_drone::mutation::AppliedSpatialSegmentMutation;
@@ -161,6 +161,16 @@ pub struct SpatialTick {
     /// or still materializing); empty `Arc<[_]>` otherwise. Gated by the same
     /// replay cursor (`tick`).
     pub evicted_suppliers: Arc<[StationRef]>,
+    /// Per-tick construction-ghost lifecycle events (GH #189): replicated
+    /// [`ConstructionEvent`]s decided by the server this tick — ghost
+    /// placements and build-start (`GhostCommitting`) notifications. The
+    /// client applies `GhostPlaced` to its mirror `ConstructionSubsystem`
+    /// and records `GhostCommitting`'s `add_handle → ghost` link for
+    /// handle-match teardown when the born-config `Add` applies. Filtered
+    /// server-side per client by the affected world (same per-world bucket
+    /// as `drone_outputs`); gated by the same replay cursor (`tick`). Empty
+    /// `Arc<[_]>` on ticks with no construction activity for the client.
+    pub construction_events: Arc<[ConstructionEvent]>,
 }
 
 impl SpatialTick {
@@ -180,6 +190,7 @@ impl SpatialTick {
             spatial_world_checksums: Arc::from(Vec::new()),
             capacity_updates: Arc::from(Vec::new()),
             evicted_suppliers: Arc::from(Vec::new()),
+            construction_events: Arc::from(Vec::new()),
         }
     }
 }
@@ -445,7 +456,15 @@ impl SpatialTick {
 ///   `factory_core::world::SAVE_VERSION 25 → 26` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged (born-config `Add` reuses
 ///   the existing `SegmentOp::Add*` wire; capacity stays spatial-tier).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 22;
+/// - `23`: GH #189 G1 — `SpatialTick` gains the `construction_events:
+///   Arc<[ConstructionEvent]>` wire channel: per-tick replicated ghost
+///   placements + build-start notifications the client mirrors into its
+///   `ConstructionSubsystem` (and uses for handle-match teardown). New wire
+///   field; the `GhostArrays` archive shape also grows the born-config
+///   `spec` + `wake_at_tick` columns. `factory_core::world::SAVE_VERSION
+///   26 → 27` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (born-config `Add` rides the existing `SegmentOp::Add*` wire).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 23;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -521,6 +540,7 @@ mod tests {
             spatial_world_checksums: Arc::from(Vec::new()),
             capacity_updates: Arc::from(Vec::new()),
             evicted_suppliers: Arc::from(Vec::new()),
+            construction_events: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -530,6 +550,7 @@ mod tests {
         assert!(archived.spatial_world_checksums.is_empty());
         assert!(archived.capacity_updates.is_empty());
         assert!(archived.evicted_suppliers.is_empty());
+        assert!(archived.construction_events.is_empty());
     }
 
     /// Round-trip with a non-empty
@@ -539,8 +560,14 @@ mod tests {
     /// tuple values survive byte-for-byte.
     #[test]
     fn spatial_tick_rkyv_roundtrip_with_world_checksums() {
+        use factory_core::world::ConstructionSpec;
+        use factory_drone::{ConstructionEvent, GhostId};
+        use factory_spatial::GlobalPosition;
         use factory_types::WorldId;
-        use factory_types::{DroneNetworkId, SegmentId, StationId, StationRef, StationSlotId};
+        use factory_types::{
+            DroneNetworkId, ScheduledMutationHandle, SegmentId, StationId, StationRef,
+            StationSlotId,
+        };
         let st = SpatialTick {
             tick: 64,
             drone_outputs: DroneSegmentOutputs::default(),
@@ -569,10 +596,34 @@ mod tests {
                 StationRef::new(SegmentId::new(4, 1), StationId::new(2)),
                 StationRef::new(SegmentId::new(5, 0), StationId::new(9)),
             ]),
+            // GH #189 construction carrier — a non-empty payload (both
+            // variants) pins the new wire field's round-trip.
+            construction_events: Arc::from(vec![
+                ConstructionEvent::GhostPlaced {
+                    ghost_id: GhostId::new(3, 0, 7),
+                    world: WorldId(0),
+                    spec: Box::new(ConstructionSpec::FluidNode),
+                    coords: GlobalPosition::at_origin(12, 34),
+                    target_segment: SegmentId::new(3, 0),
+                    wake_at_tick: 74,
+                },
+                ConstructionEvent::GhostCommitting {
+                    ghost_id: GhostId::new(3, 0, 7),
+                    add_handle: ScheduledMutationHandle(99),
+                },
+            ]),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(rt.tick, 64);
+        assert_eq!(rt.construction_events.len(), 2);
+        assert_eq!(
+            rt.construction_events[1],
+            ConstructionEvent::GhostCommitting {
+                ghost_id: GhostId::new(3, 0, 7),
+                add_handle: ScheduledMutationHandle(99),
+            }
+        );
         assert_eq!(rt.spatial_world_checksums.len(), 2);
         assert_eq!(
             rt.spatial_world_checksums[0],

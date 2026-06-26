@@ -82,4 +82,46 @@ impl ConstructionSpec {
             _ => None,
         }
     }
+
+    /// Rebuild the born-configured `SegmentOp::Add*` this spec captures —
+    /// the inverse of [`Self::from_op`]. The construction-request
+    /// subsystem (`factory-drone`, GH #189) holds the spec on a ghost and
+    /// replays this op through the normal server mutation pipeline when the
+    /// build completes.
+    pub fn to_add_op(&self) -> SegmentOp {
+        match self {
+            Self::Factory(spec) => SegmentOp::AddFactory { spec: spec.clone() },
+            Self::Storage(spec) => SegmentOp::AddStorage { spec: spec.clone() },
+            Self::Router(spec) => SegmentOp::AddRouter { spec: spec.clone() },
+            Self::Station(spec) => SegmentOp::AddStation { spec: spec.clone() },
+            Self::Belt(spec) => SegmentOp::AddEdge { spec: spec.clone() },
+            Self::Tank { node, capacity } => SegmentOp::AddTank {
+                node: *node,
+                capacity: *capacity,
+            },
+            Self::FluidNode => SegmentOp::AddFluidNode,
+            Self::PassiveFluidSource { rate } => SegmentOp::AddPassiveFluidSource { rate: *rate },
+        }
+    }
+}
+
+/// Equality via rkyv-serialized bytes.
+///
+/// `ConstructionSpec` wraps the core entity specs (`FactorySpec` /
+/// `StorageSpec` / … and their nested types like `PendingEdgeSpec` /
+/// `BeltEndpointRef`), none of which implement `PartialEq`. Comparing the
+/// canonical rkyv encoding keeps the spec storable in a `#[derive(PartialEq)]`
+/// SoA (`factory_drone`'s `GhostArrays`, and through it
+/// `SegmentSpatialState`'s round-trip equality) **without** a cross-crate
+/// `PartialEq` cascade onto those core specs. Equality is never on a hot
+/// path (snapshot round-trip / test assertions only); the per-call
+/// serialization cost is acceptable there.
+impl PartialEq for ConstructionSpec {
+    fn eq(&self, other: &Self) -> bool {
+        fn bytes(s: &ConstructionSpec) -> rkyv::util::AlignedVec {
+            rkyv::to_bytes::<rkyv::rancor::Error>(s)
+                .expect("ConstructionSpec rkyv serialization is infallible")
+        }
+        *bytes(self) == *bytes(other)
+    }
 }

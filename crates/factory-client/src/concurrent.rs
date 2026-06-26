@@ -288,6 +288,7 @@ impl ConcurrentNetworkedClient {
                     spatial.drone_outputs,
                     spatial.capacity_updates,
                     spatial.evicted_suppliers,
+                    spatial.construction_events,
                 );
                 // Mirror the bare-client path's
                 // stash of the per-world spatial checksums for the

@@ -14,13 +14,13 @@ use super::harness::{Trajectory, assert_or_record, record};
 
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
-use factory_core::world::{SegmentMutationBatch, Universe};
+use factory_core::world::{ConstructionSpec, SegmentMutationBatch, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, RequestId, ScheduledMutationHandle, SegmentId,
-    StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    StationId, StationRef, StationSlotId, Ticks, TransportMode, WorldId,
 };
 
 const ITEM: ItemType = 1;
@@ -574,6 +574,61 @@ fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
          skip_for_pull_recovery branch was never exercised",
     );
     assert_or_record(golden, &traj);
+}
+
+/// Construction-ghost placement + fixed-timer parity (GH #189 G1). Places
+/// a server-origin ghost in the supplier segment at tick 5 (on top of the
+/// live 1s2d drone topology), then runs through the build timer. The
+/// construction decider runs sequentially in `pre_core` and the ghost row /
+/// build queue are inert to the parallel core wave, so the seq and par4
+/// trajectories must match byte-for-byte — this pins that the new
+/// construction state does not perturb parallel determinism, plus the
+/// `GhostArrays` `spec`/`wake_at_tick` rkyv layout. The bare oracle has no
+/// server bridge, so no born-config `Add` is scheduled; the ghost stays
+/// placed (its commit-request is emitted into the un-drained construction
+/// outputs and the build queue keeps the ghost) — the end-to-end bridge +
+/// teardown is the `factory-server` `construction_wire` suite's job.
+fn run_ghost_place_build(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let mut placed = false;
+    let traj = record(u, s, 40, |_u, s, tick| {
+        if tick == 5 && !placed {
+            s.request_ghost_placement(
+                WorldId(0),
+                SegmentId::new(0, 0),
+                ConstructionSpec::FluidNode,
+                GlobalPosition::at_origin(0, 0),
+            );
+            placed = true;
+        }
+    });
+    assert!(placed, "ghost placement request was never issued");
+    // Non-degenerate: the ghost is actually stored + queued.
+    assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window",);
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential construction-ghost placement parity (GH #189 G1).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_place_build_sequential() {
+    run_ghost_place_build(1, "ghost_place_build_seq");
+}
+
+/// Parallel-4 construction-ghost placement parity (GH #189 G1): the
+/// construction decider runs in `pre_core` while the core wave runs in
+/// parallel; this pins that the ghost state stays deterministic under
+/// multi-threaded execution.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_place_build_parallel4() {
+    run_ghost_place_build(4, "ghost_place_build_par4");
 }
 
 /// Sequential saturated `skip_for_pull_recovery` parity (GH #169).

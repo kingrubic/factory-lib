@@ -180,7 +180,7 @@ use std::sync::Arc;
 
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame};
 use factory_core::world::{Universe, UniverseContext};
-use factory_drone::{SPATIAL_ADDON_TAG, SpatialSim};
+use factory_drone::{ConstructionEvent, GhostId, SPATIAL_ADDON_TAG, SpatialSim};
 use factory_drone_protocol::{
     CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
@@ -708,6 +708,25 @@ pub struct SimState {
     /// tick the server evicted it. Cleared at every site that clears
     /// `pending_capacity_updates` (full resync / context-install / disconnect).
     pub(crate) pending_supplier_evictions: Option<(Ticks, Arc<[StationRef]>)>,
+    /// Wire-carried construction-ghost events (GH #189), stashed under the
+    /// SAME replay gate + at the SAME `ReceiveAddonTick` as
+    /// [`Self::pending_drone_ingest`] and consumed at the SAME post-mutation
+    /// point in `tick_sim_inner` (before the mirror's `CompositionDriver::run`,
+    /// symmetric with the server placing ghosts in its decider's `pre_core`).
+    /// `GhostPlaced` events push the mirror row + build-queue entry;
+    /// `GhostCommitting` events record the `add_handle → ghost` link in
+    /// [`Self::ghost_add_handles`]. Cleared at every site that clears
+    /// `pending_drone_ingest` (full resync / context-install / disconnect).
+    pub(crate) pending_construction_ingest: Option<(Ticks, Arc<[ConstructionEvent]>)>,
+    /// **Client mirror of the construction-bridge linkage** (GH #189):
+    /// born-config `Add` handle → the ghost it builds, learned from the
+    /// broadcast `GhostCommitting`. Used for handle-match teardown: when the
+    /// `Add`'s authoritative `AppliedSegmentMutation` lands, the matching
+    /// ghost is dropped from the mirror at that same apply tick (the real
+    /// entity appears the same tick → no flicker). Render-side transient —
+    /// never hashed (the server's twin index is likewise unhashed); the
+    /// hashed ghost rows + build queue ride the resync carriers instead.
+    pub(crate) ghost_add_handles: std::collections::HashMap<ScheduledMutationHandle, GhostId>,
 }
 
 impl SimState {
@@ -828,6 +847,8 @@ impl NetworkedClient {
                 pending_drone_ingest: None,
                 pending_capacity_updates: None,
                 pending_supplier_evictions: None,
+                pending_construction_ingest: None,
+                ghost_add_handles: std::collections::HashMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -871,6 +892,8 @@ impl NetworkedClient {
                 pending_drone_ingest: None,
                 pending_capacity_updates: None,
                 pending_supplier_evictions: None,
+                pending_construction_ingest: None,
+                ghost_add_handles: std::collections::HashMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -1443,6 +1466,11 @@ impl NetworkedClient {
                 self.sim_state.pending_drone_ingest = None;
                 self.sim_state.pending_capacity_updates = None;
                 self.sim_state.pending_supplier_evictions = None;
+                // GH #189: drop the stale per-tick ghost-event stash and the
+                // session-scoped `add_handle → ghost` link map (the mirror's
+                // ghost rows + build queue are rebuilt from the resync carriers).
+                self.sim_state.pending_construction_ingest = None;
+                self.sim_state.ghost_add_handles.clear();
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -1794,6 +1822,7 @@ impl NetworkedClient {
             spatial.drone_outputs,
             spatial.capacity_updates,
             spatial.evicted_suppliers,
+            spatial.construction_events,
         );
         // Stash the per-world SPATIAL checksums
         // for the post-sync desync-detection loop to fold in alongside
@@ -1922,7 +1951,7 @@ impl NetworkedClient {
             segment_mutations_applied,
             world_mutations_applied,
             world_checksums,
-            &self.spatial,
+            &mut self.spatial,
         ));
         outputs
     }
@@ -2114,6 +2143,48 @@ pub fn tick_sim_inner(
     let _ = addons.spatial_mut().take_outputs();
     world_run_span.exit();
 
+    // GH #189 construction carrier: apply the stashed ghost events AFTER the
+    // mirror's `CompositionDriver::run` — its `pre_core` reconcile has created
+    // the per-segment `segment_spatial` entry the row lands in, mirroring the
+    // server's reconcile-then-place ordering (the decider also runs after
+    // `pre_core`'s reconcile). The core never touches ghosts, so post-wave
+    // application is byte-identical to the server's pre-wave decision at the
+    // tick boundary the checksum reads. `GhostPlaced` pushes the identical row
+    // + build-queue entry the server's decider produced (deterministic
+    // free-list ⇒ same slot — debug-asserted); `GhostCommitting` records the
+    // `add_handle → ghost` link for the later handle-match teardown. `None`
+    // for server-mode (listen-host) sims, which decide placements locally.
+    if let Some((_server_tick, events)) = sim_state.pending_construction_ingest.take() {
+        let spatial = addons.spatial_mut();
+        for event in events.iter() {
+            match event {
+                ConstructionEvent::GhostPlaced {
+                    ghost_id,
+                    world,
+                    spec,
+                    coords,
+                    target_segment,
+                    wake_at_tick,
+                } => {
+                    spatial.mirror_apply_ghost_placed(
+                        *ghost_id,
+                        *world,
+                        spec.as_ref().clone(),
+                        *coords,
+                        *target_segment,
+                        *wake_at_tick,
+                    );
+                }
+                ConstructionEvent::GhostCommitting {
+                    ghost_id,
+                    add_handle,
+                } => {
+                    sim_state.ghost_add_handles.insert(*add_handle, *ghost_id);
+                }
+            }
+        }
+    }
+
     let tick = host.universe().current_tick();
     vec![ClientOutput::TickCompleted { tick }]
 }
@@ -2168,6 +2239,7 @@ fn apply_drone_outputs(
     outputs: DroneSegmentOutputs,
     capacity_updates: Arc<[CapacityUpdate]>,
     evicted_suppliers: Arc<[StationRef]>,
+    construction_events: Arc<[ConstructionEvent]>,
 ) {
     if server_tick <= sim_state.last_drone_apply_tick {
         warn!(
@@ -2212,6 +2284,14 @@ fn apply_drone_outputs(
         server_tick
     );
     sim_state.pending_supplier_evictions = Some((server_tick, evicted_suppliers));
+    // GH #189 construction carrier: stash this tick's ghost events under the
+    // SAME accept decision (same overwrite tripwire as the other carriers).
+    debug_assert!(
+        sim_state.pending_construction_ingest.is_none(),
+        "pending_construction_ingest overwritten at tick {} (paired-protocol invariant)",
+        server_tick
+    );
+    sim_state.pending_construction_ingest = Some((server_tick, construction_events));
 }
 
 /// Routes a stashed drone/spatial bundle into the per-segment apply
@@ -2283,10 +2363,12 @@ pub fn handle_tick_post_sync_phase_inner(
     segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
     world_mutations_applied: Arc<[AppliedWorldMutation]>,
     world_checksums: Arc<[(WorldId, u64)]>,
-    // The combined `state_hash` lives on
-    // `SpatialSim` (`SaveBlob{ universe, spatial }`). Shared `&` —
-    // this phase only reads, matching the `host: &SimHost` borrow.
-    spatial: &SpatialSim,
+    // `&mut` because the GH #189 construction handle-match teardown
+    // (`remove_ghost`, below) mutates the mirror's ghost rows + build queue
+    // before the per-world spatial checksum is read further down. The
+    // checksum read (`world_state_hash`) takes `&self`, so it composes with
+    // the `&mut`. Disjoint from the `host: &SimHost` borrow at the call site.
+    spatial: &mut SpatialSim,
 ) -> Vec<ClientOutput> {
     let OverlayRegistries {
         overlay,
@@ -2403,6 +2485,20 @@ pub fn handle_tick_post_sync_phase_inner(
         // success the entity is gone from the cache; on per-op failure the
         // affordance just disappears (the entity stays).
         let _dropped_removals = pending_removals.drop_by_handle(applied.handle);
+        // GH #189 construction handle-match: if this applied core mutation is
+        // the born-config `Add` for a replicated ghost (its `add_handle` was
+        // learned from a broadcast `GhostCommitting`), drop the mirror ghost
+        // here — at the SAME apply tick the real entity appears (the `Add`
+        // applied locally in this tick's sim phase), so the ghost-drop and
+        // entity-appear coincide with no flicker. **Unconditional** (success
+        // OR per-op failure both end the G1 ghost lifecycle) — this MUST
+        // mirror the server bridge's Part-B teardown (the same `remove_ghost`,
+        // also unconditional); a condition-mismatch between the two would
+        // desync the per-world spatial checksum read below. (G5 adds the
+        // matching re-queue branch on failure to both sides.)
+        if let Some(ghost_id) = sim_state.ghost_add_handles.remove(&applied.handle) {
+            spatial.remove_ghost(host.universe(), ghost_id);
+        }
     }
 
     // Emit SegmentMutationApplied outputs for each applied mutation (ID mapping confirmation).
@@ -2778,6 +2874,11 @@ pub fn handle_welcome_inner(
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
     sim_state.pending_supplier_evictions = None;
+    // GH #189: drop the stale per-tick ghost-event stash and the
+    // session-scoped `add_handle → ghost` link map (the mirror's ghost
+    // rows + build queue are rebuilt from the resync carriers).
+    sim_state.pending_construction_ingest = None;
+    sim_state.ghost_add_handles.clear();
 
     info!(
         "Received welcome with {} assigned worlds",
@@ -3354,6 +3455,11 @@ pub fn handle_universe_context_inner(
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
     sim_state.pending_supplier_evictions = None;
+    // GH #189: drop the stale per-tick ghost-event stash and the
+    // session-scoped `add_handle → ghost` link map (the mirror's ghost
+    // rows + build queue are rebuilt from the resync carriers).
+    sim_state.pending_construction_ingest = None;
+    sim_state.ghost_add_handles.clear();
     // Wholesale-clear overlay + pending constructions on a
     // full-resync context apply. The applier rebuilt the universe's
     // world set from scratch; every in-flight prediction was made
@@ -3416,6 +3522,11 @@ pub fn handle_spatial_universe_context_inner(
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
     sim_state.pending_supplier_evictions = None;
+    // GH #189: drop the stale per-tick ghost-event stash and the
+    // session-scoped `add_handle → ghost` link map (the mirror's ghost
+    // rows + build queue are rebuilt from the resync carriers).
+    sim_state.pending_construction_ingest = None;
+    sim_state.ghost_add_handles.clear();
     vec![]
 }
 
@@ -4269,6 +4380,11 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
     sim_state.pending_supplier_evictions = None;
+    // GH #189: drop the stale per-tick ghost-event stash and the
+    // session-scoped `add_handle → ghost` link map (the mirror's ghost
+    // rows + build queue are rebuilt from the resync carriers).
+    sim_state.pending_construction_ingest = None;
+    sim_state.ghost_add_handles.clear();
     vec![]
 }
 

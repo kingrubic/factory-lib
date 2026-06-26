@@ -272,6 +272,18 @@ impl SegmentSpatialState {
         }
     }
 
+    /// This segment's construction-ghost SoA storage (GH #189).
+    pub fn ghosts(&self) -> &GhostArrays {
+        &self.ghosts
+    }
+
+    /// Mutable access to this segment's construction-ghost SoA storage —
+    /// the placement/teardown seam the `SpatialSim` construction decider
+    /// (server) and mirror-apply (client) write through.
+    pub fn ghosts_mut(&mut self) -> &mut GhostArrays {
+        &mut self.ghosts
+    }
+
     // =========================================================================
     // SchedulerApplyEvent queue (the spatial side of the split
     // substrate / spatial effect queues)

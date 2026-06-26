@@ -10,7 +10,7 @@ use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::{SegmentMutationBatch, StorageSpec, Universe};
+use factory_core::world::{ConstructionSpec, SegmentMutationBatch, StorageSpec, Universe};
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{
@@ -8865,6 +8865,243 @@ mod boot_migration_tests {
         assert!(
             client.assigned_worlds().is_empty(),
             "rejected subscribe must not populate assigned_worlds"
+        );
+    }
+}
+
+// =============================================================================
+// GH #189 G1 — construction-ghost MVP vertical slice
+// =============================================================================
+
+/// Asserts the core + spatial per-world `state_hash` (and the build queue
+/// the spatial hash folds) converge across the server and both clients —
+/// the G1 construction-state lockstep oracle. `SpatialSim::world_state_hash`
+/// folds the per-segment `GhostArrays` rows + the per-world build queue, so
+/// byte-identical spatial hashes prove the replicated ghost state matches
+/// everywhere; the core hash proves the born-config `Add` applied
+/// identically. Both converge because the clients joined via full resync
+/// (byte-identical) and run in lockstep.
+fn assert_two_client_converge(
+    server: &DedicatedServer,
+    a: &NetworkedClient,
+    b: &NetworkedClient,
+    world: WorldId,
+    label: &str,
+) {
+    let s_core = server.universe().world_state_hash(world);
+    let s_spatial = server.spatial().world_state_hash(server.universe(), world);
+    let s_queue = server.spatial().construction().world_build_queue(world);
+    for (name, c) in [("A", a), ("B", b)] {
+        assert_eq!(
+            s_core,
+            c.universe().world_state_hash(world),
+            "{label}: core world_state_hash diverged on client {name}"
+        );
+        assert_eq!(
+            s_spatial,
+            c.spatial().world_state_hash(c.universe(), world),
+            "{label}: spatial world_state_hash diverged on client {name}"
+        );
+        assert_eq!(
+            s_queue,
+            c.spatial().construction().world_build_queue(world),
+            "{label}: build queue diverged on client {name}"
+        );
+    }
+}
+
+/// Full G1 vertical slice across a 2-client deployment (byte-identical
+/// clients via full resync): a server-origin `PlaceGhost` replicates to both
+/// clients via the spatial frame, the fixed build timer fires, the server
+/// bridge schedules the born-config `Add`, it applies at the identical tick
+/// on the server + both clients (the real entity appears), and the
+/// replicated ghost is dropped by handle-match the same tick — with the
+/// per-world core + spatial checksums matching throughout (the determinism
+/// bar).
+#[test]
+fn construction_ghost_places_builds_and_converges_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    // Advance a few ticks first: the segment was added via
+    // `universe.add_segment` (core-only), so the server's spatial
+    // `segment_spatial` entry is materialized by the first tick's reconcile.
+    // Joining clients afterwards resyncs that entry into them too, so the
+    // spatial baseline is byte-identical.
+    for _ in 0..5 {
+        server.force_tick();
+    }
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    // Baseline: full resync makes both clients byte-identical to the server.
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Server-origin placement: a born-config storage to build in the segment.
+    let spec = ConstructionSpec::Storage(StorageSpec::new(50, cfg));
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        spec,
+        factory_spatial::GlobalPosition::at_origin(7, 7),
+    );
+
+    // Drive until the born-config Add applies (placement → timer → commit →
+    // scheduled Add → apply). The checksums must converge on EVERY tick: the
+    // ghost rows + build queue replicate, and the same-tick teardown keeps
+    // them in lockstep with the born entity (no flicker).
+    let mut built_tick = None;
+    for i in 0..60 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+        if server.universe().storage_count(segment_id).unwrap() > storage_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+    assert!(
+        built_tick.is_some(),
+        "born-config Add never applied in window"
+    );
+
+    // The real entity appeared on the server and BOTH clients (same count).
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before + 1
+    );
+    assert_eq!(
+        a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "client A built the entity"
+    );
+    assert_eq!(
+        b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "client B built the entity"
+    );
+
+    // The ghost is gone everywhere (build queue drained) — server + clients.
+    assert!(
+        server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty(),
+        "server ghost torn down after build"
+    );
+    for (name, c) in [("A", &a), ("B", &b)] {
+        assert!(
+            c.spatial()
+                .construction()
+                .world_build_queue(world)
+                .is_empty(),
+            "client {name} ghost torn down after build"
+        );
+    }
+
+    // Run well past the first CHECKSUM_INTERVAL tick (32): stays converged
+    // and no second entity is built (the timer fires exactly once).
+    for i in 0..15 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("post-build tick {i}"));
+    }
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "exactly one entity built (timer fired once)"
+    );
+}
+
+/// Failure-path lockstep (GH #189 G1 — locks the codex-found bug): a
+/// born-config `Add` that applies with a per-op failure must tear the ghost
+/// down on the server bridge (Part B) AND the client (handle-match)
+/// *identically*. A success-only server teardown would keep the server
+/// ghost while the client dropped it → an immediate spatial-hash desync.
+/// Here the born-config op is an `AddEdge` connecting to a non-existent
+/// router (a stale-ref per-op failure), so no entity is created — but the
+/// ghost must vanish on all three peers and the per-world checksums stay
+/// converged.
+#[test]
+fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
+    use factory_core::logistics::RouterPortSlot;
+    use factory_core::logistics::router::RouterPortKind;
+    use factory_core::world::RouterIdRef;
+    use factory_core::world::mutation::{BeltEndpointRef, ConnectionTarget, PendingEdgeSpec};
+
+    let world = WorldId(0);
+    let (mut server, segment_id, _cfg) = setup_production_server();
+    for _ in 0..5 {
+        server.force_tick();
+    }
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Born-config Belt to a non-existent router → the Add applies with a
+    // per-op failure (no entity created), exercising the failure teardown.
+    let spec = ConstructionSpec::Belt(PendingEdgeSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Connected(ConnectionTarget::Router {
+            router: RouterIdRef::External {
+                id: factory_types::RouterId::new(99),
+                generation: factory_types::RouterGeneration::from_raw(0),
+            },
+            slot: RouterPortSlot::append(RouterPortKind::Priority),
+        }),
+        belt_length: 128,
+        belt_speed: 1,
+    });
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        spec,
+        factory_spatial::GlobalPosition::at_origin(9, 9),
+    );
+
+    // Drive past the timer + the born-config Add's apply. The ghost must be
+    // gone on all peers after the (failed) Add applies; checksums converge
+    // every tick (the same-tick symmetric teardown is the point).
+    for i in 0..40 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+    }
+
+    // No entity was built (the Add failed per-op) ...
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before,
+        "failed Add must not create an entity"
+    );
+    // ... but the ghost is torn down everywhere (server + both clients),
+    // and `building_ghosts` is cleared (the build queue is empty), so the
+    // timer never re-fires.
+    assert!(
+        server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty(),
+        "server ghost torn down after failed Add"
+    );
+    for (name, c) in [("A", &a), ("B", &b)] {
+        assert!(
+            c.spatial()
+                .construction()
+                .world_build_queue(world)
+                .is_empty(),
+            "client {name} ghost torn down after failed Add"
         );
     }
 }

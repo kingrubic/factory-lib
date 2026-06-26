@@ -877,6 +877,16 @@ pub struct ServerSubsystem {
     /// stale drop). `None` whenever no op is in flight (the steady
     /// state).
     pending_research_bitmap_target: Option<factory_core::utils::PackedBitmap>,
+    /// **Construction-bridge linkage** (GH #189): the born-config `Add`
+    /// handle the bridge scheduled for each building ghost → that ghost's
+    /// [`GhostId`]. The bridge inserts an entry when it schedules the `Add`
+    /// (build-completion) and removes it when that handle applies (Part B:
+    /// success → tear the ghost down). **Server-only, transient** — never
+    /// saved or hashed (clients don't have it; they learn the link via the
+    /// broadcast `GhostCommitting` and tear down by the same handle-match).
+    /// Rebuilt from the durable ghosts on a server restart (re-drive); see
+    /// GH #189's restart-safety design.
+    ghost_add_handles: HashMap<ScheduledMutationHandle, factory_drone::GhostId>,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -971,6 +981,7 @@ impl<'a> ServerAddons<'a> {
         current: Ticks,
         spatial_applied: &[factory_drone::mutation::AppliedSpatialSegmentMutation],
         world_hashes: &BTreeMap<WorldId, u64>,
+        construction_buckets: &BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>>,
     ) -> BTreeMap<ClientHandle, Vec<(AddonTag, AlignedVec)>> {
         // Recover this tick's drone outputs + the GH #164 capacity batch
         // (the non-projected scratch) and the per-world live-member-network
@@ -1067,6 +1078,11 @@ impl<'a> ServerAddons<'a> {
             let evictions_for_client =
                 filter_supplier_evictions_for_client(&evicted_suppliers, state, universe);
 
+            // Per-client construction events, filtered by `assigned_worlds`
+            // (same per-world bucket shape as the spatial mutations).
+            let construction_for_client: Arc<[factory_drone::ConstructionEvent]> =
+                arc_for_assigned_worlds(construction_buckets, &state.assigned_worlds);
+
             let spatial_tick = SpatialTick {
                 tick: current,
                 drone_outputs,
@@ -1074,6 +1090,7 @@ impl<'a> ServerAddons<'a> {
                 spatial_world_checksums,
                 capacity_updates: capacity_for_client,
                 evicted_suppliers: evictions_for_client,
+                construction_events: construction_for_client,
             };
             frames.insert(
                 client,
@@ -1330,6 +1347,7 @@ impl DedicatedServer {
                 unauthorized_cancel_count: 0,
                 handle_index: HashMap::new(),
                 pending_research_bitmap_target: None,
+                ghost_add_handles: HashMap::new(),
             },
             spatial,
         }
@@ -1685,6 +1703,7 @@ impl ServerSubsystem {
             unauthorized_cancel_count: 0,
             handle_index: HashMap::new(),
             pending_research_bitmap_target: None,
+            ghost_add_handles: HashMap::new(),
         }
     }
 
@@ -4308,6 +4327,113 @@ fn apply_pending_universe_mutations_impl(
     }
 }
 
+/// The construction bridge (GH #189 G1) — the server-side half of the
+/// two-layer split: `SpatialSim` (which sits below `factory-server` and gets
+/// only `&Universe` in its addon hooks) decides + emits; the server schedules
+/// the born-config `Add` and routes the apply outcome.
+///
+/// **Part B (outcome routing)** — for each core mutation that applied this
+/// tick whose handle is a tracked born-config `Add`: on success (no per-op
+/// failures) tear the ghost down via [`SpatialSim::remove_ghost`] (the same op
+/// the client runs by handle-match, at the same apply tick → the real entity
+/// and the ghost-drop coincide, no flicker); the linkage is dropped either
+/// way. Failure re-queue / occupied-tile / bounded retry is GH #189 G5.
+///
+/// **Part A (decision drain)** — recover this tick's construction decisions:
+/// each placement broadcasts as a `GhostPlaced`; each build-completion
+/// schedules a born-config `Add` ([`ServerSubsystem::schedule_server_mutation`],
+/// the Scheduled lane — `delay = 0` clamps up to `effective_floor()`), records
+/// the `add_handle → ghost` linkage, and broadcasts a `GhostCommitting` so the
+/// client can handle-match the eventual teardown.
+///
+/// Returns the per-world [`ConstructionEvent`](factory_drone::ConstructionEvent)
+/// buckets (for the per-client `SpatialTick` filter) and the
+/// `BroadcastSegmentMutationScheduled` outputs for the scheduled `Add`s.
+fn run_construction_bridge(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
+    applied: &[AppliedSegmentMutation],
+) -> (
+    BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>>,
+    Vec<ServerOutput>,
+) {
+    // Part B: outcome routing for tracked born-config `Add`s that applied
+    // this tick. Tear the ghost down **unconditionally** when its tracked
+    // `Add` applies — success OR per-op failure both end the G1 ghost
+    // lifecycle, exactly as the client does by handle-match
+    // (`handle_tick_post_sync_phase_inner`) and as the #176 overlay's
+    // `PendingConstructions::drop_by_handle` does. This MUST match the
+    // client's unconditional teardown: a success-only server teardown would
+    // strand the server ghost (and leave it `building`, never re-firing)
+    // while the client dropped it — an immediate spatial-hash desync.
+    for m in applied {
+        let Some(ghost_id) = server.ghost_add_handles.remove(&m.handle) else {
+            continue;
+        };
+        // `remove_ghost` also clears the server-only `building` mark, so a
+        // failed `Add` does not strand the timer scan.
+        spatial.remove_ghost(universe, ghost_id);
+        // TODO(#189 G5): on `!m.operation_failures.is_empty()` the ghost
+        // currently just disappears (no entity built). G5 replaces this
+        // drop-on-failure with a Construction→Intent re-queue + bounded
+        // retry (occupied-tile / invalid-spec dispositions), broadcast as a
+        // ghost-state transition; the client teardown gains the matching
+        // re-queue branch then. For G1 (happy path) the drop keeps server +
+        // client byte-identical.
+    }
+
+    // Part A: drain this tick's construction decisions.
+    let outputs = spatial.take_construction_outputs();
+    let mut buckets: BTreeMap<WorldId, Vec<factory_drone::ConstructionEvent>> = BTreeMap::new();
+    let mut bridge_outputs: Vec<ServerOutput> = Vec::new();
+
+    // Placements broadcast as-is (their world is the build-queue bucket key).
+    for ev in outputs.placements {
+        if let factory_drone::ConstructionEvent::GhostPlaced { world, .. } = &ev {
+            buckets.entry(*world).or_default().push(ev);
+        }
+    }
+
+    // Each build-completion schedules a born-config `Add` and a matching
+    // `GhostCommitting`.
+    for commit in outputs.commits {
+        match server.schedule_server_mutation(
+            universe,
+            spatial,
+            commit.world,
+            commit.target_segment,
+            vec![commit.spec.to_add_op()],
+            0,
+        ) {
+            Ok((handle, mut outs)) => {
+                server.ghost_add_handles.insert(handle, commit.ghost_id);
+                bridge_outputs.append(&mut outs);
+                buckets.entry(commit.world).or_default().push(
+                    factory_drone::ConstructionEvent::GhostCommitting {
+                        ghost_id: commit.ghost_id,
+                        add_handle: handle,
+                    },
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "construction bridge: born-config Add schedule failed for ghost {:?}: \
+                     {:?}; un-marking so its timer re-fires next tick",
+                    commit.ghost_id, e
+                );
+                spatial.unmark_building(commit.ghost_id);
+            }
+        }
+    }
+
+    let buckets: BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>> = buckets
+        .into_iter()
+        .map(|(w, v)| (w, Arc::<[_]>::from(v)))
+        .collect();
+    (buckets, bridge_outputs)
+}
+
 /// Free-function helper: run one simulation tick and collect outputs.
 fn execute_tick_impl(
     universe: &mut Universe,
@@ -4388,6 +4514,20 @@ fn execute_tick_impl(
     // recovered behind `addons.encode_per_client_tick_frames` below.
     factory_composition::CompositionDriver::run(universe, &mut addons.tick_slice());
     let current = universe.current_tick();
+
+    // Construction bridge (GH #189 G1). Must run *after*
+    // `CompositionDriver::run` (so this tick's construction decisions are
+    // recoverable via `take_construction_outputs`) and *before* the
+    // per-world checksums + the per-client `SpatialTick` encode below — the
+    // phase-ordering invariant: a born-config `Add` apply that tears a ghost
+    // down (Part B, reading this tick's `applied`) is reflected in the
+    // spatial checksum this tick, and the placement / build-start events
+    // (Part A) ride this tick's `SpatialTick.construction_events`. The
+    // returned `BroadcastSegmentMutationScheduled` outputs for each
+    // born-config `Add` are merged into `outputs` after the per-client
+    // `SendTick` fan-out (same wire ordering as the bitmap-detection path).
+    let (construction_buckets, construction_bridge_outputs) =
+        run_construction_bridge(universe, server, addons.spatial_mut(), &applied);
 
     // Research-blocked-bitmap detection. Runs *after*
     // `CompositionDriver::run` so `current_tick` already advanced to the
@@ -4504,6 +4644,7 @@ fn execute_tick_impl(
         current,
         &spatial_apply.applied,
         &world_hashes,
+        &construction_buckets,
     );
 
     // SendTick for each client. The applied-mutation lists are filtered
@@ -4588,6 +4729,12 @@ fn execute_tick_impl(
 
     // Bitmap-detection schedule output (if any).
     outputs.extend(bitmap_detection_outputs);
+
+    // Born-config `Add` schedule broadcasts from the construction bridge
+    // (GH #189), after the per-client `SendTick` fan-out — same
+    // "tick payload → scheduled-mutation broadcast" wire ordering as the
+    // segment / power-topology / bitmap-detection scheduling paths.
+    outputs.extend(construction_bridge_outputs);
 
     // Emit one BroadcastAppliedUniverseMutation per applied
     // universe op. Recipients are universal (every connected client) —

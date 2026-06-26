@@ -32,9 +32,15 @@
 
 use std::collections::BTreeMap;
 
+use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
-use factory_types::{FlightId, SegmentId, WorldId};
+use factory_types::{FlightId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+/// Fixed build duration for the G1 timer model (ticks from placement to
+/// build-completion). G4 replaces this fixed timer with a capacity-limited
+/// construction-drone flight whose travel time sets the completion tick.
+pub const CONSTRUCTION_BUILD_TICKS: Ticks = 10;
 
 /// Globally-unique construction-ghost identifier.
 ///
@@ -153,16 +159,15 @@ pub enum GhostState {
 /// [`SegmentStationSpatialIndex`](crate::segment_station_spatial_index::SegmentStationSpatialIndex)).
 /// Lives on [`SegmentSpatialState`](crate::segment_spatial_state::SegmentSpatialState),
 /// so it rides the existing per-segment `segment_spatial` snapshot /
-/// resync / per-world-checksum plumbing automatically.
+/// resync / per-world-checksum plumbing automatically — replicated,
+/// hashed, and saved as canonical state.
 ///
-/// **Currently read-only.** The columns and free-list exist so the
-/// type, its rkyv archive shape, and the snapshot fold are established;
-/// no allocation/teardown methods exist yet (mutation behavior tracked
-/// in GH #189). The born-configured payload column
-/// (`spec: ConstructionSpec`) is deferred with that behavior — for now
-/// the SoA stores only columns whose types are `PartialEq` (keeping
-/// `SegmentSpatialState`'s round-trip equality complete) plus what a
-/// renderable ghost row needs.
+/// **Deterministic allocation contract:** [`Self::push`] / [`Self::remove`]
+/// are pure functions of the prior array state, so a server and its client
+/// mirrors that apply the identical sequence of placements/removals (the
+/// server decides; the mirror replays [`ConstructionEvent`]s) keep the
+/// free-list, slot indices, and per-slot generations byte-identical. The
+/// broadcast [`GhostId`] doubles as a cross-check on the mirror's slot.
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct GhostArrays {
     /// Lifecycle state. Parallel-indexed by the ghost's slot.
@@ -171,6 +176,14 @@ pub struct GhostArrays {
     coords: Vec<GlobalPosition>,
     /// Target segment where the born-configured `Add` will commit.
     target_segments: Vec<SegmentId>,
+    /// Born-configured target spec the build commits as a
+    /// `SegmentOp::Add*`. Parallel-indexed by slot.
+    specs: Vec<ConstructionSpec>,
+    /// Scheduled build-completion tick (the G1 fixed timer). The server
+    /// fires the build when its tick reaches this; replicated + hashed so
+    /// the per-world checksum covers the build schedule even though only
+    /// the server acts on it (mirrors hold it passively).
+    wake_at_ticks: Vec<Ticks>,
     /// Per-slot generation, bumped on slot reuse — the ABA stamp the
     /// eventual `GhostIdRef::External` validates against.
     generations: Vec<u16>,
@@ -203,6 +216,215 @@ impl GhostArrays {
     pub fn is_empty(&self) -> bool {
         self.is_active.is_empty()
     }
+
+    /// Allocates a ghost row (free-list reuse; per-slot generation bumped
+    /// on reuse). Returns the slot `sequence`; the caller forms the
+    /// [`GhostId`] with this segment's id. Newly placed ghosts start in
+    /// [`GhostState::Intent`]. See the type-level deterministic-allocation
+    /// contract.
+    pub fn push(
+        &mut self,
+        spec: ConstructionSpec,
+        coords: GlobalPosition,
+        target_segment: SegmentId,
+        wake_at_tick: Ticks,
+    ) -> u32 {
+        if let Some(slot) = self.free_slots.pop() {
+            let i = slot as usize;
+            self.states[i] = GhostState::Intent;
+            self.coords[i] = coords;
+            self.target_segments[i] = target_segment;
+            self.specs[i] = spec;
+            self.wake_at_ticks[i] = wake_at_tick;
+            // Bump on reuse so a stale `GhostIdRef` to the prior occupant
+            // of this slot fails ABA validation.
+            self.generations[i] = self.generations[i].wrapping_add(1);
+            self.is_active[i] = true;
+            slot
+        } else {
+            let slot = self.states.len() as u32;
+            self.states.push(GhostState::Intent);
+            self.coords.push(coords);
+            self.target_segments.push(target_segment);
+            self.specs.push(spec);
+            self.wake_at_ticks.push(wake_at_tick);
+            self.generations.push(0);
+            self.is_active.push(true);
+            slot
+        }
+    }
+
+    /// Tombstones a ghost row and frees its slot for reuse. Idempotent:
+    /// removing an out-of-range or already-tombstoned slot is a no-op
+    /// returning `false`. The slot's columns are left as-is (overwritten on
+    /// the next [`Self::push`] reuse); both server and mirror leave the same
+    /// residue, so equality/hash stay in lockstep.
+    pub fn remove(&mut self, sequence: u32) -> bool {
+        let i = sequence as usize;
+        if i >= self.is_active.len() || !self.is_active[i] {
+            return false;
+        }
+        self.is_active[i] = false;
+        self.free_slots.push(sequence);
+        true
+    }
+
+    /// True if `sequence` addresses a live (active) ghost slot.
+    #[inline]
+    pub fn is_active_slot(&self, sequence: u32) -> bool {
+        let i = sequence as usize;
+        i < self.is_active.len() && self.is_active[i]
+    }
+
+    /// The born-config spec for a live ghost slot, or `None` if the slot is
+    /// out of range / tombstoned.
+    pub fn spec(&self, sequence: u32) -> Option<&ConstructionSpec> {
+        self.is_active_slot(sequence)
+            .then(|| &self.specs[sequence as usize])
+    }
+
+    /// The build-destination coords for a live ghost slot.
+    pub fn coords(&self, sequence: u32) -> Option<GlobalPosition> {
+        self.is_active_slot(sequence)
+            .then(|| self.coords[sequence as usize])
+    }
+
+    /// The target segment (where the born-config `Add` commits) for a live
+    /// ghost slot.
+    pub fn target_segment(&self, sequence: u32) -> Option<SegmentId> {
+        self.is_active_slot(sequence)
+            .then(|| self.target_segments[sequence as usize])
+    }
+
+    /// The scheduled build-completion tick for a live ghost slot.
+    pub fn wake_at_tick(&self, sequence: u32) -> Option<Ticks> {
+        self.is_active_slot(sequence)
+            .then(|| self.wake_at_ticks[sequence as usize])
+    }
+
+    /// The lifecycle state for a live ghost slot.
+    pub fn state(&self, sequence: u32) -> Option<GhostState> {
+        self.is_active_slot(sequence)
+            .then(|| self.states[sequence as usize])
+    }
+
+    /// The per-slot ABA generation for a slot (live or tombstoned), or
+    /// `None` if out of range.
+    pub fn generation(&self, sequence: u32) -> Option<u16> {
+        self.generations.get(sequence as usize).copied()
+    }
+
+    /// Iterates the `sequence` of every live ghost slot in ascending slot
+    /// order. The caller pairs each with this segment's id to form a
+    /// [`GhostId`].
+    pub fn active_sequences(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.is_active.len() as u32).filter(|&s| self.is_active[s as usize])
+    }
+}
+
+/// Replicated construction-ghost lifecycle event (GH #189).
+///
+/// Rides `factory_drone_protocol::SpatialTick.construction_events`,
+/// filtered server-side per client by the affected world (the same
+/// per-world bucket as the drone outputs). Every variant is a
+/// **server decision**; clients apply them as pure mirrors — they never
+/// run the dispatch/timer decider.
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum ConstructionEvent {
+    /// A ghost was placed. Both server and client push an identical
+    /// [`GhostArrays`] row (the deterministic free-list keeps slots in
+    /// lockstep; the broadcast `ghost_id.sequence` is a cross-check) and
+    /// add `ghost_id` to `world`'s build queue.
+    GhostPlaced {
+        ghost_id: GhostId,
+        /// Owning world (the build-queue bucket key).
+        world: WorldId,
+        /// Born-config target spec. **Boxed** to keep this variant from
+        /// dwarfing the small [`Self::GhostCommitting`] one (a
+        /// `ConstructionSpec` wraps the ~240-byte core entity specs):
+        /// without the box, every `ConstructionEvent` — including the
+        /// frequent `GhostCommitting` — would carry that footprint.
+        spec: Box<ConstructionSpec>,
+        /// Build-destination coords.
+        coords: GlobalPosition,
+        /// Target segment where the born-config `Add` commits.
+        target_segment: SegmentId,
+        /// Scheduled build-completion tick (the G1 fixed timer).
+        wake_at_tick: Ticks,
+    },
+    /// A ghost's build started: the server scheduled the born-config
+    /// `Add` under `add_handle`. **No hashed effect** — the client records
+    /// `add_handle → ghost_id` so it can drop the replicated ghost by
+    /// handle-match when the `Add` applies (the `docs/claude/overlay.md`
+    /// handle-match pattern). The ghost stays in the build queue until that
+    /// teardown, so the per-world checksum is unaffected by this event.
+    GhostCommitting {
+        ghost_id: GhostId,
+        add_handle: ScheduledMutationHandle,
+    },
+}
+
+/// A build-completion the decider emitted this tick — the server bridge
+/// (`factory-server`) schedules the born-config `Add` for this ghost.
+///
+/// Not a wire type: recovered by the bridge via
+/// [`crate::SpatialSim::take_construction_outputs`] (the
+/// [`NetworkOutputs`](crate::drone_coord::NetworkOutputs) /
+/// `take_outputs` pattern).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstructionCommitRequest {
+    pub ghost_id: GhostId,
+    /// Owning world of `target_segment` (passed straight to
+    /// `schedule_server_mutation`).
+    pub world: WorldId,
+    /// Segment the born-config `Add` commits in.
+    pub target_segment: SegmentId,
+    /// Born-config target spec (becomes the `Add` op).
+    pub spec: ConstructionSpec,
+}
+
+/// This tick's construction decisions, recovered by the server bridge via
+/// [`crate::SpatialSim::take_construction_outputs`] after
+/// `CompositionDriver::run`.
+///
+/// **Non-projected transient scratch** — never serialized, hashed, or
+/// carried on the resync wire (the [`NetworkOutputs`](crate::drone_coord::NetworkOutputs)
+/// `last_outputs` pattern). Empty on a client mirror (mirrors never run the
+/// decider).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ConstructionOutputs {
+    /// Ghosts placed this tick, as ready-to-broadcast
+    /// [`ConstructionEvent::GhostPlaced`] events.
+    pub placements: Vec<ConstructionEvent>,
+    /// Build-completions this tick — each drives one born-config `Add`.
+    pub commits: Vec<ConstructionCommitRequest>,
+}
+
+impl ConstructionOutputs {
+    /// `true` iff no placements and no commits were decided this tick.
+    pub fn is_empty(&self) -> bool {
+        self.placements.is_empty() && self.commits.is_empty()
+    }
+}
+
+/// A server-origin ghost-placement request buffered on `SpatialSim` until
+/// the next tick's construction decider drains it (GH #189 G1).
+///
+/// **Server-only transient** — never serialized/hashed; the embedder
+/// enqueues it via `SpatialSim::request_ghost_placement`. (Client-origin
+/// placement, with wire-ingress validation, is GH #189 G2.) For G1 the
+/// ghost is both stored in and built into `segment`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingGhostPlacement {
+    /// Owning world (build-queue bucket + `schedule_server_mutation` world).
+    pub world: WorldId,
+    /// Segment that stores the ghost row and where the born-config `Add`
+    /// commits.
+    pub segment: SegmentId,
+    /// Born-config target spec.
+    pub spec: ConstructionSpec,
+    /// Build-destination coords.
+    pub coords: GlobalPosition,
 }
 
 /// A world's construction-drone pool (the separate, capacity-limited
@@ -299,5 +521,39 @@ impl ConstructionSubsystem {
                 self.drone_pools.remove(&world);
             }
         }
+    }
+
+    /// Adds `ghost` to `world`'s build queue, kept in canonical ascending
+    /// [`GhostId`] order (binary-search insert). A no-op if `ghost` is
+    /// already present (placement is once-per-ghost; the guard makes the
+    /// op idempotent for a replayed [`ConstructionEvent::GhostPlaced`]).
+    pub fn enqueue_build(&mut self, world: WorldId, ghost: GhostId) {
+        let queue = self.build_queue.entry(world).or_default();
+        if let Err(pos) = queue.binary_search(&ghost) {
+            queue.insert(pos, ghost);
+        }
+    }
+
+    /// Removes `ghost` from `world`'s build queue (dropping the world's
+    /// entry when it empties). Returns `true` if the ghost was present.
+    pub fn remove_build(&mut self, world: WorldId, ghost: GhostId) -> bool {
+        let Some(queue) = self.build_queue.get_mut(&world) else {
+            return false;
+        };
+        let Ok(pos) = queue.binary_search(&ghost) else {
+            return false;
+        };
+        queue.remove(pos);
+        if queue.is_empty() {
+            self.build_queue.remove(&world);
+        }
+        true
+    }
+
+    /// Iterates `(world, queued ghosts)` across every world with a
+    /// non-empty build queue, in ascending [`WorldId`] order — the
+    /// deterministic scan order for the build-timer decider.
+    pub fn iter_build_queue(&self) -> impl Iterator<Item = (WorldId, &[GhostId])> {
+        self.build_queue.iter().map(|(w, q)| (*w, q.as_slice()))
     }
 }

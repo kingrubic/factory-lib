@@ -611,7 +611,14 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   the resync carriers + per-world checksum); `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (the born-config `Add` reuses the existing `SegmentOp::Add*`
 ///   wire; all construction-drone capacity stays spatial-tier).
-pub const SAVE_VERSION: u32 = 26;
+/// - `27`: GH #189 G1 — construction-ghost MVP behavior. `GhostArrays`
+///   grows the born-config `spec` (`ConstructionSpec`) + `wake_at_tick`
+///   columns it now actually stores, so the per-segment spatial archive
+///   shape changes (the rows ride `SpatialSnapshot` via `segment_spatial`).
+///   `SPATIAL_PROTOCOL_VERSION 22 → 23` bumps in parallel (the new
+///   `SpatialTick.construction_events` wire channel); `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (born-config `Add` still rides the existing `SegmentOp::Add*`).
+pub const SAVE_VERSION: u32 = 27;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
