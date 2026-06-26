@@ -489,7 +489,19 @@ impl SpatialTick {
 ///   `GhostArrays`/`ConstructionSubsystem` layouts are unchanged from G1);
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged (the ghost family lives
 ///   entirely on the spatial tier; the born-config `Add` reuses `SegmentOp::Add*`).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 24;
+/// - `25`: GH #189 G3a — `ConfigureGhost` (config-class whole-spec replace;
+///   copy-paste = a batch of these). `GhostOp` gains `ConfigureGhost { ghost:
+///   GhostIdRef, spec }`; new `mutation::GhostIdRef::External { id, generation }`
+///   (the self-locating ABA ref; the cross-batch `PendingInScheduled` variant is
+///   G3b). The build-start `GhostState::Intent → Construction` transition is now
+///   **replicated** (set on the existing `GhostCommitting` broadcast — server
+///   bridge + client ingest), backing the apply-time config-lockout (`Intent`
+///   only). `factory_core::world::SAVE_VERSION` **unchanged** (27) — the
+///   `GhostState` rkyv layout is unchanged (both variants have existed since
+///   G1), so writing `Construction` mid-build is a behavior change, not a
+///   format change; `factory_protocol::PROTOCOL_VERSION` unchanged (spatial-tier
+///   only).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 25;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

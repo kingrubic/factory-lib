@@ -9315,3 +9315,282 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
         );
     }
 }
+
+/// GH #189 G3a — a client places a ghost, then reconfigures it to a DIFFERENT
+/// entity type (Storage → Router) before its build starts. Both clients apply
+/// the configure at the identical tick, the reconfigured spec replicates to the
+/// non-originator, and the build commits the CONFIGURED born-config `Add` (a
+/// Router, not the placed Storage) on every peer. `world_state_hash` converges
+/// every tick — the lockstep bar for a config-class op.
+#[test]
+fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+    let router_before = server.universe().router_count(segment_id).unwrap();
+
+    // (1) Place a Storage ghost (client A, world-scoped).
+    let place = factory_drone::mutation::GhostMutationRequest {
+        request_id: 0,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
+            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(7, 7),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(place)),
+    });
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+
+    let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
+    let configured = ConstructionSpec::Router(factory_core::world::mutation::RouterSpec {
+        priority_input_count: 1,
+        rr_input_count: 0,
+        priority_output_count: 1,
+        rr_output_count: 0,
+    });
+    // Reads ghost slot 0's replicated spec on any peer's spatial sim.
+    let spec_of = |s: &factory_drone::SpatialSim| -> Option<ConstructionSpec> {
+        s.segment_spatial(segment_id)
+            .and_then(|arc| arc.lock().unwrap().ghosts().spec(0).cloned())
+    };
+
+    let mut configure_submitted = false;
+    let mut replicated_seen = false;
+    let mut built_tick = None;
+    for i in 0..60 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        // As soon as the ghost is placed (Intent, queued), submit the
+        // reconfigure — floor 3 ≪ the 10-tick build window, so it lands while
+        // the ghost is still Intent (configurable).
+        let placed = !server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty();
+        if placed && !configure_submitted {
+            let cfg_req = factory_drone::mutation::GhostMutationRequest {
+                request_id: 1,
+                world_id: world,
+                operations: vec![factory_drone::mutation::GhostOp::ConfigureGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: g0,
+                        generation: 0,
+                    },
+                    spec: configured.clone(),
+                }],
+            };
+            let o = server.process(factory_server::ServerInput::ClientAddonMutation {
+                client: handle_a,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+                    cfg_req,
+                )),
+            });
+            dispatch_to_client(&mut server, &o, handle_a, &mut a);
+            dispatch_to_client(&mut server, &o, handle_b, &mut b);
+            configure_submitted = true;
+        }
+
+        // Once the configure has applied, the reconfigured spec is replicated to
+        // every peer (server + originator A + non-originator B all read it).
+        if configure_submitted
+            && !replicated_seen
+            && spec_of(server.spatial()).as_ref() == Some(&configured)
+        {
+            assert_eq!(
+                spec_of(a.spatial()).as_ref(),
+                Some(&configured),
+                "originator A sees the reconfigured spec (tick {i})"
+            );
+            assert_eq!(
+                spec_of(b.spatial()).as_ref(),
+                Some(&configured),
+                "non-originator B sees the reconfigured spec in lockstep (tick {i})"
+            );
+            replicated_seen = true;
+        }
+
+        if server.universe().router_count(segment_id).unwrap() > router_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+    assert!(
+        replicated_seen,
+        "the reconfigured spec replicated to every peer before the build"
+    );
+    assert!(built_tick.is_some(), "the configured born-config Add built");
+
+    // The build committed the CONFIGURED Router — not the placed Storage —
+    // on the server and BOTH clients.
+    for (name, rc, sc) in [
+        (
+            "server",
+            server.universe().router_count(segment_id).unwrap(),
+            server.universe().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "A",
+            a.world(world).unwrap().router_count(segment_id).unwrap(),
+            a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "B",
+            b.world(world).unwrap().router_count(segment_id).unwrap(),
+            b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+    ] {
+        assert_eq!(rc, router_before + 1, "{name} built the configured Router");
+        assert_eq!(
+            sc, storage_before,
+            "{name} did NOT build the placed Storage"
+        );
+    }
+}
+
+/// GH #189 G3a config-lockout — a client places a ghost, lets its build START
+/// (the replicated `Intent → Construction` transition), then tries to
+/// reconfigure it. The configure is locked out on every peer (the build was
+/// already committed), so the build commits the ORIGINAL placed spec. The
+/// lockout decision is identical on server + both clients (`world_state_hash`
+/// converges every tick) — the determinism bar for the lockout.
+#[test]
+fn client_origin_ghost_configure_locked_out_after_build_start_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+    let router_before = server.universe().router_count(segment_id).unwrap();
+
+    // Place a Storage ghost.
+    let place = factory_drone::mutation::GhostMutationRequest {
+        request_id: 0,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
+            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(7, 7),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(place)),
+    });
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+
+    let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
+    // Build has started when the ghost row is `Construction`.
+    let is_constructing = |s: &factory_drone::SpatialSim| -> bool {
+        s.segment_spatial(segment_id)
+            .and_then(|arc| arc.lock().unwrap().ghosts().state(0))
+            .is_some_and(|st| matches!(st, factory_drone::GhostState::Construction { .. }))
+    };
+
+    let mut configure_submitted = false;
+    let mut built_tick = None;
+    for i in 0..60 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        // The instant the build starts (Construction), submit a late
+        // reconfigure: it applies after build-start ⇒ locked out on every peer.
+        if is_constructing(server.spatial()) && !configure_submitted {
+            // The replicated Construction state is identical on every peer.
+            assert!(
+                is_constructing(a.spatial()),
+                "A sees Construction (tick {i})"
+            );
+            assert!(
+                is_constructing(b.spatial()),
+                "B sees Construction (tick {i})"
+            );
+            let cfg_req = factory_drone::mutation::GhostMutationRequest {
+                request_id: 1,
+                world_id: world,
+                operations: vec![factory_drone::mutation::GhostOp::ConfigureGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: g0,
+                        generation: 0,
+                    },
+                    spec: ConstructionSpec::Router(factory_core::world::mutation::RouterSpec {
+                        priority_input_count: 1,
+                        rr_input_count: 0,
+                        priority_output_count: 1,
+                        rr_output_count: 0,
+                    }),
+                }],
+            };
+            let o = server.process(factory_server::ServerInput::ClientAddonMutation {
+                client: handle_a,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+                    cfg_req,
+                )),
+            });
+            dispatch_to_client(&mut server, &o, handle_a, &mut a);
+            dispatch_to_client(&mut server, &o, handle_b, &mut b);
+            configure_submitted = true;
+        }
+
+        if server.universe().storage_count(segment_id).unwrap() > storage_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+    assert!(
+        configure_submitted,
+        "the build started + a late configure was sent"
+    );
+    assert!(built_tick.is_some(), "the original born-config Add built");
+
+    // The lockout held: the ORIGINAL Storage built, the late Router configure
+    // had no effect — on the server and BOTH clients.
+    for (name, rc, sc) in [
+        (
+            "server",
+            server.universe().router_count(segment_id).unwrap(),
+            server.universe().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "A",
+            a.world(world).unwrap().router_count(segment_id).unwrap(),
+            a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "B",
+            b.world(world).unwrap().router_count(segment_id).unwrap(),
+            b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+    ] {
+        assert_eq!(sc, storage_before + 1, "{name} built the original Storage");
+        assert_eq!(
+            rc, router_before,
+            "{name} did NOT build the locked-out Router"
+        );
+    }
+}

@@ -2273,6 +2273,11 @@ pub fn tick_sim_inner(
                     add_handle,
                 } => {
                     sim_state.ghost_add_handles.insert(*add_handle, *ghost_id);
+                    // Mirror the server bridge's replicated build-start
+                    // transition (GH #189 G3): the same `Intent → Construction`
+                    // set on this `GhostCommitting`, so the config-/cancel-
+                    // lockout predicate stays byte-identical with the server.
+                    spatial.mark_ghost_constructing(*ghost_id);
                 }
             }
         }
@@ -3538,6 +3543,10 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                             },
                         );
                     }
+                    // A configure has no eager placeholder to rehydrate (its
+                    // in-flight fold is GH #189 G3d); the reshipped op still
+                    // applies at `apply_at_tick` via `scheduled_ghost` below.
+                    factory_drone::mutation::GhostOp::ConfigureGhost { .. } => {}
                 }
             }
         }
@@ -4334,7 +4343,7 @@ pub fn handle_spatial_mutation_rejected_inner(
 /// Mirrors [`handle_spatial_segment_mutation_scheduled_inner`] but, like
 /// the segment family, rebinds the eager placeholder registry: the
 /// ghost-place `PendingConstruction`s pushed at submit time
-/// ([`crate::WorldMutator::request_ghost_placements`]) with `handle: None`
+/// ([`crate::WorldMutator::request_ghost_mutations`]) with `handle: None`
 /// get the server-allocated handle here so the later handle-match
 /// teardown (`SpatialTick.ghost_mutations_applied`) can find them.
 #[doc(hidden)]

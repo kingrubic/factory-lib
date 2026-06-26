@@ -4680,6 +4680,15 @@ fn run_construction_bridge(
         ) {
             Ok((handle, mut outs)) => {
                 server.ghost_add_handles.insert(handle, commit.ghost_id);
+                // Replicated build-start transition (GH #189 G3): the ghost
+                // leaves `Intent` for `Construction` the same tick its
+                // born-config `Add` schedules + `GhostCommitting` broadcasts.
+                // Every client mirror applies the identical transition on that
+                // `GhostCommitting` ingest, so the config-/cancel-lockout
+                // predicate (`state == Intent`) reads identically on every
+                // peer. Only on the success arm — a failed schedule (below)
+                // leaves the ghost `Intent` + re-fires its timer.
+                spatial.mark_ghost_constructing(commit.ghost_id);
                 bridge_outputs.append(&mut outs);
                 buckets.entry(commit.world).or_default().push(
                     factory_drone::ConstructionEvent::GhostCommitting {

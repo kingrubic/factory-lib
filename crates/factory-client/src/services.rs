@@ -148,7 +148,7 @@ pub struct OverlayRegistries {
     /// instance from [`Self::pending_constructions`] because ghost-place
     /// placeholders are a distinct render category from real-`Add`
     /// placeholders. Same render-only lifecycle: pushed at submit
-    /// ([`crate::WorldMutator::request_ghost_placements`]), rebound on the
+    /// ([`crate::WorldMutator::request_ghost_mutations`]), rebound on the
     /// `GhostMutationScheduled` broadcast, dropped at apply
     /// (`SpatialTick.ghost_mutations_applied`) / reject / resync. Reuses the
     /// [`PendingConstructions`] type — a `PlaceGhost` carries the same

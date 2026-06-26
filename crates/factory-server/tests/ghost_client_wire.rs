@@ -8,7 +8,7 @@
 //! (that's the orchestrator's) — it just proves the client path compiles +
 //! works end to end:
 //!
-//! 1. `request_ghost_placements` pushes an eager `pending_ghost_constructions`
+//! 1. `request_ghost_mutations` pushes an eager `pending_ghost_constructions`
 //!    placeholder (handle `None`).
 //! 2. The `GhostMutationScheduled` broadcast rebinds the placeholder's handle
 //!    and emits `GhostMutationAccepted`.
@@ -158,7 +158,7 @@ fn client_ghost_placement_full_lifecycle() {
         .world_mut(s.world_id)
         .expect("world present on client")
         .mutations()
-        .request_ghost_placements(vec![op.clone()])
+        .request_ghost_mutations(vec![op.clone()])
         .expect("ghost submission accepted");
     assert_eq!(
         client.services().pending_ghost_constructions().len(),
@@ -358,7 +358,7 @@ fn client_cancel_drops_originator_ghost_placeholder() {
         .world_mut(s.world_id)
         .expect("world present on client")
         .mutations()
-        .request_ghost_placements(vec![op.clone()])
+        .request_ghost_mutations(vec![op.clone()])
         .expect("ghost submission accepted");
     assert_eq!(client.services().pending_ghost_constructions().len(), 1);
 

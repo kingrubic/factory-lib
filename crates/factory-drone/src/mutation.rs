@@ -54,7 +54,7 @@ use factory_types::{
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::construction::CONSTRUCTION_BUILD_TICKS;
-use crate::{GhostId, SpatialSim};
+use crate::{GhostId, GhostState, SpatialSim};
 
 // =============================================================================
 // SpatialSegmentOp — the wire IR
@@ -396,10 +396,29 @@ pub fn apply_wire_spatial_segment_batch(
 // every peer (deterministic free-list); the broadcast
 // [`AppliedGhostMutation::id_mappings`] is a cross-check, never the id source.
 
-/// Ghost-tier player mutation wire op family (GH #189 G2). **World-scoped**
-/// — each op carries its own target `segment` (a paste spans segments).
-/// **External-only refs**: G2 is `PlaceGhost`-only; the `GhostIdRef` a future
-/// `Configure`/`Cancel` consumes is GH #189 G3.
+/// Self-locating reference to a placed construction ghost (GH #189 G3). The
+/// `id` embeds its originating segment ([`GhostId`]), so a world-scoped
+/// `ConfigureGhost` / `CancelGhost` self-locates the segment + the per-segment
+/// [`GhostArrays`](crate::GhostArrays) slot with no cross-segment ambiguity.
+///
+/// **G3a is `External`-only** — the cross-batch `PendingInScheduled`
+/// variant (a ref to a ghost placed by an earlier still-pending batch, resolved
+/// by the spatial-tier resolver pre-pass) lands in GH #189 G3b.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GhostIdRef {
+    /// Ref to an already-applied ghost. `generation` is the
+    /// [`GhostArrays`](crate::GhostArrays) per-slot ABA stamp, validated at
+    /// apply against the live slot (`is_active_slot && generations[seq] ==
+    /// generation`) — a stale ref (slot reused) fails the op.
+    External { id: GhostId, generation: u16 },
+}
+
+/// Ghost-tier player mutation wire op family (GH #189). **World-scoped** —
+/// each op carries its own target `segment`/`ghost` (a paste spans segments).
+///
+/// G2: `PlaceGhost`. G3a adds `ConfigureGhost` (config-class whole-spec
+/// replace; copy-paste = a batch of these). `CancelGhost` is G3c;
+/// `GhostIdRef::PendingInScheduled` cross-batch refs are G3b.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub enum GhostOp {
     /// Place a construction ghost: store its [`GhostArrays`](crate::GhostArrays)
@@ -409,6 +428,15 @@ pub enum GhostOp {
         spec: ConstructionSpec,
         segment: SegmentId,
         coords: GlobalPosition,
+    },
+    /// Whole-spec replace of a placed ghost's born-config target
+    /// (**config-class** — no `OpResult`). Applied iff the ghost is still
+    /// `Intent` (the config-lockout: a build-started `Construction` ghost
+    /// fails this op — the ghost-tier analog of #172/#174). Copy-paste is a
+    /// batch of these.
+    ConfigureGhost {
+        ghost: GhostIdRef,
+        spec: ConstructionSpec,
     },
 }
 
@@ -607,12 +635,22 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 /// 1. Apply-time world-missing check → whole-request abort via
 ///    [`GhostWireApplyError::WorldMissing`] (the server maps it to
 ///    `BroadcastCancelled(ApplyFailed)`, mirroring spatial `SegmentMissing`).
-/// 2. Per-op walk in wire (input) order, for [`GhostOp::PlaceGhost`]: first a
-///    segment-in-world check (`world_for_segment(segment) == Some(world)` covers
-///    liveness + ownership; stale/foreign → per-op failure), then spec
-///    well-formedness (`ghost_spec_well_formed`; reject → per-op failure), then
-///    a deterministic allocate + store via [`SpatialSim::place_ghost`] recording
-///    `(op_index, ghost_id, generation)` in `id_mappings`.
+/// 2. Per-op walk in wire (input) order:
+///    - [`GhostOp::PlaceGhost`]: a segment-in-world check
+///      (`world_for_segment(segment) == Some(world)` covers liveness +
+///      ownership; stale/foreign → per-op failure), then spec well-formedness
+///      (`ghost_spec_well_formed`; reject → per-op failure), then a
+///      deterministic allocate + store via [`SpatialSim::place_ghost`] recording
+///      `(op_index, ghost_id, generation)` in `id_mappings`.
+///    - [`GhostOp::ConfigureGhost`] (GH #189 G3a, **config-class** — allocates
+///      nothing, no `id_mappings` entry): validate the `External` ref
+///      (segment-in-world covers a cross-world/tombstoned-segment ref; live slot;
+///      ABA `generation` match → else `StaleGhostRef`), then the **config-lockout**
+///      (the replicated [`GhostState`] must be `Intent` → else `ConfigLocked`;
+///      §5 of the design — the build-started analog of #172/#174), then spec
+///      well-formedness, then a whole-spec replace via
+///      [`SpatialSim::reconfigure_ghost`]. Each gate is a per-op failure (the
+///      rest of the paste still applies).
 /// 3. Return the echoed ops + per-op failures + id_mappings.
 ///
 /// **Sequence-order contract**: failures + id_mappings are emitted in `op_index`
@@ -669,6 +707,84 @@ pub fn apply_wire_ghost_batch(
                 let (ghost_id, generation) =
                     spatial.place_ghost(world_id, *segment, spec.clone(), *coords, wake_at_tick);
                 placements.push((op_index, ghost_id, generation));
+            }
+            GhostOp::ConfigureGhost {
+                ghost: GhostIdRef::External { id, generation },
+                spec,
+            } => {
+                // (1) Segment live AND in this world — covers a tombstoned
+                // segment and a cross-world ref uniformly (the `GhostId`
+                // self-locates its segment; a foreign-world ghost's segment is
+                // not in `world_id`). Per-op (the rest of the paste applies).
+                if universe.world_for_segment(id.originating_segment()) != Some(world_id) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnknownGhost({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (2) Live slot. `None` ⇒ out-of-range / tombstoned (e.g. the
+                // ghost already built + torn down).
+                let Some((slot_generation, state)) = spatial.ghost_row_status(*id) else {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnknownGhost({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                };
+                // (3) ABA generation match — a stale ref to a reused slot fails.
+                if slot_generation != *generation {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!(
+                                "StaleGhostRef({:?}, claimed={}, slot={})",
+                                id, generation, slot_generation
+                            ),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (4) Config-lockout — only an `Intent` ghost is configurable;
+                // a build-started `Construction` ghost fails (the ghost-tier
+                // analog of #172/#174). The predicate reads the replicated
+                // `GhostState`, identical on every peer.
+                if state != GhostState::Intent {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("ConfigLocked({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (5) Spec well-formedness (the same conservative v1 bar as
+                // `PlaceGhost`; the born-config `Add` apply is the real backstop).
+                if !ghost_spec_well_formed(spec) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("MalformedSpec({})", spec.variant_name()),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (6) Whole-spec replace — deterministic on BOTH peers. No
+                // `id_mappings` entry (a configure allocates nothing).
+                let reconfigured = spatial.reconfigure_ghost(*id, spec.clone());
+                debug_assert!(
+                    reconfigured,
+                    "reconfigure_ghost on a slot just validated live"
+                );
             }
         }
     }

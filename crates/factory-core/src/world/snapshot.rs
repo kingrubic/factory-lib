@@ -618,6 +618,14 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `SPATIAL_PROTOCOL_VERSION 22 → 23` bumps in parallel (the new
 ///   `SpatialTick.construction_events` wire channel); `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (born-config `Add` still rides the existing `SegmentOp::Add*`).
+//
+// GH #189 G3a (`ConfigureGhost` + the replicated `GhostState::Intent →
+// Construction` build-start transition) does NOT bump SAVE: the `GhostState`
+// rkyv layout is unchanged (both variants have existed since G1), so a save
+// remains format-compatible — G3a only makes the `Construction` value newly
+// *reachable* (a behavior change, not a format change). Only
+// `SPATIAL_PROTOCOL_VERSION 24 → 25` bumps (the new `ConfigureGhost` wire op +
+// `GhostIdRef`).
 pub const SAVE_VERSION: u32 = 27;
 
 /// Error returned by `SpatialSim::to_save_bytes` /

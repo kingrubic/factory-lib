@@ -1120,13 +1120,17 @@ impl<'a> WorldMutator<'a> {
     /// ownership at schedule and per-op segment liveness at apply
     /// (best-effort, surfaced in `AppliedGhostMutation::operation_failures`).
     ///
+    /// World-scoped, heterogeneous: a `Vec<GhostOp>` may mix `PlaceGhost` and
+    /// `ConfigureGhost` (GH #189 G3 — copy-paste is a batch of `ConfigureGhost`).
+    ///
     /// Each `PlaceGhost` op pushes an eager
     /// [`PendingConstruction`] into `pending_ghost_constructions`
     /// (handle `None` until the `GhostMutationScheduled` broadcast rebinds
     /// it) so the embedder renders a placeholder instantly, ~1 RTT before
-    /// the authoritative apply. No overlay value-predictions (ghost ops
-    /// have no predicted return value).
-    pub fn request_ghost_placements(
+    /// the authoritative apply. `ConfigureGhost` renders no placeholder in
+    /// G3a (its eager in-flight config fold is GH #189 G3d). No overlay
+    /// value-predictions (ghost ops have no predicted return value).
+    pub fn request_ghost_mutations(
         &mut self,
         operations: Vec<factory_drone::mutation::GhostOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
@@ -1142,7 +1146,7 @@ impl<'a> WorldMutator<'a> {
 
         // Capture an eager placeholder per PlaceGhost op (handle bound
         // later on the scheduled broadcast). `match` (not irrefutable
-        // `let`) so a future G3 `GhostOp` variant forces a decision here.
+        // `let`) so a future `GhostOp` variant forces a decision here.
         for (i, op) in operations.iter().enumerate() {
             match op {
                 factory_drone::mutation::GhostOp::PlaceGhost { spec, segment, .. } => {
@@ -1156,6 +1160,11 @@ impl<'a> WorldMutator<'a> {
                         handle: None,
                     });
                 }
+                // No eager placeholder for a configure — the eager in-flight
+                // config fold over the already-replicated ghost is GH #189 G3d
+                // (render-only, originator-local). The configure still applies
+                // + replicates at `apply_at_tick`.
+                factory_drone::mutation::GhostOp::ConfigureGhost { .. } => {}
             }
         }
 

@@ -276,6 +276,38 @@ impl GhostArrays {
         i < self.is_active.len() && self.is_active[i]
     }
 
+    /// Whole-spec replace of a live ghost's born-config target (GH #189 G3
+    /// `ConfigureGhost`). Replaces the `specs` column at `sequence`; leaves
+    /// `coords` / `target_segment` / `wake_at_tick` / `state` untouched (the
+    /// ghost neither moves nor re-times — only its build payload changes). A
+    /// pure function of prior array state, so server + every client mirror
+    /// applying the identical configure stay byte-identical (lockstep). A
+    /// no-op returning `false` on an out-of-range / tombstoned slot (the
+    /// caller has already validated liveness + the ABA generation + the
+    /// `Intent` config-lockout at the apply seam).
+    pub fn reconfigure(&mut self, sequence: u32, spec: ConstructionSpec) -> bool {
+        if !self.is_active_slot(sequence) {
+            return false;
+        }
+        self.specs[sequence as usize] = spec;
+        true
+    }
+
+    /// Sets a live ghost's lifecycle [`GhostState`] (GH #189 G3 — the
+    /// replicated `Intent → Construction` build-start transition that backs
+    /// the config-lockout). A pure function of prior state; both the server
+    /// bridge and every client mirror apply the identical transition on the
+    /// broadcast `GhostCommitting`, so the hashed `states` column stays
+    /// byte-identical. No-op returning `false` on an out-of-range /
+    /// tombstoned slot.
+    pub fn set_state(&mut self, sequence: u32, state: GhostState) -> bool {
+        if !self.is_active_slot(sequence) {
+            return false;
+        }
+        self.states[sequence as usize] = state;
+        true
+    }
+
     /// The born-config spec for a live ghost slot, or `None` if the slot is
     /// out of range / tombstoned.
     pub fn spec(&self, sequence: u32) -> Option<&ConstructionSpec> {

@@ -150,7 +150,7 @@ pub enum LocalClientRequest {
     /// `GhostOp::PlaceGhost`). Routed through
     /// `ServerView::process(ServerInput::ClientAddonMutation)` wrapped as
     /// `SpatialAddonRequest::Ghost`, the same pipeline a networked client's
-    /// `request_ghost_placements` ships. Provided for loopback symmetry with
+    /// `request_ghost_mutations` ships. Provided for loopback symmetry with
     /// the networked surface; the listen-host's local
     /// `pending_ghost_constructions` placeholder lifecycle is not driven
     /// (no `LocalClientEvent::Ghost*` family at G2c).

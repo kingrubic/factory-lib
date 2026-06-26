@@ -695,6 +695,87 @@ fn ghost_client_place_build_parallel4() {
     run_ghost_client_place_build(4, "ghost_client_place_build_par4");
 }
 
+/// Client-origin `ConfigureGhost` parity (GH #189 G3a): place a ghost, then
+/// whole-spec-replace it through the **shared wire apply** `apply_wire_ghost_batch`
+/// — both ops run in the pre-tick slot that precedes the parallel core wave, so
+/// the seq and par4 trajectories must match byte-for-byte. Pins that the
+/// config-class apply path (External ref validation, the `Intent` lockout read,
+/// the `specs`-column replace) is parallel-deterministic. The parity harness
+/// drives `SpatialSim` directly (no server bridge), so the ghost stays `Intent`
+/// and the configure applies cleanly.
+fn run_ghost_configure(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let segment = SegmentId::new(0, 0);
+    let mut placed = false;
+    let mut configured = false;
+    let traj = record(u, s, 40, |u, s, tick| {
+        if tick == 5 && !placed {
+            let apply_tick = u.current_tick() + 1;
+            factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::PlaceGhost {
+                    spec: ConstructionSpec::FluidNode,
+                    segment,
+                    coords: GlobalPosition::at_origin(0, 0),
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            placed = true;
+        }
+        if tick == 7 && !configured {
+            let apply_tick = u.current_tick() + 1;
+            let outcome = factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::ConfigureGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: factory_drone::GhostId::from_segment(segment, 0),
+                        generation: 0,
+                    },
+                    spec: ConstructionSpec::PassiveFluidSource { rate: 5 },
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            assert!(
+                outcome.operation_failures.is_empty(),
+                "the Intent ghost is configurable"
+            );
+            configured = true;
+        }
+    });
+    assert!(placed && configured, "place + configure both applied");
+    assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential client-origin `ConfigureGhost` parity (GH #189 G3a).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_configure_sequential() {
+    run_ghost_configure(1, "ghost_configure_seq");
+}
+
+/// Parallel-4 client-origin `ConfigureGhost` parity (GH #189 G3a): the shared
+/// wire apply runs in the pre-tick slot while the core wave runs in parallel;
+/// pins that the configure path stays deterministic under multi-threaded
+/// execution.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_configure_parallel4() {
+    run_ghost_configure(4, "ghost_configure_par4");
+}
+
 /// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
 #[cfg_attr(
     not(feature = "wake-trace"),

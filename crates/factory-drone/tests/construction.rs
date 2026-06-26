@@ -16,7 +16,7 @@
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::{ConstructionSpec, Universe};
-use factory_drone::mutation::{GhostOp, GhostWireApplyError, apply_wire_ghost_batch};
+use factory_drone::mutation::{GhostIdRef, GhostOp, GhostWireApplyError, apply_wire_ghost_batch};
 use factory_drone::{
     CONSTRUCTION_BUILD_TICKS, ConstructionEvent, GhostArrays, GhostId, GhostState, SpatialSim,
 };
@@ -387,5 +387,213 @@ fn apply_wire_ghost_batch_deterministic_across_peers() {
         server.state_hash(&u_server),
         mirror.state_hash(&u_mirror),
         "peers converge byte-identical after the same client-origin placement"
+    );
+}
+
+// =============================================================================
+// ConfigureGhost — config-class whole-spec replace + config-lockout (GH #189 G3a)
+// =============================================================================
+
+fn configure(ghost: GhostId, generation: u16, spec: ConstructionSpec) -> GhostOp {
+    GhostOp::ConfigureGhost {
+        ghost: GhostIdRef::External {
+            id: ghost,
+            generation,
+        },
+        spec,
+    }
+}
+
+/// Happy path: a `ConfigureGhost` against a placed `Intent` ghost replaces its
+/// `specs` column wholesale, leaves coords / target / wake_at_tick / state
+/// untouched, and records NO id_mapping (a configure allocates nothing).
+#[test]
+fn apply_wire_ghost_batch_configure_replaces_spec() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    let place_ops = vec![place(ConstructionSpec::FluidNode, segment, 1, 2)];
+    apply_wire_ghost_batch(&universe, &mut spatial, world, place_ops, 5).unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+
+    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 42 };
+    let cfg_ops = vec![configure(g0, 0, new_spec.clone())];
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, world, cfg_ops, 6).unwrap();
+
+    assert!(outcome.operation_failures.is_empty(), "configure succeeded");
+    assert!(
+        outcome.id_mappings.placements.is_empty(),
+        "a configure allocates no ghost ⇒ no id_mapping"
+    );
+    let arc = spatial.segment_spatial(segment).unwrap();
+    let guard = arc.lock().unwrap();
+    let ghosts = guard.ghosts();
+    assert_eq!(ghosts.spec(0), Some(&new_spec), "spec replaced wholesale");
+    assert_eq!(
+        ghosts.coords(0),
+        Some(GlobalPosition::at_origin(1, 2)),
+        "coords untouched"
+    );
+    assert_eq!(ghosts.state(0), Some(GhostState::Intent), "still Intent");
+    assert_eq!(
+        ghosts.wake_at_tick(0),
+        Some(5 + CONSTRUCTION_BUILD_TICKS),
+        "wake_at_tick untouched (the ghost does not re-time)"
+    );
+}
+
+/// A `ConfigureGhost` whose `External` generation does not match the slot's
+/// current ABA stamp (a stale ref to a reused slot) is a per-op `StaleGhostRef`
+/// failure; the spec is NOT replaced.
+#[test]
+fn apply_wire_ghost_batch_configure_stale_generation_fails() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+        5,
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+
+    // Claim generation 1 — the live slot is generation 0.
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        world,
+        vec![configure(g0, 1, ConstructionSpec::FluidNode)],
+        6,
+    )
+    .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert_eq!(outcome.operation_failures[0].0, 0);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("StaleGhostRef"),
+        "got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+}
+
+/// A `ConfigureGhost` against a tombstoned / never-placed ghost is a per-op
+/// `UnknownGhost` failure.
+#[test]
+fn apply_wire_ghost_batch_configure_unknown_ghost_fails() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    let phantom = GhostId::from_segment(segment, 7); // never placed
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        world,
+        vec![configure(phantom, 0, ConstructionSpec::FluidNode)],
+        5,
+    )
+    .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("UnknownGhost"),
+        "got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+}
+
+/// The config-lockout: a `ConfigureGhost` against a ghost whose build has
+/// started (`GhostState::Construction`, set via `mark_ghost_constructing`) is a
+/// per-op `ConfigLocked` failure; the spec is NOT replaced. This is the
+/// determinism-load-bearing G3 behavior (the ghost-tier #172/#174 analog).
+#[test]
+fn apply_wire_ghost_batch_configure_locked_on_construction() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+        5,
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+    // Transition to Construction (the replicated build-start).
+    assert!(spatial.mark_ghost_constructing(g0));
+
+    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        world,
+        vec![configure(g0, 0, new_spec)],
+        6,
+    )
+    .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("ConfigLocked"),
+        "got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+    // Spec unchanged (the lockout refused the replace).
+    let arc = spatial.segment_spatial(segment).unwrap();
+    assert_eq!(
+        arc.lock().unwrap().ghosts().spec(0),
+        Some(&ConstructionSpec::FluidNode),
+        "locked-out configure left the original spec"
+    );
+}
+
+/// Copy-paste shape: a single batch of two `ConfigureGhost` ops (External refs)
+/// reconfigures two placed ghosts, and two independent peers applying the same
+/// batch converge byte-identical — the lockstep contract for configures.
+#[test]
+fn apply_wire_ghost_batch_configure_copy_paste_deterministic_across_peers() {
+    let mk = |spatial: &mut SpatialSim| {
+        let (u, world, seg) = build_universe_with_segment(spatial);
+        apply_wire_ghost_batch(
+            &u,
+            spatial,
+            world,
+            vec![
+                place(ConstructionSpec::FluidNode, seg, 1, 1),
+                place(ConstructionSpec::FluidNode, seg, 2, 2),
+            ],
+            7,
+        )
+        .unwrap();
+        (u, world, seg)
+    };
+    let mut server = SpatialSim::new();
+    let (u_server, world, seg) = mk(&mut server);
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (u_mirror, _w, _s) = mk(&mut mirror);
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers identical after the same placements"
+    );
+
+    let g0 = GhostId::from_segment(seg, 0);
+    let g1 = GhostId::from_segment(seg, 1);
+    let paste = vec![
+        configure(g0, 0, ConstructionSpec::PassiveFluidSource { rate: 1 }),
+        configure(g1, 0, ConstructionSpec::PassiveFluidSource { rate: 1 }),
+    ];
+    let os = apply_wire_ghost_batch(&u_server, &mut server, world, paste.clone(), 9).unwrap();
+    let om = apply_wire_ghost_batch(&u_mirror, &mut mirror, world, paste, 9).unwrap();
+    assert!(os.operation_failures.is_empty() && om.operation_failures.is_empty());
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers converge byte-identical after the same copy-paste configure batch"
     );
 }

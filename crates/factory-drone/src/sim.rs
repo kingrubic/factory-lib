@@ -37,7 +37,7 @@ use tracing::info_span;
 use crate::cache::SupplierCache;
 use crate::construction::{
     CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
-    ConstructionOutputs, ConstructionSubsystem, GhostId, PendingGhostPlacement,
+    ConstructionOutputs, ConstructionSubsystem, GhostId, GhostState, PendingGhostPlacement,
 };
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::DroneNetwork;
@@ -1302,6 +1302,72 @@ impl SpatialSim {
     /// the ghost was marked building.
     pub fn unmark_building(&mut self, ghost_id: GhostId) -> bool {
         self.building_ghosts.remove(&ghost_id)
+    }
+
+    /// Reads a placed ghost's `(slot generation, lifecycle state)` for apply-
+    /// time ref validation + the config-/cancel-lockout (GH #189 G3). Returns
+    /// `None` if the originating segment is absent or the slot is
+    /// out-of-range / tombstoned. The caller (`apply_wire_ghost_batch`)
+    /// compares the generation against the `GhostIdRef::External` ABA claim and
+    /// checks `state == Intent` for the lockout. Both columns are replicated +
+    /// hashed, so the read is identical on every peer (lockstep).
+    pub fn ghost_row_status(&self, ghost_id: GhostId) -> Option<(u16, GhostState)> {
+        let arc = self.segment_spatial.get(&ghost_id.originating_segment())?;
+        let guard = arc.lock().expect("spatial lock poisoned");
+        let ghosts = guard.ghosts();
+        Some((
+            ghosts.generation(ghost_id.sequence)?,
+            ghosts.state(ghost_id.sequence)?,
+        ))
+    }
+
+    /// Whole-spec replace of a placed ghost's born-config target (GH #189 G3
+    /// `ConfigureGhost`): replaces the `GhostArrays` `specs` column for
+    /// `ghost_id`. Called by the shared
+    /// [`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch) on
+    /// **both** server and client at a configure's `apply_at_tick` — the same
+    /// op on both sides at the same tick, so the row stays lockstep. The
+    /// caller has already validated the ref (live slot + ABA generation +
+    /// segment-in-world) and the `Intent` config-lockout. Returns `true` if a
+    /// live row was reconfigured. No-op if the originating segment is absent.
+    pub fn reconfigure_ghost(&mut self, ghost_id: GhostId, spec: ConstructionSpec) -> bool {
+        self.segment_spatial
+            .get(&ghost_id.originating_segment())
+            .map(|arc| {
+                arc.lock()
+                    .expect("spatial lock poisoned")
+                    .ghosts_mut()
+                    .reconfigure(ghost_id.sequence, spec)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Marks a placed ghost as build-started — the replicated
+    /// `GhostState::Intent → Construction` transition that backs the G3
+    /// config-/cancel-lockout (GH #189 G3). Called at build-start on **both**
+    /// the server bridge (when it emits `GhostCommitting` after the born-config
+    /// `Add` schedules) and every client mirror (on the broadcast
+    /// `GhostCommitting` ingest) — the same op at the same tick, so the hashed
+    /// `states` column stays byte-identical and the lockout predicate
+    /// (`state == Intent`) reads identically on every peer. The carried flight
+    /// is [`FlightId::NONE`] under the G1/G3 fixed-timer build (no real
+    /// construction flight yet); G4 fills the real `FlightId`. Returns `true`
+    /// if a live row was transitioned. No-op if the segment is absent.
+    pub fn mark_ghost_constructing(&mut self, ghost_id: GhostId) -> bool {
+        self.segment_spatial
+            .get(&ghost_id.originating_segment())
+            .map(|arc| {
+                arc.lock()
+                    .expect("spatial lock poisoned")
+                    .ghosts_mut()
+                    .set_state(
+                        ghost_id.sequence,
+                        GhostState::Construction {
+                            flight: FlightId::NONE,
+                        },
+                    )
+            })
+            .unwrap_or(false)
     }
 
     /// Looks up a single flight by `(network_id, flight_id)`. Returns
