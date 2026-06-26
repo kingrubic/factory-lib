@@ -1084,7 +1084,9 @@ impl<'a> WorldMutator<'a> {
             request_id,
             outputs: vec![ClientOutput::SendAddonMutationRequest {
                 tag: crate::SPATIAL_ADDON_TAG,
-                payload: factory_addon_types::encode_addon_frame(&request),
+                payload: factory_addon_types::encode_addon_frame(
+                    &factory_drone::mutation::SpatialAddonRequest::Segment(request),
+                ),
             }],
             // No overlay predictions for spatial wire ops — the
             // post-apply cache refresh flows through the

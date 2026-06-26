@@ -45,14 +45,16 @@
 //!   [`SpatialMutationRejectionReason`] (whole-request reject; routes
 //!   to the originating client only).
 
-use factory_core::world::{DroneCountChange, Universe};
+use factory_core::world::{ConstructionSpec, DroneCountChange, Universe};
+use factory_spatial::GlobalPosition;
 use factory_types::{
     ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks,
-    TransportMode,
+    TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::SpatialSim;
+use crate::construction::CONSTRUCTION_BUILD_TICKS;
+use crate::{GhostId, SpatialSim};
 
 // =============================================================================
 // SpatialSegmentOp — the wire IR
@@ -373,5 +375,306 @@ pub fn apply_wire_spatial_segment_batch(
     Ok(AppliedSpatialSegmentOutcome {
         operations,
         operation_failures: failures,
+    })
+}
+
+// =============================================================================
+// Ghost wire family (GH #189 G2) — client-originated ghost placement
+// =============================================================================
+//
+// Mirrors the `SpatialSegmentMutation*` family above, with two scope-forced
+// shape differences:
+//  - **World-scoped request** (a copy-paste batch spans segments in a world),
+//    so each [`GhostOp`] carries its own target `segment` rather than the
+//    request carrying a single `segment_id`.
+//  - **Non-empty `id_mappings`** ([`PlaceGhost`](GhostOp::PlaceGhost) allocates
+//    a [`GhostId`]), unlike `SpatialSegmentOp` (no `Add*` ⇒ empty mappings).
+//
+// Like the spatial family, the apply pipeline ([`apply_wire_ghost_batch`]) is
+// the single source of truth both server and client call, for lockstep
+// determinism. The allocated `GhostId`s are computed locally + identically on
+// every peer (deterministic free-list); the broadcast
+// [`AppliedGhostMutation::id_mappings`] is a cross-check, never the id source.
+
+/// Ghost-tier player mutation wire op family (GH #189 G2). **World-scoped**
+/// — each op carries its own target `segment` (a paste spans segments).
+/// **External-only refs**: G2 is `PlaceGhost`-only; the `GhostIdRef` a future
+/// `Configure`/`Cancel` consumes is GH #189 G3.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub enum GhostOp {
+    /// Place a construction ghost: store its [`GhostArrays`](crate::GhostArrays)
+    /// row on `segment` (where the born-config `Add` also commits) at `coords`
+    /// (the build destination), carrying the born-config `spec`.
+    PlaceGhost {
+        spec: ConstructionSpec,
+        segment: SegmentId,
+        coords: GlobalPosition,
+    },
+}
+
+/// Client → server request to place ghosts in a world. **World-scoped**
+/// (sibling of [`SpatialSegmentMutationRequest`], which is segment-scoped).
+/// The client does NOT apply this locally — it waits for the server's
+/// [`GhostMutationScheduled`] response, then both apply at `apply_at_tick`.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct GhostMutationRequest {
+    /// Client-local id for matching the server's response.
+    pub request_id: u64,
+    /// World the placements target (each op carries its own segment within it).
+    pub world_id: WorldId,
+    /// The requested ghost operations (best-effort per-op at apply).
+    pub operations: Vec<GhostOp>,
+}
+
+/// Server → all clients (broadcast) — confirms a ghost mutation and schedules
+/// it for apply at `apply_at_tick`. Sibling of [`SpatialSegmentMutationScheduled`].
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct GhostMutationScheduled {
+    /// Echoed from the originating client's request (`0` for server-origin).
+    pub request_id: u64,
+    /// Unique scheduled-entry id (shared handle-space across all families).
+    pub handle: ScheduledMutationHandle,
+    /// Origin — distinguishes player- vs server-driven on broadcast.
+    pub origin: ScheduledMutationOrigin,
+    /// World the placements target.
+    pub world_id: WorldId,
+    /// The operations being performed (broadcast as-is, applied at `apply_at_tick`).
+    pub operations: Vec<GhostOp>,
+    /// Tick the server validated + accepted the mutation.
+    pub accepted_at_tick: Ticks,
+    /// Tick every peer applies the mutation (≥ `accepted_at_tick + min_apply_latency`).
+    pub apply_at_tick: Ticks,
+}
+
+impl factory_types::ScheduledMutation for GhostMutationScheduled {
+    fn scheduled_handle(&self) -> ScheduledMutationHandle {
+        self.handle
+    }
+}
+
+/// A ghost mutation applied by the server at the current tick. Rides
+/// `factory_drone_protocol::SpatialTick::ghost_mutations_applied` — the
+/// ghost-family sibling of `spatial_segment_mutations_applied`. Carries the
+/// per-op failures + the allocated `GhostId`s so the originating client + every
+/// other client can verify lockstep apply outcomes.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct AppliedGhostMutation {
+    /// Echoed from the originating client's request.
+    pub request_id: u64,
+    /// The handle this apply belongs to (broadcast via [`GhostMutationScheduled::handle`]).
+    pub handle: ScheduledMutationHandle,
+    /// World the placements targeted.
+    pub world_id: WorldId,
+    /// The operations that were applied (echoed for client-side re-derivation).
+    pub operations: Vec<GhostOp>,
+    /// Per-op failures keyed by `op_index` (empty on full success). Emitted in
+    /// `op_index` order (single-bin walk — no cross-bin merge to sort).
+    pub operation_failures: Vec<(u32, GhostOperationFailureInfo)>,
+    /// Allocated `GhostId`s per placed op (cross-check + the originator's
+    /// id-learning channel; never the authoritative id source — both peers
+    /// allocate locally + identically).
+    pub id_mappings: GhostIdMappings,
+}
+
+/// Per-op apply failure carried in [`AppliedGhostMutation::operation_failures`].
+/// Mirrors [`SpatialOperationFailureInfo`]'s shape.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct GhostOperationFailureInfo {
+    /// Human-readable description of the failure.
+    pub reason: String,
+    /// Whether the failure cascaded from a dependency. Always `false` for G2
+    /// (no cross-batch refs); preserved for shape parity with the spatial sibling.
+    pub is_dependency_failure: bool,
+}
+
+/// Allocated `GhostId`s for a batch's successful placements, keyed by
+/// `op_index`. Each tuple is `(op_index, ghost_id, slot_generation)` — the
+/// `slot_generation` is the ABA stamp a future `GhostIdRef::External` (G3)
+/// validates against. Sorted by `op_index` (single-bin walk), so it is
+/// byte-identical across peers under the lockstep contract.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct GhostIdMappings {
+    pub placements: Vec<(u32, GhostId, u16)>,
+}
+
+/// Schedule-time rejection (whole-request abort, never per-op). The originating
+/// client receives [`GhostMutationRejected`]; no broadcast. Per-op segment /
+/// spec failures are NOT here — they surface at apply in
+/// [`AppliedGhostMutation::operation_failures`] (the spatial family's split).
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum GhostMutationRejectionReason {
+    /// World id not present at schedule time.
+    UnknownWorld,
+    /// Originating client lacks authorization for the target world.
+    Unauthorized,
+    /// Client is in `AwaitingResync` (belt-and-suspenders gate, mirrors the
+    /// spatial / segment families).
+    AwaitingResync,
+    /// `apply_at_tick = current_tick + delay` overflowed `Ticks`.
+    DelayOverflow,
+}
+
+/// Server → originating client only — schedule-time rejection.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct GhostMutationRejected {
+    /// Echoed from the originating request.
+    pub request_id: u64,
+    /// Reason the schedule was rejected.
+    pub error: GhostMutationRejectionReason,
+}
+
+/// Apply-time hard error (whole-request abort, not per-op). Mirrors
+/// [`SpatialWireApplyError`]'s shape, at the world grain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhostWireApplyError {
+    /// Target world is gone (removed between schedule and apply).
+    WorldMissing,
+}
+
+/// Outcome of running [`apply_wire_ghost_batch`]. Mirrors
+/// [`AppliedSpatialSegmentOutcome`]'s shape, plus the `id_mappings`.
+#[derive(Debug, Clone)]
+pub struct AppliedGhostOutcome {
+    /// The operations that were applied (echoed for the broadcast caller).
+    pub operations: Vec<GhostOp>,
+    /// Per-op failures keyed by `op_index` (empty on full success).
+    pub operation_failures: Vec<(u32, GhostOperationFailureInfo)>,
+    /// Allocated `GhostId`s per placed op.
+    pub id_mappings: GhostIdMappings,
+}
+
+// =============================================================================
+// SpatialAddon* — tag-0 addon-frame discriminated wrappers (GH #189 G2)
+// =============================================================================
+//
+// The ghost family rides `SPATIAL_ADDON_TAG` (tag 0) alongside the
+// spatial-segment family (the locked #189 decision: no new addon/tag). The
+// generic addon-frame request / scheduled / rejected payloads thus carry two
+// message types under one tag ⇒ the payload must be self-describing. These thin
+// wrappers are the discriminator; the **applied** payload does not wrap (it
+// rides a distinct typed `SpatialTick::ghost_mutations_applied` field).
+
+/// The tag-0 addon-frame **request** payload: the spatial-segment family or the
+/// ghost family. Decoded by the server's `handle_client_addon_mutation`.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub enum SpatialAddonRequest {
+    Segment(SpatialSegmentMutationRequest),
+    Ghost(GhostMutationRequest),
+}
+
+/// The tag-0 addon-frame **scheduled** broadcast payload. Decoded by the
+/// client's `apply_addon_scheduled`.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub enum SpatialAddonScheduled {
+    Segment(SpatialSegmentMutationScheduled),
+    Ghost(GhostMutationScheduled),
+}
+
+/// The tag-0 addon-frame **rejected** payload (schedule-time, originating
+/// client only). Decoded by the client's `apply_addon_mutation_rejected`.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub enum SpatialAddonRejected {
+    Segment(SpatialSegmentMutationRejected),
+    Ghost(GhostMutationRejected),
+}
+
+// =============================================================================
+// apply_wire_ghost_batch — the ghost apply pipeline
+// =============================================================================
+
+/// Conservative v1 spec well-formedness predicate (GH #189 G2, design §4.1).
+///
+/// The library validates **well-formedness only** — not footprint / collision /
+/// placement-legality (those are upper-layer, `docs/claude/scope-boundaries.md`).
+/// For v1 no cheap pure predicate is justified for the current
+/// [`ConstructionSpec`] variants, so every structurally-decodable spec is
+/// accepted: the born-config `Add`'s own apply-time validation is the real
+/// backstop (a bad spec surfaces as the `Add`'s `operation_failures`, routed by
+/// the server bridge). The `MalformedSpec` per-op failure path in
+/// `apply_wire_ghost_batch` is the seam G3/G4 tighten without a wire change.
+fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
+    true
+}
+
+/// Single source of truth for the ghost-wire-mutation apply pipeline. Called by
+/// both server (`apply_pending_ghost_mutations_impl`) and client
+/// (`apply_scheduled_ghost_mutations_impl`) so they apply byte-identical
+/// effective ops to byte-identical spatial state — load-bearing for lockstep
+/// determinism. Mirrors [`apply_wire_spatial_segment_batch`], world-scoped + with
+/// `id_mappings`.
+///
+/// Pipeline:
+/// 1. Apply-time world-missing check → whole-request abort via
+///    [`GhostWireApplyError::WorldMissing`] (the server maps it to
+///    `BroadcastCancelled(ApplyFailed)`, mirroring spatial `SegmentMissing`).
+/// 2. Per-op walk in wire (input) order, for [`GhostOp::PlaceGhost`]: first a
+///    segment-in-world check (`world_for_segment(segment) == Some(world)` covers
+///    liveness + ownership; stale/foreign → per-op failure), then spec
+///    well-formedness (`ghost_spec_well_formed`; reject → per-op failure), then
+///    a deterministic allocate + store via [`SpatialSim::place_ghost`] recording
+///    `(op_index, ghost_id, generation)` in `id_mappings`.
+/// 3. Return the echoed ops + per-op failures + id_mappings.
+///
+/// **Sequence-order contract**: failures + id_mappings are emitted in `op_index`
+/// order (single-bin walk, no cross-bin merge) ⇒ byte-identical across peers.
+///
+/// `wake_at_tick` is set at apply time to `apply_tick + CONSTRUCTION_BUILD_TICKS`
+/// — identical on every peer (`apply_tick` is identical) — and the unchanged G1
+/// server-only timer scan fires the build.
+pub fn apply_wire_ghost_batch(
+    universe: &Universe,
+    spatial: &mut SpatialSim,
+    world_id: WorldId,
+    operations: Vec<GhostOp>,
+    apply_tick: Ticks,
+) -> Result<AppliedGhostOutcome, GhostWireApplyError> {
+    if universe.world(world_id).is_none() {
+        return Err(GhostWireApplyError::WorldMissing);
+    }
+    let wake_at_tick = apply_tick.saturating_add(CONSTRUCTION_BUILD_TICKS);
+    let mut failures: Vec<(u32, GhostOperationFailureInfo)> = Vec::new();
+    let mut placements: Vec<(u32, GhostId, u16)> = Vec::new();
+    for (op_index, op) in operations.iter().enumerate() {
+        let op_index = op_index as u32;
+        match op {
+            GhostOp::PlaceGhost {
+                spec,
+                segment,
+                coords,
+            } => {
+                // Per-op segment validation: live AND in this world. A
+                // tombstoned/foreign segment fails this op only — the rest of
+                // the batch still applies (best-effort per-op).
+                if universe.world_for_segment(*segment) != Some(world_id) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnknownSegment({:?})", segment),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                if !ghost_spec_well_formed(spec) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("MalformedSpec({})", spec.variant_name()),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // Deterministic allocate + store on BOTH server and client.
+                let (ghost_id, generation) =
+                    spatial.place_ghost(world_id, *segment, spec.clone(), *coords, wake_at_tick);
+                placements.push((op_index, ghost_id, generation));
+            }
+        }
+    }
+    Ok(AppliedGhostOutcome {
+        operations,
+        operation_failures: failures,
+        id_mappings: GhostIdMappings { placements },
     })
 }

@@ -33,7 +33,7 @@ pub use factory_drone::{CancelFlightRef, CancelOp};
 pub use factory_drone::{CapacityUpdate, ConstructionEvent, DemandExpired, FlightInfo};
 pub use factory_drone::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 
-use factory_drone::mutation::AppliedSpatialSegmentMutation;
+use factory_drone::mutation::{AppliedGhostMutation, AppliedSpatialSegmentMutation};
 use factory_types::{StationRef, Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::sync::Arc;
@@ -171,6 +171,15 @@ pub struct SpatialTick {
     /// as `drone_outputs`); gated by the same replay cursor (`tick`). Empty
     /// `Arc<[_]>` on ticks with no construction activity for the client.
     pub construction_events: Arc<[ConstructionEvent]>,
+    /// Per-tick client-originated ghost mutations applied this tick (GH #189
+    /// G2): the ghost-family sibling of [`Self::spatial_segment_mutations_applied`].
+    /// The server's authoritative result; clients use it to verify their local
+    /// apply (lockstep determinism), to ack originating requests, to tear down
+    /// the eager `PendingConstructions` placeholder by handle-match, and to
+    /// cross-check the allocated `GhostId`s. Filtered server-side per client by
+    /// the affected world (same per-world bucket as `drone_outputs`). Empty
+    /// `Arc<[_]>` on ticks with no client-origin ghost apply for the client.
+    pub ghost_mutations_applied: Arc<[AppliedGhostMutation]>,
 }
 
 impl SpatialTick {
@@ -191,6 +200,7 @@ impl SpatialTick {
             capacity_updates: Arc::from(Vec::new()),
             evicted_suppliers: Arc::from(Vec::new()),
             construction_events: Arc::from(Vec::new()),
+            ghost_mutations_applied: Arc::from(Vec::new()),
         }
     }
 }
@@ -464,7 +474,22 @@ impl SpatialTick {
 ///   `spec` + `wake_at_tick` columns. `factory_core::world::SAVE_VERSION
 ///   26 → 27` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (born-config `Add` rides the existing `SegmentOp::Add*` wire).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 23;
+/// - `24`: GH #189 G2 — client-originated ghost placement. New ghost wire
+///   family (`mutation::{GhostOp, GhostMutationRequest, GhostMutationScheduled,
+///   AppliedGhostMutation, GhostMutationRejected, GhostIdMappings, …}`) + the 3
+///   tag-0 addon-frame discriminated wrappers (`mutation::SpatialAddon{Request,
+///   Scheduled,Rejected}`) that let the ghost family share `SPATIAL_ADDON_TAG`
+///   with the spatial-segment family (so the existing
+///   request/scheduled/rejected addon-frame bytes gain an enum-discriminant
+///   prefix — a framing change, behavior identical). `SpatialTick` gains
+///   `ghost_mutations_applied: Arc<[AppliedGhostMutation]>` and
+///   `SpatialWorldBundle` gains `pending_ghost_mutations:
+///   Vec<GhostMutationScheduled>` (resync reship). `factory_core::world::SAVE_VERSION`
+///   unchanged (pending mutations ride the resync bundle, never the save; the
+///   `GhostArrays`/`ConstructionSubsystem` layouts are unchanged from G1);
+///   `factory_protocol::PROTOCOL_VERSION` unchanged (the ghost family lives
+///   entirely on the spatial tier; the born-config `Add` reuses `SegmentOp::Add*`).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 24;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -541,6 +566,7 @@ mod tests {
             capacity_updates: Arc::from(Vec::new()),
             evicted_suppliers: Arc::from(Vec::new()),
             construction_events: Arc::from(Vec::new()),
+            ghost_mutations_applied: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -551,6 +577,7 @@ mod tests {
         assert!(archived.capacity_updates.is_empty());
         assert!(archived.evicted_suppliers.is_empty());
         assert!(archived.construction_events.is_empty());
+        assert!(archived.ghost_mutations_applied.is_empty());
     }
 
     /// Round-trip with a non-empty
@@ -561,6 +588,9 @@ mod tests {
     #[test]
     fn spatial_tick_rkyv_roundtrip_with_world_checksums() {
         use factory_core::world::ConstructionSpec;
+        use factory_drone::mutation::{
+            AppliedGhostMutation, GhostIdMappings, GhostOp, GhostOperationFailureInfo,
+        };
         use factory_drone::{ConstructionEvent, GhostId};
         use factory_spatial::GlobalPosition;
         use factory_types::WorldId;
@@ -612,11 +642,40 @@ mod tests {
                     add_handle: ScheduledMutationHandle(99),
                 },
             ]),
+            // GH #189 G2 ghost-apply carrier — a non-empty payload pins the new
+            // wire field's round-trip (echoed op + per-op failure + id_mapping).
+            ghost_mutations_applied: Arc::from(vec![AppliedGhostMutation {
+                request_id: 5,
+                handle: ScheduledMutationHandle(7),
+                world_id: WorldId(0),
+                operations: vec![GhostOp::PlaceGhost {
+                    spec: ConstructionSpec::FluidNode,
+                    segment: SegmentId::new(3, 0),
+                    coords: GlobalPosition::at_origin(12, 34),
+                }],
+                operation_failures: vec![(
+                    9,
+                    GhostOperationFailureInfo {
+                        reason: "UnknownSegment(SegmentId { index: 9, generation: 0 })".to_string(),
+                        is_dependency_failure: false,
+                    },
+                )],
+                id_mappings: GhostIdMappings {
+                    placements: vec![(0, GhostId::new(3, 0, 0), 0)],
+                },
+            }]),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(rt.tick, 64);
         assert_eq!(rt.construction_events.len(), 2);
+        assert_eq!(rt.ghost_mutations_applied.len(), 1);
+        assert_eq!(rt.ghost_mutations_applied[0].request_id, 5);
+        assert_eq!(
+            rt.ghost_mutations_applied[0].id_mappings.placements,
+            vec![(0, GhostId::new(3, 0, 0), 0)]
+        );
+        assert_eq!(rt.ghost_mutations_applied[0].operation_failures.len(), 1);
         assert_eq!(
             rt.construction_events[1],
             ConstructionEvent::GhostCommitting {

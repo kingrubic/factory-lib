@@ -1224,6 +1224,49 @@ impl SpatialSim {
         self.construction.enqueue_build(world, ghost_id);
     }
 
+    /// Allocates + stores a construction ghost on `segment` (GH #189 G2): the
+    /// allocating sibling of [`Self::mirror_apply_ghost_placed`], called by the
+    /// shared [`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch)
+    /// on **both** server and client at a client-origin placement's
+    /// `apply_at_tick`. Pushes the [`GhostArrays`](crate::GhostArrays) row
+    /// (deterministic free-list ⇒ byte-identical `GhostId` across peers),
+    /// enqueues the ghost into `world`'s build queue, and returns the allocated
+    /// `(GhostId, slot generation)`.
+    ///
+    /// **Seed-missing, not skip-missing** (the GH #190 discipline): unlike the
+    /// G1 mirror/teardown seams (which no-op on an absent `segment_spatial`
+    /// entry, relying on the `pre_core` reconcile having run), this seam runs in
+    /// the **pre-tick apply slot** — *before* this tick's reconcile — so it
+    /// `entry(..).or_insert_with(seed)`s the segment's spatial state if absent.
+    /// The caller (`apply_wire_ghost_batch`) has already validated the segment
+    /// is live + in `world`, so seeding is safe and byte-identical on every peer.
+    pub fn place_ghost(
+        &mut self,
+        world: WorldId,
+        segment: SegmentId,
+        spec: ConstructionSpec,
+        coords: GlobalPosition,
+        wake_at_tick: Ticks,
+    ) -> (GhostId, u16) {
+        let (sequence, generation) = {
+            let arc = self
+                .segment_spatial
+                .entry(segment)
+                .or_insert_with(|| Mutex::new(Self::seed_segment_spatial_inner(segment)));
+            // Exclusive `&mut` access (we own the entry) ⇒ no lock needed.
+            let guard = arc.get_mut().expect("spatial lock poisoned");
+            let ghosts = guard.ghosts_mut();
+            let sequence = ghosts.push(spec, coords, segment, wake_at_tick);
+            let generation = ghosts
+                .generation(sequence)
+                .expect("just-pushed ghost slot has a generation");
+            (sequence, generation)
+        };
+        let ghost_id = GhostId::from_segment(segment, sequence);
+        self.construction.enqueue_build(world, ghost_id);
+        (ghost_id, generation)
+    }
+
     /// Tears down a construction ghost (GH #189 G1): removes its
     /// per-segment row and its build-queue entry. Called at the born-config
     /// `Add`'s apply tick on **both** server (the bridge, on a tracked

@@ -1091,6 +1091,9 @@ impl<'a> ServerAddons<'a> {
                 capacity_updates: capacity_for_client,
                 evicted_suppliers: evictions_for_client,
                 construction_events: construction_for_client,
+                // GH #189 G2: client-origin ghost applies are populated by the
+                // server apply path (G2b); empty until that path lands.
+                ghost_mutations_applied: Arc::from(Vec::new()),
             };
             frames.insert(
                 client,
@@ -1118,11 +1121,19 @@ impl<'a> ServerAddons<'a> {
         payload: &[u8],
     ) -> Vec<ServerOutput> {
         if tag == SPATIAL_ADDON_TAG {
-            match decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationRequest>(
-                payload,
-            ) {
-                Ok(request) => {
+            match decode_addon_frame::<factory_drone::mutation::SpatialAddonRequest>(payload) {
+                Ok(factory_drone::mutation::SpatialAddonRequest::Segment(request)) => {
                     handle_client_spatial_mutation_impl(universe, server, client, request)
+                }
+                Ok(factory_drone::mutation::SpatialAddonRequest::Ghost(_request)) => {
+                    // GH #189 G2: the ghost schedule path is wired in G2b. No
+                    // client sends a ghost request until the client API (G2c)
+                    // exists, so this arm is unreachable in the current slice.
+                    warn!(
+                        "ghost mutation request from {:?} dropped: handler not yet wired (G2b)",
+                        client
+                    );
+                    vec![]
                 }
                 Err(e) => {
                     warn!(
@@ -2945,6 +2956,9 @@ pub fn build_spatial_world_bundle(
         pending_spatial_segment_mutations,
         construction_build_queue,
         construction_drone_pool,
+        // GH #189 G2: client-origin pending ghost mutations are reshipped by the
+        // server resync path (G2b, filtered to this world); empty until then.
+        pending_ghost_mutations: Vec::new(),
     })
 }
 
@@ -3884,7 +3898,9 @@ fn reject_spatial_mutation(
     ServerOutput::RejectAddonMutation {
         client,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&rejection),
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRejected::Segment(
+            rejection,
+        )),
     }
 }
 
@@ -3991,7 +4007,9 @@ fn handle_client_spatial_mutation_impl(
     vec![ServerOutput::BroadcastAddonScheduled {
         recipients,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&broadcast),
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonScheduled::Segment(
+            broadcast,
+        )),
     }]
 }
 

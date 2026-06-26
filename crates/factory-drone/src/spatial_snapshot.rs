@@ -258,6 +258,14 @@ pub struct SpatialWorldBundle {
     /// the world has none. The per-world bucket of
     /// `ConstructionSubsystem`. Empty until ghost mutation lands (GH #189).
     pub construction_drone_pool: Option<ConstructionDronePool>,
+    /// Client-originated ghost mutations scheduled for this world but not yet
+    /// applied (GH #189 G2). The ghost-family sibling of
+    /// `pending_spatial_segment_mutations`; the client rehydrates its
+    /// `scheduled_ghost` queue from this list on resync (full or
+    /// subscribe-driven), so a placement scheduled-but-not-applied at resync
+    /// time still applies at the same `apply_at_tick` as every other peer.
+    /// Empty until a client-origin ghost request is in flight.
+    pub pending_ghost_mutations: Vec<crate::mutation::GhostMutationScheduled>,
 }
 
 impl fmt::Debug for SpatialWorldBundle {
@@ -286,6 +294,10 @@ impl fmt::Debug for SpatialWorldBundle {
                 &self.construction_build_queue.len(),
             )
             .field("construction_drone_pool", &self.construction_drone_pool)
+            .field(
+                "pending_ghost_mutations",
+                &self.pending_ghost_mutations.len(),
+            )
             .finish()
     }
 }

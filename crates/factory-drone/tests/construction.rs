@@ -16,8 +16,9 @@
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::{ConstructionSpec, Universe};
+use factory_drone::mutation::{GhostOp, GhostWireApplyError, apply_wire_ghost_batch};
 use factory_drone::{
-    CONSTRUCTION_BUILD_TICKS, ConstructionEvent, GhostArrays, GhostId, SpatialSim,
+    CONSTRUCTION_BUILD_TICKS, ConstructionEvent, GhostArrays, GhostId, GhostState, SpatialSim,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{SegmentId, WorldId};
@@ -234,4 +235,157 @@ fn ghost_id_self_locates_segment() {
     let id = GhostId::from_segment(SegmentId::new(4, 2), 9);
     assert_eq!(id.originating_segment(), SegmentId::new(4, 2));
     assert_eq!(id.sequence, 9);
+}
+
+// =============================================================================
+// apply_wire_ghost_batch — the G2 shared apply pipeline (GH #189 G2a)
+// =============================================================================
+
+fn place(spec: ConstructionSpec, segment: SegmentId, x: i32, y: i32) -> GhostOp {
+    GhostOp::PlaceGhost {
+        spec,
+        segment,
+        coords: GlobalPosition::at_origin(x, y),
+    }
+}
+
+/// Happy path: a 2-op `PlaceGhost` batch allocates two sequential ghosts on the
+/// segment, enqueues both into the world build queue (ascending `GhostId`
+/// order), sets each `wake_at_tick = apply_tick + CONSTRUCTION_BUILD_TICKS`, and
+/// returns the allocated `(op_index, ghost_id, generation)` id_mappings in op
+/// order.
+#[test]
+fn apply_wire_ghost_batch_places_and_enqueues() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    let apply_tick = 5;
+    let ops = vec![
+        place(ConstructionSpec::FluidNode, segment, 1, 2),
+        place(
+            ConstructionSpec::PassiveFluidSource { rate: 3 },
+            segment,
+            3,
+            4,
+        ),
+    ];
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, world, ops, apply_tick).unwrap();
+
+    assert!(outcome.operation_failures.is_empty());
+    let g0 = GhostId::from_segment(segment, 0);
+    let g1 = GhostId::from_segment(segment, 1);
+    assert_eq!(
+        outcome.id_mappings.placements,
+        vec![(0, g0, 0), (1, g1, 0)],
+        "two placements, op-indexed, sequential slots, generation 0"
+    );
+    assert_eq!(
+        spatial.construction().world_build_queue(world),
+        &[g0, g1],
+        "both ghosts enqueued in ascending GhostId order"
+    );
+
+    let arc = spatial.segment_spatial(segment).unwrap();
+    let guard = arc.lock().unwrap();
+    let ghosts = guard.ghosts();
+    assert_eq!(ghosts.active_count(), 2);
+    assert_eq!(ghosts.state(0), Some(GhostState::Intent));
+    assert_eq!(ghosts.spec(0), Some(&ConstructionSpec::FluidNode));
+    assert_eq!(ghosts.coords(1), Some(GlobalPosition::at_origin(3, 4)));
+    assert_eq!(
+        ghosts.wake_at_tick(0),
+        Some(apply_tick + CONSTRUCTION_BUILD_TICKS),
+        "wake_at_tick set from apply_tick at apply time"
+    );
+}
+
+/// A `PlaceGhost` targeting a segment that is not live in the request's world is
+/// a per-op failure (the op is skipped) while every other op in the batch still
+/// applies — the best-effort per-op contract.
+#[test]
+fn apply_wire_ghost_batch_unknown_segment_is_per_op_failure() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    let bogus = SegmentId::new(99, 0);
+    let ops = vec![
+        place(ConstructionSpec::FluidNode, bogus, 1, 1), // op 0: unknown segment
+        place(ConstructionSpec::FluidNode, segment, 2, 2), // op 1: valid
+    ];
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, world, ops, 5).unwrap();
+
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert_eq!(outcome.operation_failures[0].0, 0, "op 0 failed");
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("UnknownSegment"),
+    );
+    // Only the valid op placed — and it took slot 0 (the failed op allocated
+    // nothing), so the surviving placement is op_index 1 → slot 0.
+    let g0 = GhostId::from_segment(segment, 0);
+    assert_eq!(outcome.id_mappings.placements, vec![(1, g0, 0)]);
+    assert_eq!(spatial.construction().world_build_queue(world), &[g0]);
+}
+
+/// A whole-request abort when the target world is gone (here: never existed) —
+/// no per-op failures, nothing placed.
+#[test]
+fn apply_wire_ghost_batch_world_missing_aborts() {
+    let mut spatial = SpatialSim::new();
+    let (universe, _world, segment) = build_universe_with_segment(&mut spatial);
+    let ops = vec![place(ConstructionSpec::FluidNode, segment, 1, 1)];
+    let err = apply_wire_ghost_batch(&universe, &mut spatial, WorldId(999), ops, 5).unwrap_err();
+    assert_eq!(err, GhostWireApplyError::WorldMissing);
+    // Nothing placed.
+    assert!(
+        spatial
+            .construction()
+            .world_build_queue(WorldId(999))
+            .is_empty()
+    );
+    let arc = spatial.segment_spatial(segment).unwrap();
+    assert_eq!(arc.lock().unwrap().ghosts().active_count(), 0);
+}
+
+/// Deterministic allocation: two independent peers (a server sim and a
+/// client-mirror sim) applying the identical batch to identical state allocate
+/// byte-identical `GhostId`s and converge on identical `state_hash` — the
+/// lockstep contract `apply_wire_ghost_batch` exists to uphold.
+#[test]
+fn apply_wire_ghost_batch_deterministic_across_peers() {
+    let mut server = SpatialSim::new();
+    let (u_server, world, seg_s) = build_universe_with_segment(&mut server);
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (u_mirror, _w, seg_m) = build_universe_with_segment(&mut mirror);
+    assert_eq!(seg_s, seg_m, "both built the same segment id");
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "fresh peers start byte-identical"
+    );
+
+    let ops = vec![
+        place(ConstructionSpec::FluidNode, seg_s, 1, 2),
+        place(
+            ConstructionSpec::Storage(factory_core::world::StorageSpec::new(
+                64,
+                factory_types::SlotLimitConfigId::NONE,
+            )),
+            seg_s,
+            3,
+            4,
+        ),
+    ];
+    let out_s = apply_wire_ghost_batch(&u_server, &mut server, world, ops.clone(), 7).unwrap();
+    let out_m = apply_wire_ghost_batch(&u_mirror, &mut mirror, world, ops, 7).unwrap();
+
+    assert_eq!(
+        out_s.id_mappings.placements, out_m.id_mappings.placements,
+        "both peers allocate identical GhostIds"
+    );
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers converge byte-identical after the same client-origin placement"
+    );
 }

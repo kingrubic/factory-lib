@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use factory_addon_types::{decode_addon_frame, encode_addon_frame};
+use factory_addon_types::{AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_client::NetworkedClient;
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
@@ -27,6 +27,7 @@ use factory_core::world::wire_ops::SegmentOp;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::SPATIAL_ADDON_TAG;
 use factory_drone::mutation::{
+    SpatialAddonRejected, SpatialAddonRequest, SpatialAddonScheduled,
     SpatialMutationRejectionReason, SpatialSegmentMutationRejected, SpatialSegmentMutationRequest,
     SpatialSegmentMutationScheduled, SpatialSegmentOp, StationWireRef,
 };
@@ -42,6 +43,36 @@ use factory_types::{
 };
 
 const ITEM_A: ItemType = 1;
+
+// ---------------------------------------------------------------------------
+// Tag-0 addon-frame wrap/unwrap helpers (GH #189 G2a)
+// ---------------------------------------------------------------------------
+// The spatial-segment family shares `SPATIAL_ADDON_TAG` (tag 0) with the ghost
+// family via the `SpatialAddon*` discriminated wrappers, so the tag-0 wire
+// payload now carries an enum-discriminant prefix. These tests only ever
+// produce/consume the `Segment` variant.
+
+fn seg_request_frame(req: SpatialSegmentMutationRequest) -> AlignedVec {
+    encode_addon_frame(&SpatialAddonRequest::Segment(req))
+}
+
+fn seg_scheduled_frame(scheduled: SpatialSegmentMutationScheduled) -> AlignedVec {
+    encode_addon_frame(&SpatialAddonScheduled::Segment(scheduled))
+}
+
+fn decode_seg_scheduled(payload: &[u8]) -> SpatialSegmentMutationScheduled {
+    match decode_addon_frame::<SpatialAddonScheduled>(payload).unwrap() {
+        SpatialAddonScheduled::Segment(s) => s,
+        SpatialAddonScheduled::Ghost(_) => panic!("expected a Segment scheduled frame"),
+    }
+}
+
+fn decode_seg_rejected(payload: &[u8]) -> SpatialSegmentMutationRejected {
+    match decode_addon_frame::<SpatialAddonRejected>(payload).unwrap() {
+        SpatialAddonRejected::Segment(r) => r,
+        SpatialAddonRejected::Ghost(_) => panic!("expected a Segment rejected frame"),
+    }
+}
 
 /// Builds a server + N clients, returns (server, clients, segment_id,
 /// station_ref, station_generation, world_id).
@@ -185,7 +216,7 @@ fn end_to_end_request_schedule_broadcast_apply() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
 
     // Schedule broadcast — recipients pre-filtered to subscribers of
@@ -198,7 +229,7 @@ fn end_to_end_request_schedule_broadcast_apply() {
                 tag,
                 payload,
             } if recipients.contains(&client_handle) && *tag == SPATIAL_ADDON_TAG => {
-                Some(decode_addon_frame::<SpatialSegmentMutationScheduled>(payload).unwrap())
+                Some(decode_seg_scheduled(payload))
             }
             _ => None,
         })
@@ -281,7 +312,7 @@ fn cancel_pre_apply_removes_pending_entry() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     let handle = outputs
         .iter()
@@ -289,11 +320,7 @@ fn cancel_pre_apply_removes_pending_entry() {
             ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
                 if *tag == SPATIAL_ADDON_TAG =>
             {
-                Some(
-                    decode_addon_frame::<SpatialSegmentMutationScheduled>(payload)
-                        .unwrap()
-                        .handle,
-                )
+                Some(decode_seg_scheduled(payload).handle)
             }
             _ => None,
         })
@@ -352,7 +379,7 @@ fn explicit_cancel_for_tombstoned_segment_still_broadcasts_to_owning_world() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     let handle = outputs
         .iter()
@@ -360,11 +387,7 @@ fn explicit_cancel_for_tombstoned_segment_still_broadcasts_to_owning_world() {
             ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
                 if *tag == SPATIAL_ADDON_TAG =>
             {
-                Some(
-                    decode_addon_frame::<SpatialSegmentMutationScheduled>(payload)
-                        .unwrap()
-                        .handle,
-                )
+                Some(decode_seg_scheduled(payload).handle)
             }
             _ => None,
         })
@@ -431,7 +454,7 @@ fn disconnect_auto_cancels_pending_entry() {
     s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     assert_eq!(pending_spatial_count(&s.server), 1);
 
@@ -469,7 +492,7 @@ fn unsubscribe_world_auto_cancels_spatial_entries() {
     s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     assert_eq!(pending_spatial_count(&s.server), 1);
 
@@ -512,7 +535,7 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     let handle = outputs
         .iter()
@@ -520,11 +543,7 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
             ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
                 if *tag == SPATIAL_ADDON_TAG =>
             {
-                Some(
-                    decode_addon_frame::<SpatialSegmentMutationScheduled>(payload)
-                        .unwrap()
-                        .handle,
-                )
+                Some(decode_seg_scheduled(payload).handle)
             }
             _ => None,
         })
@@ -606,7 +625,7 @@ fn awaiting_resync_schedule_rejected() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     let rejected = outputs
         .iter()
@@ -616,7 +635,7 @@ fn awaiting_resync_schedule_rejected() {
                 tag,
                 payload,
             } if *client == client_handle && *tag == SPATIAL_ADDON_TAG => {
-                Some(decode_addon_frame::<SpatialSegmentMutationRejected>(payload).unwrap())
+                Some(decode_seg_rejected(payload))
             }
             _ => None,
         })
@@ -696,7 +715,7 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
     s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&spatial_req),
+        payload: seg_request_frame(spatial_req),
     });
 
     // Tick to apply all families in order. Both pending entries land
@@ -782,7 +801,7 @@ fn lockstep_two_clients_converge_after_apply() {
     s.server.process(ServerInput::ClientAddonMutation {
         client: originator_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     // min_apply_latency = 3: the op applies on the 3rd force_tick
     // (apply_at_tick = 0 + 3, drained as current_tick advances 2 → 3).
@@ -845,7 +864,7 @@ fn build_spatial_world_bundle_includes_pending_mutations() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     let scheduled = outputs
         .iter()
@@ -853,7 +872,7 @@ fn build_spatial_world_bundle_includes_pending_mutations() {
             ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
                 if *tag == SPATIAL_ADDON_TAG =>
             {
-                Some(decode_addon_frame::<SpatialSegmentMutationScheduled>(payload).unwrap())
+                Some(decode_seg_scheduled(payload))
             }
             _ => None,
         })
@@ -904,7 +923,7 @@ fn reject_not_delivered_to_non_originating_client() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: originator,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&SpatialSegmentMutationRequest {
+        payload: seg_request_frame(SpatialSegmentMutationRequest {
             request_id: 7,
             segment_id: s.segment_id,
             operations: vec![SpatialSegmentOp::SetStationDroneCount {
@@ -969,7 +988,7 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
     s.server.process(ServerInput::ClientAddonMutation {
         client: client_a,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&SpatialSegmentMutationRequest {
+        payload: seg_request_frame(SpatialSegmentMutationRequest {
             request_id: 1,
             segment_id: s.segment_id,
             operations: vec![SpatialSegmentOp::SetStationDroneCount {
@@ -1053,7 +1072,7 @@ fn client_resync_rehydrates_scheduled_spatial() {
     let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: originator,
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&request),
+        payload: seg_request_frame(request),
     });
     let scheduled = outputs
         .iter()
@@ -1061,7 +1080,7 @@ fn client_resync_rehydrates_scheduled_spatial() {
             ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
                 if *tag == SPATIAL_ADDON_TAG =>
             {
-                Some(decode_addon_frame::<SpatialSegmentMutationScheduled>(payload).unwrap())
+                Some(decode_seg_scheduled(payload))
             }
             _ => None,
         })
@@ -1218,7 +1237,7 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
     };
     client.process(factory_client::ClientInput::ReceiveAddonScheduled {
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&scheduled),
+        payload: seg_scheduled_frame(scheduled),
     });
 
     // Confirm the entry is queued.
@@ -1349,7 +1368,7 @@ fn client_cancelled_drains_scheduled_spatial_before_apply() {
     };
     client.process(factory_client::ClientInput::ReceiveAddonScheduled {
         tag: SPATIAL_ADDON_TAG,
-        payload: encode_addon_frame(&scheduled),
+        payload: seg_scheduled_frame(scheduled),
     });
 
     // Server cancels and broadcasts to the client. cancel_at_tick is

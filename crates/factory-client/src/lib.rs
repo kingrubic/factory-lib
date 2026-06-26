@@ -1657,10 +1657,16 @@ impl NetworkedClient {
             warn!("dropping addon scheduled frame for unregistered tag {tag:?}");
             return vec![];
         }
-        match decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationScheduled>(
-            payload,
-        ) {
-            Ok(scheduled) => self.handle_spatial_segment_mutation_scheduled(scheduled),
+        match decode_addon_frame::<factory_drone::mutation::SpatialAddonScheduled>(payload) {
+            Ok(factory_drone::mutation::SpatialAddonScheduled::Segment(scheduled)) => {
+                self.handle_spatial_segment_mutation_scheduled(scheduled)
+            }
+            Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(_scheduled)) => {
+                // GH #189 G2: client ghost ingest is wired in G2c. Unreachable
+                // until the schedule path (G2b) + client API (G2c) land.
+                warn!("dropping ghost mutation scheduled frame: handler not yet wired (G2c)");
+                vec![]
+            }
             Err(e) => {
                 warn!("dropping malformed spatial addon scheduled frame: {e}");
                 vec![]
@@ -1677,9 +1683,15 @@ impl NetworkedClient {
             warn!("dropping addon reject frame for unregistered tag {tag:?}");
             return vec![];
         }
-        match decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationRejected>(payload)
-        {
-            Ok(rejected) => self.handle_spatial_mutation_rejected(rejected),
+        match decode_addon_frame::<factory_drone::mutation::SpatialAddonRejected>(payload) {
+            Ok(factory_drone::mutation::SpatialAddonRejected::Segment(rejected)) => {
+                self.handle_spatial_mutation_rejected(rejected)
+            }
+            Ok(factory_drone::mutation::SpatialAddonRejected::Ghost(_rejected)) => {
+                // GH #189 G2: client ghost reject handling is wired in G2c.
+                warn!("dropping ghost mutation reject frame: handler not yet wired (G2c)");
+                vec![]
+            }
             Err(e) => {
                 warn!("dropping malformed spatial addon reject frame: {e}");
                 vec![]
@@ -2958,9 +2970,12 @@ fn addon_scheduled_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
     if tag != SPATIAL_ADDON_TAG {
         return None;
     }
-    decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationScheduled>(payload)
+    decode_addon_frame::<factory_drone::mutation::SpatialAddonScheduled>(payload)
         .ok()
-        .map(|s| s.apply_at_tick)
+        .map(|s| match s {
+            factory_drone::mutation::SpatialAddonScheduled::Segment(s) => s.apply_at_tick,
+            factory_drone::mutation::SpatialAddonScheduled::Ghost(g) => g.apply_at_tick,
+        })
 }
 
 pub(crate) fn is_stale_buffered_input(

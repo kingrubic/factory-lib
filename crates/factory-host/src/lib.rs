@@ -1228,7 +1228,9 @@ pub(crate) fn tick_sim_inner(
                     ServerInput::ClientAddonMutation {
                         client: LISTEN_HOST_LOCAL_CLIENT,
                         tag: factory_drone::SPATIAL_ADDON_TAG,
-                        payload: factory_addon_types::encode_addon_frame(&request),
+                        payload: factory_addon_types::encode_addon_frame(
+                            &factory_drone::mutation::SpatialAddonRequest::Segment(request),
+                        ),
                     },
                 )
             }
