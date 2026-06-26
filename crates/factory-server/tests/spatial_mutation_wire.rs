@@ -124,6 +124,18 @@ fn setup(num_clients: usize) -> Setup {
     for i in 0..num_clients {
         let handle = ClientHandle(i as u64 + 1);
         server.register_client_for_test(handle, &[world]);
+        // INTENTIONAL stub (GH #190): the `NetworkedClient` value here is a
+        // placeholder — these tests use the entry only for its server-side
+        // `ClientHandle` (broadcast-filter / scheduling / reject routing) and
+        // assert against `server.spatial()` + the wire outputs, never against a
+        // driven client's state. So this client is deliberately NOT
+        // byte-identical to the server and must NOT be ticked or hash-compared.
+        // A test that needs a *driven*, byte-identical client builds one via the
+        // real resync inputs inline (see `client_resync_rehydrates_scheduled_spatial`
+        // / `client_apply_scheduled_spatial_drains_and_applies`), or uses
+        // `client_server_integration::TestHarness` (resync-built + per-tick
+        // convergence-asserted). This is the "explicitly invoke a divergence"
+        // case #190 leaves on the hand-rolled path.
         clients.push((handle, NetworkedClient::default()));
     }
 

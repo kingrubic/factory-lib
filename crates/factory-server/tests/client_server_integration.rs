@@ -122,38 +122,20 @@ impl TestHarness {
         harness
     }
 
-    /// Asserts every client is BYTE-IDENTICAL to the server: the combined
-    /// determinism `state_hash` (the real oracle), plus the per-world core
-    /// ([`Universe::world_state_hash`]) and spatial
-    /// ([`SpatialSim::world_state_hash`]) checksums for the harness world —
-    /// the per-world hashes sharpen the failure message to core-vs-spatial.
-    /// Resync-built clients (see the constructor) converge from tick 0, so
-    /// this runs unconditionally as the harness's standing invariant (GH
-    /// #190): a desynced client fails here, not silently at the tick-32
-    /// checksum interval.
+    /// Asserts every client is BYTE-IDENTICAL to the server (combined
+    /// determinism `state_hash` + per-world core/spatial checksums, via
+    /// [`assert_server_client_converged`]). Resync-built clients (see the
+    /// constructor) converge from tick 0, so this runs unconditionally as the
+    /// harness's standing invariant (GH #190): a desynced client fails here,
+    /// not silently at the tick-32 checksum interval.
     fn assert_clients_converged(&self, label: &str) {
         let world = factory_types::WorldId(0);
-        let server_state = self.server.spatial().state_hash(self.server.universe());
-        let server_core = self.server.universe().world_state_hash(world);
-        let server_spatial = self
-            .server
-            .spatial()
-            .world_state_hash(self.server.universe(), world);
         for (handle, client) in &self.clients {
-            assert_eq!(
-                server_state,
-                client.spatial().state_hash(client.universe()),
-                "{label}: combined state_hash diverged on client {handle:?}"
-            );
-            assert_eq!(
-                server_core,
-                client.universe().world_state_hash(world),
-                "{label}: core world_state_hash diverged on client {handle:?}"
-            );
-            assert_eq!(
-                server_spatial,
-                client.spatial().world_state_hash(client.universe(), world),
-                "{label}: spatial world_state_hash diverged on client {handle:?}"
+            assert_server_client_converged(
+                &self.server,
+                client,
+                world,
+                &format!("{label} (client {handle:?})"),
             );
         }
     }
@@ -8917,14 +8899,46 @@ mod boot_migration_tests {
 // GH #189 G1 — construction-ghost MVP vertical slice
 // =============================================================================
 
-/// Asserts the core + spatial per-world `state_hash` (and the build queue
-/// the spatial hash folds) converge across the server and both clients —
-/// the G1 construction-state lockstep oracle. `SpatialSim::world_state_hash`
-/// folds the per-segment `GhostArrays` rows + the per-world build queue, so
-/// byte-identical spatial hashes prove the replicated ghost state matches
-/// everywhere; the core hash proves the born-config `Add` applied
-/// identically. Both converge because the clients joined via full resync
-/// (byte-identical) and run in lockstep.
+/// Asserts a single client is BYTE-IDENTICAL to the server: the combined
+/// determinism `state_hash` (the real oracle), plus the per-world core
+/// ([`Universe::world_state_hash`]) and spatial
+/// ([`SpatialSim::world_state_hash`]) checksums for `world` (the per-world
+/// hashes sharpen a failure to core-vs-spatial). Shared by the
+/// [`TestHarness`] standing invariant (`assert_clients_converged`) and the
+/// #189 construction lockstep tests (`assert_two_client_converge`), so both
+/// check the same thing one way. The server hashes are recomputed per call —
+/// negligible at test scale (1–2 clients).
+fn assert_server_client_converged(
+    server: &DedicatedServer,
+    client: &NetworkedClient,
+    world: WorldId,
+    label: &str,
+) {
+    assert_eq!(
+        server.spatial().state_hash(server.universe()),
+        client.spatial().state_hash(client.universe()),
+        "{label}: combined state_hash diverged"
+    );
+    assert_eq!(
+        server.universe().world_state_hash(world),
+        client.universe().world_state_hash(world),
+        "{label}: core world_state_hash diverged"
+    );
+    assert_eq!(
+        server.spatial().world_state_hash(server.universe(), world),
+        client.spatial().world_state_hash(client.universe(), world),
+        "{label}: spatial world_state_hash diverged"
+    );
+}
+
+/// Asserts the server and both clients converge — the G1 construction-state
+/// lockstep oracle. Delegates the byte-identity checks (combined `state_hash`
+/// plus per-world core/spatial `world_state_hash`) to
+/// [`assert_server_client_converged`], then adds a sharper #189-specific
+/// message on the per-world build queue (which `SpatialSim::world_state_hash`
+/// already folds — this is a redundant but more legible check on the ghost
+/// state the test exercises). Convergence holds because the clients joined via
+/// full resync (byte-identical) and run in lockstep.
 fn assert_two_client_converge(
     server: &DedicatedServer,
     a: &NetworkedClient,
@@ -8932,20 +8946,9 @@ fn assert_two_client_converge(
     world: WorldId,
     label: &str,
 ) {
-    let s_core = server.universe().world_state_hash(world);
-    let s_spatial = server.spatial().world_state_hash(server.universe(), world);
     let s_queue = server.spatial().construction().world_build_queue(world);
     for (name, c) in [("A", a), ("B", b)] {
-        assert_eq!(
-            s_core,
-            c.universe().world_state_hash(world),
-            "{label}: core world_state_hash diverged on client {name}"
-        );
-        assert_eq!(
-            s_spatial,
-            c.spatial().world_state_hash(c.universe(), world),
-            "{label}: spatial world_state_hash diverged on client {name}"
-        );
+        assert_server_client_converged(server, c, world, &format!("{label} (client {name})"));
         assert_eq!(
             s_queue,
             c.spatial().construction().world_build_queue(world),
