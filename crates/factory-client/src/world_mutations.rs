@@ -1169,7 +1169,7 @@ impl<'a> WorldMutator<'a> {
                             op_index: i as u32,
                         },
                         segment_id: *segment,
-                        spec: spec.clone(),
+                        spec: (**spec).clone(),
                         handle: None,
                     });
                 }
@@ -1178,6 +1178,10 @@ impl<'a> WorldMutator<'a> {
                 // (render-only, originator-local). The configure still applies
                 // + replicates at `apply_at_tick`.
                 factory_drone::mutation::GhostOp::ConfigureGhost { .. } => {}
+                // No eager render for a cancel in G3c (an eager removal-prediction
+                // is a future option); the cancel still applies at `apply_at_tick`,
+                // dropping the replicated ghost on every peer.
+                factory_drone::mutation::GhostOp::CancelGhost { .. } => {}
             }
         }
 

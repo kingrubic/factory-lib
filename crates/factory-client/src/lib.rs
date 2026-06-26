@@ -3540,7 +3540,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                                     op_index: op_index as u32,
                                 },
                                 segment_id: *segment,
-                                spec: spec.clone(),
+                                spec: (**spec).clone(),
                                 handle: Some(s.handle),
                             },
                         );
@@ -3549,6 +3549,9 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                     // in-flight fold is GH #189 G3d); the reshipped op still
                     // applies at `apply_at_tick` via `scheduled_ghost` below.
                     factory_drone::mutation::GhostOp::ConfigureGhost { .. } => {}
+                    // A cancel has no eager render to rehydrate either (G3c);
+                    // the reshipped op applies via `scheduled_ghost` below.
+                    factory_drone::mutation::GhostOp::CancelGhost { .. } => {}
                 }
             }
         }

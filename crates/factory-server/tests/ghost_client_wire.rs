@@ -148,7 +148,7 @@ fn client_ghost_placement_full_lifecycle() {
 
     let coords = GlobalPosition::at_origin(3, 4);
     let op = GhostOp::PlaceGhost {
-        spec: ConstructionSpec::FluidNode,
+        spec: Box::new(ConstructionSpec::FluidNode),
         segment: s.segment_id,
         coords,
     };
@@ -298,7 +298,7 @@ fn client_cancelled_drains_scheduled_ghost_before_apply() {
         origin: ScheduledMutationOrigin::Server,
         world_id: s.world_id,
         operations: vec![GhostOp::PlaceGhost {
-            spec: ConstructionSpec::FluidNode,
+            spec: Box::new(ConstructionSpec::FluidNode),
             segment: s.segment_id,
             coords: GlobalPosition::at_origin(1, 1),
         }],
@@ -350,7 +350,7 @@ fn client_cancel_drops_originator_ghost_placeholder() {
 
     // Submit via the client API so an eager placeholder is pushed.
     let op = GhostOp::PlaceGhost {
-        spec: ConstructionSpec::FluidNode,
+        spec: Box::new(ConstructionSpec::FluidNode),
         segment: s.segment_id,
         coords: GlobalPosition::at_origin(2, 2),
     };

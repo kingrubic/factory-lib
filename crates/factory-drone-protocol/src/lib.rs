@@ -515,7 +515,18 @@ impl SpatialTick {
 ///   resync bundle, never the save; `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (40) — the ghost cross-batch machinery is entirely spatial-tier
 ///   (the wire-visible `factory_protocol::AppliedMappings` gains no `Ghost` variant).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 26;
+/// - `27`: GH #189 G3c — `CancelGhost`. `GhostOp` gains `CancelGhost { ghost:
+///   GhostIdRef }` (External ref only — a `PendingInScheduled` cancel is a per-op
+///   `CancelTargetsPending` resolver reject, mirroring the segment family's
+///   `RemovalTargetsPending`; a build-started `Construction` ghost is a per-op
+///   `CancelLocked` failure, the in-flight-`Add` disposition deferred to G5). The
+///   `PlaceGhost` / `ConfigureGhost` `spec` fields are now **boxed**
+///   (`Box<ConstructionSpec>`) so the tiny `CancelGhost` variant doesn't make
+///   every batched `GhostOp` carry the ~240-byte spec footprint — a wire-layout
+///   change. `factory_core::world::SAVE_VERSION` unchanged (27) — `GhostOp` is
+///   wire-only (the `GhostArrays` save stores `ConstructionSpec` unboxed);
+///   `factory_protocol::PROTOCOL_VERSION` unchanged (40).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 27;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -675,7 +686,7 @@ mod tests {
                 handle: ScheduledMutationHandle(7),
                 world_id: WorldId(0),
                 operations: vec![GhostOp::PlaceGhost {
-                    spec: ConstructionSpec::FluidNode,
+                    spec: Box::new(ConstructionSpec::FluidNode),
                     segment: SegmentId::new(3, 0),
                     coords: GlobalPosition::at_origin(12, 34),
                 }],

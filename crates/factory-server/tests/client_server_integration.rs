@@ -9224,7 +9224,7 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -9339,7 +9339,7 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -9391,7 +9391,7 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
                         id: g0,
                         generation: 0,
                     },
-                    spec: configured.clone(),
+                    spec: Box::new(configured.clone()),
                 }],
             };
             let o = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -9487,7 +9487,7 @@ fn client_origin_ghost_configure_locked_out_after_build_start_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -9536,12 +9536,14 @@ fn client_origin_ghost_configure_locked_out_after_build_start_two_clients() {
                         id: g0,
                         generation: 0,
                     },
-                    spec: ConstructionSpec::Router(factory_core::world::mutation::RouterSpec {
-                        priority_input_count: 1,
-                        rr_input_count: 0,
-                        priority_output_count: 1,
-                        rr_output_count: 0,
-                    }),
+                    spec: Box::new(ConstructionSpec::Router(
+                        factory_core::world::mutation::RouterSpec {
+                            priority_input_count: 1,
+                            rr_input_count: 0,
+                            priority_output_count: 1,
+                            rr_output_count: 0,
+                        },
+                    )),
                 }],
             };
             let o = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -9621,7 +9623,7 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -9668,7 +9670,7 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
                 handle: place_handle,
                 op_index: 0,
             },
-            spec: configured.clone(),
+            spec: Box::new(configured.clone()),
         }],
     };
     let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -9747,4 +9749,110 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
             "{name} did NOT build the placed Storage"
         );
     }
+}
+
+/// GH #189 G3c — a client places a ghost, then cancels it (External ref) before
+/// the build starts. Both clients apply the cancel at the identical tick, the
+/// ghost is dropped on every peer (no entity built), and `world_state_hash`
+/// converges every tick — the lockstep bar for the clean Intent cancel.
+#[test]
+fn client_origin_ghost_cancel_intent_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Place a ghost.
+    let place = factory_drone::mutation::GhostMutationRequest {
+        request_id: 0,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(7, 7),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(place)),
+    });
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+
+    let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
+    let mut cancel_submitted = false;
+    let mut queue_was_nonempty = false;
+    let mut queue_emptied_after_cancel = false;
+    for i in 0..40 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        let placed = !server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty();
+        if placed {
+            queue_was_nonempty = true;
+            if !cancel_submitted {
+                let cancel_req = factory_drone::mutation::GhostMutationRequest {
+                    request_id: 1,
+                    world_id: world,
+                    operations: vec![factory_drone::mutation::GhostOp::CancelGhost {
+                        ghost: factory_drone::mutation::GhostIdRef::External {
+                            id: g0,
+                            generation: 0,
+                        },
+                    }],
+                };
+                let o = server.process(factory_server::ServerInput::ClientAddonMutation {
+                    client: handle_a,
+                    tag: SPATIAL_ADDON_TAG,
+                    payload: encode_addon_frame(
+                        &factory_drone::mutation::SpatialAddonRequest::Ghost(cancel_req),
+                    ),
+                });
+                dispatch_to_client(&mut server, &o, handle_a, &mut a);
+                dispatch_to_client(&mut server, &o, handle_b, &mut b);
+                cancel_submitted = true;
+            }
+        } else if cancel_submitted {
+            queue_emptied_after_cancel = true;
+        }
+    }
+    assert!(queue_was_nonempty, "the ghost was placed");
+    assert!(
+        queue_emptied_after_cancel,
+        "the cancel dropped the ghost from the build queue"
+    );
+    // No entity ever built (cancelled before the timer fired), on the server +
+    // BOTH clients; the build queue is empty everywhere.
+    for (name, c) in [("A", &a), ("B", &b)] {
+        assert!(
+            c.spatial()
+                .construction()
+                .world_build_queue(world)
+                .is_empty(),
+            "client {name} ghost cancelled + gone"
+        );
+    }
+    assert!(
+        server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty()
+    );
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before,
+        "no entity built — the ghost was cancelled"
+    );
 }

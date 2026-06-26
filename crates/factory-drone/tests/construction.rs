@@ -246,7 +246,7 @@ fn ghost_id_self_locates_segment() {
 
 fn place(spec: ConstructionSpec, segment: SegmentId, x: i32, y: i32) -> GhostOp {
     GhostOp::PlaceGhost {
-        spec,
+        spec: Box::new(spec),
         segment,
         coords: GlobalPosition::at_origin(x, y),
     }
@@ -405,7 +405,7 @@ fn configure(ghost: GhostId, generation: u16, spec: ConstructionSpec) -> GhostOp
             id: ghost,
             generation,
         },
-        spec,
+        spec: Box::new(spec),
     }
 }
 
@@ -622,7 +622,7 @@ fn configure_pending(
 ) -> GhostOp {
     GhostOp::ConfigureGhost {
         ghost: GhostIdRef::PendingInScheduled { handle, op_index },
-        spec,
+        spec: Box::new(spec),
     }
 }
 
@@ -653,7 +653,7 @@ fn resolve_ghost_cross_batch_refs_rewrites_pending_to_external() {
                 id: g,
                 generation: 7
             },
-            spec: ConstructionSpec::FluidNode,
+            spec: Box::new(ConstructionSpec::FluidNode),
         },
         "PendingInScheduled rewritten to External{{g, 7}}"
     );
@@ -797,4 +797,177 @@ fn apply_wire_ghost_batch_configure_unresolved_pending_fails() {
         outcome.operation_failures[0].1.is_dependency_failure,
         "a cross-batch resolution failure is a dependency failure"
     );
+}
+
+// =============================================================================
+// CancelGhost — clean Intent teardown + Construction cancel-lockout (GH #189 G3c)
+// =============================================================================
+
+fn cancel(ghost: GhostId, generation: u16) -> GhostOp {
+    GhostOp::CancelGhost {
+        ghost: GhostIdRef::External {
+            id: ghost,
+            generation,
+        },
+    }
+}
+
+/// A `CancelGhost` against a placed `Intent` ghost drops its row + build-queue
+/// entry (the clean teardown), and two peers applying the same cancel converge.
+#[test]
+fn apply_wire_ghost_batch_cancel_intent_clean() {
+    let mk = |spatial: &mut SpatialSim| {
+        let (u, world, seg) = build_universe_with_segment(spatial);
+        apply_wire_ghost_batch(
+            &u,
+            spatial,
+            &(),
+            world,
+            vec![place(ConstructionSpec::FluidNode, seg, 1, 2)],
+            5,
+        )
+        .unwrap();
+        (u, world, seg)
+    };
+    let mut server = SpatialSim::new();
+    let (u_server, world, seg) = mk(&mut server);
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (u_mirror, _w, _s) = mk(&mut mirror);
+    let g0 = GhostId::from_segment(seg, 0);
+    assert_eq!(server.construction().world_build_queue(world), &[g0]);
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers identical after the placement"
+    );
+
+    let os =
+        apply_wire_ghost_batch(&u_server, &mut server, &(), world, vec![cancel(g0, 0)], 6).unwrap();
+    let om =
+        apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, vec![cancel(g0, 0)], 6).unwrap();
+    assert!(os.operation_failures.is_empty() && om.operation_failures.is_empty());
+    assert!(
+        server.construction().world_build_queue(world).is_empty(),
+        "build-queue entry dropped on cancel"
+    );
+    let arc = server.segment_spatial(seg).unwrap();
+    assert_eq!(
+        arc.lock().unwrap().ghosts().active_count(),
+        0,
+        "the ghost row is torn down"
+    );
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers converge byte-identical after the same cancel"
+    );
+}
+
+/// The cancel-lockout: a `CancelGhost` against a build-started `Construction`
+/// ghost is a per-op `CancelLocked` failure; the ghost survives (the in-flight
+/// born-config-`Add` disposition is GH #189 G5).
+#[test]
+fn apply_wire_ghost_batch_cancel_locked_on_construction() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+        5,
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+    assert!(spatial.mark_ghost_constructing(g0));
+
+    let outcome =
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 0)], 6)
+            .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("CancelLocked"),
+        "got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+    assert!(
+        spatial
+            .segment_spatial(segment)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ghosts()
+            .is_active_slot(0),
+        "the locked-out cancel left the ghost row live"
+    );
+}
+
+/// A `CancelGhost` with a stale `External` generation fails `StaleGhostRef`.
+#[test]
+fn apply_wire_ghost_batch_cancel_stale_generation_fails() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+        5,
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+    let outcome =
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 9)], 6)
+            .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("StaleGhostRef"),
+        "got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+}
+
+/// A `CancelGhost` carrying a `PendingInScheduled` ref is rejected
+/// `CancelTargetsPending` by the resolver (removal targets a real ghost only) —
+/// even with a populated lookup that WOULD resolve it for a configure.
+#[test]
+fn apply_wire_ghost_batch_cancel_pending_rejected() {
+    let seg = SegmentId::new(0, 0);
+    let mut lookup = std::collections::HashMap::new();
+    lookup.insert(
+        H1,
+        GhostIdMappings {
+            placements: vec![(0, GhostId::from_segment(seg, 0), 0)],
+        },
+    );
+    let mut ops = vec![GhostOp::CancelGhost {
+        ghost: GhostIdRef::PendingInScheduled {
+            handle: H1,
+            op_index: 0,
+        },
+    }];
+    let failures = resolve_ghost_cross_batch_refs(&mut ops, &lookup);
+    assert_eq!(
+        failures,
+        vec![(
+            0,
+            GhostRefResolutionError::CancelTargetsPending { op_index: 0 }
+        )],
+        "a PendingInScheduled cancel is rejected, not resolved"
+    );
+    // The ref is left unrewritten (still PendingInScheduled).
+    assert!(matches!(
+        ops[0],
+        GhostOp::CancelGhost {
+            ghost: GhostIdRef::PendingInScheduled { .. }
+        }
+    ));
 }

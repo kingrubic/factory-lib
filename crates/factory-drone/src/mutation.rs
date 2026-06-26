@@ -431,15 +431,21 @@ pub enum GhostIdRef {
 /// each op carries its own target `segment`/`ghost` (a paste spans segments).
 ///
 /// G2: `PlaceGhost`. G3a adds `ConfigureGhost` (config-class whole-spec
-/// replace; copy-paste = a batch of these). `CancelGhost` is G3c;
+/// replace; copy-paste = a batch of these). G3c adds `CancelGhost`.
 /// `GhostIdRef::PendingInScheduled` cross-batch refs are G3b.
+///
+/// The `spec` fields are **boxed**: a `ConstructionSpec` wraps the ~240-byte
+/// core entity specs, and the tiny `CancelGhost` variant (G3c) would otherwise
+/// make every `GhostOp` in a (potentially large copy-paste) batch carry that
+/// footprint — the same `large_enum_variant` rationale as
+/// [`ConstructionEvent::GhostPlaced`](crate::ConstructionEvent::GhostPlaced).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub enum GhostOp {
     /// Place a construction ghost: store its [`GhostArrays`](crate::GhostArrays)
     /// row on `segment` (where the born-config `Add` also commits) at `coords`
     /// (the build destination), carrying the born-config `spec`.
     PlaceGhost {
-        spec: ConstructionSpec,
+        spec: Box<ConstructionSpec>,
         segment: SegmentId,
         coords: GlobalPosition,
     },
@@ -447,11 +453,20 @@ pub enum GhostOp {
     /// (**config-class** — no `OpResult`). Applied iff the ghost is still
     /// `Intent` (the config-lockout: a build-started `Construction` ghost
     /// fails this op — the ghost-tier analog of #172/#174). Copy-paste is a
-    /// batch of these.
+    /// batch of these. Accepts both `External` + `PendingInScheduled` refs.
     ConfigureGhost {
         ghost: GhostIdRef,
-        spec: ConstructionSpec,
+        spec: Box<ConstructionSpec>,
     },
+    /// Remove a placed ghost (drop its `GhostArrays` row + build-queue entry),
+    /// **External ref only** (a `PendingInScheduled` cancel is a per-op
+    /// `CancelTargetsPending` failure — cancelling a not-yet-placed ghost is the
+    /// scheduled-mutation cancel mechanism, not a ghost-entity removal; mirrors
+    /// the segment family's `Remove*` / `RemovalTargetsPending` discipline).
+    /// Clean on an `Intent` ghost; a build-started `Construction` ghost is a
+    /// per-op `CancelLocked` failure (the in-flight born-config-`Add`
+    /// disposition is the GH #189 G5 cancel/re-queue matrix).
+    CancelGhost { ghost: GhostIdRef },
 }
 
 /// Client → server request to place ghosts in a world. **World-scoped**
@@ -682,6 +697,11 @@ pub enum GhostRefResolutionError {
         handle: ScheduledMutationHandle,
         op_index: u16,
     },
+    /// A `CancelGhost` carried a `PendingInScheduled` ref (GH #189 G3c).
+    /// Removal targets a real ghost only; cancelling a not-yet-placed ghost is
+    /// the scheduled-mutation cancel mechanism. `op_index` is the referenced
+    /// op within the pending batch.
+    CancelTargetsPending { op_index: u16 },
 }
 
 /// Rewrites every [`GhostIdRef::PendingInScheduled`] ref on `ops` to
@@ -707,20 +727,38 @@ pub fn resolve_ghost_cross_batch_refs<H: GhostHandleMappingLookup>(
     let mut failures: Vec<(u32, GhostRefResolutionError)> = Vec::new();
     for (i, op) in ops.iter_mut().enumerate() {
         let op_index = i as u32;
-        // Only ops carrying a ref participate; `PlaceGhost` has none.
-        let ghost_ref: Option<&mut GhostIdRef> = match op {
-            GhostOp::PlaceGhost { .. } => None,
-            GhostOp::ConfigureGhost { ghost, .. } => Some(ghost),
-        };
-        let Some(r) = ghost_ref else { continue };
-        if let GhostIdRef::PendingInScheduled {
-            handle,
-            op_index: ref_op,
-        } = *r
-        {
-            match resolve_one_ghost_ref(lookup, handle, ref_op) {
-                Ok((id, generation)) => *r = GhostIdRef::External { id, generation },
-                Err(e) => failures.push((op_index, e)),
+        match op {
+            // No ref to resolve.
+            GhostOp::PlaceGhost { .. } => {}
+            // Configure accepts a cross-batch ref: rewrite it to `External`,
+            // or fail it (the op is then skipped by the apply walk).
+            GhostOp::ConfigureGhost { ghost, .. } => {
+                if let GhostIdRef::PendingInScheduled {
+                    handle,
+                    op_index: ref_op,
+                } = *ghost
+                {
+                    match resolve_one_ghost_ref(lookup, handle, ref_op) {
+                        Ok((id, generation)) => *ghost = GhostIdRef::External { id, generation },
+                        Err(e) => failures.push((op_index, e)),
+                    }
+                }
+            }
+            // Cancel is a removal op: it targets a REAL ghost, so a
+            // cross-batch ref is rejected (`CancelTargetsPending`) rather than
+            // rewritten — cancelling a not-yet-placed ghost belongs to the
+            // scheduled-mutation cancel mechanism, not entity removal. Mirrors
+            // the segment family's `RemovalTargetsPending` discipline.
+            GhostOp::CancelGhost { ghost } => {
+                if let GhostIdRef::PendingInScheduled {
+                    op_index: ref_op, ..
+                } = *ghost
+                {
+                    failures.push((
+                        op_index,
+                        GhostRefResolutionError::CancelTargetsPending { op_index: ref_op },
+                    ));
+                }
             }
         }
     }
@@ -830,30 +868,31 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
     // can run the resolver independently against its own mirror (lockstep) —
     // mirrors the segment family's `broadcast_operations` (lib.rs apply path).
     let broadcast_operations = operations.clone();
-    // Cross-batch resolver pre-pass (GH #189 G3b): rewrite resolvable
-    // `PendingInScheduled` refs to `External` in place; unresolved refs become
-    // per-op `UnresolvedHandle` failures (the op stays `PendingInScheduled` and
-    // is skipped by the walk below). Seeds `failures` in op order.
+    // Cross-batch resolver pre-pass (GH #189 G3b/G3c): rewrite resolvable
+    // `PendingInScheduled` configure refs to `External` in place; unresolved
+    // refs (and any `CancelGhost { PendingInScheduled }`) become per-op
+    // failures (the op stays `PendingInScheduled` and is skipped by the walk
+    // below). Seeds `failures` in op order.
     let mut failures: Vec<(u32, GhostOperationFailureInfo)> =
         resolve_ghost_cross_batch_refs(&mut operations, ghost_handle_lookup)
             .into_iter()
-            .map(
-                |(
+            .map(|(op_index, err)| {
+                let reason = match err {
+                    GhostRefResolutionError::UnresolvedHandle { handle, op_index } => {
+                        format!("UnresolvedHandle({:?}, op_index={})", handle, op_index)
+                    }
+                    GhostRefResolutionError::CancelTargetsPending { op_index } => {
+                        format!("CancelTargetsPending(op_index={})", op_index)
+                    }
+                };
+                (
                     op_index,
-                    GhostRefResolutionError::UnresolvedHandle {
-                        handle,
-                        op_index: ref_op,
+                    GhostOperationFailureInfo {
+                        reason,
+                        is_dependency_failure: true,
                     },
-                )| {
-                    (
-                        op_index,
-                        GhostOperationFailureInfo {
-                            reason: format!("UnresolvedHandle({:?}, op_index={})", handle, ref_op),
-                            is_dependency_failure: true,
-                        },
-                    )
-                },
-            )
+                )
+            })
             .collect();
     let mut placements: Vec<(u32, GhostId, u16)> = Vec::new();
     for (op_index, op) in operations.iter().enumerate() {
@@ -888,8 +927,13 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                     continue;
                 }
                 // Deterministic allocate + store on BOTH server and client.
-                let (ghost_id, generation) =
-                    spatial.place_ghost(world_id, *segment, spec.clone(), *coords, wake_at_tick);
+                let (ghost_id, generation) = spatial.place_ghost(
+                    world_id,
+                    *segment,
+                    (**spec).clone(),
+                    *coords,
+                    wake_at_tick,
+                );
                 placements.push((op_index, ghost_id, generation));
             }
             GhostOp::ConfigureGhost { ghost, spec } => {
@@ -968,11 +1012,73 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                 }
                 // (6) Whole-spec replace — deterministic on BOTH peers. No
                 // `id_mappings` entry (a configure allocates nothing).
-                let reconfigured = spatial.reconfigure_ghost(*id, spec.clone());
+                let reconfigured = spatial.reconfigure_ghost(*id, (**spec).clone());
                 debug_assert!(
                     reconfigured,
                     "reconfigure_ghost on a slot just validated live"
                 );
+            }
+            GhostOp::CancelGhost { ghost } => {
+                // Cancel accepts an `External` ref only (the resolver already
+                // failed a `PendingInScheduled` cancel as `CancelTargetsPending`,
+                // leaving it unrewritten ⇒ skip here, no double-report).
+                let GhostIdRef::External { id, generation } = ghost else {
+                    continue;
+                };
+                // (1) Segment live AND in this world (covers cross-world /
+                // tombstoned-segment uniformly).
+                if universe.world_for_segment(id.originating_segment()) != Some(world_id) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnknownGhost({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (2) Live slot + (3) ABA generation match.
+                let Some((slot_generation, state)) = spatial.ghost_row_status(*id) else {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnknownGhost({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                };
+                if slot_generation != *generation {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!(
+                                "StaleGhostRef({:?}, claimed={}, slot={})",
+                                id, generation, slot_generation
+                            ),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (4) Cancel-lockout — only an `Intent` ghost cancels cleanly; a
+                // build-started `Construction` ghost fails (the in-flight
+                // born-config-`Add` disposition is the GH #189 G5 matrix). Same
+                // replicated `GhostState` predicate as the config-lockout.
+                if state != GhostState::Intent {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("CancelLocked({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // (5) Clean teardown — drop the row + build-queue entry,
+                // deterministic on BOTH peers (the same op at the same tick).
+                let removed = spatial.remove_ghost(universe, *id);
+                debug_assert!(removed, "remove_ghost on a slot just validated live");
             }
         }
     }

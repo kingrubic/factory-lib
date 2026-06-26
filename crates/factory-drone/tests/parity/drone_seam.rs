@@ -653,7 +653,7 @@ fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
                 &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: ConstructionSpec::FluidNode,
+                    spec: Box::new(ConstructionSpec::FluidNode),
                     segment: SegmentId::new(0, 0),
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -718,7 +718,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
                 &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: ConstructionSpec::FluidNode,
+                    spec: Box::new(ConstructionSpec::FluidNode),
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -739,7 +739,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
                         id: factory_drone::GhostId::from_segment(segment, 0),
                         generation: 0,
                     },
-                    spec: ConstructionSpec::PassiveFluidSource { rate: 5 },
+                    spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }),
                 }],
                 apply_tick,
             )
@@ -800,7 +800,7 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
                 &(),
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: ConstructionSpec::FluidNode,
+                    spec: Box::new(ConstructionSpec::FluidNode),
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -830,7 +830,7 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
                         handle: place_handle,
                         op_index: 0,
                     },
-                    spec: ConstructionSpec::PassiveFluidSource { rate: 5 },
+                    spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }),
                 }],
                 apply_tick,
             )
@@ -868,6 +868,82 @@ fn ghost_cross_batch_configure_sequential() {
 #[test]
 fn ghost_cross_batch_configure_parallel4() {
     run_ghost_cross_batch_configure(4, "ghost_cross_batch_configure_par4");
+}
+
+/// Client-origin `CancelGhost` parity (GH #189 G3c): place a ghost, then drop it
+/// via the shared wire apply `apply_wire_ghost_batch` (External ref, while
+/// `Intent`). Both ops run in the pre-tick slot that precedes the parallel core
+/// wave, so seq and par4 must match byte-for-byte. Pins the clean Intent
+/// teardown (row + build-queue drop) is parallel-deterministic.
+fn run_ghost_cancel(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let segment = SegmentId::new(0, 0);
+    let mut placed = false;
+    let mut cancelled = false;
+    let traj = record(u, s, 40, |u, s, tick| {
+        if tick == 5 && !placed {
+            let apply_tick = u.current_tick() + 1;
+            factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                &(),
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::PlaceGhost {
+                    spec: Box::new(ConstructionSpec::FluidNode),
+                    segment,
+                    coords: GlobalPosition::at_origin(0, 0),
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            placed = true;
+        }
+        if tick == 7 && !cancelled {
+            let apply_tick = u.current_tick() + 1;
+            let outcome = factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                &(),
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::CancelGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: factory_drone::GhostId::from_segment(segment, 0),
+                        generation: 0,
+                    },
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            assert!(
+                outcome.operation_failures.is_empty(),
+                "the Intent ghost cancelled cleanly"
+            );
+            cancelled = true;
+        }
+    });
+    assert!(placed && cancelled, "place + cancel both applied");
+    assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential client-origin `CancelGhost` parity (GH #189 G3c).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_cancel_sequential() {
+    run_ghost_cancel(1, "ghost_cancel_seq");
+}
+
+/// Parallel-4 client-origin `CancelGhost` parity (GH #189 G3c).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_cancel_parallel4() {
+    run_ghost_cancel(4, "ghost_cancel_par4");
 }
 
 /// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
