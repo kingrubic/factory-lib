@@ -4689,6 +4689,19 @@ impl SpatialSim {
     /// stable byte pattern → stable hash (both sides agree, no false
     /// desync).
     ///
+    /// **Seed-missing (GH #190):** a segment whose per-segment
+    /// `segment_spatial` entry doesn't exist yet — added through a bare
+    /// core-only [`Universe::add_segment`] and not yet picked up by the
+    /// next tick's `reconcile_segment_spatial` — is hashed as a **seeded
+    /// default**, exactly as the snapshot/resync extractors
+    /// ([`Self::spatial_snapshot`] / [`Self::segment_spatial_touching_world`])
+    /// ship it (both seed via `segment_spatial_clone_or_seeded`). The
+    /// per-world checksum the server emits and the per-world state a fresh
+    /// client rebuilds from that snapshot must cover the same segments, or a
+    /// client that joins inside that one-tick window would see a spurious
+    /// desync. The paired [`Self::add_segment`] seeds eagerly, so the normal
+    /// flow never hits the missing-entry edge.
+    ///
     /// *Canonical-but-slow*: allocates the per-world repr + the full
     /// serialized buffer on every call. At `CHECKSUM_INTERVAL_TICKS`
     /// (= 32) cadence at 32 TPS this fires ~1× per world per second
@@ -4711,18 +4724,22 @@ impl SpatialSim {
         // by the per-segment clone + rkyv serialize.
         let world = core.world(world_id)?;
         // Iterate only this world's segment IDs in canonical ascending
-        // SegmentId order (BTreeSet iteration). Lock each per-segment
-        // state out individually; the resulting Vec is the rkyv repr
-        // (one serialize, one hash — mirrors `World::state_hash`'s
-        // `WorldHashRepr` pattern).
+        // SegmentId order (BTreeSet iteration), cloning each per-segment
+        // state — or SEEDING a default for a segment whose `segment_spatial`
+        // entry doesn't exist yet (a bare core-only `universe.add_segment`
+        // not yet reconciled). Seed-missing (NOT skip-missing) is mandatory:
+        // it must match the snapshot/resync extractors (`spatial_snapshot`,
+        // `segment_spatial_touching_world`), which also seed via
+        // `segment_spatial_clone_or_seeded`. The per-world checksum the
+        // server ships and the per-world state a fresh client reconstructs
+        // from that snapshot have to agree on which segments exist, else a
+        // client that joins between a bare add and the next tick's
+        // `reconcile_segment_spatial` sees a spurious desync (GH #190). The
+        // resulting Vec is the rkyv repr (one serialize, one hash — mirrors
+        // `World::state_hash`'s `WorldHashRepr` pattern).
         let segment_repr: Vec<(SegmentId, SegmentSpatialState)> = world
             .segments()
-            .filter_map(|seg_id| {
-                self.segment_spatial.get(&seg_id).map(|spatial_arc| {
-                    let spatial = spatial_arc.lock().expect("spatial lock poisoned");
-                    (seg_id, spatial.clone())
-                })
-            })
+            .map(|seg_id| (seg_id, self.segment_spatial_clone_or_seeded(seg_id)))
             .collect();
         // Fold the cross-segment construction state for this world (GH
         // #189): the per-world build queue + construction-drone pool.

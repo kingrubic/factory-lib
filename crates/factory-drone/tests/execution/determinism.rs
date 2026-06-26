@@ -516,6 +516,53 @@ fn world_state_hash_detects_mutation() {
     );
 }
 
+/// GH #190 Defect 2: the per-world `SpatialSim::world_state_hash` must
+/// **seed** a missing per-segment `segment_spatial` entry, not skip it —
+/// matching the snapshot/resync extractors (`spatial_snapshot`,
+/// `segment_spatial_touching_world`), which seed via
+/// `segment_spatial_clone_or_seeded`.
+///
+/// A segment added through a bare core-only `Universe::add_segment` has no
+/// `segment_spatial` entry until the next tick's `reconcile_segment_spatial`
+/// seeds it. In that one-tick window the server's per-world checksum must
+/// still agree with the per-world state a fresh client rebuilds from the
+/// snapshot (which seeds the entry), or the client sees a spurious desync.
+/// Here `spatial_a` holds the segment lazily-absent (seeded at hash time)
+/// and `spatial_b` holds it physically-present (the paired
+/// `SpatialSim::add_segment` seeds it eagerly); the two per-world hashes
+/// must be identical. Skip-missing would make `spatial_a` omit the segment
+/// and diverge from `spatial_b`.
+#[test]
+fn world_state_hash_seeds_missing_segment_spatial() {
+    // Empty segments (no slot-limited storage) need no config registry.
+
+    // A: bare core-only add — the `SpatialSim` never learns about the
+    // segment, so its `segment_spatial` map stays empty (the unseeded edge).
+    let mut core_a = Universe::new();
+    let world_a = core_a.add_world(factory_spatial::WorldCoords::default());
+    let seg_a = SegmentBuilder::new().build_for_world(&core_a, world_a);
+    let _seg_a_id = core_a.add_segment(world_a, seg_a).unwrap();
+    let spatial_a = SpatialSim::new(); // nothing reconciled → entry absent
+
+    // B: paired add — `SpatialSim::add_segment` seeds the entry eagerly.
+    let mut core_b = Universe::new();
+    let world_b = core_b.add_world(factory_spatial::WorldCoords::default());
+    let seg_b = SegmentBuilder::new().build_for_world(&core_b, world_b);
+    let mut spatial_b = SpatialSim::new();
+    spatial_b.add_segment(&mut core_b, world_b, seg_b).unwrap();
+
+    // The first segment of each fresh universe gets the same auto-generated
+    // SegmentId, and the seeded `SegmentSpatialState` is a deterministic
+    // function of that id — so a seed-missing hash of A must equal the
+    // physically-present hash of B.
+    assert_eq!(
+        spatial_a.world_state_hash(&core_a, world_a),
+        spatial_b.world_state_hash(&core_b, world_b),
+        "world_state_hash must seed a missing segment_spatial entry, matching \
+         the snapshot extractors (GH #190 Defect 2)"
+    );
+}
+
 // =========================================================================
 // Power Satisfaction Tests
 // =========================================================================
