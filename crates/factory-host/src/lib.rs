@@ -146,6 +146,15 @@ pub enum LocalClientRequest {
     /// [`LocalClientEvent::SpatialMutationApplied`]; rejection fires
     /// as [`LocalClientEvent::SpatialMutationRejected`].
     SpatialMutation(factory_drone::mutation::SpatialSegmentMutationRequest),
+    /// Request a **world-scoped** ghost placement (GH #189 G2c —
+    /// `GhostOp::PlaceGhost`). Routed through
+    /// `ServerView::process(ServerInput::ClientAddonMutation)` wrapped as
+    /// `SpatialAddonRequest::Ghost`, the same pipeline a networked client's
+    /// `request_ghost_placements` ships. Provided for loopback symmetry with
+    /// the networked surface; the listen-host's local
+    /// `pending_ghost_constructions` placeholder lifecycle is not driven
+    /// (no `LocalClientEvent::Ghost*` family at G2c).
+    GhostMutation(factory_drone::mutation::GhostMutationRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
     /// variant is exercised only by tests, but it exists so the
@@ -1234,6 +1243,19 @@ pub(crate) fn tick_sim_inner(
                     },
                 )
             }
+            LocalClientRequest::GhostMutation(request) => {
+                // GH #189 G2c: same tag-0 addon-frame ingress as the spatial
+                // family, wrapped in the `Ghost` discriminant.
+                ServerView::new(host.universe_mut(), server, spatial).process(
+                    ServerInput::ClientAddonMutation {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        tag: factory_drone::SPATIAL_ADDON_TAG,
+                        payload: factory_addon_types::encode_addon_frame(
+                            &factory_drone::mutation::SpatialAddonRequest::Ghost(request),
+                        ),
+                    },
+                )
+            }
             LocalClientRequest::RequestResync {
                 at_tick,
                 local_checksum,
@@ -1539,6 +1561,10 @@ pub fn dispatch_overlay_events(
         overlay,
         pending_constructions,
         pending_removals,
+        // GH #189 G2c: the listen-host ghost-placeholder lifecycle is not
+        // driven here (no `LocalClientEvent::Ghost*` family at G2c). Bound
+        // ignored so the destructure stays exhaustive.
+        pending_ghost_constructions: _,
     } = registries;
 
     // Walk a snapshot of the current event count; any overlay-derived

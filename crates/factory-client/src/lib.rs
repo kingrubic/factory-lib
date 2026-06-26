@@ -450,6 +450,25 @@ pub enum ClientOutput {
     /// applied at this tick. Carries the per-op failures (which may
     /// be empty if all ops applied cleanly).
     SpatialMutationApplied(Box<factory_drone::mutation::AppliedSpatialSegmentMutation>),
+    /// A client-originated ghost mutation we requested was accepted and
+    /// scheduled by the server (GH #189 G2c). Mirrors
+    /// [`Self::SpatialMutationAccepted`]; world-scoped.
+    GhostMutationAccepted {
+        request_id: u64,
+        apply_at_tick: Ticks,
+    },
+    /// A client-originated ghost mutation was applied at this tick (GH
+    /// #189 G2c). Carries the per-op failures + allocated `GhostId`s; the
+    /// eager `pending_ghost_constructions` placeholder is torn down by
+    /// handle-match when this lands. Mirrors [`Self::SpatialMutationApplied`].
+    GhostMutationApplied(Box<factory_drone::mutation::AppliedGhostMutation>),
+    /// A client-originated ghost mutation we requested was rejected by the
+    /// server at schedule time (GH #189 G2c — whole-request abort, never
+    /// per-op). Mirrors [`Self::SpatialMutationRejected`].
+    GhostMutationRejected {
+        request_id: u64,
+        error: factory_drone::mutation::GhostMutationRejectionReason,
+    },
     /// A scheduled mutation (segment or power-topology) was cancelled
     /// before its `apply_at_tick`. Emitted to every client — originators
     /// tear down any locally-shown ghost; non-originators roll back any
@@ -1661,11 +1680,8 @@ impl NetworkedClient {
             Ok(factory_drone::mutation::SpatialAddonScheduled::Segment(scheduled)) => {
                 self.handle_spatial_segment_mutation_scheduled(scheduled)
             }
-            Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(_scheduled)) => {
-                // GH #189 G2: client ghost ingest is wired in G2c. Unreachable
-                // until the schedule path (G2b) + client API (G2c) land.
-                warn!("dropping ghost mutation scheduled frame: handler not yet wired (G2c)");
-                vec![]
+            Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(scheduled)) => {
+                self.handle_ghost_mutation_scheduled(scheduled)
             }
             Err(e) => {
                 warn!("dropping malformed spatial addon scheduled frame: {e}");
@@ -1687,10 +1703,8 @@ impl NetworkedClient {
             Ok(factory_drone::mutation::SpatialAddonRejected::Segment(rejected)) => {
                 self.handle_spatial_mutation_rejected(rejected)
             }
-            Ok(factory_drone::mutation::SpatialAddonRejected::Ghost(_rejected)) => {
-                // GH #189 G2: client ghost reject handling is wired in G2c.
-                warn!("dropping ghost mutation reject frame: handler not yet wired (G2c)");
-                vec![]
+            Ok(factory_drone::mutation::SpatialAddonRejected::Ghost(rejected)) => {
+                self.handle_ghost_mutation_rejected(rejected)
             }
             Err(e) => {
                 warn!("dropping malformed spatial addon reject frame: {e}");
@@ -1759,6 +1773,23 @@ impl NetworkedClient {
         rejected: factory_drone::mutation::SpatialSegmentMutationRejected,
     ) -> Vec<ClientOutput> {
         handle_spatial_mutation_rejected_inner(&mut self.sim_state, rejected)
+    }
+
+    fn handle_ghost_mutation_scheduled(
+        &mut self,
+        scheduled: factory_drone::mutation::GhostMutationScheduled,
+    ) -> Vec<ClientOutput> {
+        // Disjoint field borrows: `services` (registries) vs `sim_state`.
+        let registries = self.services.split_overlay_and_pending_mut();
+        handle_ghost_mutation_scheduled_inner(&mut self.sim_state, registries, scheduled)
+    }
+
+    fn handle_ghost_mutation_rejected(
+        &mut self,
+        rejected: factory_drone::mutation::GhostMutationRejected,
+    ) -> Vec<ClientOutput> {
+        let registries = self.services.split_overlay_and_pending_mut();
+        handle_ghost_mutation_rejected_inner(&mut self.sim_state, registries, rejected)
     }
 
     fn handle_cancelled(&mut self, msg: Cancelled) -> Vec<ClientOutput> {
@@ -1859,6 +1890,43 @@ impl NetworkedClient {
                 .request_to_handle
                 .remove(&applied.request_id);
             outputs.push(ClientOutput::SpatialMutationApplied(Box::new(
+                applied.clone(),
+            )));
+        }
+        // GH #189 G2c: surface client-origin ghost applies + tear down the
+        // eager `pending_ghost_constructions` placeholder. The client's
+        // local `apply_scheduled_ghost_mutations_impl` (in `tick_sim`)
+        // already applied the same ops to the same spatial state via the
+        // same `apply_wire_ghost_batch`; this authoritative stream acks the
+        // originating request, surfaces per-op failures, and drops the
+        // placeholder at the SAME tick the real ghost row appears (no flicker).
+        for applied in spatial.ghost_mutations_applied.iter() {
+            // Ack OUR request only — guard by handle (request_id is client-local
+            // and collides across originators; world recipients see other
+            // clients' ghost applies too). See `apply_scheduled_ghost_mutations_impl`.
+            if self
+                .sim_state
+                .requests
+                .request_to_handle
+                .get(&applied.request_id)
+                == Some(&applied.handle)
+            {
+                self.sim_state
+                    .requests
+                    .request_to_handle
+                    .remove(&applied.request_id);
+            }
+            // Drop the eager placeholder by the server-allocated **handle**
+            // (not request_id — request_id is client-local and collides
+            // across originators; the handle is globally unique and bound by
+            // apply time via the scheduled-broadcast rebind). Disjoint field
+            // borrows (`services` vs `sim_state`), separate statements.
+            self.services
+                .split_overlay_and_pending_mut()
+                .pending_ghost_constructions
+                .drop_by_handle(applied.handle);
+            // GH #189 G2c: id_mappings cross-check deferred — per-world spatial checksum is the backstop (no cross-batch ghost refs in G2)
+            outputs.push(ClientOutput::GhostMutationApplied(Box::new(
                 applied.clone(),
             )));
         }
@@ -2093,6 +2161,19 @@ pub fn tick_sim_inner(
         host.universe_mut(),
         addons.spatial_mut(),
         &mut sim_state.requests.scheduled_spatial,
+        &mut sim_state.requests.request_to_handle,
+    );
+    // Client-originated ghost mutations (GH #189 G2c) apply in the same
+    // pre-tick slot, IMMEDIATELY after SpatialSegment and before
+    // PowerTopology. Order mirrors the server's `execute_tick_impl`
+    // exactly: Universe → Segment → SpatialSegment → Ghost →
+    // PowerTopology (load-bearing for lockstep determinism — both sides
+    // must drain identical entries in the identical order at the
+    // identical tick, via the same `apply_wire_ghost_batch`).
+    mutation_pump::apply_scheduled_ghost_mutations_impl(
+        host.universe_mut(),
+        addons.spatial_mut(),
+        &mut sim_state.requests.scheduled_ghost,
         &mut sim_state.requests.request_to_handle,
     );
     // Power-topology ops apply in the same pre-tick slot as segment
@@ -2386,6 +2467,13 @@ pub fn handle_tick_post_sync_phase_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        // GH #189 G2c: a ghost placeholder's HAPPY-path teardown is in
+        // `handle_spatial_tick` (AppliedGhostMutation by handle-match), but a
+        // CANCELLED scheduled ghost (a `BroadcastCancelled` — disconnect /
+        // world-removal / apply-fail) never produces an AppliedGhostMutation,
+        // so its placeholder must drop here on the cancellation, symmetric with
+        // `pending_constructions` (else the originator's placeholder strands).
+        pending_ghost_constructions,
     } = registries;
     let mut outputs: Vec<ClientOutput> = Vec::new();
 
@@ -2398,6 +2486,7 @@ pub fn handle_tick_post_sync_phase_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        pending_ghost_constructions,
         drained,
     ));
 
@@ -3214,6 +3303,22 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for tick in empty_spatial_ticks {
         sim_state.requests.scheduled_spatial.remove(&tick);
     }
+    // Ghost sibling (GH #189 G2c). Mirror the spatial scan above, but
+    // ghost mutations are WORLD-keyed → filter by `world_id`. The bundle's
+    // `pending_ghost_mutations` is the authoritative post-resync set;
+    // clearing this world's local entries first prevents a duplicate handle
+    // (and a double-apply desync) if the bundle reships a ghost the client
+    // already queued from a prior broadcast.
+    let mut empty_ghost_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_ghost.iter_mut() {
+        entries.retain(|m| m.world_id != world_id);
+        if entries.is_empty() {
+            empty_ghost_ticks.push(*tick);
+        }
+    }
+    for tick in empty_ghost_ticks {
+        sim_state.requests.scheduled_ghost.remove(&tick);
+    }
 
     // Clear ClientServices observations for (old) segments in this
     // world AND for the (new) bundle's segments. Both sets — the
@@ -3254,10 +3359,13 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        pending_ghost_constructions,
     } = services.split_overlay_and_pending_mut();
     overlay.drop_for_segments(&affected_segments);
     pending_constructions.drop_for_segments(&affected_segments);
     pending_removals.drop_for_segments(&affected_segments);
+    // GH #189 G2c: this world's ghost-placement placeholders are stale too.
+    pending_ghost_constructions.drop_for_segments(&affected_segments);
 
     // Apply the universe-side slice. The world bucket is minted
     // either by `apply_universe_context` (full resync) or by
@@ -3322,6 +3430,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     let OverlayRegistries {
         pending_constructions,
         pending_removals,
+        pending_ghost_constructions,
         ..
     } = services.split_overlay_and_pending_mut();
     for s in bundle.pending_segment_mutations {
@@ -3388,6 +3497,54 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         sim_state
             .requests
             .scheduled_spatial
+            .entry(apply_at_tick)
+            .or_default()
+            .push(s);
+    }
+
+    // Install the ghost-family sibling (GH #189 G2c). Source is
+    // `spatial.pending_ghost_mutations`, the `SpatialWorldBundle` field the
+    // server populates in `build_spatial_world_bundle`. Our own ghost
+    // placements ALSO rehydrate the `pending_ghost_constructions` registry:
+    // the `drop_for_segments` above wiped this world's preview entries, so
+    // without the re-push a player mid-placement would see their ghosts
+    // vanish until apply time. The bundle reships the server-allocated
+    // handle, so entries bind directly (same ownership + handle-binding
+    // convention as the segment-family rehydrate above).
+    for s in spatial.pending_ghost_mutations {
+        let is_ours = match (s.origin, sim_state.my_client_id) {
+            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                sender == my_id
+            }
+            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => sim_state
+                .requests
+                .request_to_handle
+                .contains_key(&s.request_id),
+            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+        };
+        if is_ours {
+            for (op_index, op) in s.operations.iter().enumerate() {
+                match op {
+                    factory_drone::mutation::GhostOp::PlaceGhost { spec, segment, .. } => {
+                        pending_ghost_constructions.push(
+                            crate::pending_constructions::PendingConstruction {
+                                key: crate::overlay::RequestKey {
+                                    request_id: s.request_id,
+                                    op_index: op_index as u32,
+                                },
+                                segment_id: *segment,
+                                spec: spec.clone(),
+                                handle: Some(s.handle),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let apply_at_tick = s.apply_at_tick;
+        sim_state
+            .requests
+            .scheduled_ghost
             .entry(apply_at_tick)
             .or_default()
             .push(s);
@@ -3487,10 +3644,13 @@ pub fn handle_universe_context_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        pending_ghost_constructions,
     } = services.split_overlay_and_pending_mut();
     overlay.clear();
     pending_constructions.clear();
     pending_removals.clear();
+    // GH #189 G2c: wholesale-clear ghost-placement placeholders too.
+    pending_ghost_constructions.clear();
     info!(
         "Applied UniverseContext (tick={}, assigned_worlds={})",
         universe.current_tick(),
@@ -3692,8 +3852,9 @@ pub fn handle_world_unsubscribed_inner(
 ///    removed world (Segment in our segments, or World with our
 ///    world_id; Universe entries are world-irrelevant and stay).
 /// 5. `services.overlay` entries for the removed world's segments.
-/// 6. `services.pending_constructions` entries for the removed
-///    world's segments.
+/// 6. `services.pending_constructions` (and, GH #189 G2c, the world-keyed
+///    `pending_ghost_constructions` + `scheduled_ghost` queue) entries for
+///    the removed world.
 /// 7. Per-segment `ClientServices` caches (factory / belt / storage /
 ///    station / etc.) for every removed segment.
 ///
@@ -3749,6 +3910,21 @@ pub fn on_world_removed_inner(
         sim_state.requests.scheduled_spatial.remove(&tick);
     }
 
+    // 3c. scheduled_ghost — world-keyed (GH #189 G2c). The removed world's
+    // pending ghost mutations would otherwise stay queued; their apply
+    // no-ops (WorldMissing) but dropping them here keeps the queue tight and
+    // mirrors the spatial sibling above.
+    let mut empty_ghost_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_ghost.iter_mut() {
+        entries.retain(|m| m.world_id != world_id);
+        if entries.is_empty() {
+            empty_ghost_ticks.push(*tick);
+        }
+    }
+    for tick in empty_ghost_ticks {
+        sim_state.requests.scheduled_ghost.remove(&tick);
+    }
+
     // 4. handle_mappings + parallel apply-tick index.
     let stale_handles: Vec<factory_protocol::ScheduledMutationHandle> = sim_state
         .requests
@@ -3777,10 +3953,13 @@ pub fn on_world_removed_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        pending_ghost_constructions,
     } = services.split_overlay_and_pending_mut();
     overlay.drop_for_segments(&removed_segments);
     pending_constructions.drop_for_segments(&removed_segments);
     pending_removals.drop_for_segments(&removed_segments);
+    // GH #189 G2c: drop ghost placeholders for the removed world's segments.
+    pending_ghost_constructions.drop_for_segments(&removed_segments);
 
     // 7. Per-segment caches inside ClientServices.
     for seg_id in &removed.segments {
@@ -3802,6 +3981,8 @@ pub fn handle_segment_mutation_scheduled_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        // GH #189 G2c: ghost placeholders rebind in the ghost-family handler.
+        pending_ghost_constructions: _,
     } = registries;
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
@@ -3882,6 +4063,8 @@ pub fn handle_segment_mutation_rejected_inner(
         overlay,
         pending_constructions,
         pending_removals,
+        // GH #189 G2c: ghost placeholders drop in the ghost-family handler.
+        pending_ghost_constructions: _,
     } = registries;
     let request_id = rejected.request_id;
 
@@ -4143,6 +4326,108 @@ pub fn handle_spatial_mutation_rejected_inner(
     }
 }
 
+/// Free-fn body of
+/// [`NetworkedClient::handle_ghost_mutation_scheduled`] (GH #189 G2c).
+/// Sim + registries — touches `sim_state.requests` and the
+/// `pending_ghost_constructions` registry.
+///
+/// Mirrors [`handle_spatial_segment_mutation_scheduled_inner`] but, like
+/// the segment family, rebinds the eager placeholder registry: the
+/// ghost-place `PendingConstruction`s pushed at submit time
+/// ([`crate::WorldMutator::request_ghost_placements`]) with `handle: None`
+/// get the server-allocated handle here so the later handle-match
+/// teardown (`SpatialTick.ghost_mutations_applied`) can find them.
+#[doc(hidden)]
+pub fn handle_ghost_mutation_scheduled_inner(
+    sim_state: &mut SimState,
+    registries: &mut OverlayRegistries,
+    scheduled: factory_drone::mutation::GhostMutationScheduled,
+) -> Vec<ClientOutput> {
+    let request_id = scheduled.request_id;
+    let apply_at_tick = scheduled.apply_at_tick;
+    let handle = scheduled.handle;
+
+    let is_ours = match (scheduled.origin, sim_state.my_client_id) {
+        (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => sender == my_id,
+        (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+        (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+    } && sim_state.requests.pending.remove(&request_id).is_some();
+
+    if is_ours {
+        sim_state
+            .requests
+            .request_to_handle
+            .insert(request_id, handle);
+        // Bind the server-allocated handle onto the eager placeholders so
+        // the apply-time `drop_by_handle` can find them.
+        registries
+            .pending_ghost_constructions
+            .rebind_to_handle(request_id, handle);
+    }
+
+    // Deduplicate by handle (unique across families/origins).
+    let already_queued = sim_state
+        .requests
+        .scheduled_ghost
+        .values()
+        .any(|v| v.iter().any(|m| m.handle == handle));
+    if !already_queued {
+        sim_state
+            .requests
+            .scheduled_ghost
+            .entry(apply_at_tick)
+            .or_default()
+            .push(scheduled);
+    }
+
+    if is_ours {
+        vec![ClientOutput::GhostMutationAccepted {
+            request_id,
+            apply_at_tick,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Free-fn body of
+/// [`NetworkedClient::handle_ghost_mutation_rejected`] (GH #189 G2c).
+/// Sim + registries.
+///
+/// Mirrors [`handle_spatial_mutation_rejected_inner`] PLUS the eager
+/// placeholder teardown: a schedule-time ghost reject drops the
+/// `pending_ghost_constructions` entries for the request so the embedder
+/// stops drawing the placeholder. Drains both `pending` and
+/// `request_to_handle` for the same two-arrival-shape reason the segment
+/// family documents.
+#[doc(hidden)]
+pub fn handle_ghost_mutation_rejected_inner(
+    sim_state: &mut SimState,
+    registries: &mut OverlayRegistries,
+    rejected: factory_drone::mutation::GhostMutationRejected,
+) -> Vec<ClientOutput> {
+    let request_id = rejected.request_id;
+    let was_ours = sim_state.requests.pending.remove(&request_id).is_some()
+        | sim_state
+            .requests
+            .request_to_handle
+            .remove(&request_id)
+            .is_some();
+    // Drop the eager placeholders for this request unconditionally (cheap;
+    // no-op if the reject is for a request we don't recognize).
+    let _dropped = registries
+        .pending_ghost_constructions
+        .drop_request(request_id);
+    if was_ours {
+        vec![ClientOutput::GhostMutationRejected {
+            request_id,
+            error: rejected.error,
+        }]
+    } else {
+        vec![]
+    }
+}
+
 /// Free-fn body of [`NetworkedClient::handle_cancelled`].
 ///
 /// **Queue, don't apply.** The cancel takes effect at the
@@ -4170,7 +4455,7 @@ pub fn handle_cancelled_inner(
 /// Drain cancellations whose `cancel_at_tick` matches the
 /// upcoming apply tick (= `current_tick + 1`). Removes the matching
 /// handle from every scheduled queue (segment, power-topology,
-/// universe-tier, spatial-segment); returns the drained (handle,
+/// universe-tier, spatial-segment, ghost); returns the drained (handle,
 /// reason) pairs so the post-sync phase can run overlay + pending-
 /// construction teardown and emit [`ClientOutput::Cancelled`] events.
 ///
@@ -4323,6 +4608,33 @@ pub fn drain_pending_cancellations_sim_inner(
             continue;
         }
 
+        // Scan the ghost queue (GH #189 G2c). Same contract as the
+        // spatial-segment block above: `scheduled_ghost` is a fifth
+        // client-side queue driven through an apply pass
+        // (`apply_scheduled_ghost_mutations_impl` in `tick_sim`). Without
+        // this block a server-initiated `BroadcastCancelled` for a ghost
+        // handle (reachable in G2b via disconnect-cleanup / GC / world-
+        // removal cascade) falls through to the unknown-handle arm, leaving
+        // the entry in `scheduled_ghost` to apply at `apply_at_tick` on the
+        // client while the server already dropped it — silent server/client
+        // lockstep desync.
+        let ghost_tick = sim_state
+            .requests
+            .scheduled_ghost
+            .iter()
+            .find_map(|(tick, entries)| {
+                entries.iter().any(|m| m.handle == handle).then_some(*tick)
+            });
+        if let Some(tick) = ghost_tick {
+            let entries = sim_state.requests.scheduled_ghost.get_mut(&tick).unwrap();
+            entries.retain(|m| m.handle != handle);
+            if entries.is_empty() {
+                sim_state.requests.scheduled_ghost.remove(&tick);
+            }
+            drained.push((handle, reason));
+            continue;
+        }
+
         // Handle wasn't in any queue (joined after schedule, already
         // applied, or duplicate cancel). For `ApplyFailed` still
         // surface the event to the game layer — the local apply
@@ -4354,6 +4666,7 @@ pub fn drain_pending_cancellations_post_sync_inner(
     overlay: &mut crate::overlay::OverlayService,
     pending_constructions: &mut crate::pending_constructions::PendingConstructions,
     pending_removals: &mut crate::pending_removals::PendingRemovals,
+    pending_ghost_constructions: &mut crate::pending_constructions::PendingConstructions,
     drained: Vec<(ScheduledMutationHandle, CancellationReason)>,
 ) -> Vec<ClientOutput> {
     let mut outputs = Vec::with_capacity(drained.len());
@@ -4361,6 +4674,10 @@ pub fn drain_pending_cancellations_post_sync_inner(
         let _dropped = overlay.drop_by_handle(handle);
         let _dropped_constructions = pending_constructions.drop_by_handle(handle);
         let _dropped_removals = pending_removals.drop_by_handle(handle);
+        // GH #189 G2c: a cancelled scheduled ghost tears its eager placeholder
+        // down here (handle-match), symmetric with `pending_constructions` — no
+        // AppliedGhostMutation arrives for a cancelled placement.
+        let _dropped_ghosts = pending_ghost_constructions.drop_by_handle(handle);
         outputs.push(ClientOutput::Cancelled { handle, reason });
     }
     outputs

@@ -1513,6 +1513,29 @@ fn dispatch_to_client_no_ack(
                     scheduled.clone(),
                 ));
             }
+            // GH #189 G2: the addon-frame scheduled broadcast (spatial-segment
+            // or ghost). Route to the recipient only (the wire pre-filters by
+            // world ownership; embedders honor the list).
+            ServerOutput::BroadcastAddonScheduled {
+                recipients,
+                tag,
+                payload,
+            } if recipients.contains(&handle) => {
+                client.process(ClientInput::ReceiveAddonScheduled {
+                    tag: *tag,
+                    payload: payload.clone(),
+                });
+            }
+            ServerOutput::RejectAddonMutation {
+                client: c,
+                tag,
+                payload,
+            } if *c == handle => {
+                client.process(ClientInput::ReceiveAddonMutationRejected {
+                    tag: *tag,
+                    payload: payload.clone(),
+                });
+            }
             // Resync stream variants.
             ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseContext {
@@ -1615,6 +1638,28 @@ fn dispatch_to_client(
                 client.process(ClientInput::ReceiveSegmentMutationScheduled(
                     scheduled.clone(),
                 ));
+            }
+            // GH #189 G2: the addon-frame scheduled broadcast (spatial-segment
+            // or ghost). Route to the recipient only (world-scoped fan-out).
+            ServerOutput::BroadcastAddonScheduled {
+                recipients,
+                tag,
+                payload,
+            } if recipients.contains(&handle) => {
+                client.process(ClientInput::ReceiveAddonScheduled {
+                    tag: *tag,
+                    payload: payload.clone(),
+                });
+            }
+            ServerOutput::RejectAddonMutation {
+                client: c,
+                tag,
+                payload,
+            } if *c == handle => {
+                client.process(ClientInput::ReceiveAddonMutationRejected {
+                    tag: *tag,
+                    payload: payload.clone(),
+                });
             }
             ServerOutput::RejectMutation {
                 client: c,
@@ -9148,6 +9193,125 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
                 .world_build_queue(world)
                 .is_empty(),
             "client {name} ghost torn down after failed Add"
+        );
+    }
+}
+
+/// GH #189 G2c — the client-origin lockstep bar. A **client** submits a
+/// `PlaceGhost` (the G2 wire path: request → server schedule → broadcast →
+/// BOTH server + every client apply the placement at `apply_at_tick` via the
+/// shared `apply_wire_ghost_batch`), the G1 fixed timer builds it, and the
+/// born-config `Add` materializes the real entity. The per-world core + spatial
+/// checksums must converge on EVERY tick across the server and BOTH clients —
+/// including the non-originating client B, which never ran the request yet
+/// applies the replicated placement in lockstep. This is the determinism proof
+/// the whole slice exists for (the originator's eager-placeholder lifecycle is
+/// covered by the single-client `ghost_client_wire` suite).
+#[test]
+fn client_origin_ghost_places_builds_and_converges_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Client A submits a world-scoped ghost placement (built directly here; the
+    // client request-API + eager placeholder path is the single-client suite).
+    let request = factory_drone::mutation::GhostMutationRequest {
+        request_id: 0,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
+            spec: ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(7, 7),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+            request,
+        )),
+    });
+    // Broadcast the schedule to BOTH clients so each queues the placement for
+    // lockstep apply at `apply_at_tick` (B is a recipient too — world-scoped).
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+    assert_two_client_converge(&server, &a, &b, world, "after schedule");
+
+    // Drive placement → apply → timer → born-config Add. Convergence on every
+    // tick is the lockstep guarantee.
+    let mut placed_seen = false;
+    let mut built_tick = None;
+    for i in 0..60 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        // While the ghost is in flight (placed, building), it is replicated to
+        // BOTH clients — the non-originator B holds the identical row + queue.
+        let server_queue = server.spatial().construction().world_build_queue(world);
+        if !server_queue.is_empty() {
+            placed_seen = true;
+            assert_eq!(
+                a.spatial().construction().world_build_queue(world),
+                server_queue,
+                "client A build queue matches server while building (tick {i})"
+            );
+            assert_eq!(
+                b.spatial().construction().world_build_queue(world),
+                server_queue,
+                "non-originator client B build queue matches server (tick {i})"
+            );
+        }
+
+        if server.universe().storage_count(segment_id).unwrap() > storage_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+    assert!(placed_seen, "client-origin ghost was placed + replicated");
+    assert!(
+        built_tick.is_some(),
+        "born-config Add never applied in window"
+    );
+
+    // The real entity appeared on the server and BOTH clients.
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before + 1
+    );
+    assert_eq!(
+        a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "client A built the entity"
+    );
+    assert_eq!(
+        b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "non-originator client B built the entity in lockstep"
+    );
+    // The ghost is torn down everywhere.
+    assert!(
+        server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty(),
+        "server ghost torn down after the Add"
+    );
+    for (name, c) in [("A", &a), ("B", &b)] {
+        assert!(
+            c.spatial()
+                .construction()
+                .world_build_queue(world)
+                .is_empty(),
+            "client {name} ghost torn down after the Add"
         );
     }
 }

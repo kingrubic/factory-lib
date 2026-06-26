@@ -49,7 +49,8 @@ use factory_types::WorldId;
 use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
     apply_deferred_world_bundles_inner, apply_drone_outputs, handle_cancelled_inner,
-    handle_disconnected_inner, handle_segment_mutation_rejected_inner,
+    handle_disconnected_inner, handle_ghost_mutation_rejected_inner,
+    handle_ghost_mutation_scheduled_inner, handle_segment_mutation_rejected_inner,
     handle_segment_mutation_scheduled_inner, handle_spatial_mutation_rejected_inner,
     handle_spatial_segment_mutation_scheduled_inner, handle_spatial_universe_context_inner,
     handle_subscribe_rejected_inner, handle_tick_post_sync_phase_inner,
@@ -309,6 +310,38 @@ impl ConcurrentNetworkedClient {
                         applied.clone(),
                     )));
                 }
+                // GH #189 G2c: mirror the bare-client ghost-applied drain +
+                // placeholder teardown. The placeholder drop needs `services`,
+                // so take the services write lock (sim-before-services order)
+                // only when there are ghost applies — keeps the hot
+                // ghost-free tick a sim-mutex-only path.
+                if !spatial.ghost_mutations_applied.is_empty() {
+                    let mut services = self.services.write();
+                    let registries = services.split_overlay_and_pending_mut();
+                    for applied in spatial.ghost_mutations_applied.iter() {
+                        // Ack OUR request only — guard by handle (request_id is
+                        // client-local + collides across originators). Matches
+                        // the bare client's `handle_spatial_tick`.
+                        if sim_state
+                            .requests
+                            .request_to_handle
+                            .get(&applied.request_id)
+                            == Some(&applied.handle)
+                        {
+                            sim_state
+                                .requests
+                                .request_to_handle
+                                .remove(&applied.request_id);
+                        }
+                        registries
+                            .pending_ghost_constructions
+                            .drop_by_handle(applied.handle);
+                        // GH #189 G2c: id_mappings cross-check deferred — per-world spatial checksum is the backstop (no cross-batch ghost refs in G2)
+                        outputs.push(ClientOutput::GhostMutationApplied(Box::new(
+                            applied.clone(),
+                        )));
+                    }
+                }
                 outputs
             }
             ClientInput::ReceiveWelcome {
@@ -395,25 +428,50 @@ impl ConcurrentNetworkedClient {
                 if tag != crate::SPATIAL_ADDON_TAG {
                     return vec![];
                 }
-                let Ok(scheduled) = decode_addon_frame::<
-                    factory_drone::mutation::SpatialSegmentMutationScheduled,
-                >(&payload) else {
+                // Decode the tag-0 `SpatialAddonScheduled` wrapper (GH #189
+                // G2a) and route per family, mirroring the bare client's
+                // `apply_addon_scheduled`. The segment arm is sim-mutex only;
+                // the ghost arm also needs the services write lock for the
+                // placeholder rebind (sim-before-services order).
+                let Ok(scheduled) =
+                    decode_addon_frame::<factory_drone::mutation::SpatialAddonScheduled>(&payload)
+                else {
                     return vec![];
                 };
-                let mut sim = self.sim.lock();
-                handle_spatial_segment_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+                match scheduled {
+                    factory_drone::mutation::SpatialAddonScheduled::Segment(s) => {
+                        let mut sim = self.sim.lock();
+                        handle_spatial_segment_mutation_scheduled_inner(&mut sim.sim_state, s)
+                    }
+                    factory_drone::mutation::SpatialAddonScheduled::Ghost(s) => {
+                        let mut sim = self.sim.lock();
+                        let mut services = self.services.write();
+                        let registries = services.split_overlay_and_pending_mut();
+                        handle_ghost_mutation_scheduled_inner(&mut sim.sim_state, registries, s)
+                    }
+                }
             }
             ClientInput::ReceiveAddonMutationRejected { tag, payload } => {
                 if tag != crate::SPATIAL_ADDON_TAG {
                     return vec![];
                 }
-                let Ok(rejected) = decode_addon_frame::<
-                    factory_drone::mutation::SpatialSegmentMutationRejected,
-                >(&payload) else {
+                let Ok(rejected) =
+                    decode_addon_frame::<factory_drone::mutation::SpatialAddonRejected>(&payload)
+                else {
                     return vec![];
                 };
-                let mut sim = self.sim.lock();
-                handle_spatial_mutation_rejected_inner(&mut sim.sim_state, rejected)
+                match rejected {
+                    factory_drone::mutation::SpatialAddonRejected::Segment(r) => {
+                        let mut sim = self.sim.lock();
+                        handle_spatial_mutation_rejected_inner(&mut sim.sim_state, r)
+                    }
+                    factory_drone::mutation::SpatialAddonRejected::Ghost(r) => {
+                        let mut sim = self.sim.lock();
+                        let mut services = self.services.write();
+                        let registries = services.split_overlay_and_pending_mut();
+                        handle_ghost_mutation_rejected_inner(&mut sim.sim_state, registries, r)
+                    }
+                }
             }
             ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
                 let mut sim = self.sim.lock();

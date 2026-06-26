@@ -631,6 +631,70 @@ fn ghost_place_build_parallel4() {
     run_ghost_place_build(4, "ghost_place_build_par4");
 }
 
+/// Client-origin construction-ghost placement + fixed-timer parity (GH #189
+/// G2c). Unlike [`run_ghost_place_build`] (which drives the server-origin
+/// decider via `request_ghost_placement`), this applies the ghost through the
+/// **shared wire apply** `apply_wire_ghost_batch` in the pre-tick slot — the
+/// path both server and every client run at a scheduled placement's
+/// `apply_at_tick`. The placement is a deterministic pre-tick push that
+/// precedes the parallel core wave, so the seq and par4 trajectories must match
+/// byte-for-byte. This pins that the *client-origin* apply path (not just the
+/// decider) is parallel-deterministic and lays down the identical `GhostArrays`
+/// row / build-queue / `wake_at_tick` as the decider would.
+fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let mut placed = false;
+    let traj = record(u, s, 40, |u, s, tick| {
+        if tick == 5 && !placed {
+            let apply_tick = u.current_tick() + 1;
+            let outcome = factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::PlaceGhost {
+                    spec: ConstructionSpec::FluidNode,
+                    segment: SegmentId::new(0, 0),
+                    coords: GlobalPosition::at_origin(0, 0),
+                }],
+                apply_tick,
+            )
+            .expect("world present at apply time");
+            assert_eq!(
+                outcome.id_mappings.placements.len(),
+                1,
+                "the client-origin placement allocated one ghost"
+            );
+            placed = true;
+        }
+    });
+    assert!(placed, "client-origin ghost placement was never applied");
+    assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential client-origin construction-ghost placement parity (GH #189 G2c).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_client_place_build_sequential() {
+    run_ghost_client_place_build(1, "ghost_client_place_build_seq");
+}
+
+/// Parallel-4 client-origin construction-ghost placement parity (GH #189 G2c):
+/// the shared wire apply runs in the pre-tick slot while the core wave runs in
+/// parallel; pins that the client-origin placement path stays deterministic
+/// under multi-threaded execution.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_client_place_build_parallel4() {
+    run_ghost_client_place_build(4, "ghost_client_place_build_par4");
+}
+
 /// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
 #[cfg_attr(
     not(feature = "wake-trace"),

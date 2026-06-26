@@ -67,6 +67,16 @@ pub struct ClientRequestBookkeeping {
     /// [`crate::mutation_pump::apply_scheduled_spatial_mutations_impl`].
     pub scheduled_spatial:
         BTreeMap<Ticks, Vec<factory_drone::mutation::SpatialSegmentMutationScheduled>>,
+    /// Client-originated **ghost mutations** (GH #189 G2c) scheduled for
+    /// future application, keyed by `apply_at_tick`. World-scoped sibling
+    /// of [`Self::scheduled_spatial`] for the ghost wire family
+    /// (`factory_drone::mutation::GhostOp`). Populated on receipt of
+    /// `BroadcastAddonScheduled` carrying a `SpatialAddonScheduled::Ghost`
+    /// (`ClientInput::ReceiveAddonScheduled`) and on resync
+    /// (`SpatialWorldBundle.pending_ghost_mutations`); drained at the
+    /// matching apply tick by
+    /// [`crate::mutation_pump::apply_scheduled_ghost_mutations_impl`].
+    pub scheduled_ghost: BTreeMap<Ticks, Vec<factory_drone::mutation::GhostMutationScheduled>>,
     /// `request_id → server-allocated handle` map, populated on
     /// [`SegmentMutationScheduled`] / [`WorldMutationScheduled`] broadcast
     /// receipt. Used by [`WorldMutator::cancel`] to look up the
@@ -261,6 +271,9 @@ pub struct WorldMutator<'a> {
     overlay: &'a mut OverlayService,
     pending_constructions: &'a mut PendingConstructions,
     pending_removals: &'a mut PendingRemovals,
+    /// Captured-intent registry for client-origin `GhostOp::PlaceGhost`
+    /// placeholders (GH #189 G2c). Separate from `pending_constructions`.
+    pending_ghost_constructions: &'a mut PendingConstructions,
     cache_view: OverlayCacheView<'a>,
     /// Snapshot of `SimState.awaiting_resync` at WorldMutator
     /// construction. The top-of-method gates check this flag and reject
@@ -286,6 +299,7 @@ impl<'a> WorldMutator<'a> {
             overlay,
             pending_constructions,
             pending_removals,
+            pending_ghost_constructions,
         } = registries;
         Self {
             world_id,
@@ -294,6 +308,7 @@ impl<'a> WorldMutator<'a> {
             overlay,
             pending_constructions,
             pending_removals,
+            pending_ghost_constructions,
             cache_view,
             awaiting_resync,
         }
@@ -1091,6 +1106,73 @@ impl<'a> WorldMutator<'a> {
             // No overlay predictions for spatial wire ops — the
             // post-apply cache refresh flows through the
             // `mark_stations_dirty_batch` cross-crate seam.
+            predictions: Vec::new(),
+        })
+    }
+
+    /// Submit a **world-scoped** ghost-placement request (the wire surface
+    /// for [`factory_drone::mutation::GhostOp::PlaceGhost`], GH #189 G2c).
+    ///
+    /// Unlike [`Self::request_spatial_segment`] this is world-scoped
+    /// ([`Self::world_id`]) rather than segment-scoped — each op carries
+    /// its own target `segment` (a paste spans segments). The only
+    /// local gate is `AwaitingResync`; the server validates world
+    /// ownership at schedule and per-op segment liveness at apply
+    /// (best-effort, surfaced in `AppliedGhostMutation::operation_failures`).
+    ///
+    /// Each `PlaceGhost` op pushes an eager
+    /// [`PendingConstruction`] into `pending_ghost_constructions`
+    /// (handle `None` until the `GhostMutationScheduled` broadcast rebinds
+    /// it) so the embedder renders a placeholder instantly, ~1 RTT before
+    /// the authoritative apply. No overlay value-predictions (ghost ops
+    /// have no predicted return value).
+    pub fn request_ghost_placements(
+        &mut self,
+        operations: Vec<factory_drone::mutation::GhostOp>,
+    ) -> Result<SubmissionAck, WorldMutationError> {
+        if self.awaiting_resync {
+            return Err(WorldMutationError::AwaitingResync);
+        }
+
+        let request_id = self.requests.next_request_id;
+        self.requests.next_request_id += 1;
+        self.requests
+            .pending
+            .insert(request_id, self.universe.current_tick());
+
+        // Capture an eager placeholder per PlaceGhost op (handle bound
+        // later on the scheduled broadcast). `match` (not irrefutable
+        // `let`) so a future G3 `GhostOp` variant forces a decision here.
+        for (i, op) in operations.iter().enumerate() {
+            match op {
+                factory_drone::mutation::GhostOp::PlaceGhost { spec, segment, .. } => {
+                    self.pending_ghost_constructions.push(PendingConstruction {
+                        key: RequestKey {
+                            request_id,
+                            op_index: i as u32,
+                        },
+                        segment_id: *segment,
+                        spec: spec.clone(),
+                        handle: None,
+                    });
+                }
+            }
+        }
+
+        let request = factory_drone::mutation::GhostMutationRequest {
+            request_id,
+            world_id: self.world_id,
+            operations,
+        };
+        Ok(SubmissionAck {
+            request_id,
+            outputs: vec![ClientOutput::SendAddonMutationRequest {
+                tag: crate::SPATIAL_ADDON_TAG,
+                payload: factory_addon_types::encode_addon_frame(
+                    &factory_drone::mutation::SpatialAddonRequest::Ghost(request),
+                ),
+            }],
+            // No overlay predictions for ghost wire ops.
             predictions: Vec::new(),
         })
     }

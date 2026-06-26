@@ -320,6 +320,93 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
     }
 }
 
+/// Drain client-originated ghost mutations (GH #189 G2c) scheduled to
+/// apply at the next tick boundary. **World-scoped** sibling of
+/// [`apply_scheduled_spatial_mutations_impl`] for the ghost wire family
+/// (`factory_drone::mutation::GhostOp`).
+///
+/// Calls [`factory_drone::mutation::apply_wire_ghost_batch`] — the
+/// **same** function the server's `apply_pending_ghost_mutations_impl`
+/// calls — at the same `apply_tick` and in the same handle-sorted drain
+/// order (`drain_due_scheduled` sorts by `scheduled_handle()`, matching
+/// the server's `sort_unstable_by_key(|m| m.wire.scheduled_handle())`), so
+/// server and client apply byte-identical effective ops to byte-identical
+/// spatial state. Load-bearing for lockstep determinism.
+///
+/// Unlike the spatial sibling, `apply_tick` is passed THROUGH to
+/// `apply_wire_ghost_batch`: it stamps each placed ghost's `wake_at_tick`
+/// (`apply_tick + CONSTRUCTION_BUILD_TICKS`), identical on every peer.
+///
+/// `request_to_handle` cleanup mirrors the spatial/segment pumps. On
+/// `WorldMissing` (the request's world removed between schedule and apply)
+/// the local apply no-ops — the server emits
+/// `BroadcastCancelled(ApplyFailed)` for the same case.
+pub(crate) fn apply_scheduled_ghost_mutations_impl(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    scheduled: &mut BTreeMap<Ticks, Vec<factory_drone::mutation::GhostMutationScheduled>>,
+    request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
+) {
+    let apply_tick = universe.current_tick() + 1;
+    let mutations = drain_due_scheduled(scheduled, apply_tick, "ghost mutations");
+    if mutations.is_empty() {
+        return;
+    }
+
+    for mutation in mutations {
+        let request_id = mutation.request_id;
+        let handle = mutation.handle;
+        let world_id = mutation.world_id;
+        // Drop the request_id → handle mapping — the scheduled entry has
+        // terminally transitioned. Guard by handle: `scheduled_ghost` holds
+        // EVERY world recipient's ghosts (this client drains other originators'
+        // ghosts too for lockstep), and request_id is client-local + collides
+        // across originators (world-scoped, both peers count from 0), so an
+        // unconditional remove could delete THIS client's still-live mapping
+        // for a different request. (The spatial/segment pumps share this
+        // pre-existing unconditional pattern; the ghost family fixes it here.)
+        if request_to_handle.get(&request_id) == Some(&handle) {
+            request_to_handle.remove(&request_id);
+        }
+
+        // Single source of truth: same function the server's
+        // `apply_pending_ghost_mutations_impl` calls. NOTE: pass
+        // `apply_tick` (sets each placed ghost's wake_at_tick). Load-bearing
+        // for lockstep determinism.
+        match factory_drone::mutation::apply_wire_ghost_batch(
+            universe,
+            spatial,
+            world_id,
+            mutation.operations,
+            apply_tick,
+        ) {
+            Ok(outcome) => {
+                if outcome.operation_failures.is_empty() {
+                    tracing::debug!(
+                        "Client applied ghost mutation request_id={request_id} handle={handle:?} \
+                         in world {world_id:?} at tick {apply_tick}",
+                    );
+                } else {
+                    tracing::warn!(
+                        "Client ghost mutation request_id={request_id} handle={handle:?} \
+                         committed with {} per-op failures",
+                        outcome.operation_failures.len(),
+                    );
+                }
+            }
+            Err(factory_drone::mutation::GhostWireApplyError::WorldMissing) => {
+                tracing::warn!(
+                    "Client ghost mutation request_id={request_id} handle={handle:?}: \
+                     world {world_id:?} missing at apply time",
+                );
+                // The server emits `BroadcastCancelled(ApplyFailed)` for
+                // this case; the local apply just no-ops.
+                continue;
+            }
+        }
+    }
+}
+
 /// Drain power-topology requests scheduled to apply at the next tick
 /// boundary. Sibling to [`apply_scheduled_mutations_impl`] for the
 /// power-topology wire family.

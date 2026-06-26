@@ -143,6 +143,17 @@ pub struct OverlayRegistries {
     /// Twin of [`Self::pending_constructions`] for `SegmentOp::Remove*` —
     /// the "being torn down" affordance. See [`crate::pending_removals`].
     pub pending_removals: PendingRemovals,
+    /// Captures client-originated **ghost placements**
+    /// (`GhostOp::PlaceGhost`, GH #189 G2c) at submit time — a SEPARATE
+    /// instance from [`Self::pending_constructions`] because ghost-place
+    /// placeholders are a distinct render category from real-`Add`
+    /// placeholders. Same render-only lifecycle: pushed at submit
+    /// ([`crate::WorldMutator::request_ghost_placements`]), rebound on the
+    /// `GhostMutationScheduled` broadcast, dropped at apply
+    /// (`SpatialTick.ghost_mutations_applied`) / reject / resync. Reuses the
+    /// [`PendingConstructions`] type — a `PlaceGhost` carries the same
+    /// `ConstructionSpec` a `SegmentOp::Add*` does.
+    pub pending_ghost_constructions: PendingConstructions,
 }
 
 impl ClientServices {
@@ -208,6 +219,15 @@ impl ClientServices {
     /// `Remove*` ops that haven't yet been authoritatively applied.
     pub fn pending_removals(&self) -> &PendingRemovals {
         &self.overlay_registries.pending_removals
+    }
+
+    /// Returns the in-flight ghost-placement registry (GH #189 G2c).
+    /// Embedders read this each frame to render placeholders for
+    /// player-submitted `GhostOp::PlaceGhost` ops that haven't yet been
+    /// authoritatively applied. Distinct from
+    /// [`Self::pending_constructions`] (real-`Add` placeholders).
+    pub fn pending_ghost_constructions(&self) -> &PendingConstructions {
+        &self.overlay_registries.pending_ghost_constructions
     }
 
     /// The render-overlay value-prediction queue + the two captured-intent
