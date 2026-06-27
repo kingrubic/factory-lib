@@ -4677,35 +4677,46 @@ fn run_construction_bridge(
     BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>>,
     Vec<ServerOutput>,
 ) {
+    let mut buckets: BTreeMap<WorldId, Vec<factory_drone::ConstructionEvent>> = BTreeMap::new();
+    let mut bridge_outputs: Vec<ServerOutput> = Vec::new();
+
     // Part B: outcome routing for tracked born-config `Add`s that applied
     // this tick. Tear the ghost down **unconditionally** when its tracked
-    // `Add` applies — success OR per-op failure both end the G1 ghost
+    // `Add` applies — success OR per-op failure both end the ghost
     // lifecycle, exactly as the client does by handle-match
     // (`handle_tick_post_sync_phase_inner`) and as the #176 overlay's
     // `PendingConstructions::drop_by_handle` does. This MUST match the
     // client's unconditional teardown: a success-only server teardown would
-    // strand the server ghost (and leave it `building`, never re-firing)
-    // while the client dropped it — an immediate spatial-hash desync.
+    // strand the server ghost while the client dropped it — an immediate
+    // spatial-hash desync. (GH #189 G5c: validation showed the only real
+    // born-config-`Add` failures — invalid slot-limit config id / stale embedded
+    // ref — are NON-TRANSIENT, so a re-queue/retry has no consumer; the
+    // unconditional drop is the correct disposition. A `GhostBuildFailed`
+    // observational event is broadcast so the embedder can react.)
     for m in applied {
         let Some(ghost_id) = server.ghost_add_handles.remove(&m.handle) else {
             continue;
         };
-        // `remove_ghost` also clears the server-only `building` mark, so a
-        // failed `Add` does not strand the timer scan.
+        // `remove_ghost` also clears any build mark, so a failed `Add` does not
+        // strand the ghost.
         spatial.remove_ghost(universe, ghost_id);
-        // TODO(#189 G5): on `!m.operation_failures.is_empty()` the ghost
-        // currently just disappears (no entity built). G5 replaces this
-        // drop-on-failure with a Construction→Intent re-queue + bounded
-        // retry (occupied-tile / invalid-spec dispositions), broadcast as a
-        // ghost-state transition; the client teardown gains the matching
-        // re-queue branch then. For G1 (happy path) the drop keeps server +
-        // client byte-identical.
+        if !m.operation_failures.is_empty()
+            && let Some(world) = universe.world_for_segment(ghost_id.originating_segment())
+        {
+            // Observational: the ghost is already dropped (above + the client's
+            // handle-match), so this only notifies the embedder. No hashed effect.
+            buckets.entry(world).or_default().push(
+                factory_drone::ConstructionEvent::GhostBuildFailed {
+                    ghost_id,
+                    world,
+                    reason: factory_drone::GhostBuildFailureReason::AddFailed,
+                },
+            );
+        }
     }
 
     // Part A: drain this tick's construction decisions.
     let outputs = spatial.take_construction_outputs();
-    let mut buckets: BTreeMap<WorldId, Vec<factory_drone::ConstructionEvent>> = BTreeMap::new();
-    let mut bridge_outputs: Vec<ServerOutput> = Vec::new();
 
     // Placements broadcast as-is (their world is the build-queue bucket key).
     for ev in outputs.placements {
@@ -4764,15 +4775,26 @@ fn run_construction_bridge(
                 );
             }
             Err(e) => {
-                // TODO(#189 G5): a failed born-config `Add` schedule leaves the
-                // ghost stuck `Construction` (its flight already arrived + is
-                // returning). G5 re-queues it (Construction → Intent) with bounded
-                // retry; for G4 the happy path (schedule succeeds) is the contract,
-                // so this is a logged drop, not a half-built re-fire.
+                // GH #189 G5c: a failed born-config `Add` *schedule* is effectively
+                // unreachable for a single `Add` at a live world+segment (the target
+                // is validated at dispatch + orphan-cleaned; the only `Err` modes are
+                // missing/cross-world world+segment, delay overflow, cross-batch
+                // reconfig — none apply). It leaves the ghost `Construction` on
+                // EVERY peer (the client never runs the bridge), so it stays
+                // symmetric (no desync); we emit an observational `GhostBuildFailed`
+                // so the embedder can clean up. A re-queue/retry has no consumer
+                // (the failure is non-transient), and a server-only drop here would
+                // desync — so the ghost is left in place.
                 warn!(
-                    "construction bridge: born-config Add schedule failed for ghost {:?}: \
-                     {:?}; ghost left Construction (re-queue is GH #189 G5)",
+                    "construction bridge: born-config Add schedule failed for ghost {:?}: {:?}",
                     commit.ghost_id, e
+                );
+                buckets.entry(commit.world).or_default().push(
+                    factory_drone::ConstructionEvent::GhostBuildFailed {
+                        ghost_id: commit.ghost_id,
+                        world: commit.world,
+                        reason: factory_drone::GhostBuildFailureReason::ScheduleFailed,
+                    },
                 );
             }
         }

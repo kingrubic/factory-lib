@@ -478,6 +478,14 @@ pub enum ClientOutput {
         handle: ScheduledMutationHandle,
         reason: CancellationReason,
     },
+    /// A construction ghost's born-config build failed (GH #189 G5c) —
+    /// **observational**. The ghost is torn down by the unconditional handle-match
+    /// teardown (for an `AddFailed`); this notifies the embedder of the outcome so
+    /// it can surface it / re-place. Never carries a hashed effect.
+    GhostBuildFailed {
+        ghost_id: factory_drone::GhostId,
+        reason: factory_drone::GhostBuildFailureReason,
+    },
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
     /// Local per-world hash diverged from an authoritative checksum
@@ -2258,6 +2266,10 @@ pub fn tick_sim_inner(
     // free-list ⇒ same slot — debug-asserted); `GhostCommitting` records the
     // `add_handle → ghost` link for the later handle-match teardown. `None`
     // for server-mode (listen-host) sims, which decide placements locally.
+    // GH #189 G5c: observational `GhostBuildFailed` notifications surfaced to the
+    // embedder (no hashed effect — the ghost-drop is the unconditional handle-match
+    // teardown).
+    let mut build_failures: Vec<ClientOutput> = Vec::new();
     if let Some((_server_tick, events)) = sim_state.pending_construction_ingest.take() {
         let spatial = addons.spatial_mut();
         for event in events.iter() {
@@ -2316,12 +2328,24 @@ pub fn tick_sim_inner(
                     spatial.mark_ghost_building(*ghost_id, *add_apply_tick, *add_handle);
                     sim_state.ghost_add_handles.insert(*add_handle, *ghost_id);
                 }
+                ConstructionEvent::GhostBuildFailed {
+                    ghost_id, reason, ..
+                } => {
+                    // Observational only (GH #189 G5c): no hashed effect. The ghost
+                    // (for `AddFailed`) is dropped by the unconditional handle-match
+                    // teardown elsewhere; this just notifies the embedder.
+                    build_failures.push(ClientOutput::GhostBuildFailed {
+                        ghost_id: *ghost_id,
+                        reason: *reason,
+                    });
+                }
             }
         }
     }
 
     let tick = host.universe().current_tick();
-    vec![ClientOutput::TickCompleted { tick }]
+    build_failures.push(ClientOutput::TickCompleted { tick });
+    build_failures
 }
 
 /// Sim phase of [`NetworkedClient::handle_tick`] — the long-running

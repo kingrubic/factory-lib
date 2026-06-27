@@ -552,7 +552,13 @@ impl SpatialTick {
 ///   transition), and `SpatialWorldBundle` gains a per-world
 ///   `construction_build_time`. `factory_core::world::SAVE_VERSION 29 → 30` bumps
 ///   in parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (40).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 30;
+/// - `31`: GH #189 G5c — `ConstructionEvent::GhostBuildFailed { ghost_id, world,
+///   reason }` + `GhostBuildFailureReason { AddFailed, ScheduleFailed }`: an
+///   **observational** born-config-build-failure notification (no hashed effect —
+///   the ghost-drop is the unconditional handle-match teardown). Wire-only:
+///   `factory_core::world::SAVE_VERSION` stays 30; `factory_protocol::PROTOCOL_VERSION`
+///   stays 40.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 31;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

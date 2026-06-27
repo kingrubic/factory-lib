@@ -1599,12 +1599,16 @@ fn dispatch_to_client_no_ack(
 }
 
 /// Dispatch server outputs to a single client, forwarding acks back to the server.
+// Returns the client's **tick-phase** `ClientOutput`s (the `SendTick` arm — where
+// the sim runs and the GH #189 construction ingest surfaces `GhostBuildFailed`
+// etc.). Existing statement-position callers ignore the return.
 fn dispatch_to_client(
     server: &mut DedicatedServer,
     outputs: &[ServerOutput],
     handle: ClientHandle,
     client: &mut NetworkedClient,
-) {
+) -> Vec<ClientOutput> {
+    let mut collected: Vec<ClientOutput> = Vec::new();
     for output in outputs {
         match output {
             ServerOutput::SendTick {
@@ -1628,6 +1632,7 @@ fn dispatch_to_client(
                         });
                     }
                 }
+                collected.extend(client_outputs);
             }
             // Paired drone/spatial sibling.
             // Emitted by the server immediately before the `SendTick`;
@@ -1739,6 +1744,7 @@ fn dispatch_to_client(
             _ => {}
         }
     }
+    collected
 }
 
 // =============================================================================
@@ -9442,15 +9448,32 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
         factory_spatial::GlobalPosition::at_origin(9, 9),
     );
 
-    // Drive past the timer + the born-config Add's apply. The ghost must be
-    // gone on all peers after the (failed) Add applies; checksums converge
-    // every tick (the same-tick symmetric teardown is the point).
+    // Drive past the born-config Add's apply. The ghost must be gone on all peers
+    // after the (failed) Add applies; checksums converge every tick (the same-tick
+    // symmetric teardown is the point). GH #189 G5c: the failure also surfaces an
+    // observational `GhostBuildFailed { AddFailed }` to the embedder.
+    let mut a_saw_build_failed = false;
     for i in 0..40 {
         let outs = server.force_tick();
-        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        let a_outs = dispatch_to_client(&mut server, &outs, handle_a, &mut a);
         dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        if a_outs.iter().any(|o| {
+            matches!(
+                o,
+                factory_client::ClientOutput::GhostBuildFailed {
+                    reason: factory_drone::GhostBuildFailureReason::AddFailed,
+                    ..
+                }
+            )
+        }) {
+            a_saw_build_failed = true;
+        }
         assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
     }
+    assert!(
+        a_saw_build_failed,
+        "client A surfaced GhostBuildFailed(AddFailed) for the per-op-failed Add"
+    );
 
     // No entity was built (the Add failed per-op) ...
     assert_eq!(

@@ -60,7 +60,7 @@ pub use composition::{Addon, CompositionDriver};
 pub use construction::{
     CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
     ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs, ConstructionSubsystem,
-    GhostArrays, GhostId, GhostState, PendingGhostPlacement,
+    GhostArrays, GhostBuildFailureReason, GhostId, GhostState, PendingGhostPlacement,
 };
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{

@@ -430,6 +430,34 @@ pub enum ConstructionEvent {
         /// Tick the born-config `Add` applies (drives `Building.add_apply_tick`).
         add_apply_tick: Ticks,
     },
+    /// A ghost's born-config build **failed** (GH #189 G5c) — an
+    /// **observational** event surfaced to the embedder as
+    /// `ClientOutput::GhostBuildFailed`. **No hashed effect**: an
+    /// [`Self::reason`](GhostBuildFailureReason)`::AddFailed` ghost is already torn
+    /// down symmetrically by the unconditional handle-match teardown (server bridge
+    /// Part B + client), and a `ScheduleFailed` (the bridge's `schedule_server_mutation`
+    /// `Err` arm — effectively unreachable for a born-config `Add` at a live
+    /// segment) leaves the ghost untouched on every peer (symmetric, no desync).
+    /// So this event is purely a notification — it never mutates hashed state.
+    GhostBuildFailed {
+        ghost_id: GhostId,
+        world: WorldId,
+        reason: GhostBuildFailureReason,
+    },
+}
+
+/// Why a construction ghost's born-config build failed (GH #189 G5c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum GhostBuildFailureReason {
+    /// The born-config `Add` applied with a per-op failure (e.g. an invalid
+    /// slot-limit config id, or a stale embedded entity ref) — the entity was not
+    /// built. The ghost is torn down by the unconditional handle-match teardown.
+    AddFailed,
+    /// The server bridge could not schedule the born-config `Add`
+    /// (`schedule_server_mutation` returned `Err`). Effectively unreachable for a
+    /// single `Add` at a live world+segment (the target is validated at dispatch +
+    /// orphan-cleaned), so this is a defensive notification.
+    ScheduleFailed,
 }
 
 /// A build-completion the decider emitted this tick — the server bridge
