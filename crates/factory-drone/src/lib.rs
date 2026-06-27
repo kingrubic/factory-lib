@@ -59,8 +59,8 @@ pub use cache::{SlotCapacity, StationMeta, SupplierCache, SupplierCandidate};
 pub use composition::{Addon, CompositionDriver};
 pub use construction::{
     CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
-    ConstructionOutputs, ConstructionSubsystem, GhostArrays, GhostId, GhostState,
-    PendingGhostPlacement,
+    ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs, ConstructionSubsystem,
+    GhostArrays, GhostId, GhostState, PendingGhostPlacement,
 };
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{

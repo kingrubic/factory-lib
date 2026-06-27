@@ -1182,6 +1182,10 @@ impl<'a> WorldMutator<'a> {
                 // is a future option); the cancel still applies at `apply_at_tick`,
                 // dropping the replicated ghost on every peer.
                 factory_drone::mutation::GhostOp::CancelGhost { .. } => {}
+                // No eager render for a capacity config (GH #189 G4) — it has no
+                // per-ghost placeholder; it applies at `apply_at_tick` and the
+                // replicated pool converges via the per-world checksum.
+                factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
             }
         }
 

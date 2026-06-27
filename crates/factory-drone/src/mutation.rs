@@ -467,6 +467,14 @@ pub enum GhostOp {
     /// per-op `CancelLocked` failure (the in-flight born-config-`Add`
     /// disposition is the GH #189 G5 cancel/re-queue matrix).
     CancelGhost { ghost: GhostIdRef },
+    /// Set this world's construction-drone fleet size (**config-class** — no
+    /// `OpResult`; the world is the enclosing request's `world_id`). The
+    /// spatial-tier capacity config (GH #189 G4): sets
+    /// [`ConstructionDronePool::total`](crate::ConstructionDronePool), which
+    /// caps how many ghosts can be in construction at once. Carries no ghost
+    /// ref (like `PlaceGhost`). Capacity stays spatial-tier (never core
+    /// `StationSpec`), so `factory_protocol::PROTOCOL_VERSION` is untouched.
+    SetConstructionCapacity { count: u16 },
 }
 
 /// Client → server request to place ghosts in a world. **World-scoped**
@@ -729,7 +737,7 @@ pub fn resolve_ghost_cross_batch_refs<H: GhostHandleMappingLookup>(
         let op_index = i as u32;
         match op {
             // No ref to resolve.
-            GhostOp::PlaceGhost { .. } => {}
+            GhostOp::PlaceGhost { .. } | GhostOp::SetConstructionCapacity { .. } => {}
             // Configure accepts a cross-batch ref: rewrite it to `External`,
             // or fail it (the op is then skipped by the apply walk).
             GhostOp::ConfigureGhost { ghost, .. } => {
@@ -1079,6 +1087,16 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                 // deterministic on BOTH peers (the same op at the same tick).
                 let removed = spatial.remove_ghost(universe, *id);
                 debug_assert!(removed, "remove_ghost on a slot just validated live");
+            }
+            GhostOp::SetConstructionCapacity { count } => {
+                // Config-class spatial-tier capacity op (GH #189 G4): set this
+                // world's construction-drone fleet size. Well-formed for any
+                // `count` (a `u16`); carries no ref + allocates no id_mapping.
+                // Replicated — server + every client apply the identical value
+                // at the same `apply_at_tick`, so the per-world hashed pool
+                // (`ConstructionDronePool.total`) converges. A pure function of
+                // the value, lockstep on both peers.
+                spatial.set_construction_capacity(world_id, *count);
             }
         }
     }

@@ -3406,6 +3406,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         spatial.segment_spatial_touching_world,
         spatial.construction_build_queue,
         spatial.construction_drone_pool,
+        spatial.construction_flights,
     );
     // Merge the bundle's filtered self-contained CancelOp queue into
     // the client's universe. Each op's
@@ -3552,6 +3553,9 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                     // A cancel has no eager render to rehydrate either (G3c);
                     // the reshipped op applies via `scheduled_ghost` below.
                     factory_drone::mutation::GhostOp::CancelGhost { .. } => {}
+                    // A capacity config has no eager render (GH #189 G4); the
+                    // reshipped op applies via `scheduled_ghost` below.
+                    factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
                 }
             }
         }

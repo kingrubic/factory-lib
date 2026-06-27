@@ -526,7 +526,17 @@ impl SpatialTick {
 ///   change. `factory_core::world::SAVE_VERSION` unchanged (27) — `GhostOp` is
 ///   wire-only (the `GhostArrays` save stores `ConstructionSpec` unboxed);
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged (40).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 27;
+/// - `28`: GH #189 G4a-i — capacity-limited construction-drone flight storage +
+///   the capacity config op. `GhostOp` gains `SetConstructionCapacity { count }`
+///   (config-class spatial-tier op setting the world's `ConstructionDronePool.total`);
+///   `ConstructionDronePool` reshapes `{available → total, in_flight}`;
+///   `ConstructionSubsystem` + `SpatialWorldBundle` gain a per-world
+///   `construction_flights` (`ConstructionFlightArrays` SoA) so the resync
+///   bundle + per-world checksum cover in-flight construction flights. The wire
+///   archive shape changes. `factory_core::world::SAVE_VERSION 27 → 28` bumps in
+///   parallel (the new saved pool/flight state); `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (40) — capacity is spatial-tier, never core `StationSpec`.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 28;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

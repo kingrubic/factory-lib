@@ -625,8 +625,19 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 // remains format-compatible — G3a only makes the `Construction` value newly
 // *reachable* (a behavior change, not a format change). Only
 // `SPATIAL_PROTOCOL_VERSION 24 → 25` bumps (the new `ConfigureGhost` wire op +
-// `GhostIdRef`).
-pub const SAVE_VERSION: u32 = 27;
+// `GhostIdRef`). G3b/G3c likewise don't bump SAVE (resync-only mappings / a
+// wire-only `GhostOp` variant + spec boxing).
+//
+// - `28`: GH #189 G4a-i — capacity-limited construction-drone flight storage.
+//   `ConstructionDronePool` reshapes `{available → total, in_flight}` (same
+//   two-`u16` rkyv layout, but now seeded by the new
+//   `GhostOp::SetConstructionCapacity` config op), and `ConstructionSubsystem`
+//   gains a per-world `construction_flights` (`ConstructionFlightArrays` SoA,
+//   empty) — both ride the spatial save via `SpatialSnapshot.construction`, so
+//   the rkyv archive shape changes. `SPATIAL_PROTOCOL_VERSION 27 → 28` bumps in
+//   parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (capacity is
+//   spatial-tier, the born-config `Add` still rides `SegmentOp::Add*`).
+pub const SAVE_VERSION: u32 = 28;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

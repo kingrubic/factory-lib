@@ -3078,6 +3078,9 @@ pub fn build_spatial_world_bundle(
         .world_build_queue(world_id)
         .to_vec();
     let construction_drone_pool = spatial_sim.construction().world_drone_pool(world_id);
+    let construction_flights = spatial_sim
+        .construction()
+        .world_construction_flights(world_id);
 
     // Client-origin pending ghost mutations scheduled for this world but not yet
     // applied (GH #189 G2). Reshipped so a resyncing/late-joining client applies
@@ -3130,6 +3133,7 @@ pub fn build_spatial_world_bundle(
         pending_spatial_segment_mutations,
         construction_build_queue,
         construction_drone_pool,
+        construction_flights,
         pending_ghost_mutations,
         ghost_handle_mappings,
     })
@@ -7723,6 +7727,7 @@ mod tests {
             spatial_bundle.segment_spatial_touching_world.clone(),
             spatial_bundle.construction_build_queue.clone(),
             spatial_bundle.construction_drone_pool,
+            spatial_bundle.construction_flights.clone(),
         );
 
         // Per-world state hashes match — the lockstep oracle for
@@ -7777,6 +7782,7 @@ mod tests {
             spatial_bundle.segment_spatial_touching_world.clone(),
             spatial_bundle.construction_build_queue.clone(),
             spatial_bundle.construction_drone_pool,
+            spatial_bundle.construction_flights.clone(),
         );
 
         // Re-apply the *same* bundle: still REPLACE — segments end up
@@ -7792,6 +7798,7 @@ mod tests {
             spatial_bundle.segment_spatial_touching_world.clone(),
             spatial_bundle.construction_build_queue.clone(),
             spatial_bundle.construction_drone_pool,
+            spatial_bundle.construction_flights.clone(),
         );
         assert_eq!(
             client_universe.world_state_hash(world_id),

@@ -37,7 +37,8 @@ use tracing::info_span;
 use crate::cache::SupplierCache;
 use crate::construction::{
     CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
-    ConstructionOutputs, ConstructionSubsystem, GhostId, GhostState, PendingGhostPlacement,
+    ConstructionFlightArrays, ConstructionOutputs, ConstructionSubsystem, GhostId, GhostState,
+    PendingGhostPlacement,
 };
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::DroneNetwork;
@@ -1045,6 +1046,15 @@ impl SpatialSim {
     /// (`build_spatial_world_bundle`).
     pub fn construction(&self) -> &ConstructionSubsystem {
         &self.construction
+    }
+
+    /// Sets `world`'s construction-drone fleet size — the apply seam for the
+    /// spatial-tier [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp)
+    /// config op (GH #189 G4), called from the shared `apply_wire_ghost_batch`
+    /// on **both** server and every client mirror (replicated, lockstep).
+    /// Sets [`ConstructionDronePool::total`], preserving `in_flight`.
+    pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) {
+        self.construction.set_construction_capacity(world, count);
     }
 
     /// Enqueues a server-origin ghost placement (GH #189 G1). The
@@ -4633,10 +4643,11 @@ impl SpatialSim {
     /// **not** consumed here — the client forwards each self-contained
     /// `CancelOp` to [`Self::queue_cancel`].
     ///
-    /// `construction_build_queue` / `construction_drone_pool` are this
-    /// world's bucket of the construction subsystem (GH #189), applied
-    /// as a per-world REPLACE so a subscribe-driven resync (which skips
-    /// `SpatialUniverseContext`) rehydrates the world's queue + pool.
+    /// `construction_build_queue` / `construction_drone_pool` /
+    /// `construction_flights` are this world's bucket of the construction
+    /// subsystem (GH #189), applied as a per-world REPLACE so a
+    /// subscribe-driven resync (which skips `SpatialUniverseContext`)
+    /// rehydrates the world's queue + pool + in-flight construction flights.
     // The args mirror the destructured `SpatialWorldBundle` per-world
     // fields (active-flights + segment-spatial + the construction
     // bucket) one-for-one; grouping them would diverge from that 1:1
@@ -4651,6 +4662,7 @@ impl SpatialSim {
         segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
         construction_build_queue: Vec<GhostId>,
         construction_drone_pool: Option<ConstructionDronePool>,
+        construction_flights: ConstructionFlightArrays,
     ) {
         // Drop the old segments' scheduler-facing spatial entries in
         // lockstep with the `world.segments.clear()` that
@@ -4709,6 +4721,7 @@ impl SpatialSim {
             world_id,
             construction_build_queue,
             construction_drone_pool,
+            construction_flights,
         );
     }
 
@@ -4851,15 +4864,20 @@ impl SpatialSim {
             .map(|seg_id| (seg_id, self.segment_spatial_clone_or_seeded(seg_id)))
             .collect();
         // Fold the cross-segment construction state for this world (GH
-        // #189): the per-world build queue + construction-drone pool.
-        // Per-ghost rows already ride `segment_repr` via `GhostArrays`;
-        // the queue/pool are not per-segment, so they must be bucketed by
-        // owning world here for the per-world hash to cover all
-        // construction state. Empty for a world with no construction
-        // state → stable bytes, both sides agree.
-        let construction_repr: (Vec<GhostId>, Option<ConstructionDronePool>) = (
+        // #189): the per-world build queue + construction-drone pool +
+        // in-flight construction flights. Per-ghost rows already ride
+        // `segment_repr` via `GhostArrays`; these are not per-segment, so
+        // they must be bucketed by owning world here for the per-world hash
+        // to cover all construction state. Empty for a world with no
+        // construction state → stable bytes, both sides agree.
+        let construction_repr: (
+            Vec<GhostId>,
+            Option<ConstructionDronePool>,
+            ConstructionFlightArrays,
+        ) = (
             self.construction.world_build_queue(world_id).to_vec(),
             self.construction.world_drone_pool(world_id),
+            self.construction.world_construction_flights(world_id),
         );
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&(segment_repr, construction_repr))
             .expect("per-world spatial repr rkyv serialization is infallible");

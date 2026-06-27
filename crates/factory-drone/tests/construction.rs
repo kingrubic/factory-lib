@@ -21,7 +21,8 @@ use factory_drone::mutation::{
     apply_wire_ghost_batch, collect_ghost_referenced_handles, resolve_ghost_cross_batch_refs,
 };
 use factory_drone::{
-    CONSTRUCTION_BUILD_TICKS, ConstructionEvent, GhostArrays, GhostId, GhostState, SpatialSim,
+    CONSTRUCTION_BUILD_TICKS, ConstructionDronePool, ConstructionEvent, ConstructionFlightArrays,
+    GhostArrays, GhostId, GhostState, SpatialSim,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{ScheduledMutationHandle, SegmentId, WorldId};
@@ -970,4 +971,119 @@ fn apply_wire_ghost_batch_cancel_pending_rejected() {
             ghost: GhostIdRef::PendingInScheduled { .. }
         }
     ));
+}
+
+// =============================================================================
+// G4a-i — capacity-limited construction-flight storage + the capacity config op
+// =============================================================================
+
+/// `available()` is `total − in_flight`, saturating (lowering `total` below
+/// `in_flight` yields 0, never underflows).
+#[test]
+fn construction_drone_pool_available_is_total_minus_in_flight() {
+    assert_eq!(ConstructionDronePool::default().available(), 0);
+    assert_eq!(
+        ConstructionDronePool {
+            total: 5,
+            in_flight: 2
+        }
+        .available(),
+        3
+    );
+    assert_eq!(
+        ConstructionDronePool {
+            total: 2,
+            in_flight: 5
+        }
+        .available(),
+        0,
+        "saturating: total below in_flight clamps to 0, no underflow"
+    );
+}
+
+/// The dedicated construction-flight SoA's read-only surface (G4a-i — `push`/
+/// the arrival-advance land in G4a-ii): a freshly-`new()` array is empty.
+#[test]
+fn construction_flight_arrays_empty_surface() {
+    let flights = ConstructionFlightArrays::new();
+    assert!(flights.is_empty());
+    assert_eq!(flights.capacity(), 0);
+    assert_eq!(flights.active_count(), 0);
+    assert_eq!(flights, ConstructionFlightArrays::default());
+}
+
+/// `GhostOp::SetConstructionCapacity` applies as a config-class op: it sets the
+/// world's `ConstructionDronePool.total` (creating the pool entry), allocates no
+/// id_mapping, and carries no per-op failure. A second set overwrites `total`.
+#[test]
+fn apply_wire_ghost_batch_set_construction_capacity() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, _segment) = build_universe_with_segment(&mut spatial);
+    assert_eq!(
+        spatial.construction().world_drone_pool(world),
+        None,
+        "no pool until capacity is set"
+    );
+
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![GhostOp::SetConstructionCapacity { count: 4 }],
+        7,
+    )
+    .unwrap();
+    assert!(outcome.operation_failures.is_empty());
+    assert!(
+        outcome.id_mappings.placements.is_empty(),
+        "a capacity config allocates no ghost id"
+    );
+    assert_eq!(
+        spatial.construction().world_drone_pool(world),
+        Some(ConstructionDronePool {
+            total: 4,
+            in_flight: 0
+        }),
+    );
+
+    // A re-set overwrites `total` (in_flight stays 0 — nothing dispatched yet).
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![GhostOp::SetConstructionCapacity { count: 1 }],
+        9,
+    )
+    .unwrap();
+    assert_eq!(
+        spatial
+            .construction()
+            .world_drone_pool(world)
+            .unwrap()
+            .total,
+        1,
+    );
+}
+
+/// Determinism: a server and a client-mirror applying the identical
+/// `SetConstructionCapacity` op land byte-identical per-world spatial hashes
+/// (the pool rides the per-world checksum).
+#[test]
+fn set_construction_capacity_converges_across_peers() {
+    let mut server = SpatialSim::new();
+    let (su, world, _seg) = build_universe_with_segment(&mut server);
+    let mut client = SpatialSim::new_client_mirror();
+    let (cu, _w, _s) = build_universe_with_segment(&mut client);
+
+    let op = || vec![GhostOp::SetConstructionCapacity { count: 3 }];
+    apply_wire_ghost_batch(&su, &mut server, &(), world, op(), 4).unwrap();
+    apply_wire_ghost_batch(&cu, &mut client, &(), world, op(), 4).unwrap();
+
+    assert_eq!(
+        server.world_state_hash(&su, world),
+        client.world_state_hash(&cu, world),
+        "the replicated pool converges in the per-world spatial checksum",
+    );
 }

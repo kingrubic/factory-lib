@@ -462,32 +462,116 @@ pub struct PendingGhostPlacement {
 /// A world's construction-drone pool (the separate, capacity-limited
 /// construction fleet — *not* the logistics drone reservoir).
 ///
-/// The pool's exact shape (per-world counter vs spatial station-index
-/// column vs a spatial-tier config op) is settled when capacity-limited
-/// dispatch lands (GH #189); for now it carries a minimal counter so the
-/// type, archive shape, and snapshot/hash fold are established. Held as
+/// `total` is the configured fleet size, set by the spatial-tier
+/// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op
+/// (GH #189 G4); `in_flight` counts drones currently dispatched to a ghost.
+/// The number free to dispatch is the derived [`Self::available`]
+/// (`total − in_flight`, saturating — lowering `total` below `in_flight`
+/// leaves `available == 0` until drones return, never underflows). Held as
 /// **spatial-tier** state (never core `StationSpec`) so
 /// `factory_protocol::PROTOCOL_VERSION` is untouched.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ConstructionDronePool {
-    /// Construction drones idle and available to dispatch.
-    pub available: u16,
+    /// Configured construction-drone fleet size for this world.
+    pub total: u16,
     /// Construction drones currently in flight to a ghost.
     pub in_flight: u16,
+}
+
+impl ConstructionDronePool {
+    /// Construction drones free to dispatch (`total − in_flight`, saturating).
+    #[inline]
+    pub fn available(&self) -> u16 {
+        self.total.saturating_sub(self.in_flight)
+    }
+}
+
+/// Lifecycle state of an in-flight construction drone (GH #189).
+///
+/// A construction flight is a round trip: `Outbound` (depot → ghost; the
+/// born-config commit-request is emitted at arrival) then `Returning`
+/// (ghost → depot; the pool slot frees at return). Mirrors the logistics
+/// `DroneFlightState`, but its arrays live on [`ConstructionSubsystem`] (a
+/// dedicated per-world SoA), not inside `DroneNetwork`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum ConstructionFlightState {
+    /// Drone en route to the ghost (born-config `Add` not yet committed).
+    Outbound,
+    /// Drone returning to the depot (build committed at arrival).
+    Returning,
+}
+
+/// SoA storage for a world's in-flight construction-drone flights — the
+/// dedicated, capacity-limited construction fleet's authoritative flight
+/// state (GH #189).
+///
+/// Mirrors the [`FlightArrays`](crate::flight::FlightArrays) /
+/// [`GhostArrays`] SoA-with-sentinels + free-list pattern. The slot index is
+/// the [`FlightId`] (per-world, like logistics `FlightId` is per-network),
+/// carried by the ghost's [`GhostState::Construction`]. The `ghost_ids` column
+/// records the ghost each flight builds — the ABA back-reference a ghost→flight
+/// read validates (`ghost_ids[flight] == ghost`), so a stale
+/// `Construction { flight }` whose slot was reused fails the match. Lives on
+/// [`ConstructionSubsystem`] bucketed per world, so it rides the per-world
+/// `world_state_hash` + resync bundle.
+///
+/// Storage only — allocation + the per-tick arrival-advance are tracked in
+/// GH #189; both are pure functions of prior state, so server + client mirrors
+/// applying the identical sequence stay byte-identical.
+#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct ConstructionFlightArrays {
+    /// The ghost this flight builds — the ABA back-reference. Parallel-indexed.
+    ghost_ids: Vec<GhostId>,
+    /// Tick the drone left the depot.
+    dispatch_ticks: Vec<Ticks>,
+    /// Tick the drone reaches the ghost (the server emits the commit-request).
+    arrival_ticks: Vec<Ticks>,
+    /// Tick the drone returns to the depot (the pool slot frees).
+    return_ticks: Vec<Ticks>,
+    /// Outbound / Returning. Parallel-indexed.
+    states: Vec<ConstructionFlightState>,
+    /// Slot liveness sentinel (a completed flight reads `false`).
+    is_active: Vec<bool>,
+    /// Reusable flight slot indices (free-list).
+    free_slots: Vec<u32>,
+}
+
+impl ConstructionFlightArrays {
+    /// Creates empty construction-flight storage.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of flight slots (live + completed).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.is_active.len()
+    }
+
+    /// Number of live (active) flights.
+    #[inline]
+    pub fn active_count(&self) -> usize {
+        self.is_active.iter().filter(|&&a| a).count()
+    }
+
+    /// True when no flight slots are allocated.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.is_active.is_empty()
+    }
 }
 
 /// Cross-segment construction state owned by `SpatialSim`.
 ///
 /// Holds the parts that are not per-segment: the build queue (Intent
-/// ghosts awaiting a drone) and the construction-drone pool, both
-/// **bucketed by owning world** so they fold into that world's
-/// `world_state_hash` and ride the per-world resync bundle. Per-ghost
-/// rows live per-segment in [`GhostArrays`]; the authoritative
-/// construction flights reuse the existing `FlightArrays` (a
-/// `FlightPurpose::Build` discriminant lands with dispatch behavior).
+/// ghosts awaiting a drone), the construction-drone pool, and the
+/// authoritative in-flight construction flights — all **bucketed by owning
+/// world** so they fold into that world's `world_state_hash` and ride the
+/// per-world resync bundle. Per-ghost rows live per-segment in
+/// [`GhostArrays`].
 ///
-/// No enqueue/dispatch behavior yet — both maps stay empty until ghost
-/// mutation lands (GH #189). The server-only bridge linkage
+/// No enqueue/dispatch behavior yet — the maps stay empty until ghost
+/// mutation + dispatch land (GH #189). The server-only bridge linkage
 /// (`add_handle → ghost`) lives in `factory-server`, is transient, and
 /// is never hashed (clients don't have it); it is not part of this
 /// struct.
@@ -498,6 +582,8 @@ pub struct ConstructionSubsystem {
     build_queue: BTreeMap<WorldId, Vec<GhostId>>,
     /// Per-world construction-drone pool / capacity.
     drone_pools: BTreeMap<WorldId, ConstructionDronePool>,
+    /// Per-world in-flight construction flights (GH #189 G4).
+    construction_flights: BTreeMap<WorldId, ConstructionFlightArrays>,
 }
 
 impl ConstructionSubsystem {
@@ -509,7 +595,9 @@ impl ConstructionSubsystem {
     /// True when no construction state is tracked in any world.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.build_queue.is_empty() && self.drone_pools.is_empty()
+        self.build_queue.is_empty()
+            && self.drone_pools.is_empty()
+            && self.construction_flights.is_empty()
     }
 
     /// A world's build queue (Intent ghosts awaiting a drone), in
@@ -530,15 +618,26 @@ impl ConstructionSubsystem {
         self.drone_pools.get(&world).copied()
     }
 
+    /// A world's in-flight construction flights (GH #189 G4). A cloned
+    /// snapshot for the per-world checksum + resync bundle bucketing;
+    /// empty for a world with no flights.
+    pub fn world_construction_flights(&self, world: WorldId) -> ConstructionFlightArrays {
+        self.construction_flights
+            .get(&world)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Installs a world's resync-bundle construction subset (per-world
     /// REPLACE), dropping the prior entries for that world first. Empty
-    /// inputs leave the world absent from both maps. Called by
+    /// inputs leave the world absent from each map. Called by
     /// `SpatialSim::apply_spatial_world_bundle`.
     pub fn install_world_bundle(
         &mut self,
         world: WorldId,
         queue: Vec<GhostId>,
         pool: Option<ConstructionDronePool>,
+        flights: ConstructionFlightArrays,
     ) {
         if queue.is_empty() {
             self.build_queue.remove(&world);
@@ -553,6 +652,23 @@ impl ConstructionSubsystem {
                 self.drone_pools.remove(&world);
             }
         }
+        if flights.is_empty() {
+            self.construction_flights.remove(&world);
+        } else {
+            self.construction_flights.insert(world, flights);
+        }
+    }
+
+    /// Sets `world`'s construction-drone fleet size
+    /// ([`ConstructionDronePool::total`]) — the apply of the spatial-tier
+    /// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op
+    /// (GH #189 G4). Preserves `in_flight` (drones already dispatched stay out;
+    /// `available()` = `total − in_flight`, saturating). Creates the world's
+    /// pool entry on first set. A pure function of `count`, so server + every
+    /// client mirror applying the identical op at the same `apply_at_tick` keep
+    /// the hashed pool byte-identical.
+    pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) {
+        self.drone_pools.entry(world).or_default().total = count;
     }
 
     /// Adds `ghost` to `world`'s build queue, kept in canonical ascending

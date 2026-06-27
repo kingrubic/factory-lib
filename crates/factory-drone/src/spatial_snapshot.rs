@@ -25,7 +25,9 @@
 //! [`SpatialSim::apply_spatial_universe_context`]: crate::sim::SpatialSim::apply_spatial_universe_context
 //! [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 
-use crate::construction::{ConstructionDronePool, ConstructionSubsystem, GhostId};
+use crate::construction::{
+    ConstructionDronePool, ConstructionFlightArrays, ConstructionSubsystem, GhostId,
+};
 use crate::drone_coord::NetworkOutputs;
 use crate::messages::CancelOp;
 use crate::network::DroneNetwork;
@@ -258,6 +260,11 @@ pub struct SpatialWorldBundle {
     /// the world has none. The per-world bucket of
     /// `ConstructionSubsystem`. Empty until ghost mutation lands (GH #189).
     pub construction_drone_pool: Option<ConstructionDronePool>,
+    /// This world's in-flight construction flights (GH #189 G4). The
+    /// per-world bucket of `ConstructionSubsystem.construction_flights`,
+    /// shipped so a subscribe-driven resync rehydrates the world's
+    /// authoritative construction-flight state. Empty until dispatch lands.
+    pub construction_flights: ConstructionFlightArrays,
     /// Client-originated ghost mutations scheduled for this world but not yet
     /// applied (GH #189 G2). The ghost-family sibling of
     /// `pending_spatial_segment_mutations`; the client rehydrates its
@@ -304,6 +311,10 @@ impl fmt::Debug for SpatialWorldBundle {
                 &self.construction_build_queue.len(),
             )
             .field("construction_drone_pool", &self.construction_drone_pool)
+            .field(
+                "construction_flights",
+                &self.construction_flights.active_count(),
+            )
             .field(
                 "pending_ghost_mutations",
                 &self.pending_ghost_mutations.len(),
