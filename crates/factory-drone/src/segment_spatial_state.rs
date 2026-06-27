@@ -212,10 +212,10 @@ pub struct SegmentSpatialState {
     /// pending dispatches/returns across snapshots.
     scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>,
     /// Per-segment construction-ghost SoA storage (GH #189). Holds the
-    /// renderable row for each ghost this segment originated. Rides the
-    /// existing `segment_spatial` snapshot / resync / per-world-checksum
-    /// plumbing. Read-only storage for now — no allocation behavior yet
-    /// (tracked in GH #189).
+    /// renderable row for each ghost this segment originated, mutated
+    /// through [`Self::ghosts_mut`] by the construction decider / mirror /
+    /// apply seams. Rides the existing `segment_spatial` snapshot / resync
+    /// / per-world-checksum plumbing.
     ghosts: GhostArrays,
     /// Channel-ownership debug counter for
     /// [`Self::drain_scheduler_events_at`].

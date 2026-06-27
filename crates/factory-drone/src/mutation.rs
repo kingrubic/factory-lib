@@ -869,24 +869,58 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 ///
 /// A placed ghost starts in [`GhostState::Intent`], enqueued for a construction
 /// drone; the build-completion tick is set on its **flight** at dispatch (GH #189
-/// G4), not here — this apply seam does not need the batch's apply tick.
+/// G4), not here. The only apply-tick-sensitive step is the G5b
+/// cancel-of-committed-`Add` window predicate, which reads the supplied
+/// `apply_at_tick`.
+///
+/// This is the clock-deriving wrapper for callers without a replicated apply
+/// tick (tests / parity harnesses): it derives `apply_at_tick` as
+/// `current_tick() + 1` (the pre-tick apply slot). The lockstep production
+/// callers (`apply_pending_ghost_mutations_impl` /
+/// `apply_scheduled_ghost_mutations_impl`) call [`apply_wire_ghost_batch_at`]
+/// with the **replicated wire `apply_at_tick`** instead, so the G5b predicate
+/// is a pure function of replicated state regardless of local drain timing.
 pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
     universe: &Universe,
     spatial: &mut SpatialSim,
     ghost_handle_lookup: &H,
     world_id: WorldId,
+    operations: Vec<GhostOp>,
+) -> Result<AppliedGhostOutcome, GhostWireApplyError> {
+    let apply_at_tick = universe.current_tick() + 1;
+    apply_wire_ghost_batch_at(
+        universe,
+        spatial,
+        ghost_handle_lookup,
+        world_id,
+        apply_at_tick,
+        operations,
+    )
+}
+
+/// [`apply_wire_ghost_batch`] with an explicit `apply_at_tick` — the lockstep
+/// entry point both production callers use. `apply_at_tick` is the batch's
+/// **replicated** apply tick (the server's scheduled `apply_at_tick`, broadcast
+/// on `GhostMutationScheduled`), so the G5b cancel-of-committed-`Add` predicate
+/// (`apply_at_tick < add_apply_tick`) is a pure function of replicated state —
+/// server and every client decide identically even if a client were to drain an
+/// overdue bin at a later local tick.
+pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
+    universe: &Universe,
+    spatial: &mut SpatialSim,
+    ghost_handle_lookup: &H,
+    world_id: WorldId,
+    apply_at_tick: Ticks,
     mut operations: Vec<GhostOp>,
 ) -> Result<AppliedGhostOutcome, GhostWireApplyError> {
     if universe.world(world_id).is_none() {
         return Err(GhostWireApplyError::WorldMissing);
     }
-    // This batch's apply tick (GH #189 G5b). Pre-tick ghost mutations apply at
-    // `apply_at_tick = current_tick() + 1` on every peer (server
-    // `apply_pending_ghost_mutations_impl` / client `apply_scheduled_ghost_mutations_impl`
-    // both drain the bin at `current_tick() + 1`), so computing it here is
-    // identical to the value the callers used to drain — the cancel-of-committed-
-    // `Add` window predicate reads it.
-    let apply_tick = universe.current_tick() + 1;
+    // This batch's replicated apply tick (GH #189 G5b) — the cancel-of-committed-
+    // `Add` window predicate reads it. Supplied by the caller (the wire
+    // `apply_at_tick`) rather than recomputed from the local clock, so a client
+    // draining an overdue bin still matches the server's verdict.
+    let apply_tick = apply_at_tick;
     // Echo the PRE-rewrite ops back to the broadcast caller so each participant
     // can run the resolver independently against its own mirror (lockstep) —
     // mirrors the segment family's `broadcast_operations` (lib.rs apply path).

@@ -101,8 +101,8 @@ pub struct SpatialSnapshot {
     /// Cross-segment construction-request (ghost) state (GH #189): the
     /// per-world build queue + construction-drone pool. The whole
     /// (universe-scoped) subsystem rides the save; per-ghost rows ride
-    /// the per-segment `segment_spatial`. Empty until ghost mutation
-    /// lands (GH #189).
+    /// the per-segment `segment_spatial`. Empty for a snapshot with no
+    /// construction state.
     pub construction: ConstructionSubsystem,
 }
 
@@ -187,7 +187,7 @@ pub struct SpatialUniverseContext {
     /// carried in full (universe-scoped, no per-recipient filter) so a
     /// resyncing / late-joining client rehydrates the complete build
     /// queue + construction-drone pool — the disconnect-safety
-    /// guarantee. Empty until ghost mutation lands (GH #189).
+    /// guarantee. Empty for a context with no construction state.
     pub construction: ConstructionSubsystem,
 }
 
@@ -253,17 +253,18 @@ pub struct SpatialWorldBundle {
     /// ghosts awaiting a drone, in canonical ascending [`GhostId`]
     /// order. The per-world bucket of `ConstructionSubsystem`, shipped
     /// so a subscribe-driven resync (which skips `SpatialUniverseContext`)
-    /// rehydrates this world's queue. Empty until ghost mutation lands
-    /// (GH #189).
+    /// rehydrates this world's queue. Empty for a world with no queued
+    /// ghosts.
     pub construction_build_queue: Vec<GhostId>,
     /// This world's construction-drone pool (GH #189), or `None` when
     /// the world has none. The per-world bucket of
-    /// `ConstructionSubsystem`. Empty until ghost mutation lands (GH #189).
+    /// `ConstructionSubsystem`. `None` for a world with no pool configured.
     pub construction_drone_pool: Option<ConstructionDronePool>,
     /// This world's in-flight construction flights (GH #189 G4). The
     /// per-world bucket of `ConstructionSubsystem.construction_flights`,
     /// shipped so a subscribe-driven resync rehydrates the world's
-    /// authoritative construction-flight state. Empty until dispatch lands.
+    /// authoritative construction-flight state. Empty for a world with no
+    /// in-flight construction.
     pub construction_flights: ConstructionFlightArrays,
     /// This world's construction build time in ticks (GH #189 G5), or `0`
     /// when unset. The per-world bucket of

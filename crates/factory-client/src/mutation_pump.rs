@@ -183,10 +183,15 @@ pub(crate) fn apply_scheduled_mutations_impl(
         let segment_id = mutation.segment_id;
         let handle = mutation.handle;
         let request_id = mutation.request_id;
-        // Drop the request_id → handle mapping — the scheduled entry
-        // has terminally transitioned and a later `cancel(request_id)`
-        // would silently hit the server's already-applied branch.
-        request_to_handle.remove(&request_id);
+        // Drop the request_id → handle mapping — the scheduled entry has
+        // terminally transitioned. Guard by handle: `request_id` is
+        // client-local and collides across originators (this client drains
+        // every originator's mutations for lockstep), so an unconditional
+        // remove could delete THIS client's still-live mapping for a
+        // different request (the ghost pump shares this guard).
+        if request_to_handle.get(&request_id) == Some(&handle) {
+            request_to_handle.remove(&request_id);
+        }
 
         // Single source of truth for the apply pipeline lives in
         // `factory-protocol::mutation::apply_wire_segment_batch`. Using it
@@ -279,10 +284,15 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
         let segment_id = mutation.segment_id;
         let request_id = mutation.request_id;
         let handle = mutation.handle;
-        // Drop the request_id → handle mapping — the scheduled entry
-        // has terminally transitioned and a later `cancel(request_id)`
-        // would silently hit the server's already-applied branch.
-        request_to_handle.remove(&request_id);
+        // Drop the request_id → handle mapping — the scheduled entry has
+        // terminally transitioned. Guard by handle: `request_id` is
+        // client-local and collides across originators (this client drains
+        // every originator's mutations for lockstep), so an unconditional
+        // remove could delete THIS client's still-live mapping for a
+        // different request (the ghost pump shares this guard).
+        if request_to_handle.get(&request_id) == Some(&handle) {
+            request_to_handle.remove(&request_id);
+        }
 
         // Single source of truth: same function the server's
         // `apply_pending_spatial_mutations_impl` calls. Load-bearing
@@ -333,9 +343,13 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
 /// server and client apply byte-identical effective ops to byte-identical
 /// spatial state. Load-bearing for lockstep determinism.
 ///
-/// Unlike the spatial sibling, `apply_tick` is passed THROUGH to
-/// `apply_wire_ghost_batch`: it stamps each placed ghost's `wake_at_tick`
-/// (`apply_tick + CONSTRUCTION_BUILD_TICKS`), identical on every peer.
+/// Unlike the spatial sibling, this passes the scheduled entry's **wire
+/// `apply_at_tick`** through to
+/// [`apply_wire_ghost_batch_at`](factory_drone::mutation::apply_wire_ghost_batch_at)
+/// rather than the local `current_tick() + 1`, so the G5b
+/// cancel-of-committed-`Add` predicate stays a pure function of replicated
+/// state even if this client drains an overdue bin (`drain_due_scheduled`
+/// range-drains `tick <= apply_tick`).
 ///
 /// `request_to_handle` cleanup mirrors the spatial/segment pumps. On
 /// `WorldMissing` (the request's world removed between schedule and apply)
@@ -376,8 +390,8 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
         // ghosts too for lockstep), and request_id is client-local + collides
         // across originators (world-scoped, both peers count from 0), so an
         // unconditional remove could delete THIS client's still-live mapping
-        // for a different request. (The spatial/segment pumps share this
-        // pre-existing unconditional pattern; the ghost family fixes it here.)
+        // for a different request. (The segment/spatial pumps apply the same
+        // guard.)
         if request_to_handle.get(&request_id) == Some(&handle) {
             request_to_handle.remove(&request_id);
         }
@@ -388,11 +402,12 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
         // `PendingInScheduled` refs locally (GH #189 G3b). Load-bearing for
         // lockstep determinism (the shared deterministic apply on byte-identical
         // state at the same `apply_at_tick`).
-        match factory_drone::mutation::apply_wire_ghost_batch(
+        match factory_drone::mutation::apply_wire_ghost_batch_at(
             universe,
             spatial,
             &*ghost_handle_mappings,
             world_id,
+            mutation.apply_at_tick,
             mutation.operations,
         ) {
             Ok(outcome) => {

@@ -4829,6 +4829,23 @@ fn run_construction_bridge(
         }
     }
 
+    // Bound the server-only linkage map (GH #189). A ghost whose originating
+    // segment/world is removed while `Building` leaves its born-config `Add`
+    // to fail at apply (segment-missing); that `Add` never reaches Part B, so
+    // its `ghost_add_handles` entry would otherwise leak. Drop any entry whose
+    // segment is gone — the ghost row + flight are already orphan-cleaned on
+    // both peers by `reconcile_construction_orphans`, and a failed/abandoned
+    // `Add` for a removed segment needs no observational event (the ghost is
+    // gone symmetrically). Bounded scan: one entry per in-flight `Building`
+    // ghost.
+    if !server.ghost_add_handles.is_empty() {
+        server.ghost_add_handles.retain(|_, ghost| {
+            universe
+                .world_for_segment(ghost.originating_segment())
+                .is_some()
+        });
+    }
+
     let buckets: BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>> = buckets
         .into_iter()
         .map(|(w, v)| (w, Arc::<[_]>::from(v)))
@@ -5537,13 +5554,18 @@ fn apply_pending_ghost_mutations_impl(
         // earlier in this handle-sorted drain. The view's immutable borrow of
         // `server.handle_index` ends when the call returns, before the mutable
         // `index_transition_applied_ghost` below.
-        match factory_drone::mutation::apply_wire_ghost_batch(
+        // Pass the replicated `apply_tick` (the bin this drain removed, ==
+        // every drained mutation's wire `apply_at_tick`) so the G5b
+        // cancel-of-committed-`Add` predicate is a pure function of replicated
+        // state on every peer.
+        match factory_drone::mutation::apply_wire_ghost_batch_at(
             universe,
             spatial,
             &GhostHandleIndexView {
                 index: &server.handle_index,
             },
             world_id,
+            apply_tick,
             operations,
         ) {
             Ok(outcome) => {

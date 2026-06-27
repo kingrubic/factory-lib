@@ -1487,6 +1487,15 @@ impl SpatialSim {
         let arc = self.segment_spatial.get(&ghost_id.originating_segment())?;
         let guard = arc.lock().expect("spatial lock poisoned");
         let ghosts = guard.ghosts();
+        // Explicit liveness gate. The apply-time ABA check is `is_active &&
+        // generation == stamp`; `state()` already returns `None` for a
+        // tombstoned slot (so the `?` below short-circuits), but `generation()`
+        // returns for a tombstoned-but-in-range slot — gate `is_active`
+        // explicitly so the live-half of the ABA check can't silently vanish if
+        // those accessors ever change.
+        if !ghosts.is_active_slot(ghost_id.sequence) {
+            return None;
+        }
         Some((
             ghosts.generation(ghost_id.sequence)?,
             ghosts.state(ghost_id.sequence)?,
@@ -5214,6 +5223,13 @@ impl crate::composition::ScheduledApplyHook for SpatialSim {
         core: &mut Universe,
         world: WorldId,
     ) -> Option<factory_core::world::RemovedWorldCache> {
+        // Drop this world's construction buckets (build queue / drone pool /
+        // in-flight flights / build time) on BOTH peers, in lockstep with the
+        // replicated world removal (this hook rides the shared
+        // `apply_universe_op`). World-keyed construction state would otherwise
+        // linger after the world is gone, mirroring the drone-state cascade
+        // below. Lockstep-safe: both peers run the identical scrub.
+        self.construction.remove_world(world);
         // Server-only drone cascade BEFORE core drops the world (mirrors
         // the pre-extraction `apply_universe_op` ordering); the mirror's
         // own bookkeeping scrub rides inside `remove_world_cache`.

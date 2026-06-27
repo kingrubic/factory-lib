@@ -9,11 +9,12 @@
 //! scheduled-but-not-functional core entities). This module is the home
 //! of that subsystem inside `factory-drone`, owned by `SpatialSim`.
 //!
-//! **Storage is currently read-only.** This establishes the storage
-//! types and folds the (empty) state into the spatial snapshot / resync
-//! / hash plumbing. Allocation, dispatch, the born-configured-`Add`
-//! bridge, replication, and cancellation are tracked in GH #189; nothing
-//! here mutates the arrays yet.
+//! This module owns the construction subsystem's storage **and** behavior:
+//! the per-segment ghost SoA, the cross-segment build queue /
+//! construction-drone pool / in-flight construction flights, the dispatch
+//! + arrival-advance decider primitives, and the replicated lifecycle
+//! events. All of it folds into the spatial snapshot / resync / hash
+//! plumbing as canonical, replicated state.
 //!
 //! Two storage tiers, mirroring the rest of the spatial subsystem:
 //!
@@ -60,10 +61,10 @@ pub const CONSTRUCTION_BUILD_TICKS: Ticks = 10;
 /// `Ord` is derived: sorts by `segment_index`, then `segment_generation`,
 /// then `sequence` — the canonical build-queue iteration order.
 ///
-/// The precise allocation semantics of `sequence` (and the per-slot
-/// generation that backs the eventual `GhostIdRef::External` ABA check,
-/// stored in the [`GhostArrays`] per-slot generation column) are settled
-/// when ghost storage gains mutation behavior (GH #189).
+/// `sequence` locates the ghost's [`GhostArrays`] slot; the per-slot
+/// generation (stored in the [`GhostArrays`] generation column) backs the
+/// `GhostIdRef::External` ABA check — a stale ref to a reused slot fails
+/// validation at apply.
 #[derive(
     Debug,
     Clone,
@@ -202,8 +203,9 @@ pub struct GhostArrays {
     /// Born-configured target spec the build commits as a
     /// `SegmentOp::Add*`. Parallel-indexed by slot.
     specs: Vec<ConstructionSpec>,
-    /// Per-slot generation, bumped on slot reuse — the ABA stamp the
-    /// eventual `GhostIdRef::External` validates against.
+    /// Per-slot generation, bumped on slot reuse — the ABA stamp
+    /// `GhostIdRef::External` validates against (a stale ref to a reused
+    /// slot fails at apply).
     generations: Vec<u16>,
     /// Slot liveness sentinel (a tombstoned slot reads `false`).
     is_active: Vec<bool>,
@@ -582,9 +584,9 @@ pub enum ConstructionFlightState {
 /// [`ConstructionSubsystem`] bucketed per world, so it rides the per-world
 /// `world_state_hash` + resync bundle.
 ///
-/// Storage only — allocation + the per-tick arrival-advance are tracked in
-/// GH #189; both are pure functions of prior state, so server + client mirrors
-/// applying the identical sequence stay byte-identical.
+/// Allocation + the per-tick arrival-advance are pure functions of prior
+/// state, so server + client mirrors applying the identical sequence stay
+/// byte-identical.
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ConstructionFlightArrays {
     /// The ghost this flight builds — the ABA back-reference. Parallel-indexed.
@@ -743,11 +745,9 @@ impl ConstructionFlightArrays {
 /// per-world resync bundle. Per-ghost rows live per-segment in
 /// [`GhostArrays`].
 ///
-/// No enqueue/dispatch behavior yet — the maps stay empty until ghost
-/// mutation + dispatch land (GH #189). The server-only bridge linkage
-/// (`add_handle → ghost`) lives in `factory-server`, is transient, and
-/// is never hashed (clients don't have it); it is not part of this
-/// struct.
+/// The server-only bridge linkage (`add_handle → ghost`) lives in
+/// `factory-server`, is transient, and is never hashed (clients don't
+/// have it); it is not part of this struct.
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ConstructionSubsystem {
     /// Per-world build queue: Intent ghosts awaiting a construction
@@ -878,6 +878,21 @@ impl ConstructionSubsystem {
         } else {
             self.construction_build_times.insert(world, build_time);
         }
+    }
+
+    /// Drops all of `world`'s construction state — build queue, drone pool,
+    /// in-flight construction flights, and build time. Called when a world is
+    /// removed ([`SpatialSim::on_world_removed`](crate::SpatialSim), via the
+    /// shared `apply_universe_op`) on **both** peers, in lockstep with the
+    /// drone-state cascade, so these per-world buckets don't linger after the
+    /// world is gone — bounding memory and preventing a later world that reuses
+    /// the recycled [`WorldId`] from inheriting a stale pool / build time. A
+    /// no-op for a world with no construction state.
+    pub fn remove_world(&mut self, world: WorldId) {
+        self.build_queue.remove(&world);
+        self.drone_pools.remove(&world);
+        self.construction_flights.remove(&world);
+        self.construction_build_times.remove(&world);
     }
 
     /// Sets `world`'s construction-drone fleet size

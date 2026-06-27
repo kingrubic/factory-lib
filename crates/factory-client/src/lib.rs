@@ -2661,8 +2661,9 @@ pub fn handle_tick_post_sync_phase_inner(
         // OR per-op failure both end the G1 ghost lifecycle) — this MUST
         // mirror the server bridge's Part-B teardown (the same `remove_ghost`,
         // also unconditional); a condition-mismatch between the two would
-        // desync the per-world spatial checksum read below. (G5 adds the
-        // matching re-queue branch on failure to both sides.)
+        // desync the per-world spatial checksum read below. A failed `Add`
+        // is torn down the same way (no re-queue/retry — the server bridge
+        // broadcasts an observational `GhostBuildFailed` instead).
         if let Some(ghost_id) = sim_state.ghost_add_handles.remove(&applied.handle) {
             spatial.remove_ghost(host.universe(), ghost_id);
         }
