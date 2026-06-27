@@ -9397,6 +9397,170 @@ fn construction_ghost_cancel_committed_add_two_clients() {
     }
 }
 
+/// GH #189 G5d (V1 — the #189 HARD requirement): the **placing client can quit
+/// and drones keep building**. Client A places a ghost; once the build is under
+/// way A disconnects; the server keeps ticking and the born-config entity still
+/// materializes; a late-joining client C sees the real entity (no ghost).
+#[test]
+fn construction_ghost_placer_disconnects_build_completes_v1() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    server.spatial_mut().set_construction_capacity(world, 1);
+    server.spatial_mut().set_construction_build_time(world, 8);
+
+    let handle_a = ClientHandle(1);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Client A places a born-config storage (world-scoped, client-origin).
+    let place = factory_drone::mutation::GhostMutationRequest {
+        request_id: 0,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(7, 7),
+        }],
+    };
+    let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(place)),
+    });
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+
+    // Tick until the build is committed (the ghost reached `Building`, so the
+    // place applied + the drone arrived), THEN disconnect A. A's disconnect
+    // cancels only A's *own* scheduled ops; the ghost + the server-origin
+    // born-config `Add` are server-owned and unaffected.
+    let ghost_building = |s: &factory_drone::SpatialSim| -> bool {
+        s.segment_spatial(segment_id)
+            .map(|arc| {
+                matches!(
+                    arc.lock().unwrap().ghosts().state(0),
+                    Some(factory_drone::GhostState::Building { .. })
+                )
+            })
+            .unwrap_or(false)
+    };
+    let mut disconnected = false;
+    let mut built_tick = None;
+    for i in 0..80 {
+        let outs = server.force_tick();
+        if !disconnected {
+            dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        }
+        if !disconnected && ghost_building(server.spatial()) {
+            // The placer quits mid-build.
+            server.process(factory_server::ServerInput::ClientDisconnected { client: handle_a });
+            disconnected = true;
+        }
+        if server.universe().storage_count(segment_id).unwrap() > storage_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+    assert!(
+        disconnected,
+        "the build reached Building and A disconnected"
+    );
+    assert!(
+        built_tick.is_some(),
+        "the build completed on the server AFTER the placer disconnected"
+    );
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "the server built the entity despite the placer leaving"
+    );
+    assert!(
+        server
+            .spatial()
+            .construction()
+            .world_build_queue(world)
+            .is_empty(),
+        "the ghost was torn down on build completion"
+    );
+
+    // A late-joiner sees the real entity + no ghost (the build outlived the placer).
+    let c = join_client_via_snapshot(&mut server, ClientHandle(9), segment_id);
+    assert_server_client_converged(&server, &c, world, "late-joiner after disconnect-build");
+    assert_eq!(
+        c.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "late-joiner C sees the entity the disconnected placer's ghost built"
+    );
+}
+
+/// GH #189 G5d (V3): the SimHost `SpatialSnapshot` save round-trips the full
+/// mid-build construction state — a `Building { add_apply_tick, add_handle }`
+/// ghost, the per-world build time, the pool, and any in-flight flight — so a
+/// reload reflects byte-identical state (the durable-ghost-is-source-of-truth
+/// model). Re-driving the in-flight `Add` after a process restart (re-scheduling
+/// it) is the deferred follow-up; this verifies the *state* survives.
+#[test]
+fn construction_ghost_save_round_trip_mid_building_v3() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    server.spatial_mut().set_construction_capacity(world, 1);
+    server.spatial_mut().set_construction_build_time(world, 12);
+
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        factory_spatial::GlobalPosition::at_origin(7, 7),
+    );
+
+    // Drive until the ghost is `Building` (mid-build: the `Add` is scheduled, not
+    // yet applied).
+    let building_add_apply_tick = |s: &factory_drone::SpatialSim| -> Option<factory_types::Ticks> {
+        s.segment_spatial(segment_id)
+            .and_then(|arc| match arc.lock().unwrap().ghosts().state(0) {
+                Some(factory_drone::GhostState::Building { add_apply_tick, .. }) => {
+                    Some(add_apply_tick)
+                }
+                _ => None,
+            })
+    };
+    let mut snapped = false;
+    for _ in 0..40 {
+        server.force_tick();
+        if let Some(add_apply_tick) = building_add_apply_tick(server.spatial()) {
+            // Save the spatial state mid-Building and round-trip it.
+            let bytes = server
+                .spatial()
+                .to_save_bytes(server.universe())
+                .expect("mid-build spatial save");
+            let (r_universe, r_spatial) =
+                factory_drone::SpatialSim::from_save_bytes(&bytes).expect("reload");
+            assert_eq!(
+                r_spatial.state_hash(&r_universe),
+                server.spatial().state_hash(server.universe()),
+                "mid-build save round-trip is byte-identical"
+            );
+            // The Building ghost + its add_apply_tick + the build time survived.
+            assert_eq!(
+                building_add_apply_tick(&r_spatial),
+                Some(add_apply_tick),
+                "reloaded ghost is Building with the same add_apply_tick"
+            );
+            assert_eq!(
+                r_spatial.construction().world_build_time(world),
+                12,
+                "reloaded build time preserved"
+            );
+            snapped = true;
+            break;
+        }
+    }
+    assert!(
+        snapped,
+        "the ghost reached Building and the mid-build snapshot round-tripped"
+    );
+}
+
 /// Failure-path lockstep (GH #189 G1 — locks the codex-found bug): a
 /// born-config `Add` that applies with a per-op failure must tear the ghost
 /// down on the server bridge (Part B) AND the client (handle-match)

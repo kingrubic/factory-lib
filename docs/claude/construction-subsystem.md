@@ -7,33 +7,49 @@ layers on top of the closed core (GH #189, the "Model C" of that issue). The
 core never holds a ghost; an entity becomes real only at the born-configured
 `SegmentOp::Add*` the drone commits on arrival.
 
-> **Status: in active development (#189).** This doc captures the **as-built
-> shape** (G0–G4b) and a **forward-direction sketch** (powered depots,
+> **Status: landed (#189 complete, G0–G5).** This doc is the enduring
+> architecture for the construction-request subsystem. It captures the
+> **as-built shape** (G0–G5) and a **forward-direction sketch** (powered depots,
 > per-dispatch routing, materials) that is **not yet built** and **not locked**.
-> The authoritative in-flight detail lives in `~/.claude/plans/` (the #189 plan
-> `stateful-plotting-pearl.md` + the design `issue189-g4-design.md`); the
-> enduring architecture distils here on workstream completion.
+> The one deliberately-deferred follow-up is the *server-process-restart re-drive*
+> (re-scheduling a `Building` ghost's born-config `Add` after a SimHost reload —
+> see [Save / restart](#save--restart-the-durable-ghost-model)).
 
-## As-built (G0–G4b)
+## As-built (G0–G5)
 
 Owned by `SpatialSim` in `factory-drone`, layered on the closed core; clients
 are **pure mirrors** (they never run dispatch — every authoritative decision is
 server-side and broadcast, applied at the broadcast tick).
 
 - **Ghost** — a `GhostId` (segment-embedding, RequestId-style) addressing a
-  per-segment `GhostArrays` SoA row on `SegmentSpatialState`:
-  `state: GhostState{Intent | Construction{flight: FlightId}}`, `coords`
-  (build destination), `target_segment`, born-config `spec: ConstructionSpec`,
-  per-slot ABA `generation`. Rides the existing `segment_spatial` snapshot /
-  resync / per-world-checksum plumbing.
+  per-segment `GhostArrays` SoA row on `SegmentSpatialState`. The lifecycle is
+  `state: GhostState{ Intent | Construction{flight: FlightId} | Building{add_apply_tick, add_handle} }`
+  (G5 adds `Building`: the drone has arrived and the born-config `Add` is
+  scheduled). Plus `coords` (build destination), `target_segment`, born-config
+  `spec: ConstructionSpec`, per-slot ABA `generation`. Rides the existing
+  `segment_spatial` snapshot / resync / per-world-checksum plumbing. The
+  `Building.add_handle` is the handle-match teardown linkage carried **on the
+  hashed row** (server-allocated + broadcast, so byte-identical on every peer),
+  so a resyncing / late-joining client rebuilds its teardown index from the
+  installed rows (the side map is learned only from live `GhostCommitting` and
+  cleared on resync — see [Save / restart](#save--restart-the-durable-ghost-model)).
 - **`ConstructionSubsystem`** (cross-segment, per-world): the build queue
-  (Intent ghosts in ascending `GhostId` order), the drone pool, and the
-  in-flight construction flights — all bucketed by owning world for the
-  per-world checksum + resync bundle.
+  (Intent ghosts in ascending `GhostId` order), the drone pool, the in-flight
+  construction flights, and the per-world **build time** (G5) — all bucketed by
+  owning world for the per-world checksum + resync bundle.
 - **`ConstructionDronePool {total, in_flight}`** — an **abstract counter**, not
   a fleet of positioned drones. `total` is seeded by the spatial-tier
   `GhostOp::SetConstructionCapacity` config op (capacity is spatial-tier, never
   core `StationSpec` — keeps `factory_protocol::PROTOCOL_VERSION` untouched).
+- **Build time** (G5) — a per-world `construction_build_times` (set by the
+  spatial-tier `GhostOp::SetConstructionBuildTime{ticks}` config op, default 0 ≡
+  absent, hash-invariant): the ticks the born-config `Add` is delayed *after* the
+  drone arrives, before the entity materializes. The bridge passes it as the
+  `schedule_server_mutation` delay (clamped up to the apply floor), so the `Add`
+  applies at `add_apply_tick = arrival + 1 + max(build_time, floor)`. A larger
+  build time opens the cancel-of-committed-`Add` window; `build_time ≤ floor`
+  closes it (the cancel can't outrun the apply — "build time < network latency ⇒
+  no cancel").
 - **`ConstructionFlightArrays`** — a per-world SoA of **pure tick-stamps**:
   `{ghost_ids, dispatch_ticks, arrival_ticks, return_ticks, states:
   Outbound|Returning}`. A flight is a *schedule*, not a trajectory — no drone
@@ -53,10 +69,19 @@ server-side and broadcast, applied at the broadcast tick).
 - **The two-layer bridge** (`factory-server`): `SpatialSim` sits below
   `factory-server` and its `Addon` hooks only get `&Universe`, so it cannot
   `schedule_server_mutation`. It *emits* commit-requests on a
-  `take_construction_outputs()` channel; the server drains them the same tick,
-  schedules the born-config `Add`, tracks `add_handle → ghost`, and the ghost is
-  dropped by **handle-match** when the `Add` applies (same tick the real entity
-  appears → no flicker).
+  `take_construction_outputs()` channel; the server drains them the same tick
+  (after `CompositionDriver::run`, before the per-world checksum), schedules the
+  born-config `Add` (at `delay = build_time`), transitions the ghost
+  `Construction → Building{add_apply_tick, add_handle}` (broadcast on
+  `GhostCommitting`, mirrored client-side — the same replicated-transition slot as
+  `GhostDispatched`), tracks `add_handle → ghost`, and the ghost is dropped by
+  **handle-match** when the `Add` applies (same tick the real entity appears → no
+  flicker). On a per-op-failed `Add` (validated: only non-transient modes — an
+  invalid slot-limit config id or a stale embedded ref) the handle-match teardown
+  still drops the ghost (no entity built) and the bridge broadcasts an
+  **observational** `ConstructionEvent::GhostBuildFailed{AddFailed}`
+  (`ClientOutput::GhostBuildFailed`) — no re-queue/retry (a re-fire of the
+  identical broken `Add` has no consumer).
 - **Lockout** (G3/G4a/G4b): config/cancel are apply-time checks over replicated
   flight + `GhostState` in the shared `apply_wire_ghost_batch`. Allowed while the
   ghost is `Intent` OR while its construction drone is still `Outbound`
@@ -70,14 +95,58 @@ server-side and broadcast, applied at the broadcast tick).
   commit reads (flight/pool untouched). The cancel/arrival tick boundary is clean
   iff `apply_at_tick <= arrival_tick + 1` (applied in `pre_core` step-1 at
   `current == arrival` the flight is still `Outbound`, so the cancel beats +
-  suppresses the step-2 commit). The hard in-flight-`Add` dispositions (cancel of
-  a committed `Add`, re-queue, occupied-tile, drone-loss) stay the **G5** matrix.
+  suppresses the step-2 commit).
+- **Cancel-of-committed-`Add`** (G5b, best-effort): once the drone arrives (the
+  ghost is `Building{add_apply_tick}`), a `CancelGhost` may still cancel the
+  scheduled `Add` **iff `cancel_op.apply_at_tick < add_apply_tick`** (the `Add`
+  not yet applied) — a replicated predicate (both operands are replicated/hashed,
+  so every peer decides identically). At/after the boundary the build won the race
+  → `CancelLocked` (the `Add`, a Segment mutation, drains before the ghost-slot
+  cancel in the same pre-tick call). When allowed, the `CancelGhost` apply drops
+  the ghost row (replicated, both peers) and the server bridge `cancel_scheduled`s
+  the born-config `Add` (a tick-aligned `BroadcastCancelled` clients ingest to drop
+  the scheduled `Add` — it never applies on any peer). The predicate guarantees the
+  `Add` is still scheduled when the bridge runs, so the cancel cannot be `TooLate`.
+  `Configure`-while-`Building` is always locked (the spec was baked into the commit
+  at arrival). The "hard `Add`-disposition" matrix items that *collapsed* under
+  validation — re-queue / bounded retry / occupied-tile (the core `Add` never fails
+  on occupancy — upper-layer; the real failures are non-transient) and drone-loss
+  (the pool is an abstract counter, no positioned drone) — are non-goals, replaced
+  by the unconditional drop + the `GhostBuildFailed` event.
 
 The determinism cut that disciplines all of it: **anything feeding
 `arrival_tick` / `return_tick` / the born-config `Add` / pool capacity is sim
 state (server-decided + broadcast, or a pure function of replicated state);
 anything purely visual (a drone's position between ticks, the path shape) is
 client state.**
+
+## Save / restart (the durable-ghost model)
+
+The full construction state — ghost rows (incl. `Building`), build queue, pool,
+build time, and in-flight flights — is canonical `segment_spatial` /
+`ConstructionSubsystem` state, so it folds into the per-world checksum and rides
+the snapshot / resync / save plumbing. Two distinct safety levels (both verified
+by the G5 test matrix, `factory-server/tests/client_server_integration.rs`):
+
+- **Client disconnect (the #189 hard requirement) — MET.** The placing client can
+  quit while the server keeps running; the ghost + the server-origin born-config
+  `Add` are server-owned (a client's disconnect cancels only *its own* scheduled
+  ops), so the build completes and a late-joiner sees the entity (`..._placer_disconnects_build_completes_v1`).
+- **Late-join / resync rehydration — MET.** A client joining mid-`Building`
+  rehydrates the full state and rebuilds its handle-match teardown index from the
+  installed `Building` rows (the `add_handle` is on the hashed row; the side map
+  is learned only from live `GhostCommitting` and cleared on resync). Without the
+  rebuild the late-joiner keeps the ghost after the server drops it → checksum
+  divergence (`..._late_join_mid_building_tears_down_two_clients`).
+- **Server-process restart re-drive — durable-ghost model documented; the rebuild
+  is the deferred follow-up.** `factory-server` has no save surface (save is
+  SimHost-only); the `SpatialSnapshot` round-trips the mid-`Building` state
+  byte-identically (`..._save_round_trip_mid_building_v3`), but the transient
+  scheduled `Add` (in the `ServerSubsystem` sidecar) is not saved. On a reload the
+  durable `Building` ghost is the **source of truth**; re-driving its build means
+  the server re-schedules a *fresh* born-config `Add` (a new handle) for a
+  `Building` ghost whose entity is absent. That re-emit is the one deliberately
+  deferred #189 item (the build-time parameter widens the window it covers).
 
 ## Forward direction (sketch — not built, not locked)
 
@@ -173,6 +242,11 @@ content** (storage types behind the seam). Same split as the rest of
 - `docs/claude/spatial-boundary.md` / `docs/claude/drone-subsystem.md` — the
   logistics flight schedule + the `active_flights`/`FlightInfo` render-mirror
   pattern this subsystem mirrors.
-- `~/.claude/plans/issue189-g4-design.md` §7 — the G4b cancel/configure-while-
-  Outbound recall design + the four "Option C" (turn-around-on-cancel)
-  forward-compat guardrails on the recall.
+- `docs/claude/overlay.md` — the render-side overlay + the handle-match teardown
+  pattern this subsystem reuses for the ghost-drop (GH #189 lands here from
+  overlay's #176-Phase-2 cancellation).
+- `docs/claude/reconfiguration-lockout.md` — the scheduled-mutation
+  cancel/lockout discipline the ghost config/cancel lockout mirrors.
+- GH #189 (closed) — the design history (G0–G5): the two-layer bridge, the
+  cancel-of-committed-`Add` window, the G4b "Option C" (turn-around-on-cancel)
+  forward-compat guardrails on the recall seam, and the deferred restart re-drive.

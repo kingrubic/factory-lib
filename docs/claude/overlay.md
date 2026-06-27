@@ -319,8 +319,10 @@ fully-configured ghost from the captured spec for the entire pre-apply window wi
 machinery. This registry covers only the brief in-flight (apply-latency) window of a
 **submitted core `Add`**; long-lived ghosts that construction drones build out over time —
 surviving the placing client's disconnect, visible to all clients — are a separate
-server-authoritative subsystem ([#189](https://github.com/richkcho/factory-lib/issues/189)),
-not this layer.
+server-authoritative subsystem ([#189](https://github.com/richkcho/factory-lib/issues/189),
+landed — see [construction-subsystem.md](construction-subsystem.md)), not this layer. That
+subsystem **reuses this layer's handle-match teardown** for its ghost-drop (the ghost and the
+born entity coincide at the `Add`'s apply tick → no flicker).
 
 ## Detecting transitions (edge-triggered)
 
