@@ -2259,7 +2259,6 @@ pub fn tick_sim_inner(
                     spec,
                     coords,
                     target_segment,
-                    wake_at_tick,
                 } => {
                     spatial.mirror_apply_ghost_placed(
                         *ghost_id,
@@ -2267,19 +2266,43 @@ pub fn tick_sim_inner(
                         spec.as_ref().clone(),
                         *coords,
                         *target_segment,
-                        *wake_at_tick,
+                    );
+                }
+                ConstructionEvent::GhostDispatched {
+                    ghost_id,
+                    world,
+                    flight,
+                    dispatch_tick,
+                    arrival_tick,
+                    return_tick,
+                } => {
+                    // Mirror the server's pool-limited dispatch (GH #189 G4):
+                    // push the identical `Outbound` flight (free-list lockstep ⇒
+                    // same `FlightId`, cross-checked against `flight`), bump the
+                    // pool's `in_flight`, drop the ghost from the build queue, and
+                    // flip it `Intent → Construction { flight }` — the same
+                    // replicated build-start transition the config-/cancel-lockout
+                    // predicate reads. The client's `pre_core`
+                    // `advance_construction_flights` (ungated) then advances this
+                    // flight every tick, in lockstep with the server.
+                    spatial.mirror_apply_ghost_dispatched(
+                        *ghost_id,
+                        *world,
+                        *flight,
+                        *dispatch_tick,
+                        *arrival_tick,
+                        *return_tick,
                     );
                 }
                 ConstructionEvent::GhostCommitting {
                     ghost_id,
                     add_handle,
                 } => {
+                    // Handle-link only (GH #189 G4): the ghost already went
+                    // `Construction` at its `GhostDispatched`, so this records
+                    // only the `add_handle → ghost` link for the later
+                    // handle-match teardown.
                     sim_state.ghost_add_handles.insert(*add_handle, *ghost_id);
-                    // Mirror the server bridge's replicated build-start
-                    // transition (GH #189 G3): the same `Intent → Construction`
-                    // set on this `GhostCommitting`, so the config-/cancel-
-                    // lockout predicate stays byte-identical with the server.
-                    spatial.mark_ghost_constructing(*ghost_id);
                 }
             }
         }

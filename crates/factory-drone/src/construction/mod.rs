@@ -34,12 +34,17 @@ use std::collections::BTreeMap;
 
 use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
-use factory_types::{FlightId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
+use factory_types::{FlightId, ScheduledMutationHandle, SegmentId, Ticks, WorldId, tick_is_after};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-/// Fixed build duration for the G1 timer model (ticks from placement to
-/// build-completion). G4 replaces this fixed timer with a capacity-limited
-/// construction-drone flight whose travel time sets the completion tick.
+/// Fixed one-way construction-drone flight duration (GH #189 G4): ticks from
+/// dispatch to arrival (the born-config commit fires at arrival) and again from
+/// arrival to return (the pool slot frees at return). The *dynamic* build time
+/// falls out of pool capacity + the queue — a ghost waits for a free drone, then
+/// its flight's fixed travel time sets the completion tick. A distance-based
+/// travel time (depot→ghost via the spatial metric) is a clean future refinement
+/// — the arrival/return ticks are already absolute + replicated, so a variable
+/// duration needs no determinism change.
 pub const CONSTRUCTION_BUILD_TICKS: Ticks = 10;
 
 /// Globally-unique construction-ghost identifier.
@@ -179,11 +184,6 @@ pub struct GhostArrays {
     /// Born-configured target spec the build commits as a
     /// `SegmentOp::Add*`. Parallel-indexed by slot.
     specs: Vec<ConstructionSpec>,
-    /// Scheduled build-completion tick (the G1 fixed timer). The server
-    /// fires the build when its tick reaches this; replicated + hashed so
-    /// the per-world checksum covers the build schedule even though only
-    /// the server acts on it (mirrors hold it passively).
-    wake_at_ticks: Vec<Ticks>,
     /// Per-slot generation, bumped on slot reuse — the ABA stamp the
     /// eventual `GhostIdRef::External` validates against.
     generations: Vec<u16>,
@@ -227,7 +227,6 @@ impl GhostArrays {
         spec: ConstructionSpec,
         coords: GlobalPosition,
         target_segment: SegmentId,
-        wake_at_tick: Ticks,
     ) -> u32 {
         if let Some(slot) = self.free_slots.pop() {
             let i = slot as usize;
@@ -235,7 +234,6 @@ impl GhostArrays {
             self.coords[i] = coords;
             self.target_segments[i] = target_segment;
             self.specs[i] = spec;
-            self.wake_at_ticks[i] = wake_at_tick;
             // Bump on reuse so a stale `GhostIdRef` to the prior occupant
             // of this slot fails ABA validation.
             self.generations[i] = self.generations[i].wrapping_add(1);
@@ -247,7 +245,6 @@ impl GhostArrays {
             self.coords.push(coords);
             self.target_segments.push(target_segment);
             self.specs.push(spec);
-            self.wake_at_ticks.push(wake_at_tick);
             self.generations.push(0);
             self.is_active.push(true);
             slot
@@ -278,8 +275,8 @@ impl GhostArrays {
 
     /// Whole-spec replace of a live ghost's born-config target (GH #189 G3
     /// `ConfigureGhost`). Replaces the `specs` column at `sequence`; leaves
-    /// `coords` / `target_segment` / `wake_at_tick` / `state` untouched (the
-    /// ghost neither moves nor re-times — only its build payload changes). A
+    /// `coords` / `target_segment` / `state` untouched (the ghost neither moves
+    /// nor changes lifecycle — only its build payload changes). A
     /// pure function of prior array state, so server + every client mirror
     /// applying the identical configure stay byte-identical (lockstep). A
     /// no-op returning `false` on an out-of-range / tombstoned slot (the
@@ -326,12 +323,6 @@ impl GhostArrays {
     pub fn target_segment(&self, sequence: u32) -> Option<SegmentId> {
         self.is_active_slot(sequence)
             .then(|| self.target_segments[sequence as usize])
-    }
-
-    /// The scheduled build-completion tick for a live ghost slot.
-    pub fn wake_at_tick(&self, sequence: u32) -> Option<Ticks> {
-        self.is_active_slot(sequence)
-            .then(|| self.wake_at_ticks[sequence as usize])
     }
 
     /// The lifecycle state for a live ghost slot.
@@ -381,8 +372,30 @@ pub enum ConstructionEvent {
         coords: GlobalPosition,
         /// Target segment where the born-config `Add` commits.
         target_segment: SegmentId,
-        /// Scheduled build-completion tick (the G1 fixed timer).
-        wake_at_tick: Ticks,
+    },
+    /// A construction drone was dispatched to build a ghost (GH #189 G4):
+    /// the server's pool-limited dispatch flipped the ghost
+    /// `Intent → Construction { flight }`, created the in-flight
+    /// [`ConstructionFlightArrays`] row, incremented the pool's `in_flight`,
+    /// and dropped the ghost from the build queue. Every client mirror applies
+    /// the identical transition (the deterministic free-list keeps the
+    /// `flight` slot in lockstep; the broadcast `flight` is the cross-check),
+    /// so the hashed construction state converges. The build completes at
+    /// `arrival_tick` (when the drone reaches the ghost — the born-config `Add`
+    /// is scheduled then); the pool slot frees at `return_tick`.
+    GhostDispatched {
+        ghost_id: GhostId,
+        /// Owning world (the build-queue / pool / flight bucket key).
+        world: WorldId,
+        /// The allocated construction-flight slot
+        /// (carried by [`GhostState::Construction`]).
+        flight: FlightId,
+        /// Tick the drone left the depot.
+        dispatch_tick: Ticks,
+        /// Tick the drone reaches the ghost (the born-config `Add` is scheduled).
+        arrival_tick: Ticks,
+        /// Tick the drone returns to the depot (the pool slot frees).
+        return_tick: Ticks,
     },
     /// A ghost's build started: the server scheduled the born-config
     /// `Add` under `add_handle`. **No hashed effect** — the client records
@@ -428,14 +441,17 @@ pub struct ConstructionOutputs {
     /// Ghosts placed this tick, as ready-to-broadcast
     /// [`ConstructionEvent::GhostPlaced`] events.
     pub placements: Vec<ConstructionEvent>,
+    /// Construction-drone dispatches this tick, as ready-to-broadcast
+    /// [`ConstructionEvent::GhostDispatched`] events (GH #189 G4).
+    pub dispatches: Vec<ConstructionEvent>,
     /// Build-completions this tick — each drives one born-config `Add`.
     pub commits: Vec<ConstructionCommitRequest>,
 }
 
 impl ConstructionOutputs {
-    /// `true` iff no placements and no commits were decided this tick.
+    /// `true` iff no placements, dispatches, or commits were decided this tick.
     pub fn is_empty(&self) -> bool {
-        self.placements.is_empty() && self.commits.is_empty()
+        self.placements.is_empty() && self.dispatches.is_empty() && self.commits.is_empty()
     }
 }
 
@@ -558,6 +574,106 @@ impl ConstructionFlightArrays {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.is_active.is_empty()
+    }
+
+    /// Allocates a construction-flight row (free-list reuse). The slot index
+    /// is the returned [`FlightId`] — a pure function of prior array state, so
+    /// server + every client mirror replaying the identical dispatch order keep
+    /// the free-list, slot indices, and columns byte-identical (the broadcast
+    /// `FlightId` is the cross-check). See the type-level contract.
+    pub fn push(
+        &mut self,
+        ghost: GhostId,
+        dispatch_tick: Ticks,
+        arrival_tick: Ticks,
+        return_tick: Ticks,
+        state: ConstructionFlightState,
+    ) -> FlightId {
+        let slot = if let Some(slot) = self.free_slots.pop() {
+            let i = slot as usize;
+            self.ghost_ids[i] = ghost;
+            self.dispatch_ticks[i] = dispatch_tick;
+            self.arrival_ticks[i] = arrival_tick;
+            self.return_ticks[i] = return_tick;
+            self.states[i] = state;
+            self.is_active[i] = true;
+            slot
+        } else {
+            let slot = self.states.len() as u32;
+            self.ghost_ids.push(ghost);
+            self.dispatch_ticks.push(dispatch_tick);
+            self.arrival_ticks.push(arrival_tick);
+            self.return_ticks.push(return_tick);
+            self.states.push(state);
+            self.is_active.push(true);
+            slot
+        };
+        FlightId(slot)
+    }
+
+    /// Tombstones a flight row and frees its slot for reuse. Idempotent: a no-op
+    /// returning `false` on an out-of-range / already-completed slot. Columns are
+    /// left as residue (overwritten on the next [`Self::push`] reuse); both peers
+    /// leave the same residue, so equality / hash stay in lockstep.
+    pub fn remove(&mut self, flight: FlightId) -> bool {
+        let i = flight.0 as usize;
+        if i >= self.is_active.len() || !self.is_active[i] {
+            return false;
+        }
+        self.is_active[i] = false;
+        self.free_slots.push(flight.0);
+        true
+    }
+
+    /// True if `flight` addresses a live (active) flight slot.
+    #[inline]
+    pub fn is_active_slot(&self, flight: FlightId) -> bool {
+        let i = flight.0 as usize;
+        i < self.is_active.len() && self.is_active[i]
+    }
+
+    /// Sets a live flight's [`ConstructionFlightState`] (the
+    /// `Outbound → Returning` arrival transition). No-op returning `false` on a
+    /// out-of-range / completed slot.
+    pub fn set_state(&mut self, flight: FlightId, state: ConstructionFlightState) -> bool {
+        if !self.is_active_slot(flight) {
+            return false;
+        }
+        self.states[flight.0 as usize] = state;
+        true
+    }
+
+    /// The ghost a live flight builds (the ABA back-reference), or `None` for an
+    /// out-of-range / completed slot.
+    pub fn ghost_id(&self, flight: FlightId) -> Option<GhostId> {
+        self.is_active_slot(flight)
+            .then(|| self.ghost_ids[flight.0 as usize])
+    }
+
+    /// A live flight's [`ConstructionFlightState`], or `None`.
+    pub fn state(&self, flight: FlightId) -> Option<ConstructionFlightState> {
+        self.is_active_slot(flight)
+            .then(|| self.states[flight.0 as usize])
+    }
+
+    /// A live flight's arrival tick (when the born-config commit fires), or `None`.
+    pub fn arrival_tick(&self, flight: FlightId) -> Option<Ticks> {
+        self.is_active_slot(flight)
+            .then(|| self.arrival_ticks[flight.0 as usize])
+    }
+
+    /// A live flight's return tick (when the pool slot frees), or `None`.
+    pub fn return_tick(&self, flight: FlightId) -> Option<Ticks> {
+        self.is_active_slot(flight)
+            .then(|| self.return_ticks[flight.0 as usize])
+    }
+
+    /// Iterates the [`FlightId`] of every live flight in ascending slot order —
+    /// the deterministic per-tick advance order.
+    pub fn active_flight_ids(&self) -> impl Iterator<Item = FlightId> + '_ {
+        (0..self.is_active.len() as u32)
+            .filter(|&s| self.is_active[s as usize])
+            .map(FlightId)
     }
 }
 
@@ -703,5 +819,171 @@ impl ConstructionSubsystem {
     /// deterministic scan order for the build-timer decider.
     pub fn iter_build_queue(&self) -> impl Iterator<Item = (WorldId, &[GhostId])> {
         self.build_queue.iter().map(|(w, q)| (*w, q.as_slice()))
+    }
+
+    /// The worlds with a non-empty build queue, in ascending [`WorldId`] order
+    /// — the deterministic outer scan of the dispatch loop. Collected (not
+    /// borrowed) so the caller can mutate the queue / pool / flights while
+    /// iterating.
+    pub fn worlds_with_build_queue(&self) -> Vec<WorldId> {
+        self.build_queue.keys().copied().collect()
+    }
+
+    /// Dispatches a construction drone to `world`'s next queued ghost (GH #189
+    /// G4), **server-side**: if the world has a free drone
+    /// ([`ConstructionDronePool::available`] `> 0`) and a non-empty queue, pops
+    /// the first (smallest-[`GhostId`]) ghost, pushes an `Outbound`
+    /// [`ConstructionFlightArrays`] row, increments the pool's `in_flight`, and
+    /// returns `(ghost, flight)` for the caller to flip the ghost
+    /// `Intent → Construction { flight }` + emit `GhostDispatched`. Returns
+    /// `None` when no drone is free or the queue is empty. A pure function of
+    /// prior state ⇒ byte-identical on a re-run (seq == par).
+    pub fn dispatch_next(
+        &mut self,
+        world: WorldId,
+        dispatch_tick: Ticks,
+        arrival_tick: Ticks,
+        return_tick: Ticks,
+    ) -> Option<(GhostId, FlightId)> {
+        if self
+            .drone_pools
+            .get(&world)
+            .map(|p| p.available())
+            .unwrap_or(0)
+            == 0
+        {
+            return None;
+        }
+        let queue = self.build_queue.get_mut(&world)?;
+        let ghost = *queue.first()?;
+        queue.remove(0); // ascending order preserved; it's flying now, not waiting
+        if queue.is_empty() {
+            self.build_queue.remove(&world);
+        }
+        let flight = self.construction_flights.entry(world).or_default().push(
+            ghost,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+            ConstructionFlightState::Outbound,
+        );
+        // The pool exists + has capacity (checked above); the increment can't
+        // overflow `available()`'s saturating floor.
+        self.drone_pools
+            .get_mut(&world)
+            .expect("pool checked present above")
+            .in_flight += 1;
+        Some((ghost, flight))
+    }
+
+    /// Mirror-side application of a broadcast `GhostDispatched` (GH #189 G4):
+    /// the client replays the server's dispatch — drop `ghost` from `world`'s
+    /// queue, push the identical `Outbound` flight (the deterministic free-list
+    /// ⇒ same slot as the server's; the returned [`FlightId`] is cross-checked
+    /// against the broadcast `flight`), and increment the pool's `in_flight`.
+    /// No capacity check (the server already decided). A pure function of prior
+    /// state, so the hashed construction state stays byte-identical with the
+    /// server.
+    pub fn dispatch_mirror(
+        &mut self,
+        world: WorldId,
+        ghost: GhostId,
+        dispatch_tick: Ticks,
+        arrival_tick: Ticks,
+        return_tick: Ticks,
+    ) -> FlightId {
+        self.remove_build(world, ghost);
+        let flight = self.construction_flights.entry(world).or_default().push(
+            ghost,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+            ConstructionFlightState::Outbound,
+        );
+        self.drone_pools.entry(world).or_default().in_flight += 1;
+        flight
+    }
+
+    /// Advances every world's in-flight construction flights against `current`
+    /// (GH #189 G4), run on **both** peers (ungated): flips an `Outbound`
+    /// flight to `Returning` once it reaches the ghost
+    /// (`current >= arrival_tick`), and completes a `Returning` flight once it
+    /// reaches the depot (`current >= return_tick`) — freeing the drone
+    /// (`pool.in_flight -= 1`) and the flight slot. Returns the
+    /// `(world, ghost)` of every flight that **arrived** this tick (flipped
+    /// `Outbound → Returning`), so the server can emit its born-config
+    /// commit-request reading the ghost's current spec; the client ignores the
+    /// return value (the state mutations above are the replicated effect). A
+    /// pure function of prior state + `current`, so both peers stay
+    /// byte-identical.
+    pub fn advance_flights(&mut self, current: Ticks) -> Vec<(WorldId, GhostId)> {
+        let mut arrived: Vec<(WorldId, GhostId)> = Vec::new();
+        for (world, flights) in self.construction_flights.iter_mut() {
+            let mut completed: u16 = 0;
+            for flight in flights.active_flight_ids().collect::<Vec<_>>() {
+                match flights.state(flight) {
+                    Some(ConstructionFlightState::Outbound) => {
+                        let arrival = flights
+                            .arrival_tick(flight)
+                            .expect("active flight has an arrival tick");
+                        if !tick_is_after(arrival, current) {
+                            flights.set_state(flight, ConstructionFlightState::Returning);
+                            arrived.push((
+                                *world,
+                                flights.ghost_id(flight).expect("active flight has a ghost"),
+                            ));
+                        }
+                    }
+                    Some(ConstructionFlightState::Returning) => {
+                        let ret = flights
+                            .return_tick(flight)
+                            .expect("active flight has a return tick");
+                        if !tick_is_after(ret, current) {
+                            flights.remove(flight);
+                            completed += 1;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if completed > 0
+                && let Some(pool) = self.drone_pools.get_mut(world)
+            {
+                pool.in_flight = pool.in_flight.saturating_sub(completed);
+            }
+        }
+        arrived
+    }
+
+    /// Drops orphaned construction entries whose originating segment is no
+    /// longer live (GH #189 G4 §9), run on **both** peers (ungated) right after
+    /// segment reconcile: removes dead-segment ghosts from every build queue
+    /// (else the dispatch loop's `first()` could pick a vanished ghost and
+    /// **stall**) and tombstones dead-segment in-flight flights, freeing the
+    /// pool (`in_flight -= 1`) per dropped flight. `segment_live(seg)` is `true`
+    /// iff `seg` is still a live segment in core. Both peers apply the same
+    /// replicated segment removal, so the cleanup is byte-identical.
+    pub fn reconcile_orphans(&mut self, mut segment_live: impl FnMut(SegmentId) -> bool) {
+        // Intent orphans: drop dead-segment ghosts from each world's queue.
+        for queue in self.build_queue.values_mut() {
+            queue.retain(|g| segment_live(g.originating_segment()));
+        }
+        self.build_queue.retain(|_, q| !q.is_empty());
+        // Construction orphans: tombstone dead-segment flights, freeing the pool.
+        for (world, flights) in self.construction_flights.iter_mut() {
+            let mut freed: u16 = 0;
+            for flight in flights.active_flight_ids().collect::<Vec<_>>() {
+                let ghost = flights.ghost_id(flight).expect("active flight has a ghost");
+                if !segment_live(ghost.originating_segment()) {
+                    flights.remove(flight);
+                    freed += 1;
+                }
+            }
+            if freed > 0
+                && let Some(pool) = self.drone_pools.get_mut(world)
+            {
+                pool.in_flight = pool.in_flight.saturating_sub(freed);
+            }
+        }
     }
 }

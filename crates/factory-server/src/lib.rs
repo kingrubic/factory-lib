@@ -4653,11 +4653,15 @@ fn apply_pending_universe_mutations_impl(
 /// way. Failure re-queue / occupied-tile / bounded retry is GH #189 G5.
 ///
 /// **Part A (decision drain)** — recover this tick's construction decisions:
-/// each placement broadcasts as a `GhostPlaced`; each build-completion
-/// schedules a born-config `Add` ([`ServerSubsystem::schedule_server_mutation`],
-/// the Scheduled lane — `delay = 0` clamps up to `effective_floor()`), records
-/// the `add_handle → ghost` linkage, and broadcasts a `GhostCommitting` so the
-/// client can handle-match the eventual teardown.
+/// each placement broadcasts as a `GhostPlaced`; each **dispatch** (GH #189 G4)
+/// broadcasts as a `GhostDispatched` (the replicated
+/// `Intent → Construction { flight }` build-start transition, set in the decider
+/// at dispatch — the bridge no longer marks it); each build-completion (a flight
+/// that arrived this tick) schedules a born-config `Add`
+/// ([`ServerSubsystem::schedule_server_mutation`], the Scheduled lane —
+/// `delay = 0` clamps up to `effective_floor()`), records the
+/// `add_handle → ghost` linkage, and broadcasts a handle-link-only
+/// `GhostCommitting` so the client can handle-match the eventual teardown.
 ///
 /// Returns the per-world [`ConstructionEvent`](factory_drone::ConstructionEvent)
 /// buckets (for the per-client `SpatialTick` filter) and the
@@ -4708,8 +4712,21 @@ fn run_construction_bridge(
         }
     }
 
-    // Each build-completion schedules a born-config `Add` and a matching
-    // `GhostCommitting`.
+    // Dispatches broadcast as-is (GH #189 G4): the client replays the
+    // `Intent → Construction { flight }` build-start transition + mirror flight.
+    // The transition is now set at **dispatch** (in the decider), not here —
+    // `GhostCommitting` (below) becomes handle-link-only.
+    for ev in outputs.dispatches {
+        if let factory_drone::ConstructionEvent::GhostDispatched { world, .. } = &ev {
+            buckets.entry(*world).or_default().push(ev);
+        }
+    }
+
+    // Each build-completion (a flight that arrived this tick) schedules a
+    // born-config `Add` and a matching handle-link-only `GhostCommitting`. The
+    // ghost is already `Construction` (set at dispatch), so the bridge no longer
+    // transitions it — it only records the `add_handle → ghost` linkage for the
+    // handle-match teardown.
     for commit in outputs.commits {
         match server.schedule_server_mutation(
             universe,
@@ -4721,15 +4738,6 @@ fn run_construction_bridge(
         ) {
             Ok((handle, mut outs)) => {
                 server.ghost_add_handles.insert(handle, commit.ghost_id);
-                // Replicated build-start transition (GH #189 G3): the ghost
-                // leaves `Intent` for `Construction` the same tick its
-                // born-config `Add` schedules + `GhostCommitting` broadcasts.
-                // Every client mirror applies the identical transition on that
-                // `GhostCommitting` ingest, so the config-/cancel-lockout
-                // predicate (`state == Intent`) reads identically on every
-                // peer. Only on the success arm — a failed schedule (below)
-                // leaves the ghost `Intent` + re-fires its timer.
-                spatial.mark_ghost_constructing(commit.ghost_id);
                 bridge_outputs.append(&mut outs);
                 buckets.entry(commit.world).or_default().push(
                     factory_drone::ConstructionEvent::GhostCommitting {
@@ -4739,12 +4747,16 @@ fn run_construction_bridge(
                 );
             }
             Err(e) => {
+                // TODO(#189 G5): a failed born-config `Add` schedule leaves the
+                // ghost stuck `Construction` (its flight already arrived + is
+                // returning). G5 re-queues it (Construction → Intent) with bounded
+                // retry; for G4 the happy path (schedule succeeds) is the contract,
+                // so this is a logged drop, not a half-built re-fire.
                 warn!(
                     "construction bridge: born-config Add schedule failed for ghost {:?}: \
-                     {:?}; un-marking so its timer re-fires next tick",
+                     {:?}; ghost left Construction (re-queue is GH #189 G5)",
                     commit.ghost_id, e
                 );
-                spatial.unmark_building(commit.ghost_id);
             }
         }
     }
@@ -5465,7 +5477,6 @@ fn apply_pending_ghost_mutations_impl(
             },
             world_id,
             operations,
-            apply_tick,
         ) {
             Ok(outcome) => {
                 debug!(

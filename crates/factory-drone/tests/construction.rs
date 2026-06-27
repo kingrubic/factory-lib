@@ -52,13 +52,11 @@ fn ghost_arrays_push_remove_freelist() {
         ConstructionSpec::FluidNode,
         GlobalPosition::at_origin(1, 2),
         seg,
-        10,
     );
     let s1 = g.push(
         ConstructionSpec::PassiveFluidSource { rate: 5 },
         GlobalPosition::at_origin(3, 4),
         seg,
-        20,
     );
     assert_eq!(s0, 0);
     assert_eq!(s1, 1);
@@ -68,8 +66,6 @@ fn ghost_arrays_push_remove_freelist() {
     // Row getters.
     assert_eq!(g.coords(s0), Some(GlobalPosition::at_origin(1, 2)));
     assert_eq!(g.target_segment(s1), Some(seg));
-    assert_eq!(g.wake_at_tick(s0), Some(10));
-    assert_eq!(g.wake_at_tick(s1), Some(20));
     assert_eq!(g.spec(s0), Some(&ConstructionSpec::FluidNode));
     assert_eq!(g.generation(s0), Some(0));
 
@@ -86,7 +82,6 @@ fn ghost_arrays_push_remove_freelist() {
         ConstructionSpec::PassiveFluidSource { rate: 9 },
         GlobalPosition::at_origin(7, 8),
         seg,
-        30,
     );
     assert_eq!(s2, s0, "free-list reuses the tombstoned slot");
     assert_eq!(
@@ -102,69 +97,166 @@ fn ghost_arrays_push_remove_freelist() {
     assert_eq!(live, vec![0, 1]);
 }
 
+/// The full G4 dispatch → arrive → return flight lifecycle on the server
+/// decider: with a 1-drone pool a placed ghost dispatches the same tick
+/// (`Intent → Construction { flight }`, `in_flight++`, `GhostDispatched`), the
+/// flight flips `Outbound → Returning` + emits its born-config commit-request
+/// exactly once at `arrival_tick`, and the pool frees (`in_flight--`, slot gone)
+/// at `return_tick`.
 #[test]
-fn decider_places_fires_timer_once_then_tears_down() {
+fn decider_dispatches_flight_arrives_and_returns() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
 
-    // Request a server-origin placement, then tick: the decider drains it,
-    // pushes the row, enqueues the build, and emits `GhostPlaced`.
+    // Seed a 1-drone construction pool, then request a placement.
+    spatial.set_construction_capacity(world, 1);
     spatial.request_ghost_placement(
         world,
         segment_id,
         ConstructionSpec::FluidNode,
         GlobalPosition::at_origin(0, 0),
     );
-    let place_tick = universe.current_tick();
+    let dispatch_tick = universe.current_tick();
+    // Tick: the decider drains the placement (GhostPlaced), then dispatches it
+    // the same tick (a free drone is available) — GhostDispatched.
     spatial.tick(&mut universe);
 
     let outs = spatial.take_construction_outputs();
     assert_eq!(outs.placements.len(), 1, "one GhostPlaced this tick");
-    assert!(outs.commits.is_empty(), "timer not due yet");
-    let (ghost_id, wake_at) = match &outs.placements[0] {
-        ConstructionEvent::GhostPlaced {
-            ghost_id,
-            world: w,
-            target_segment,
-            wake_at_tick,
-            ..
-        } => {
-            assert_eq!(*w, world);
-            assert_eq!(*target_segment, segment_id);
-            assert_eq!(ghost_id.originating_segment(), segment_id);
-            (*ghost_id, *wake_at_tick)
-        }
+    assert_eq!(outs.dispatches.len(), 1, "dispatched the same tick");
+    assert!(outs.commits.is_empty(), "not arrived yet");
+    let ghost_id = match &outs.placements[0] {
+        ConstructionEvent::GhostPlaced { ghost_id, .. } => *ghost_id,
         other => panic!("expected GhostPlaced, got {other:?}"),
     };
-    assert_eq!(wake_at, place_tick + CONSTRUCTION_BUILD_TICKS);
-    assert_eq!(spatial.construction().world_build_queue(world), &[ghost_id]);
+    let (flight, arrival_tick, return_tick) = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched {
+            ghost_id: g,
+            world: w,
+            flight,
+            dispatch_tick: d,
+            arrival_tick,
+            return_tick,
+        } => {
+            assert_eq!(*g, ghost_id);
+            assert_eq!(*w, world);
+            assert_eq!(*d, dispatch_tick);
+            assert_eq!(*arrival_tick, dispatch_tick + CONSTRUCTION_BUILD_TICKS);
+            assert_eq!(*return_tick, *arrival_tick + CONSTRUCTION_BUILD_TICKS);
+            (*flight, *arrival_tick, *return_tick)
+        }
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
 
-    // Tick until the fixed timer fires. It must fire exactly once.
+    // The ghost is now Construction { flight }, off the queue; the pool shows one
+    // drone in flight; the flight is Outbound.
+    assert!(
+        spatial.construction().world_build_queue(world).is_empty(),
+        "dispatched ghost left the build queue"
+    );
+    assert_eq!(
+        spatial
+            .construction()
+            .world_drone_pool(world)
+            .unwrap()
+            .in_flight,
+        1
+    );
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        1
+    );
+    {
+        let arc = spatial.segment_spatial(segment_id).unwrap();
+        assert_eq!(
+            arc.lock().unwrap().ghosts().state(ghost_id.sequence),
+            Some(GhostState::Construction { flight })
+        );
+    }
+
+    // Tick to the arrival tick: the flight flips Outbound → Returning and emits
+    // its commit-request exactly once.
     let mut commits = 0usize;
-    for _ in 0..CONSTRUCTION_BUILD_TICKS + 2 {
+    while universe.current_tick() <= return_tick {
+        let at = universe.current_tick();
         spatial.tick(&mut universe);
         let outs = spatial.take_construction_outputs();
-        assert!(outs.placements.is_empty(), "no further placements");
         for commit in outs.commits {
             commits += 1;
             assert_eq!(commit.ghost_id, ghost_id);
             assert_eq!(commit.target_segment, segment_id);
-            assert_eq!(commit.world, world);
+            assert_eq!(
+                at, arrival_tick,
+                "commit fires in the pre_core at current == arrival_tick"
+            );
         }
     }
-    assert_eq!(commits, 1, "timer fired exactly once across the window");
-    // Still queued (the bridge keeps the ghost until its Add applies).
-    assert_eq!(spatial.construction().world_build_queue(world), &[ghost_id]);
-
-    // Teardown (what the bridge / client handle-match runs on Add apply):
-    // the row + build-queue entry are gone.
-    assert!(spatial.remove_ghost(&universe, ghost_id));
-    assert!(
-        spatial.construction().world_build_queue(world).is_empty(),
-        "build queue cleared on teardown"
+    assert_eq!(
+        commits, 1,
+        "born-config commit emitted exactly once (at arrival)"
     );
+
+    // After the return tick the pool is free again and the flight slot is gone.
+    assert_eq!(
+        spatial
+            .construction()
+            .world_drone_pool(world)
+            .unwrap()
+            .in_flight,
+        0,
+        "drone returned to the pool at return_tick"
+    );
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        0,
+        "flight completed + freed its slot"
+    );
+
+    // Teardown (what the bridge / client handle-match runs on Add apply): the row
+    // is gone. (The ghost stays Construction until then; here it already built.)
+    assert!(spatial.remove_ghost(&universe, ghost_id));
     let arc = spatial.segment_spatial(segment_id).unwrap();
     assert_eq!(arc.lock().unwrap().ghosts().active_count(), 0);
+}
+
+/// With an empty pool (no capacity) a placed ghost is **not** dispatched — it
+/// stays `Intent` in the build queue, no flight is created. (The default pool is
+/// `{total: 0, in_flight: 0}`, so `available() == 0`.)
+#[test]
+fn decider_does_not_dispatch_without_capacity() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+    spatial.request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    let ghost_id = GhostId::from_segment(segment_id, 0);
+    // Tick repeatedly: with no drones the ghost never dispatches.
+    for _ in 0..(CONSTRUCTION_BUILD_TICKS + 5) {
+        spatial.tick(&mut universe);
+        let outs = spatial.take_construction_outputs();
+        assert!(outs.dispatches.is_empty(), "no dispatch without capacity");
+        assert!(outs.commits.is_empty(), "no build without dispatch");
+    }
+    assert_eq!(
+        spatial.construction().world_build_queue(world),
+        &[ghost_id],
+        "ghost still queued, awaiting a drone"
+    );
+    let arc = spatial.segment_spatial(segment_id).unwrap();
+    assert_eq!(
+        arc.lock().unwrap().ghosts().state(ghost_id.sequence),
+        Some(GhostState::Intent),
+        "ghost stays Intent — never dispatched"
+    );
 }
 
 #[test]
@@ -198,14 +290,12 @@ fn server_decide_and_mirror_apply_converge() {
             spec,
             coords,
             target_segment,
-            wake_at_tick,
         } => (
             *ghost_id,
             *world,
             spec.as_ref().clone(),
             *coords,
             *target_segment,
-            *wake_at_tick,
         ),
         other => panic!("expected GhostPlaced, got {other:?}"),
     };
@@ -213,8 +303,8 @@ fn server_decide_and_mirror_apply_converge() {
     // Mirror advances the same tick (no drones ⇒ a no-op scheduler), then
     // replays the broadcast placement.
     mirror.tick(&mut u_mirror);
-    let (ghost_id, w, spec, coords, target, wake_at) = placed;
-    mirror.mirror_apply_ghost_placed(ghost_id, w, spec, coords, target, wake_at);
+    let (ghost_id, w, spec, coords, target) = placed;
+    mirror.mirror_apply_ghost_placed(ghost_id, w, spec, coords, target);
 
     assert_eq!(
         server.state_hash(&u_server),
@@ -254,15 +344,13 @@ fn place(spec: ConstructionSpec, segment: SegmentId, x: i32, y: i32) -> GhostOp 
 }
 
 /// Happy path: a 2-op `PlaceGhost` batch allocates two sequential ghosts on the
-/// segment, enqueues both into the world build queue (ascending `GhostId`
-/// order), sets each `wake_at_tick = apply_tick + CONSTRUCTION_BUILD_TICKS`, and
-/// returns the allocated `(op_index, ghost_id, generation)` id_mappings in op
-/// order.
+/// segment (each `Intent`, awaiting a drone), enqueues both into the world build
+/// queue (ascending `GhostId` order), and returns the allocated
+/// `(op_index, ghost_id, generation)` id_mappings in op order.
 #[test]
 fn apply_wire_ghost_batch_places_and_enqueues() {
     let mut spatial = SpatialSim::new();
     let (universe, world, segment) = build_universe_with_segment(&mut spatial);
-    let apply_tick = 5;
     let ops = vec![
         place(ConstructionSpec::FluidNode, segment, 1, 2),
         place(
@@ -272,8 +360,7 @@ fn apply_wire_ghost_batch_places_and_enqueues() {
             4,
         ),
     ];
-    let outcome =
-        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, ops, apply_tick).unwrap();
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, ops).unwrap();
 
     assert!(outcome.operation_failures.is_empty());
     let g0 = GhostId::from_segment(segment, 0);
@@ -296,11 +383,6 @@ fn apply_wire_ghost_batch_places_and_enqueues() {
     assert_eq!(ghosts.state(0), Some(GhostState::Intent));
     assert_eq!(ghosts.spec(0), Some(&ConstructionSpec::FluidNode));
     assert_eq!(ghosts.coords(1), Some(GlobalPosition::at_origin(3, 4)));
-    assert_eq!(
-        ghosts.wake_at_tick(0),
-        Some(apply_tick + CONSTRUCTION_BUILD_TICKS),
-        "wake_at_tick set from apply_tick at apply time"
-    );
 }
 
 /// A `PlaceGhost` targeting a segment that is not live in the request's world is
@@ -315,7 +397,7 @@ fn apply_wire_ghost_batch_unknown_segment_is_per_op_failure() {
         place(ConstructionSpec::FluidNode, bogus, 1, 1), // op 0: unknown segment
         place(ConstructionSpec::FluidNode, segment, 2, 2), // op 1: valid
     ];
-    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, ops, 5).unwrap();
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, ops).unwrap();
 
     assert_eq!(outcome.operation_failures.len(), 1);
     assert_eq!(outcome.operation_failures[0].0, 0, "op 0 failed");
@@ -339,8 +421,7 @@ fn apply_wire_ghost_batch_world_missing_aborts() {
     let mut spatial = SpatialSim::new();
     let (universe, _world, segment) = build_universe_with_segment(&mut spatial);
     let ops = vec![place(ConstructionSpec::FluidNode, segment, 1, 1)];
-    let err =
-        apply_wire_ghost_batch(&universe, &mut spatial, &(), WorldId(999), ops, 5).unwrap_err();
+    let err = apply_wire_ghost_batch(&universe, &mut spatial, &(), WorldId(999), ops).unwrap_err();
     assert_eq!(err, GhostWireApplyError::WorldMissing);
     // Nothing placed.
     assert!(
@@ -382,8 +463,8 @@ fn apply_wire_ghost_batch_deterministic_across_peers() {
             4,
         ),
     ];
-    let out_s = apply_wire_ghost_batch(&u_server, &mut server, &(), world, ops.clone(), 7).unwrap();
-    let out_m = apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, ops, 7).unwrap();
+    let out_s = apply_wire_ghost_batch(&u_server, &mut server, &(), world, ops.clone()).unwrap();
+    let out_m = apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, ops).unwrap();
 
     assert_eq!(
         out_s.id_mappings.placements, out_m.id_mappings.placements,
@@ -418,12 +499,12 @@ fn apply_wire_ghost_batch_configure_replaces_spec() {
     let mut spatial = SpatialSim::new();
     let (universe, world, segment) = build_universe_with_segment(&mut spatial);
     let place_ops = vec![place(ConstructionSpec::FluidNode, segment, 1, 2)];
-    apply_wire_ghost_batch(&universe, &mut spatial, &(), world, place_ops, 5).unwrap();
+    apply_wire_ghost_batch(&universe, &mut spatial, &(), world, place_ops).unwrap();
     let g0 = GhostId::from_segment(segment, 0);
 
     let new_spec = ConstructionSpec::PassiveFluidSource { rate: 42 };
     let cfg_ops = vec![configure(g0, 0, new_spec.clone())];
-    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, cfg_ops, 6).unwrap();
+    let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, cfg_ops).unwrap();
 
     assert!(outcome.operation_failures.is_empty(), "configure succeeded");
     assert!(
@@ -440,11 +521,6 @@ fn apply_wire_ghost_batch_configure_replaces_spec() {
         "coords untouched"
     );
     assert_eq!(ghosts.state(0), Some(GhostState::Intent), "still Intent");
-    assert_eq!(
-        ghosts.wake_at_tick(0),
-        Some(5 + CONSTRUCTION_BUILD_TICKS),
-        "wake_at_tick untouched (the ghost does not re-time)"
-    );
 }
 
 /// A `ConfigureGhost` whose `External` generation does not match the slot's
@@ -460,7 +536,6 @@ fn apply_wire_ghost_batch_configure_stale_generation_fails() {
         &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
-        5,
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
@@ -472,7 +547,6 @@ fn apply_wire_ghost_batch_configure_stale_generation_fails() {
         &(),
         world,
         vec![configure(g0, 1, ConstructionSpec::FluidNode)],
-        6,
     )
     .unwrap();
     assert_eq!(outcome.operation_failures.len(), 1);
@@ -500,7 +574,6 @@ fn apply_wire_ghost_batch_configure_unknown_ghost_fails() {
         &(),
         world,
         vec![configure(phantom, 0, ConstructionSpec::FluidNode)],
-        5,
     )
     .unwrap();
     assert_eq!(outcome.operation_failures.len(), 1);
@@ -521,19 +594,33 @@ fn apply_wire_ghost_batch_configure_unknown_ghost_fails() {
 #[test]
 fn apply_wire_ghost_batch_configure_locked_on_construction() {
     let mut spatial = SpatialSim::new();
-    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
     apply_wire_ghost_batch(
         &universe,
         &mut spatial,
         &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
-        5,
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
-    // Transition to Construction (the replicated build-start).
-    assert!(spatial.mark_ghost_constructing(g0));
+    // Dispatch g0 to Construction the G4 way: seed a drone + tick (the decider
+    // flies it, flipping Intent → Construction).
+    spatial.set_construction_capacity(world, 1);
+    spatial.tick(&mut universe);
+    assert!(
+        matches!(
+            spatial
+                .segment_spatial(segment)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ghosts()
+                .state(0),
+            Some(GhostState::Construction { .. })
+        ),
+        "ghost dispatched to Construction"
+    );
 
     let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
     let outcome = apply_wire_ghost_batch(
@@ -542,7 +629,6 @@ fn apply_wire_ghost_batch_configure_locked_on_construction() {
         &(),
         world,
         vec![configure(g0, 0, new_spec)],
-        6,
     )
     .unwrap();
     assert_eq!(outcome.operation_failures.len(), 1);
@@ -579,7 +665,6 @@ fn apply_wire_ghost_batch_configure_copy_paste_deterministic_across_peers() {
                 place(ConstructionSpec::FluidNode, seg, 1, 1),
                 place(ConstructionSpec::FluidNode, seg, 2, 2),
             ],
-            7,
         )
         .unwrap();
         (u, world, seg)
@@ -600,8 +685,8 @@ fn apply_wire_ghost_batch_configure_copy_paste_deterministic_across_peers() {
         configure(g0, 0, ConstructionSpec::PassiveFluidSource { rate: 1 }),
         configure(g1, 0, ConstructionSpec::PassiveFluidSource { rate: 1 }),
     ];
-    let os = apply_wire_ghost_batch(&u_server, &mut server, &(), world, paste.clone(), 9).unwrap();
-    let om = apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, paste, 9).unwrap();
+    let os = apply_wire_ghost_batch(&u_server, &mut server, &(), world, paste.clone()).unwrap();
+    let om = apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, paste).unwrap();
     assert!(os.operation_failures.is_empty() && om.operation_failures.is_empty());
     assert_eq!(
         server.state_hash(&u_server),
@@ -727,7 +812,6 @@ fn apply_wire_ghost_batch_configure_via_pending_in_scheduled() {
         &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
-        5,
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
@@ -746,7 +830,6 @@ fn apply_wire_ghost_batch_configure_via_pending_in_scheduled() {
         &lookup,
         world,
         vec![configure_pending(H1, 0, new_spec.clone())],
-        6,
     )
     .unwrap();
     assert!(
@@ -781,7 +864,6 @@ fn apply_wire_ghost_batch_configure_unresolved_pending_fails() {
         &(), // empty store ⇒ H1 unresolved
         world,
         vec![configure_pending(H1, 0, ConstructionSpec::FluidNode)],
-        6,
     )
     .unwrap();
     assert_eq!(outcome.operation_failures.len(), 1);
@@ -825,7 +907,6 @@ fn apply_wire_ghost_batch_cancel_intent_clean() {
             &(),
             world,
             vec![place(ConstructionSpec::FluidNode, seg, 1, 2)],
-            5,
         )
         .unwrap();
         (u, world, seg)
@@ -843,9 +924,9 @@ fn apply_wire_ghost_batch_cancel_intent_clean() {
     );
 
     let os =
-        apply_wire_ghost_batch(&u_server, &mut server, &(), world, vec![cancel(g0, 0)], 6).unwrap();
+        apply_wire_ghost_batch(&u_server, &mut server, &(), world, vec![cancel(g0, 0)]).unwrap();
     let om =
-        apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, vec![cancel(g0, 0)], 6).unwrap();
+        apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, vec![cancel(g0, 0)]).unwrap();
     assert!(os.operation_failures.is_empty() && om.operation_failures.is_empty());
     assert!(
         server.construction().world_build_queue(world).is_empty(),
@@ -870,22 +951,22 @@ fn apply_wire_ghost_batch_cancel_intent_clean() {
 #[test]
 fn apply_wire_ghost_batch_cancel_locked_on_construction() {
     let mut spatial = SpatialSim::new();
-    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
     apply_wire_ghost_batch(
         &universe,
         &mut spatial,
         &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
-        5,
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
-    assert!(spatial.mark_ghost_constructing(g0));
+    // Dispatch g0 to Construction the G4 way: seed a drone + tick.
+    spatial.set_construction_capacity(world, 1);
+    spatial.tick(&mut universe);
 
     let outcome =
-        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 0)], 6)
-            .unwrap();
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 0)]).unwrap();
     assert_eq!(outcome.operation_failures.len(), 1);
     assert!(
         outcome.operation_failures[0]
@@ -918,13 +999,11 @@ fn apply_wire_ghost_batch_cancel_stale_generation_fails() {
         &(),
         world,
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
-        5,
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
     let outcome =
-        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 9)], 6)
-            .unwrap();
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 9)]).unwrap();
     assert_eq!(outcome.operation_failures.len(), 1);
     assert!(
         outcome.operation_failures[0]
@@ -1031,7 +1110,6 @@ fn apply_wire_ghost_batch_set_construction_capacity() {
         &(),
         world,
         vec![GhostOp::SetConstructionCapacity { count: 4 }],
-        7,
     )
     .unwrap();
     assert!(outcome.operation_failures.is_empty());
@@ -1054,7 +1132,6 @@ fn apply_wire_ghost_batch_set_construction_capacity() {
         &(),
         world,
         vec![GhostOp::SetConstructionCapacity { count: 1 }],
-        9,
     )
     .unwrap();
     assert_eq!(
@@ -1078,12 +1155,187 @@ fn set_construction_capacity_converges_across_peers() {
     let (cu, _w, _s) = build_universe_with_segment(&mut client);
 
     let op = || vec![GhostOp::SetConstructionCapacity { count: 3 }];
-    apply_wire_ghost_batch(&su, &mut server, &(), world, op(), 4).unwrap();
-    apply_wire_ghost_batch(&cu, &mut client, &(), world, op(), 4).unwrap();
+    apply_wire_ghost_batch(&su, &mut server, &(), world, op()).unwrap();
+    apply_wire_ghost_batch(&cu, &mut client, &(), world, op()).unwrap();
 
     assert_eq!(
         server.world_state_hash(&su, world),
         client.world_state_hash(&cu, world),
         "the replicated pool converges in the per-world spatial checksum",
     );
+}
+
+/// `ConstructionFlightArrays` allocation surface (GH #189 G4a-ii): `push`
+/// free-list reuse, `remove` idempotence, and the per-slot getters.
+#[test]
+fn construction_flight_arrays_push_remove_freelist() {
+    use factory_drone::ConstructionFlightState;
+    use factory_types::FlightId;
+
+    let mut f = ConstructionFlightArrays::new();
+    let g0 = GhostId::from_segment(SegmentId::new(1, 0), 3);
+    let f0 = f.push(g0, 5, 15, 25, ConstructionFlightState::Outbound);
+    assert_eq!(f0, FlightId(0));
+    assert_eq!(f.active_count(), 1);
+    assert_eq!(f.ghost_id(f0), Some(g0));
+    assert_eq!(f.state(f0), Some(ConstructionFlightState::Outbound));
+    assert_eq!(f.arrival_tick(f0), Some(15));
+    assert_eq!(f.return_tick(f0), Some(25));
+
+    // Mutate state; remove; getters go `None`; free-list reuses the slot.
+    assert!(f.set_state(f0, ConstructionFlightState::Returning));
+    assert_eq!(f.state(f0), Some(ConstructionFlightState::Returning));
+    assert!(f.remove(f0));
+    assert!(!f.is_active_slot(f0));
+    assert_eq!(f.state(f0), None);
+    assert!(!f.remove(f0), "idempotent re-remove");
+
+    let g1 = GhostId::from_segment(SegmentId::new(2, 0), 9);
+    let f1 = f.push(g1, 30, 40, 50, ConstructionFlightState::Outbound);
+    assert_eq!(f1, f0, "free-list reuses the tombstoned slot");
+    assert_eq!(f.ghost_id(f1), Some(g1));
+    assert_eq!(f.capacity(), 1, "reuse did not grow the arrays");
+    let live: Vec<FlightId> = f.active_flight_ids().collect();
+    assert_eq!(live, vec![FlightId(0)]);
+}
+
+/// Server dispatch ⇄ client-mirror `mirror_apply_ghost_dispatched` converge
+/// byte-for-byte (GH #189 G4a-ii): the server's pool-limited dispatch and the
+/// mirror's replay of the broadcast `GhostDispatched` lay down the identical
+/// flight slot / pool `in_flight` / ghost state, so the per-world spatial hash
+/// matches — the lockstep contract for the build-start transition.
+#[test]
+fn server_dispatch_and_mirror_dispatched_converge() {
+    let mut server = SpatialSim::new();
+    let (mut su, world, segment) = build_universe_with_segment(&mut server);
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (mut cu, _w, _s) = build_universe_with_segment(&mut mirror);
+
+    // Server: seed a drone, place + dispatch via the decider.
+    server.set_construction_capacity(world, 1);
+    server.request_ghost_placement(
+        world,
+        segment,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    server.tick(&mut su);
+    let outs = server.take_construction_outputs();
+    // Recover the broadcast events the bridge would ship.
+    let placed = match &outs.placements[0] {
+        ConstructionEvent::GhostPlaced {
+            ghost_id,
+            world,
+            spec,
+            coords,
+            target_segment,
+        } => (
+            *ghost_id,
+            *world,
+            spec.as_ref().clone(),
+            *coords,
+            *target_segment,
+        ),
+        other => panic!("expected GhostPlaced, got {other:?}"),
+    };
+    let dispatched = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched {
+            ghost_id,
+            world,
+            flight,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+        } => (
+            *ghost_id,
+            *world,
+            *flight,
+            *dispatch_tick,
+            *arrival_tick,
+            *return_tick,
+        ),
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
+
+    // Mirror: capacity arrives via resync (set it directly here), advance the
+    // same tick, then replay the broadcast place + dispatch.
+    mirror.set_construction_capacity(world, 1);
+    mirror.tick(&mut cu);
+    let (gid, gw, spec, coords, target) = placed;
+    mirror.mirror_apply_ghost_placed(gid, gw, spec, coords, target);
+    let (dgid, dw, flight, dt, at, rt) = dispatched;
+    mirror.mirror_apply_ghost_dispatched(dgid, dw, flight, dt, at, rt);
+
+    assert_eq!(
+        server.world_state_hash(&su, world),
+        mirror.world_state_hash(&cu, world),
+        "server dispatch and mirror replay converge byte-for-byte",
+    );
+}
+
+/// Orphan cleanup (GH #189 G4a-ii §9): removing a ghost's segment mid-flight
+/// drops the in-flight construction flight on the next tick and frees the pool;
+/// an un-dispatched (Intent) ghost's queue entry is likewise dropped (so the
+/// dispatch loop can't stall on a vanished ghost).
+#[test]
+fn reconcile_drops_orphaned_flights_and_queue_entries() {
+    // (a) Construction orphan: dispatched ghost's segment removed → flight + pool freed.
+    {
+        let mut spatial = SpatialSim::new();
+        let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
+        spatial.set_construction_capacity(world, 1);
+        spatial.request_ghost_placement(
+            world,
+            segment,
+            ConstructionSpec::FluidNode,
+            GlobalPosition::at_origin(0, 0),
+        );
+        spatial.tick(&mut universe); // dispatch
+        assert_eq!(
+            spatial
+                .construction()
+                .world_drone_pool(world)
+                .unwrap()
+                .in_flight,
+            1
+        );
+        assert!(spatial.remove_segment(&mut universe, segment));
+        spatial.tick(&mut universe); // pre_core reconcile drops the orphan flight
+        assert_eq!(
+            spatial
+                .construction()
+                .world_construction_flights(world)
+                .active_count(),
+            0,
+            "orphan flight dropped"
+        );
+        assert_eq!(
+            spatial
+                .construction()
+                .world_drone_pool(world)
+                .unwrap()
+                .in_flight,
+            0,
+            "pool freed for the orphaned flight"
+        );
+    }
+    // (b) Intent orphan: un-dispatched ghost's segment removed → queue entry dropped.
+    {
+        let mut spatial = SpatialSim::new();
+        let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
+        spatial.request_ghost_placement(
+            world,
+            segment,
+            ConstructionSpec::FluidNode,
+            GlobalPosition::at_origin(0, 0),
+        );
+        spatial.tick(&mut universe); // place (no capacity ⇒ stays queued)
+        assert_eq!(spatial.construction().world_build_queue(world).len(), 1);
+        assert!(spatial.remove_segment(&mut universe, segment));
+        spatial.tick(&mut universe); // pre_core reconcile drops the orphan queue entry
+        assert!(
+            spatial.construction().world_build_queue(world).is_empty(),
+            "orphan Intent ghost dropped from the build queue"
+        );
+    }
 }

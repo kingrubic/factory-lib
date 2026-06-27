@@ -637,7 +637,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   the rkyv archive shape changes. `SPATIAL_PROTOCOL_VERSION 27 → 28` bumps in
 //   parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (capacity is
 //   spatial-tier, the born-config `Add` still rides `SegmentOp::Add*`).
-pub const SAVE_VERSION: u32 = 28;
+// - `29`: GH #189 G4a-ii — real capacity-limited construction-drone dispatch.
+//   `GhostArrays` drops its `wake_at_ticks` column (the fixed G1 build timer
+//   retires; the completion tick now lives on the flight), and the in-flight
+//   `ConstructionFlightArrays` rows + the now-non-empty `ConstructionDronePool`
+//   become reachable saved state — both reshape the per-segment / cross-segment
+//   spatial archive via `SpatialSnapshot`. `SPATIAL_PROTOCOL_VERSION 28 → 29`
+//   bumps in parallel (the new `ConstructionEvent::GhostDispatched` wire variant
+//   + the dropped `GhostPlaced.wake_at_tick`); `factory_protocol::PROTOCOL_VERSION`
+//   unchanged (40).
+pub const SAVE_VERSION: u32 = 29;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

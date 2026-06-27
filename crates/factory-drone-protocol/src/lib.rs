@@ -536,7 +536,16 @@ impl SpatialTick {
 ///   archive shape changes. `factory_core::world::SAVE_VERSION 27 → 28` bumps in
 ///   parallel (the new saved pool/flight state); `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (40) — capacity is spatial-tier, never core `StationSpec`.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 28;
+/// - `29`: GH #189 G4a-ii — real capacity-limited construction-drone dispatch.
+///   `ConstructionEvent` gains `GhostDispatched { ghost_id, world, flight,
+///   dispatch_tick, arrival_tick, return_tick }` (the replicated
+///   `Intent → Construction { flight }` build-start transition) and drops the
+///   vestigial `GhostPlaced.wake_at_tick` (the fixed G1 timer; the
+///   build-completion tick now lives on the flight). `GhostArrays` drops its
+///   `wake_at_ticks` column and the now-non-empty flight SoA / pool become
+///   reachable hashed+saved state. `factory_core::world::SAVE_VERSION 28 → 29`
+///   bumps in parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (40).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 29;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -642,7 +651,7 @@ mod tests {
         use factory_spatial::GlobalPosition;
         use factory_types::WorldId;
         use factory_types::{
-            DroneNetworkId, ScheduledMutationHandle, SegmentId, StationId, StationRef,
+            DroneNetworkId, FlightId, ScheduledMutationHandle, SegmentId, StationId, StationRef,
             StationSlotId,
         };
         let st = SpatialTick {
@@ -673,7 +682,7 @@ mod tests {
                 StationRef::new(SegmentId::new(4, 1), StationId::new(2)),
                 StationRef::new(SegmentId::new(5, 0), StationId::new(9)),
             ]),
-            // GH #189 construction carrier — a non-empty payload (both
+            // GH #189 construction carrier — a non-empty payload (all three
             // variants) pins the new wire field's round-trip.
             construction_events: Arc::from(vec![
                 ConstructionEvent::GhostPlaced {
@@ -682,7 +691,14 @@ mod tests {
                     spec: Box::new(ConstructionSpec::FluidNode),
                     coords: GlobalPosition::at_origin(12, 34),
                     target_segment: SegmentId::new(3, 0),
-                    wake_at_tick: 74,
+                },
+                ConstructionEvent::GhostDispatched {
+                    ghost_id: GhostId::new(3, 0, 7),
+                    world: WorldId(0),
+                    flight: FlightId(4),
+                    dispatch_tick: 64,
+                    arrival_tick: 74,
+                    return_tick: 84,
                 },
                 ConstructionEvent::GhostCommitting {
                     ghost_id: GhostId::new(3, 0, 7),
@@ -715,7 +731,7 @@ mod tests {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(rt.tick, 64);
-        assert_eq!(rt.construction_events.len(), 2);
+        assert_eq!(rt.construction_events.len(), 3);
         assert_eq!(rt.ghost_mutations_applied.len(), 1);
         assert_eq!(rt.ghost_mutations_applied[0].request_id, 5);
         assert_eq!(
@@ -725,6 +741,17 @@ mod tests {
         assert_eq!(rt.ghost_mutations_applied[0].operation_failures.len(), 1);
         assert_eq!(
             rt.construction_events[1],
+            ConstructionEvent::GhostDispatched {
+                ghost_id: GhostId::new(3, 0, 7),
+                world: WorldId(0),
+                flight: FlightId(4),
+                dispatch_tick: 64,
+                arrival_tick: 74,
+                return_tick: 84,
+            }
+        );
+        assert_eq!(
+            rt.construction_events[2],
             ConstructionEvent::GhostCommitting {
                 ghost_id: GhostId::new(3, 0, 7),
                 add_handle: ScheduledMutationHandle(99),

@@ -33,7 +33,7 @@ use factory_drone::mutation::{
     GhostMutationRequest, GhostMutationScheduled, GhostOp, SpatialAddonRejected,
     SpatialAddonRequest, SpatialAddonScheduled,
 };
-use factory_drone::{CONSTRUCTION_BUILD_TICKS, GhostId, SPATIAL_ADDON_TAG};
+use factory_drone::{GhostId, SPATIAL_ADDON_TAG};
 use factory_drone_protocol::SpatialTick;
 use factory_protocol::CancellationReason;
 use factory_protocol::mutation::UniverseOp;
@@ -260,8 +260,9 @@ fn ghost_apply_places_at_apply_tick() {
         "the placed ghost is queued for build"
     );
 
-    // The per-segment GhostArrays row exists, with the G1 fixed-timer wake set
-    // to apply_tick + CONSTRUCTION_BUILD_TICKS (apply_tick == apply_at_tick).
+    // The per-segment GhostArrays row exists and starts Intent (awaiting a
+    // construction drone; the build-completion tick lives on the flight, set at
+    // dispatch — GH #189 G4).
     let arc = s
         .server
         .spatial()
@@ -271,9 +272,9 @@ fn ghost_apply_places_at_apply_tick() {
     let ghosts = guard.ghosts();
     assert_eq!(ghosts.active_count(), 1, "one live ghost row");
     assert_eq!(
-        ghosts.wake_at_tick(ghost_id.sequence),
-        Some(scheduled.apply_at_tick + CONSTRUCTION_BUILD_TICKS),
-        "wake_at_tick = apply_tick + CONSTRUCTION_BUILD_TICKS"
+        ghosts.state(ghost_id.sequence),
+        Some(factory_drone::GhostState::Intent),
+        "a freshly-placed ghost is Intent until a drone dispatches"
     );
 }
 

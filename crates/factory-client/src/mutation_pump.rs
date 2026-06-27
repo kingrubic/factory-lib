@@ -385,16 +385,15 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
         // Single source of truth: same function the server's
         // `apply_pending_ghost_mutations_impl` calls — with this client's
         // `ghost_handle_mappings` mirror so the cross-batch resolver resolves
-        // `PendingInScheduled` refs locally (GH #189 G3b). NOTE: pass
-        // `apply_tick` (sets each placed ghost's wake_at_tick). Load-bearing
-        // for lockstep determinism.
+        // `PendingInScheduled` refs locally (GH #189 G3b). Load-bearing for
+        // lockstep determinism (the shared deterministic apply on byte-identical
+        // state at the same `apply_at_tick`).
         match factory_drone::mutation::apply_wire_ghost_batch(
             universe,
             spatial,
             &*ghost_handle_mappings,
             world_id,
             mutation.operations,
-            apply_tick,
         ) {
             Ok(outcome) => {
                 if outcome.operation_failures.is_empty() {

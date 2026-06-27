@@ -9021,6 +9021,10 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     // missing entry (matching the snapshot the resync ships into the client),
     // so the spatial baseline converges immediately. The old `force_tick(×5)`
     // workaround for this exact asymmetry is no longer needed.
+    // Seed a construction-drone pool BEFORE the clients join, so the capacity
+    // rides their resync bundle (GH #189 G4 — server seeds, clients learn via
+    // resync); without a free drone the ghost would never dispatch.
+    server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -9039,7 +9043,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
         factory_spatial::GlobalPosition::at_origin(7, 7),
     );
 
-    // Drive until the born-config Add applies (placement → timer → commit →
+    // Drive until the born-config Add applies (placement → dispatch → arrival →
     // scheduled Add → apply). The checksums must converge on EVERY tick: the
     // ghost rows + build queue replicate, and the same-tick teardown keeps
     // them in lockstep with the born entity (no flicker).
@@ -9096,7 +9100,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     }
 
     // Run well past the first CHECKSUM_INTERVAL tick (32): stays converged
-    // and no second entity is built (the timer fires exactly once).
+    // and no second entity is built (the flight arrives + commits exactly once).
     for i in 0..15 {
         let outs = server.force_tick();
         dispatch_to_client(&mut server, &outs, handle_a, &mut a);
@@ -9106,7 +9110,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     assert_eq!(
         server.universe().storage_count(segment_id).unwrap(),
         storage_before + 1,
-        "exactly one entity built (timer fired once)"
+        "exactly one entity built (the flight committed once at arrival)"
     );
 }
 
@@ -9128,6 +9132,8 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 
     let world = WorldId(0);
     let (mut server, segment_id, _cfg) = setup_production_server();
+    // Seed a construction drone so the placed ghost dispatches (GH #189 G4).
+    server.spatial_mut().set_construction_capacity(world, 1);
     for _ in 0..5 {
         server.force_tick();
     }
@@ -9211,6 +9217,9 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 fn client_origin_ghost_places_builds_and_converges_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
+    // Seed a construction drone (rides the clients' resync) so the ghost
+    // dispatches once placed (GH #189 G4).
+    server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -9252,20 +9261,30 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
         dispatch_to_client(&mut server, &outs, handle_b, &mut b);
         assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
 
-        // While the ghost is in flight (placed, building), it is replicated to
-        // BOTH clients — the non-originator B holds the identical row + queue.
-        let server_queue = server.spatial().construction().world_build_queue(world);
-        if !server_queue.is_empty() {
+        // While the ghost is in flight (Construction — a construction drone is
+        // en route), it is replicated to BOTH clients. With a free drone the
+        // ghost dispatches the same tick it is placed, so it never sits in the
+        // build queue at a tick boundary; the in-flight pool is the live signal.
+        // (The per-tick `assert_two_client_converge` already proves the ghost
+        // row + flight + pool are byte-identical on every peer; this pins that a
+        // build is actually running.)
+        let in_flight = |s: &factory_drone::SpatialSim| -> u16 {
+            s.construction()
+                .world_drone_pool(world)
+                .map(|p| p.in_flight)
+                .unwrap_or(0)
+        };
+        if in_flight(server.spatial()) > 0 {
             placed_seen = true;
             assert_eq!(
-                a.spatial().construction().world_build_queue(world),
-                server_queue,
-                "client A build queue matches server while building (tick {i})"
+                in_flight(a.spatial()),
+                in_flight(server.spatial()),
+                "client A drone in flight matches server while building (tick {i})"
             );
             assert_eq!(
-                b.spatial().construction().world_build_queue(world),
-                server_queue,
-                "non-originator client B build queue matches server (tick {i})"
+                in_flight(b.spatial()),
+                in_flight(server.spatial()),
+                "non-originator client B drone in flight matches server (tick {i})"
             );
         }
 
@@ -9367,6 +9386,7 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
 
     let mut configure_submitted = false;
     let mut replicated_seen = false;
+    let mut capacity_submitted = false;
     let mut built_tick = None;
     for i in 0..60 {
         let outs = server.force_tick();
@@ -9375,8 +9395,9 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
         assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
 
         // As soon as the ghost is placed (Intent, queued), submit the
-        // reconfigure — floor 3 ≪ the 10-tick build window, so it lands while
-        // the ghost is still Intent (configurable).
+        // reconfigure. No construction capacity is seeded yet (GH #189 G4 —
+        // immediate dispatch would otherwise flip the ghost to Construction +
+        // lock out the configure), so the ghost stays Intent (configurable).
         let placed = !server
             .spatial()
             .construction()
@@ -9425,6 +9446,28 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
             replicated_seen = true;
         }
 
+        // Now that the configure has landed (Intent), seed a construction drone
+        // via a replicated op so the configured ghost dispatches + builds.
+        if replicated_seen && !capacity_submitted {
+            let cap_req = factory_drone::mutation::GhostMutationRequest {
+                request_id: 2,
+                world_id: world,
+                operations: vec![factory_drone::mutation::GhostOp::SetConstructionCapacity {
+                    count: 1,
+                }],
+            };
+            let o = server.process(factory_server::ServerInput::ClientAddonMutation {
+                client: handle_a,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+                    cap_req,
+                )),
+            });
+            dispatch_to_client(&mut server, &o, handle_a, &mut a);
+            dispatch_to_client(&mut server, &o, handle_b, &mut b);
+            capacity_submitted = true;
+        }
+
         if server.universe().router_count(segment_id).unwrap() > router_before
             && built_tick.is_none()
         {
@@ -9464,16 +9507,19 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
     }
 }
 
-/// GH #189 G3a config-lockout — a client places a ghost, lets its build START
-/// (the replicated `Intent → Construction` transition), then tries to
-/// reconfigure it. The configure is locked out on every peer (the build was
-/// already committed), so the build commits the ORIGINAL placed spec. The
-/// lockout decision is identical on server + both clients (`world_state_hash`
-/// converges every tick) — the determinism bar for the lockout.
+/// GH #189 G3a/G4 config-lockout — a client places a ghost, lets its build START
+/// (the replicated `Intent → Construction` transition, now driven by the G4
+/// drone dispatch), then tries to reconfigure it. The configure is locked out on
+/// every peer (the drone is already en route), so the build commits the ORIGINAL
+/// placed spec. The lockout decision is identical on server + both clients
+/// (`world_state_hash` converges every tick) — the determinism bar for the lockout.
 #[test]
 fn client_origin_ghost_configure_locked_out_after_build_start_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
+    // Seed a construction drone (rides resync) so the placed ghost dispatches —
+    // flipping it Intent → Construction, which is the lockout trigger (GH #189 G4).
+    server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -9609,6 +9655,11 @@ fn client_origin_ghost_configure_locked_out_after_build_start_two_clients() {
 fn client_origin_ghost_cross_batch_configure_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
+    // Seed a construction drone (rides resync). The place + cross-batch configure
+    // apply in the same pre-tick slot (configure resolves to the just-placed
+    // Intent ghost), before that tick's dispatch flips it to Construction — so
+    // the configure is honored, then the configured ghost builds (GH #189 G4).
+    server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);

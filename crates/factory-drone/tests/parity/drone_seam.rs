@@ -576,18 +576,15 @@ fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Construction-ghost placement + fixed-timer parity (GH #189 G1). Places
-/// a server-origin ghost in the supplier segment at tick 5 (on top of the
-/// live 1s2d drone topology), then runs through the build timer. The
-/// construction decider runs sequentially in `pre_core` and the ghost row /
-/// build queue are inert to the parallel core wave, so the seq and par4
-/// trajectories must match byte-for-byte — this pins that the new
-/// construction state does not perturb parallel determinism, plus the
-/// `GhostArrays` `spec`/`wake_at_tick` rkyv layout. The bare oracle has no
-/// server bridge, so no born-config `Add` is scheduled; the ghost stays
-/// placed (its commit-request is emitted into the un-drained construction
-/// outputs and the build queue keeps the ghost) — the end-to-end bridge +
-/// teardown is the `factory-server` `construction_wire` suite's job.
+/// Construction-ghost placement parity (GH #189 G1/G4). Places a server-origin
+/// ghost in the supplier segment at tick 5 (on top of the live 1s2d drone
+/// topology) with **no construction capacity**, so the ghost stays `Intent` in
+/// the build queue (the dispatch loop has no free drone). The construction
+/// decider runs sequentially in `pre_core` and the ghost row / build queue are
+/// inert to the parallel core wave, so the seq and par4 trajectories must match
+/// byte-for-byte — this pins that the construction state does not perturb
+/// parallel determinism, plus the `GhostArrays` rkyv layout. The build / flight
+/// lifecycle is covered by `ghost_capacity_build` (capacity > 0).
 fn run_ghost_place_build(thread_count: usize, golden: &str) {
     let (u, s) = build_drone_universe(thread_count);
     let mut placed = false;
@@ -606,6 +603,69 @@ fn run_ghost_place_build(thread_count: usize, golden: &str) {
     // Non-degenerate: the ghost is actually stored + queued.
     assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window",);
     assert_or_record(golden, &traj);
+}
+
+/// Capacity-limited construction-drone flight parity (GH #189 G4a-ii). Seeds a
+/// **1-drone** construction pool and places **two** server-origin ghosts at tick
+/// 5, so the build staggers across dispatch waves: the first ghost flies
+/// immediately (arrival = dispatch + `CONSTRUCTION_BUILD_TICKS`, return =
+/// arrival + `CONSTRUCTION_BUILD_TICKS`), and only when its drone **returns** to
+/// the pool does the second ghost dispatch. Exercises the full both-peers advance
+/// (Outbound→Returning at arrival, completion + pool-free at return) plus the
+/// server-only pool-limited dispatch. All of it is sequential `pre_core` work
+/// inert to the parallel core wave, so seq and par4 must match byte-for-byte.
+///
+/// The bare oracle has no server bridge, so no born-config `Add` is scheduled and
+/// the ghosts are never torn down — they stay `Construction` (a returned flight's
+/// freed slot may be reused by the next dispatch, leaving the first ghost's
+/// `Construction { flight }` aliasing a later flight; harmless + identical on both
+/// peers). The end-to-end bridge + teardown is the `factory-server`
+/// `construction_wire` suite's job.
+fn run_ghost_capacity_build(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let mut placed = false;
+    let traj = record(u, s, 50, |_u, s, tick| {
+        if tick == 0 {
+            s.set_construction_capacity(WorldId(0), 1);
+        }
+        if tick == 5 && !placed {
+            for _ in 0..2 {
+                s.request_ghost_placement(
+                    WorldId(0),
+                    SegmentId::new(0, 0),
+                    ConstructionSpec::FluidNode,
+                    GlobalPosition::at_origin(0, 0),
+                );
+            }
+            placed = true;
+        }
+    });
+    assert!(placed, "ghost placement requests were never issued");
+    assert_eq!(traj.state_traj.len(), 50, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential capacity-limited construction-drone flight parity (GH #189 G4a-ii).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_capacity_build_sequential() {
+    run_ghost_capacity_build(1, "ghost_capacity_build_seq");
+}
+
+/// Parallel-4 capacity-limited construction-drone flight parity (GH #189 G4a-ii):
+/// the dispatch + flight-advance run in `pre_core` while the core wave runs in
+/// parallel; pins that the build/flight state stays deterministic under
+/// multi-threaded execution.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_capacity_build_parallel4() {
+    run_ghost_capacity_build(4, "ghost_capacity_build_par4");
 }
 
 /// Sequential construction-ghost placement parity (GH #189 G1).
@@ -646,7 +706,6 @@ fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
     let mut placed = false;
     let traj = record(u, s, 40, |u, s, tick| {
         if tick == 5 && !placed {
-            let apply_tick = u.current_tick() + 1;
             let outcome = factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -657,7 +716,6 @@ fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
                     segment: SegmentId::new(0, 0),
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             assert_eq!(
@@ -711,7 +769,6 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
     let mut configured = false;
     let traj = record(u, s, 40, |u, s, tick| {
         if tick == 5 && !placed {
-            let apply_tick = u.current_tick() + 1;
             factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -722,13 +779,11 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             placed = true;
         }
         if tick == 7 && !configured {
-            let apply_tick = u.current_tick() + 1;
             let outcome = factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -741,7 +796,6 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
                     },
                     spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }),
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             assert!(
@@ -793,7 +847,6 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
     let mut configured = false;
     let traj = record(u, s, 40, |u, s, tick| {
         if tick == 5 && !placed {
-            let apply_tick = u.current_tick() + 1;
             factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -804,13 +857,11 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             placed = true;
         }
         if tick == 7 && !configured {
-            let apply_tick = u.current_tick() + 1;
             // The mappings a participant would hold for `place_handle` (the place
             // allocated ghost slot 0, generation 0 on `segment`).
             let mut lookup = std::collections::HashMap::new();
@@ -832,7 +883,6 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
                     },
                     spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }),
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             assert!(
@@ -882,7 +932,6 @@ fn run_ghost_cancel(thread_count: usize, golden: &str) {
     let mut cancelled = false;
     let traj = record(u, s, 40, |u, s, tick| {
         if tick == 5 && !placed {
-            let apply_tick = u.current_tick() + 1;
             factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -893,13 +942,11 @@ fn run_ghost_cancel(thread_count: usize, golden: &str) {
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             placed = true;
         }
         if tick == 7 && !cancelled {
-            let apply_tick = u.current_tick() + 1;
             let outcome = factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -911,7 +958,6 @@ fn run_ghost_cancel(thread_count: usize, golden: &str) {
                         generation: 0,
                     },
                 }],
-                apply_tick,
             )
             .expect("world present at apply time");
             assert!(

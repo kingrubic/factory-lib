@@ -53,7 +53,6 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::construction::CONSTRUCTION_BUILD_TICKS;
 use crate::{GhostId, GhostState, SpatialSim};
 
 // =============================================================================
@@ -857,21 +856,19 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 /// **Sequence-order contract**: failures + id_mappings are emitted in `op_index`
 /// order (single-bin walk, no cross-bin merge) ⇒ byte-identical across peers.
 ///
-/// `wake_at_tick` is set at apply time to `apply_tick + CONSTRUCTION_BUILD_TICKS`
-/// — identical on every peer (`apply_tick` is identical) — and the unchanged G1
-/// server-only timer scan fires the build.
+/// A placed ghost starts in [`GhostState::Intent`], enqueued for a construction
+/// drone; the build-completion tick is set on its **flight** at dispatch (GH #189
+/// G4), not here — this apply seam does not need the batch's apply tick.
 pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
     universe: &Universe,
     spatial: &mut SpatialSim,
     ghost_handle_lookup: &H,
     world_id: WorldId,
     mut operations: Vec<GhostOp>,
-    apply_tick: Ticks,
 ) -> Result<AppliedGhostOutcome, GhostWireApplyError> {
     if universe.world(world_id).is_none() {
         return Err(GhostWireApplyError::WorldMissing);
     }
-    let wake_at_tick = apply_tick.saturating_add(CONSTRUCTION_BUILD_TICKS);
     // Echo the PRE-rewrite ops back to the broadcast caller so each participant
     // can run the resolver independently against its own mirror (lockstep) —
     // mirrors the segment family's `broadcast_operations` (lib.rs apply path).
@@ -935,13 +932,8 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                     continue;
                 }
                 // Deterministic allocate + store on BOTH server and client.
-                let (ghost_id, generation) = spatial.place_ghost(
-                    world_id,
-                    *segment,
-                    (**spec).clone(),
-                    *coords,
-                    wake_at_tick,
-                );
+                let (ghost_id, generation) =
+                    spatial.place_ghost(world_id, *segment, (**spec).clone(), *coords);
                 placements.push((op_index, ghost_id, generation));
             }
             GhostOp::ConfigureGhost { ghost, spec } => {
