@@ -539,6 +539,12 @@ pub struct ConstructionFlightArrays {
     /// The ghost this flight builds — the ABA back-reference. Parallel-indexed.
     ghost_ids: Vec<GhostId>,
     /// Tick the drone left the depot.
+    //
+    // keep: write-only today (recall — GH #189 G4b — drops the flight without
+    // reading it), but it seeds the deferred distance-based turn-around-on-cancel
+    // (GH #189 — the future "Option C"), where recall becomes a turn-around
+    // computing the symmetric `new_return_tick = now + (now − dispatch_tick)`. Do
+    // **not** GC as write-only in a lean-SoA pass.
     dispatch_ticks: Vec<Ticks>,
     /// Tick the drone reaches the ghost (the server emits the commit-request).
     arrival_ticks: Vec<Ticks>,
@@ -744,6 +750,24 @@ impl ConstructionSubsystem {
             .unwrap_or_default()
     }
 
+    /// True iff `flight` in `world` is a live, `Outbound` flight building exactly
+    /// `ghost` — the GH #189 G4b relaxed config-/cancel-lockout predicate. The
+    /// `ghost_ids[flight] == ghost` back-reference is the slot-reuse ABA defense:
+    /// a returned-then-reused flight slot fails the match → not `Outbound` → the
+    /// op locks out (the correct answer — a returned flight means the build
+    /// already committed). Reads only replicated, hashed flight state, so every
+    /// peer decides identically (lockstep). `false` for an absent world /
+    /// completed / reused / `Returning` flight.
+    pub fn flight_is_outbound(&self, world: WorldId, ghost: GhostId, flight: FlightId) -> bool {
+        self.construction_flights
+            .get(&world)
+            .is_some_and(|flights| {
+                flights.is_active_slot(flight)
+                    && flights.ghost_id(flight) == Some(ghost)
+                    && flights.state(flight) == Some(ConstructionFlightState::Outbound)
+            })
+    }
+
     /// Installs a world's resync-bundle construction subset (per-world
     /// REPLACE), dropping the prior entries for that world first. Empty
     /// inputs leave the world absent from each map. Called by
@@ -902,6 +926,33 @@ impl ConstructionSubsystem {
         );
         self.drone_pools.entry(world).or_default().in_flight += 1;
         flight
+    }
+
+    /// Recalls a still-`Outbound` construction drone (GH #189 G4b
+    /// cancel-while-Outbound): tombstones `flight` and frees its pool slot
+    /// (`in_flight -= 1`, saturating). Returns `true` if the flight was live.
+    /// The ghost-row teardown is the caller's
+    /// ([`SpatialSim::recall_ghost_flight`](crate::SpatialSim::recall_ghost_flight)).
+    /// A pure function of prior state ⇒ byte-identical on both peers; the freed
+    /// drone is available for the server's same-tick dispatch.
+    ///
+    /// Leaves the flight's `dispatch_tick` untouched (and unread): it seeds the
+    /// deferred distance-based turn-around-on-cancel (GH #189 — the future
+    /// "Option C"), where this recall becomes a turn-around that leaves a
+    /// `Returning` flight rather than dropping it. Matches [`Self::advance_flights`]
+    /// / orphan cleanup in leaving the world's (now all-tombstoned) flight array in
+    /// place — both peers leave the same residue, so equality / hash stay in lockstep.
+    pub fn recall(&mut self, world: WorldId, flight: FlightId) -> bool {
+        let Some(flights) = self.construction_flights.get_mut(&world) else {
+            return false;
+        };
+        if !flights.remove(flight) {
+            return false;
+        }
+        if let Some(pool) = self.drone_pools.get_mut(&world) {
+            pool.in_flight = pool.in_flight.saturating_sub(1);
+        }
+        true
     }
 
     /// Advances every world's in-flight construction flights against `current`

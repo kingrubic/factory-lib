@@ -984,11 +984,21 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                // (4) Config-lockout — only an `Intent` ghost is configurable;
-                // a build-started `Construction` ghost fails (the ghost-tier
-                // analog of #172/#174). The predicate reads the replicated
-                // `GhostState`, identical on every peer.
-                if state != GhostState::Intent {
+                // (4) Config-lockout (relaxed, GH #189 G4b) — a configure is
+                // allowed while the ghost is `Intent`, OR while its construction
+                // drone is still `Outbound` (the spec the drone builds is read at
+                // arrival, so the configure rewrites the build payload for free).
+                // Once the flight arrives (flips `Returning` — the born-config
+                // `Add` is committed) the ghost locks out (the ghost-tier analog of
+                // #172/#174). The predicate reads the replicated flight + ghost
+                // state, identical on every peer.
+                let configurable = match state {
+                    GhostState::Intent => true,
+                    GhostState::Construction { flight } => {
+                        spatial.ghost_flight_is_outbound(universe, *id, flight)
+                    }
+                };
+                if !configurable {
                     failures.push((
                         op_index,
                         GhostOperationFailureInfo {
@@ -1061,24 +1071,37 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                // (4) Cancel-lockout — only an `Intent` ghost cancels cleanly; a
-                // build-started `Construction` ghost fails (the in-flight
-                // born-config-`Add` disposition is the GH #189 G5 matrix). Same
-                // replicated `GhostState` predicate as the config-lockout.
-                if state != GhostState::Intent {
-                    failures.push((
-                        op_index,
-                        GhostOperationFailureInfo {
-                            reason: format!("CancelLocked({:?})", id),
-                            is_dependency_failure: false,
-                        },
-                    ));
-                    continue;
+                // (4) Cancel-lockout (relaxed, GH #189 G4b) + (5) teardown — a
+                // cancel is allowed while the ghost is `Intent` (clean teardown:
+                // drop the row + build-queue entry) OR while its construction drone
+                // is still `Outbound` (recall the drone: free the pool, drop the
+                // flight + the ghost — Option A). Once the flight arrives (flips
+                // `Returning` — the born-config `Add` is committed) the ghost locks
+                // out (the in-flight-`Add` disposition is the GH #189 G5 matrix).
+                // The predicate reads the replicated flight + ghost state,
+                // identical on every peer; recall / teardown are pure functions of
+                // prior state (the same op at the same tick on BOTH peers).
+                match state {
+                    GhostState::Intent => {
+                        let removed = spatial.remove_ghost(universe, *id);
+                        debug_assert!(removed, "remove_ghost on a slot just validated live");
+                    }
+                    GhostState::Construction { flight }
+                        if spatial.ghost_flight_is_outbound(universe, *id, flight) =>
+                    {
+                        spatial.recall_ghost_flight(universe, *id, flight);
+                    }
+                    _ => {
+                        failures.push((
+                            op_index,
+                            GhostOperationFailureInfo {
+                                reason: format!("CancelLocked({:?})", id),
+                                is_dependency_failure: false,
+                            },
+                        ));
+                        continue;
+                    }
                 }
-                // (5) Clean teardown — drop the row + build-queue entry,
-                // deterministic on BOTH peers (the same op at the same tick).
-                let removed = spatial.remove_ghost(universe, *id);
-                debug_assert!(removed, "remove_ghost on a slot just validated live");
             }
             GhostOp::SetConstructionCapacity { count } => {
                 // Config-class spatial-tier capacity op (GH #189 G4): set this

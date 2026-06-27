@@ -992,6 +992,94 @@ fn ghost_cancel_parallel4() {
     run_ghost_cancel(4, "ghost_cancel_par4");
 }
 
+/// Client-origin cancel-while-Outbound = recall parity (GH #189 G4b). Seeds a
+/// 1-drone construction pool and places a ghost via the shared wire apply at tick
+/// 5, so the decider dispatches it the same tick (its flight is `Outbound`,
+/// arrival = 5 + `CONSTRUCTION_BUILD_TICKS`). At tick 7 — while the flight is
+/// still en route — a `CancelGhost` recalls the drone: the pool frees, the flight
+/// drops, and the ghost row + build-queue entry are torn down (no entity built).
+/// All of it is sequential `pre_core` / pre-tick work inert to the parallel core
+/// wave, so seq and par4 must match byte-for-byte; this pins that the G4b recall
+/// (the relaxed Outbound predicate + the flight/pool/row teardown) is
+/// parallel-deterministic.
+fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
+    let (u, s) = build_drone_universe(thread_count);
+    let segment = SegmentId::new(0, 0);
+    let mut placed = false;
+    let mut cancelled = false;
+    let traj = record(u, s, 40, |u, s, tick| {
+        if tick == 0 {
+            s.set_construction_capacity(WorldId(0), 1);
+        }
+        if tick == 5 && !placed {
+            factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                &(),
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::PlaceGhost {
+                    spec: Box::new(ConstructionSpec::FluidNode),
+                    segment,
+                    coords: GlobalPosition::at_origin(0, 0),
+                }],
+            )
+            .expect("world present at apply time");
+            placed = true;
+        }
+        if tick == 7 && !cancelled {
+            // The ghost dispatched at tick 5 (1-drone pool); its flight is still
+            // Outbound (arrival is at tick 15), so the cancel recalls cleanly.
+            let outcome = factory_drone::mutation::apply_wire_ghost_batch(
+                u,
+                s,
+                &(),
+                WorldId(0),
+                vec![factory_drone::mutation::GhostOp::CancelGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: factory_drone::GhostId::from_segment(segment, 0),
+                        generation: 0,
+                    },
+                }],
+            )
+            .expect("world present at apply time");
+            assert!(
+                outcome.operation_failures.is_empty(),
+                "the Outbound ghost was recalled cleanly"
+            );
+            cancelled = true;
+        }
+    });
+    assert!(
+        placed && cancelled,
+        "place + cancel-while-Outbound both applied"
+    );
+    assert_eq!(traj.state_traj.len(), 40, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential client-origin cancel-while-Outbound recall parity (GH #189 G4b).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_cancel_outbound_sequential() {
+    run_ghost_cancel_outbound(1, "ghost_cancel_outbound_seq");
+}
+
+/// Parallel-4 client-origin cancel-while-Outbound recall parity (GH #189 G4b):
+/// the dispatch, flight-advance, and recall run in `pre_core` / the pre-tick slot
+/// while the core wave runs in parallel; pins that the recall stays deterministic
+/// under multi-threaded execution.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_cancel_outbound_parallel4() {
+    run_ghost_cancel_outbound(4, "ghost_cancel_outbound_par4");
+}
+
 /// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
 #[cfg_attr(
     not(feature = "wake-trace"),

@@ -22,7 +22,7 @@ use factory_drone::mutation::{
 };
 use factory_drone::{
     CONSTRUCTION_BUILD_TICKS, ConstructionDronePool, ConstructionEvent, ConstructionFlightArrays,
-    GhostArrays, GhostId, GhostState, SpatialSim,
+    ConstructionFlightState, GhostArrays, GhostId, GhostState, SpatialSim,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{ScheduledMutationHandle, SegmentId, WorldId};
@@ -587,12 +587,15 @@ fn apply_wire_ghost_batch_configure_unknown_ghost_fails() {
     );
 }
 
-/// The config-lockout: a `ConfigureGhost` against a ghost whose build has
-/// started (`GhostState::Construction`, set via `mark_ghost_constructing`) is a
-/// per-op `ConfigLocked` failure; the spec is NOT replaced. This is the
-/// determinism-load-bearing G3 behavior (the ghost-tier #172/#174 analog).
+/// The config-lockout (relaxed for G4b): a `ConfigureGhost` against a
+/// `Construction` ghost is allowed *while the flight is `Outbound`* (covered by
+/// [`apply_wire_ghost_batch_configure_while_outbound_rewrites_spec`]) but locks
+/// out once the flight **arrives** (flips `Returning` — the born-config `Add` is
+/// committed). This pins the locked half: the flight is flown past `arrival_tick`
+/// (Returning, slot still live — distinct from the freed-slot case) and the
+/// configure is a per-op `ConfigLocked` failure that leaves the spec untouched.
 #[test]
-fn apply_wire_ghost_batch_configure_locked_on_construction() {
+fn apply_wire_ghost_batch_configure_locked_once_flight_returning() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
     apply_wire_ghost_batch(
@@ -604,22 +607,32 @@ fn apply_wire_ghost_batch_configure_locked_on_construction() {
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
-    // Dispatch g0 to Construction the G4 way: seed a drone + tick (the decider
-    // flies it, flipping Intent → Construction).
+    // Dispatch g0 to Construction (seed a drone + tick), then fly it past arrival
+    // so its flight is Returning (the born-config Add committed at arrival). The
+    // flight is not yet at return, so its slot is still live.
     spatial.set_construction_capacity(world, 1);
     spatial.tick(&mut universe);
-    assert!(
-        matches!(
-            spatial
-                .segment_spatial(segment)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .ghosts()
-                .state(0),
-            Some(GhostState::Construction { .. })
-        ),
-        "ghost dispatched to Construction"
+    while universe.current_tick() <= CONSTRUCTION_BUILD_TICKS + 1 {
+        spatial.tick(&mut universe);
+    }
+    let flight = match spatial
+        .segment_spatial(segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .ghosts()
+        .state(0)
+    {
+        Some(GhostState::Construction { flight }) => flight,
+        other => panic!("expected Construction, got {other:?}"),
+    };
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .state(flight),
+        Some(ConstructionFlightState::Returning),
+        "flight has arrived (Returning) but not yet returned",
     );
 
     let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
@@ -646,6 +659,105 @@ fn apply_wire_ghost_batch_configure_locked_on_construction() {
         arc.lock().unwrap().ghosts().spec(0),
         Some(&ConstructionSpec::FluidNode),
         "locked-out configure left the original spec"
+    );
+}
+
+/// G4b configure-while-Outbound: a `ConfigureGhost` against a `Construction`
+/// ghost whose drone is still `Outbound` succeeds — it rewrites the `specs`
+/// column the arrival commit reads (the spec lives on the ghost, not the flight),
+/// while leaving the flight + pool untouched. The drone then builds the **new**
+/// spec on arrival (the commit-request carries it).
+#[test]
+fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+    // Dispatch g0; the flight is Outbound (arrival is CONSTRUCTION_BUILD_TICKS away).
+    spatial.set_construction_capacity(world, 1);
+    spatial.tick(&mut universe);
+    let flight = match spatial
+        .segment_spatial(segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .ghosts()
+        .state(0)
+    {
+        Some(GhostState::Construction { flight }) => flight,
+        other => panic!("expected Construction, got {other:?}"),
+    };
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .state(flight),
+        Some(ConstructionFlightState::Outbound),
+        "flight is en route",
+    );
+    let pool_before = spatial.construction().world_drone_pool(world).unwrap();
+
+    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![configure(g0, 0, new_spec.clone())],
+    )
+    .unwrap();
+    assert!(
+        outcome.operation_failures.is_empty(),
+        "configure-while-Outbound is allowed: {:?}",
+        outcome.operation_failures
+    );
+    // Spec replaced; flight + pool untouched (a configure touches only the spec).
+    assert_eq!(
+        spatial
+            .segment_spatial(segment)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ghosts()
+            .spec(0),
+        Some(&new_spec),
+        "configure rewrote the born-config spec",
+    );
+    assert_eq!(
+        spatial.construction().world_drone_pool(world).unwrap(),
+        pool_before,
+        "configure left the pool untouched",
+    );
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .state(flight),
+        Some(ConstructionFlightState::Outbound),
+        "configure left the flight untouched",
+    );
+
+    // Fly to arrival: the born-config commit-request carries the NEW spec.
+    let mut built_spec = None;
+    while universe.current_tick() <= CONSTRUCTION_BUILD_TICKS + 1 {
+        spatial.tick(&mut universe);
+        for commit in spatial.take_construction_outputs().commits {
+            if commit.ghost_id == g0 {
+                built_spec = Some(commit.spec);
+            }
+        }
+    }
+    assert_eq!(
+        built_spec,
+        Some(new_spec),
+        "the drone built the reconfigured spec on arrival",
     );
 }
 
@@ -945,11 +1057,15 @@ fn apply_wire_ghost_batch_cancel_intent_clean() {
     );
 }
 
-/// The cancel-lockout: a `CancelGhost` against a build-started `Construction`
-/// ghost is a per-op `CancelLocked` failure; the ghost survives (the in-flight
-/// born-config-`Add` disposition is GH #189 G5).
+/// The cancel-lockout (relaxed for G4b): a `CancelGhost` against a
+/// `Construction` ghost is allowed *while the flight is `Outbound`* (the recall —
+/// covered by [`apply_wire_ghost_batch_cancel_while_outbound_recalls`]) but locks
+/// out once the flight **arrives** (flips `Returning` — the born-config `Add` is
+/// committed; the in-flight-`Add` disposition is GH #189 G5). This pins the
+/// locked half: the flight is flown past `arrival_tick` and the cancel is a
+/// per-op `CancelLocked` failure that leaves the ghost row live.
 #[test]
-fn apply_wire_ghost_batch_cancel_locked_on_construction() {
+fn apply_wire_ghost_batch_cancel_locked_once_flight_returning() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
     apply_wire_ghost_batch(
@@ -961,9 +1077,12 @@ fn apply_wire_ghost_batch_cancel_locked_on_construction() {
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
-    // Dispatch g0 to Construction the G4 way: seed a drone + tick.
+    // Dispatch g0, then fly past arrival so its flight is Returning.
     spatial.set_construction_capacity(world, 1);
     spatial.tick(&mut universe);
+    while universe.current_tick() <= CONSTRUCTION_BUILD_TICKS + 1 {
+        spatial.tick(&mut universe);
+    }
 
     let outcome =
         apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 0)]).unwrap();
@@ -985,6 +1104,417 @@ fn apply_wire_ghost_batch_cancel_locked_on_construction() {
             .ghosts()
             .is_active_slot(0),
         "the locked-out cancel left the ghost row live"
+    );
+}
+
+/// G4b cancel-while-Outbound = recall: a `CancelGhost` against a `Construction`
+/// ghost whose drone is still `Outbound` succeeds and **recalls** the drone —
+/// freeing the pool (`in_flight -= 1`), dropping the flight, and tearing down the
+/// ghost row + build-queue entry — with no entity ever built. Server + mirror
+/// applying the same cancel converge byte-identical.
+#[test]
+fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
+    // Drive a server to a dispatched-Outbound ghost, then replay the identical
+    // GhostDispatched onto a mirror, so both peers hold the same Construction
+    // state before the cancel.
+    let mut server = SpatialSim::new();
+    let (mut u_server, world, segment) = build_universe_with_segment(&mut server);
+    apply_wire_ghost_batch(
+        &u_server,
+        &mut server,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+    )
+    .unwrap();
+    server.set_construction_capacity(world, 1);
+    server.tick(&mut u_server);
+    let outs = server.take_construction_outputs();
+    assert_eq!(outs.dispatches.len(), 1, "server dispatched the ghost");
+
+    // Mirror: identical universe, replay the broadcast capacity + dispatch.
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (mut u_mirror, _w, _s) = build_universe_with_segment(&mut mirror);
+    apply_wire_ghost_batch(
+        &u_mirror,
+        &mut mirror,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+    )
+    .unwrap();
+    mirror.set_construction_capacity(world, 1);
+    mirror.tick(&mut u_mirror);
+    for ev in &outs.dispatches {
+        if let ConstructionEvent::GhostDispatched {
+            ghost_id,
+            world,
+            flight,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+        } = ev
+        {
+            mirror.mirror_apply_ghost_dispatched(
+                *ghost_id,
+                *world,
+                *flight,
+                *dispatch_tick,
+                *arrival_tick,
+                *return_tick,
+            );
+        }
+    }
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers identical with the ghost dispatched (Outbound)"
+    );
+
+    let g0 = GhostId::from_segment(segment, 0);
+    assert_eq!(
+        server
+            .construction()
+            .world_drone_pool(world)
+            .unwrap()
+            .in_flight,
+        1,
+        "one drone out before the recall"
+    );
+
+    let os =
+        apply_wire_ghost_batch(&u_server, &mut server, &(), world, vec![cancel(g0, 0)]).unwrap();
+    let om =
+        apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, vec![cancel(g0, 0)]).unwrap();
+    assert!(
+        os.operation_failures.is_empty() && om.operation_failures.is_empty(),
+        "cancel-while-Outbound is allowed (recall)"
+    );
+    // Pool freed, flight dropped, ghost row + queue gone — on the server.
+    assert_eq!(
+        server
+            .construction()
+            .world_drone_pool(world)
+            .unwrap()
+            .in_flight,
+        0,
+        "recall freed the pool"
+    );
+    assert_eq!(
+        server
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        0,
+        "recall dropped the flight"
+    );
+    assert_eq!(
+        server
+            .segment_spatial(segment)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ghosts()
+            .active_count(),
+        0,
+        "recall tore down the ghost row"
+    );
+    assert!(
+        server.construction().world_build_queue(world).is_empty(),
+        "no build-queue residue"
+    );
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers converge byte-identical after the same recall"
+    );
+}
+
+/// The slot-reuse ABA defense (GH #189 G4b §3.2/§7.1): a ghost whose drone has
+/// **returned** keeps a stale `Construction { flight }` (the bare oracle never
+/// tears it down), and a later dispatch reuses that freed flight slot for a
+/// *different* ghost. A cancel of the stale ghost must lock out — the
+/// `ghost_ids[flight] == ghost` back-reference fails (the slot now builds the
+/// other ghost), which is the correct answer (the stale ghost's build already
+/// committed).
+#[test]
+fn apply_wire_ghost_batch_cancel_outbound_aba_reused_slot_locked() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
+    // Two ghosts, one drone: g0 flies first, g1 waits; when g0's drone returns,
+    // g1 dispatches and reuses g0's freed flight slot.
+    apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![
+            place(ConstructionSpec::FluidNode, segment, 1, 1),
+            place(ConstructionSpec::FluidNode, segment, 2, 2),
+        ],
+    )
+    .unwrap();
+    let g0 = GhostId::from_segment(segment, 0);
+    let g1 = GhostId::from_segment(segment, 1);
+    spatial.set_construction_capacity(world, 1);
+    // Tick until g0 has returned (arrival + return = 2 * CONSTRUCTION_BUILD_TICKS)
+    // and g1 has dispatched into the reused slot.
+    while universe.current_tick() <= 2 * CONSTRUCTION_BUILD_TICKS {
+        spatial.tick(&mut universe);
+    }
+    let arc = spatial.segment_spatial(segment).unwrap();
+    let (s0, s1) = {
+        let guard = arc.lock().unwrap();
+        (guard.ghosts().state(0), guard.ghosts().state(1))
+    };
+    // Both rows are Construction aliasing the same (reused) flight slot.
+    let flight0 = match s0 {
+        Some(GhostState::Construction { flight }) => flight,
+        other => panic!("g0 expected stale Construction, got {other:?}"),
+    };
+    let flight1 = match s1 {
+        Some(GhostState::Construction { flight }) => flight,
+        other => panic!("g1 expected Construction, got {other:?}"),
+    };
+    assert_eq!(
+        flight0, flight1,
+        "g1's dispatch reused g0's freed flight slot"
+    );
+    // The live flight builds g1 (the back-ref), so a cancel of g0 locks out.
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .ghost_id(flight0),
+        Some(g1),
+        "the reused flight slot's back-ref names g1, not the stale g0"
+    );
+
+    let outcome =
+        apply_wire_ghost_batch(&universe, &mut spatial, &(), world, vec![cancel(g0, 0)]).unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("CancelLocked"),
+        "stale ghost over a reused slot locks out; got: {}",
+        outcome.operation_failures[0].1.reason
+    );
+    // g1's live flight is untouched by the locked-out g0 cancel.
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .ghost_id(flight0),
+        Some(g1),
+        "g1's flight survived the locked g0 cancel"
+    );
+}
+
+/// Drives a server to a dispatched-`Outbound` ghost and brings a client mirror to
+/// the byte-identical state (replaying the broadcast capacity + `GhostDispatched`).
+/// Returns both peers in lockstep at `current_tick == 1`, plus the ghost id + its
+/// flight's `arrival_tick`. Each subsequent `tick` flips/returns the flight
+/// identically on both (the advance is ungated / both-peers), so the cancel/arrival
+/// boundary can be exercised symmetrically.
+fn dispatch_ghost_server_and_mirror() -> (
+    SpatialSim,
+    Universe,
+    SpatialSim,
+    Universe,
+    WorldId,
+    GhostId,
+    u32,
+) {
+    let mut server = SpatialSim::new();
+    let (mut u_server, world, segment) = build_universe_with_segment(&mut server);
+    apply_wire_ghost_batch(
+        &u_server,
+        &mut server,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+    )
+    .unwrap();
+    server.set_construction_capacity(world, 1);
+    server.tick(&mut u_server);
+    let outs = server.take_construction_outputs();
+    let (ghost, arrival) = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched {
+            ghost_id,
+            arrival_tick,
+            ..
+        } => (*ghost_id, *arrival_tick),
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
+
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (mut u_mirror, _w, _s) = build_universe_with_segment(&mut mirror);
+    apply_wire_ghost_batch(
+        &u_mirror,
+        &mut mirror,
+        &(),
+        world,
+        vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
+    )
+    .unwrap();
+    mirror.set_construction_capacity(world, 1);
+    mirror.tick(&mut u_mirror); // decider gated off on the mirror — no dispatch here
+    for ev in &outs.dispatches {
+        if let ConstructionEvent::GhostDispatched {
+            ghost_id,
+            world,
+            flight,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+        } = ev
+        {
+            mirror.mirror_apply_ghost_dispatched(
+                *ghost_id,
+                *world,
+                *flight,
+                *dispatch_tick,
+                *arrival_tick,
+                *return_tick,
+            );
+        }
+    }
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "server + mirror identical with the ghost dispatched (Outbound)"
+    );
+    (server, u_server, mirror, u_mirror, world, ghost, arrival)
+}
+
+/// G4b cancel/arrival tick boundary, clean half: a cancel whose apply lands at
+/// `apply_at_tick == arrival_tick + 1` — i.e. applied (pre-tick step 1) at
+/// `current == arrival_tick`, where the flight is *still* `Outbound` because the
+/// step-2 advance has not yet run — **recalls** the drone and thereby
+/// **suppresses** the step-2 born-config commit (no entity is ever built). The
+/// verdict is identical on server + mirror (`state_hash` converges every tick).
+#[test]
+fn cancel_at_arrival_plus_one_recalls_and_suppresses_commit_both_peers() {
+    let (mut server, mut u_server, mut mirror, mut u_mirror, world, ghost, arrival) =
+        dispatch_ghost_server_and_mirror();
+    // Advance both peers to the start of the arrival tick (the flight is still
+    // Outbound — this tick's advance has not run yet).
+    while u_server.current_tick() < arrival {
+        server.tick(&mut u_server);
+        mirror.tick(&mut u_mirror);
+        assert!(
+            server.take_construction_outputs().commits.is_empty(),
+            "no commit before arrival"
+        );
+        assert_eq!(
+            server.state_hash(&u_server),
+            mirror.state_hash(&u_mirror),
+            "peers lockstep pre-arrival"
+        );
+    }
+    assert_eq!(u_server.current_tick(), arrival);
+
+    // Cancel on BOTH peers at current == arrival (apply_at_tick == arrival + 1):
+    // the flight is Outbound ⇒ recall, beating the step-2 commit.
+    let cs =
+        apply_wire_ghost_batch(&u_server, &mut server, &(), world, vec![cancel(ghost, 0)]).unwrap();
+    let cm =
+        apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, vec![cancel(ghost, 0)]).unwrap();
+    assert!(
+        cs.operation_failures.is_empty() && cm.operation_failures.is_empty(),
+        "the Outbound cancel recalls at the boundary"
+    );
+
+    // Run the arrival tick + a margin: the flight was recalled, so the advance
+    // never flips it ⇒ NO born-config commit is ever emitted.
+    let mut commits = 0usize;
+    for _ in 0..(CONSTRUCTION_BUILD_TICKS + 2) {
+        server.tick(&mut u_server);
+        mirror.tick(&mut u_mirror);
+        commits += server.take_construction_outputs().commits.len();
+        assert_eq!(
+            server.state_hash(&u_server),
+            mirror.state_hash(&u_mirror),
+            "peers converge after the recall"
+        );
+    }
+    assert_eq!(
+        commits, 0,
+        "apply_at_tick == arrival+1 → cancel wins, the commit is suppressed"
+    );
+    assert_eq!(
+        server
+            .construction()
+            .world_drone_pool(world)
+            .unwrap()
+            .in_flight,
+        0,
+        "the recall freed the pool"
+    );
+    assert_eq!(
+        server
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        0,
+        "the recall dropped the flight"
+    );
+}
+
+/// G4b cancel/arrival tick boundary, locked half: a cancel whose apply lands at
+/// `apply_at_tick == arrival_tick + 2` — i.e. applied at `current == arrival_tick
+/// + 1`, one tick *after* the flight flipped `Returning` (and the born-config
+/// commit fired) — is **locked out** (`CancelLocked`) on every peer; the build
+/// proceeds. `state_hash` converges every tick.
+#[test]
+fn cancel_at_arrival_plus_two_locks_out_and_build_proceeds_both_peers() {
+    let (mut server, mut u_server, mut mirror, mut u_mirror, world, ghost, arrival) =
+        dispatch_ghost_server_and_mirror();
+    // Run THROUGH the arrival tick: at current == arrival the advance flips the
+    // flight Outbound → Returning + (server) emits its commit. Stop at current ==
+    // arrival + 1.
+    let mut commits = 0usize;
+    while u_server.current_tick() <= arrival {
+        server.tick(&mut u_server);
+        mirror.tick(&mut u_mirror);
+        commits += server.take_construction_outputs().commits.len();
+        assert_eq!(
+            server.state_hash(&u_server),
+            mirror.state_hash(&u_mirror),
+            "peers lockstep through arrival"
+        );
+    }
+    assert_eq!(u_server.current_tick(), arrival + 1);
+    assert_eq!(commits, 1, "the born-config commit fired at arrival");
+
+    // Cancel on BOTH peers at current == arrival + 1 (apply_at_tick == arrival +
+    // 2): the flight is already Returning ⇒ locked out.
+    let cs =
+        apply_wire_ghost_batch(&u_server, &mut server, &(), world, vec![cancel(ghost, 0)]).unwrap();
+    let cm =
+        apply_wire_ghost_batch(&u_mirror, &mut mirror, &(), world, vec![cancel(ghost, 0)]).unwrap();
+    for (peer, o) in [("server", &cs), ("mirror", &cm)] {
+        assert_eq!(o.operation_failures.len(), 1, "{peer} cancel locked out");
+        assert!(
+            o.operation_failures[0].1.reason.contains("CancelLocked"),
+            "{peer}: {}",
+            o.operation_failures[0].1.reason
+        );
+    }
+    assert_eq!(
+        server
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        1,
+        "the flight is still returning home (build committed)"
+    );
+    assert_eq!(
+        server.state_hash(&u_server),
+        mirror.state_hash(&u_mirror),
+        "peers identical after the locked-out cancel"
     );
 }
 

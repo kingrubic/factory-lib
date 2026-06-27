@@ -1399,6 +1399,38 @@ impl SpatialSim {
         removed
     }
 
+    /// Recalls a still-`Outbound` construction drone and drops its ghost (GH #189
+    /// G4b cancel-while-Outbound, Option A): frees the pool (`in_flight -= 1`),
+    /// tombstones the flight, and tears down the ghost row + build-queue entry.
+    /// Called **only** from the `CancelGhost` apply arm — on both server and
+    /// every client mirror at the cancel's `apply_at_tick` (the same op at the
+    /// same tick ⇒ byte-identical). A pure function of prior state; the freed
+    /// drone is available for the server's same-tick dispatch (the cancel runs in
+    /// `pre_core` step 1, dispatch in step 2).
+    ///
+    /// **The flight-fate is isolated to this one seam** so the deferred
+    /// distance-based turn-around-on-cancel (GH #189 — the future "Option C")
+    /// swaps just this call for a turn-around — leaving a `Returning` flight
+    /// rather than dropping it — with no change to the predicate or the wire. The
+    /// recall is **wire-event-free**: every peer computes it from the replicated
+    /// `CancelGhost` apply, so there is no `FlightRecalled` broadcast (that keeps
+    /// the swap a no-bump change).
+    pub fn recall_ghost_flight(&mut self, core: &Universe, ghost_id: GhostId, flight: FlightId) {
+        // Precondition (the CancelGhost arm validates it before calling): an
+        // Outbound flight building this ghost. Asserted — not assumed downstream —
+        // so a future caller (e.g. the "Option C" turn-around) that forgets the
+        // check fails loudly under sanity-check. This is the input contract, not a
+        // "cancelled ⇒ no flight" postcondition (Option C leaves a Returning flight).
+        debug_assert!(
+            self.ghost_flight_is_outbound(core, ghost_id, flight),
+            "recall_ghost_flight requires an Outbound flight building this ghost"
+        );
+        if let Some(world) = core.world_for_segment(ghost_id.originating_segment()) {
+            self.construction.recall(world, flight);
+        }
+        self.remove_ghost(core, ghost_id);
+    }
+
     /// Reads a placed ghost's `(slot generation, lifecycle state)` for apply-
     /// time ref validation + the config-/cancel-lockout (GH #189 G3). Returns
     /// `None` if the originating segment is absent or the slot is
@@ -1414,6 +1446,31 @@ impl SpatialSim {
             ghosts.generation(ghost_id.sequence)?,
             ghosts.state(ghost_id.sequence)?,
         ))
+    }
+
+    /// True iff `ghost_id` is a `Construction { flight }` ghost whose flight is
+    /// still `Outbound` and builds exactly this ghost (the `ghost_ids` ABA
+    /// back-ref) — the GH #189 G4b relaxed config-/cancel-lockout predicate, read
+    /// at the apply seam
+    /// ([`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch)).
+    /// While `Outbound`, a configure rewrites the spec the arrival commit reads
+    /// (the spec lives on the `GhostArrays` column, not captured into the flight)
+    /// and a cancel recalls the drone; once the flight flips `Returning` (the
+    /// born-config `Add` is committed) this returns `false` and the op locks out.
+    /// Reads only replicated, hashed flight state ⇒ identical verdict on every
+    /// peer (lockstep). `false` if the originating segment's world is gone or the
+    /// flight slot was reused (the back-ref fails — the correct lockout).
+    pub fn ghost_flight_is_outbound(
+        &self,
+        core: &Universe,
+        ghost_id: GhostId,
+        flight: FlightId,
+    ) -> bool {
+        core.world_for_segment(ghost_id.originating_segment())
+            .is_some_and(|world| {
+                self.construction
+                    .flight_is_outbound(world, ghost_id, flight)
+            })
     }
 
     /// Whole-spec replace of a placed ghost's born-config target (GH #189 G3
