@@ -462,9 +462,13 @@ pub enum GhostOp {
     /// `CancelTargetsPending` failure — cancelling a not-yet-placed ghost is the
     /// scheduled-mutation cancel mechanism, not a ghost-entity removal; mirrors
     /// the segment family's `Remove*` / `RemovalTargetsPending` discipline).
-    /// Clean on an `Intent` ghost; a build-started `Construction` ghost is a
-    /// per-op `CancelLocked` failure (the in-flight born-config-`Add`
-    /// disposition is the GH #189 G5 cancel/re-queue matrix).
+    /// Clean teardown while the ghost is `Intent`, or while its drone is still
+    /// `Outbound` (recall, GH #189 G4b). Once the build commits (`Building`) a
+    /// cancel races the born-config `Add`'s apply: allowed iff it beats it
+    /// (`apply_tick < add_apply_tick` → cancel-of-committed-`Add`, GH #189 G5b),
+    /// else a per-op `CancelLocked` failure (the build won the race). Re-queue /
+    /// occupied-tile / bounded retry were validated as non-goals (GH #189 G5: the
+    /// real `Add` failures are non-transient; occupied-tile is upper-layer).
     CancelGhost { ghost: GhostIdRef },
     /// Set this world's construction-drone fleet size (**config-class** — no
     /// `OpResult`; the world is the enclosing request's `world_id`). The

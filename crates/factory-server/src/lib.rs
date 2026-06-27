@@ -4652,7 +4652,11 @@ fn apply_pending_universe_mutations_impl(
 /// failures) tear the ghost down via [`SpatialSim::remove_ghost`] (the same op
 /// the client runs by handle-match, at the same apply tick → the real entity
 /// and the ghost-drop coincide, no flicker); the linkage is dropped either
-/// way. Failure re-queue / occupied-tile / bounded retry is GH #189 G5.
+/// way. On a per-op-failed `Add` the unconditional drop stands (GH #189 G5c:
+/// the only real failures are non-transient, so re-queue/retry has no consumer,
+/// and occupied-tile is upper-layer) and the bridge broadcasts an observational
+/// `GhostBuildFailed`. Part C cancels a still-scheduled `Add` for a
+/// cancel-of-committed-`Add` ghost (GH #189 G5b).
 ///
 /// **Part A (decision drain)** — recover this tick's construction decisions:
 /// each placement broadcasts as a `GhostPlaced`; each **dispatch** (GH #189 G4)
