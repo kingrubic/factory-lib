@@ -1941,3 +1941,116 @@ fn mark_ghost_building_sets_state_and_collects_link() {
         vec![(handle, ghost_id)],
     );
 }
+
+/// GH #189 G5b: a `CancelGhost` on a `Building` ghost whose born-config `Add`
+/// has NOT yet applied (`apply_tick < add_apply_tick`) cancels the committed
+/// build — drops the ghost row (both peers) and requests the server bridge to
+/// `cancel_scheduled` the `Add` (server-only `pending_add_cancels`).
+#[test]
+fn cancel_building_window_open_requests_add_cancel_and_removes() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+    spatial.set_construction_capacity(world, 1);
+    spatial.request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    spatial.tick(&mut universe); // place + dispatch
+    let ghost_id = match &spatial.take_construction_outputs().placements[0] {
+        ConstructionEvent::GhostPlaced { ghost_id, .. } => *ghost_id,
+        other => panic!("expected GhostPlaced, got {other:?}"),
+    };
+
+    // Transition to Building with a far-future `add_apply_tick` (window open).
+    let handle = ScheduledMutationHandle(77);
+    let add_apply_tick = universe.current_tick() + 50;
+    assert!(spatial.mark_ghost_building(ghost_id, add_apply_tick, handle));
+
+    // Cancel: apply_tick (current+1) < add_apply_tick ⇒ cancel-of-committed-Add.
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![cancel(ghost_id, 0)],
+    )
+    .unwrap();
+    assert!(
+        outcome.operation_failures.is_empty(),
+        "cancel succeeded (window open): {:?}",
+        outcome.operation_failures
+    );
+    // The ghost row is gone, and the bridge has an Add-cancel request queued.
+    assert!(
+        spatial.ghost_row_status(ghost_id).is_none(),
+        "ghost row removed"
+    );
+    assert_eq!(
+        spatial.take_add_cancel_requests(),
+        vec![handle],
+        "the scheduled Add's cancel was requested"
+    );
+}
+
+/// GH #189 G5b: a `CancelGhost` on a `Building` ghost whose `Add` already
+/// applies this tick (`apply_tick >= add_apply_tick`) is `CancelLocked` — the
+/// build won the race; no Add-cancel is requested and the row stays.
+#[test]
+fn cancel_building_window_closed_locks() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+    spatial.set_construction_capacity(world, 1);
+    spatial.request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    spatial.tick(&mut universe); // place + dispatch
+    let ghost_id = match &spatial.take_construction_outputs().placements[0] {
+        ConstructionEvent::GhostPlaced { ghost_id, .. } => *ghost_id,
+        other => panic!("expected GhostPlaced, got {other:?}"),
+    };
+
+    // Building with `add_apply_tick == apply_tick` (the boundary): the Add drains
+    // before the cancel in the same call ⇒ locked.
+    let handle = ScheduledMutationHandle(77);
+    let add_apply_tick = universe.current_tick() + 1; // == apply_tick
+    assert!(spatial.mark_ghost_building(ghost_id, add_apply_tick, handle));
+
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![cancel(ghost_id, 0)],
+    )
+    .unwrap();
+    assert_eq!(
+        outcome.operation_failures.len(),
+        1,
+        "CancelLocked at the boundary"
+    );
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("CancelLocked"),
+        "reason: {}",
+        outcome.operation_failures[0].1.reason
+    );
+    // The ghost stays (still Building) and no Add-cancel was requested.
+    assert!(
+        matches!(
+            spatial.ghost_row_status(ghost_id).map(|(_, s)| s),
+            Some(GhostState::Building { .. })
+        ),
+        "ghost still Building (locked)"
+    );
+    assert!(
+        spatial.take_add_cancel_requests().is_empty(),
+        "no Add-cancel requested"
+    );
+}

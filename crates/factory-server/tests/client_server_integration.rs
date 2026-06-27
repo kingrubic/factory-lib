@@ -1583,6 +1583,16 @@ fn dispatch_to_client_no_ack(
                     kind: *kind,
                 });
             }
+            // GH #189 G5b: route the cancel broadcast (the cancel-of-committed-Add
+            // path emits one) so the client drops the scheduled born-config Add at
+            // its tick-aligned `cancel_at_tick`. (Pre-G5b ghost cancels were
+            // wire-event-free, so this arm was previously unexercised by ghosts.)
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } if recipients.contains(&handle) => {
+                client.process(ClientInput::ReceiveCancelled(cancelled.clone()));
+            }
             _ => {}
         }
     }
@@ -1715,6 +1725,16 @@ fn dispatch_to_client(
                     assigned_worlds: assigned_worlds.clone(),
                     kind: *kind,
                 });
+            }
+            // GH #189 G5b: route the cancel broadcast (the cancel-of-committed-Add
+            // path emits one) so the client drops the scheduled born-config Add at
+            // its tick-aligned `cancel_at_tick`. (Pre-G5b ghost cancels were
+            // wire-event-free, so this arm was previously unexercised by ghosts.)
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } if recipients.contains(&handle) => {
+                client.process(ClientInput::ReceiveCancelled(cancelled.clone()));
             }
             _ => {}
         }
@@ -9255,6 +9275,120 @@ fn construction_ghost_late_join_mid_building_tears_down_two_clients() {
         storage_before + 1,
         "exactly one entity built"
     );
+}
+
+/// GH #189 G5b (V4): cancel-of-committed-`Add`. With a wide build time the ghost
+/// sits `Building` (drone arrived, born-config `Add` scheduled) for many ticks; a
+/// `CancelGhost` submitted in that window cancels the scheduled `Add` (a
+/// tick-aligned `BroadcastCancelled`) so **no entity is ever built** and the ghost
+/// drops on every peer — the per-world checksums converging on every tick.
+#[test]
+fn construction_ghost_cancel_committed_add_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    server.spatial_mut().set_construction_capacity(world, 1);
+    server.spatial_mut().set_construction_build_time(world, 20);
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Server-origin placement.
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        factory_spatial::GlobalPosition::at_origin(7, 7),
+    );
+    let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
+
+    let ghost_building = |s: &factory_drone::SpatialSim| -> bool {
+        s.segment_spatial(segment_id)
+            .map(|arc| {
+                matches!(
+                    arc.lock().unwrap().ghosts().state(0),
+                    Some(factory_drone::GhostState::Building { .. })
+                )
+            })
+            .unwrap_or(false)
+    };
+
+    let mut cancel_submitted = false;
+    for i in 0..80 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        // The first tick the ghost is Building, submit a cancel (client A). With
+        // build_time 20 the apply lands well inside the window ⇒ committed-Add
+        // cancel.
+        if ghost_building(server.spatial()) && !cancel_submitted {
+            let cancel_req = factory_drone::mutation::GhostMutationRequest {
+                request_id: 1,
+                world_id: world,
+                operations: vec![factory_drone::mutation::GhostOp::CancelGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: g0,
+                        generation: 0,
+                    },
+                }],
+            };
+            let o = server.process(factory_server::ServerInput::ClientAddonMutation {
+                client: handle_a,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+                    cancel_req,
+                )),
+            });
+            dispatch_to_client(&mut server, &o, handle_a, &mut a);
+            dispatch_to_client(&mut server, &o, handle_b, &mut b);
+            cancel_submitted = true;
+        }
+    }
+    assert!(
+        cancel_submitted,
+        "the ghost reached Building and a cancel was sent"
+    );
+
+    // The committed Add was cancelled — NO entity built on any peer.
+    for (name, sc) in [
+        (
+            "server",
+            server.universe().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "A",
+            a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "B",
+            b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+    ] {
+        assert_eq!(sc, storage_before, "{name} built NO entity (Add cancelled)");
+    }
+
+    // The ghost dropped on every peer.
+    for (name, sp) in [
+        ("server", server.spatial()),
+        ("A", a.spatial()),
+        ("B", b.spatial()),
+    ] {
+        assert!(
+            sp.construction().world_build_queue(world).is_empty(),
+            "{name} build queue empty"
+        );
+        assert!(
+            sp.segment_spatial(segment_id)
+                .map(|arc| arc.lock().unwrap().ghosts().active_count() == 0)
+                .unwrap_or(true),
+            "{name} ghost row removed (cancel-of-committed-Add)"
+        );
+    }
 }
 
 /// Failure-path lockstep (GH #189 G1 — locks the codex-found bug): a

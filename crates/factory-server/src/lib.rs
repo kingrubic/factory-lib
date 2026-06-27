@@ -4778,6 +4778,35 @@ fn run_construction_bridge(
         }
     }
 
+    // Part C: cancel-of-committed-`Add` (GH #189 G5b). A `CancelGhost` on a
+    // `Building` ghost whose `Add` had not yet applied (`apply_at_tick <
+    // add_apply_tick`) dropped the ghost row this tick (replicated) and requested
+    // the scheduled `Add`'s cancel via `take_add_cancel_requests`. Cancel each
+    // here: `cancel_scheduled` broadcasts a tick-aligned `Cancelled` (clients drop
+    // the scheduled `Add` from it; the `Add` never applies on any peer) and the
+    // linkage is dropped. The cancel is guaranteed in the apply window (the
+    // replicated predicate ensured the `Add` is still scheduled), so a `TooLate`
+    // here would be a determinism bug — logged, not silently swallowed.
+    for add_handle in spatial.take_add_cancel_requests() {
+        server.ghost_add_handles.remove(&add_handle);
+        match server.cancel_scheduled(
+            universe,
+            spatial,
+            add_handle,
+            CancellationReason::ServerRequested,
+        ) {
+            Ok(mut outs) => bridge_outputs.append(&mut outs),
+            Err(e) => {
+                warn!(
+                    "construction bridge: cancel-of-committed-Add failed for \
+                     handle {:?}: {:?} (the replicated predicate should guarantee \
+                     the Add is still scheduled — GH #189 G5b)",
+                    add_handle, e
+                );
+            }
+        }
+    }
+
     let buckets: BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>> = buckets
         .into_iter()
         .map(|(w, v)| (w, Arc::<[_]>::from(v)))

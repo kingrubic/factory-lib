@@ -880,6 +880,13 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
     if universe.world(world_id).is_none() {
         return Err(GhostWireApplyError::WorldMissing);
     }
+    // This batch's apply tick (GH #189 G5b). Pre-tick ghost mutations apply at
+    // `apply_at_tick = current_tick() + 1` on every peer (server
+    // `apply_pending_ghost_mutations_impl` / client `apply_scheduled_ghost_mutations_impl`
+    // both drain the bin at `current_tick() + 1`), so computing it here is
+    // identical to the value the callers used to drain — the cancel-of-committed-
+    // `Add` window predicate reads it.
+    let apply_tick = universe.current_tick() + 1;
     // Echo the PRE-rewrite ops back to the broadcast caller so each participant
     // can run the resolver independently against its own mirror (lockstep) —
     // mirrors the segment family's `broadcast_operations` (lib.rs apply path).
@@ -1088,16 +1095,21 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                // (4) Cancel-lockout (relaxed, GH #189 G4b) + (5) teardown — a
-                // cancel is allowed while the ghost is `Intent` (clean teardown:
-                // drop the row + build-queue entry) OR while its construction drone
-                // is still `Outbound` (recall the drone: free the pool, drop the
-                // flight + the ghost — Option A). Once the flight arrives (flips
-                // `Returning` — the born-config `Add` is committed) the ghost locks
-                // out (the in-flight-`Add` disposition is the GH #189 G5 matrix).
-                // The predicate reads the replicated flight + ghost state,
-                // identical on every peer; recall / teardown are pure functions of
-                // prior state (the same op at the same tick on BOTH peers).
+                // (4) Cancel-lockout (relaxed, GH #189 G4b/G5b) + (5) teardown — a
+                // cancel is allowed while the ghost is:
+                //   * `Intent` — clean teardown (drop the row + build-queue entry);
+                //   * `Construction { Outbound }` — recall the drone (free the pool,
+                //     drop the flight + the ghost — G4b Option A);
+                //   * `Building` with the born-config `Add` not yet applied
+                //     (`apply_tick < add_apply_tick`) — the GH #189 G5b
+                //     cancel-of-committed-`Add`: drop the ghost row (replicated) and
+                //     request the server bridge to `cancel_scheduled` the `Add`
+                //     (server-only; clients drop it from the broadcast `Cancelled`).
+                // Once the `Add` applies (`apply_tick >= add_apply_tick`) the ghost
+                // locks out (the build won the race). The predicate reads the
+                // replicated flight + ghost state (incl. the hashed
+                // `Building.add_apply_tick`), identical on every peer; recall /
+                // teardown are pure functions of prior state.
                 match state {
                     GhostState::Intent => {
                         let removed = spatial.remove_ghost(universe, *id);
@@ -1107,6 +1119,19 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                         if spatial.ghost_flight_is_outbound(universe, *id, flight) =>
                     {
                         spatial.recall_ghost_flight(universe, *id, flight);
+                    }
+                    GhostState::Building {
+                        add_apply_tick,
+                        add_handle,
+                    } if apply_tick < add_apply_tick => {
+                        // Cancel-of-committed-`Add`: request the bridge to cancel
+                        // the scheduled `Add` (server-only — guaranteed to succeed
+                        // since `apply_tick < add_apply_tick` means the `Add` is
+                        // still scheduled when the bridge runs), then drop the ghost
+                        // row on both peers.
+                        spatial.request_add_cancel(add_handle);
+                        let removed = spatial.remove_ghost(universe, *id);
+                        debug_assert!(removed, "remove_ghost on a slot just validated live");
                     }
                     _ => {
                         failures.push((

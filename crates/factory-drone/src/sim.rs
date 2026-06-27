@@ -680,6 +680,18 @@ pub struct SpatialSim {
     /// `state_hash` / `to_save_bytes` / the wire by construction. Empty on
     /// a client mirror.
     last_construction_outputs: ConstructionOutputs,
+    /// **Server-only transient scratch** (GH #189 G5b): born-config `Add`s to
+    /// cancel this tick — a `CancelGhost` on a `Building` ghost whose `Add` has
+    /// not yet applied (`apply_at_tick < add_apply_tick`) requests the bridge to
+    /// `cancel_scheduled` the `Add` (the cancel-of-committed-`Add`). The
+    /// `apply_wire_ghost_batch` cancel arm pushes here (server-only, gated
+    /// `!is_client_mirror` — clients learn the `Add`-drop from the broadcast
+    /// `Cancelled`); the bridge drains it via [`Self::take_add_cancel_requests`]
+    /// after `CompositionDriver::run`. Like `last_construction_outputs` it never
+    /// crosses a tick boundary and is excluded from snapshot / hash / wire. It is
+    /// NOT reset by `pre_core` (the push happens in the pre-tick ghost apply,
+    /// before `pre_core`, and the bridge drains it post-run).
+    pending_add_cancels: Vec<ScheduledMutationHandle>,
 }
 
 impl SpatialSim {
@@ -710,6 +722,7 @@ impl SpatialSim {
             construction: ConstructionSubsystem::new(),
             pending_ghost_placements: Vec::new(),
             last_construction_outputs: ConstructionOutputs::default(),
+            pending_add_cancels: Vec::new(),
         }
     }
 
@@ -1262,6 +1275,29 @@ impl SpatialSim {
     /// mirror and if called twice. See the field doc.
     pub fn take_construction_outputs(&mut self) -> ConstructionOutputs {
         std::mem::take(&mut self.last_construction_outputs)
+    }
+
+    /// Requests that the server bridge `cancel_scheduled` the born-config `Add`
+    /// under `add_handle` (GH #189 G5b cancel-of-committed-`Add`). Called from the
+    /// shared `apply_wire_ghost_batch` cancel arm when a `CancelGhost` lands on a
+    /// `Building` ghost whose `Add` has not yet applied. **Server-only** (gated
+    /// `!is_client_mirror`): the server cancels the scheduled `Add` and broadcasts
+    /// a tick-aligned `Cancelled`; clients drop the scheduled `Add` from that
+    /// broadcast (they never reach the bridge). The ghost row teardown is done by
+    /// the caller (`remove_ghost`, replicated on both peers).
+    pub fn request_add_cancel(&mut self, add_handle: ScheduledMutationHandle) {
+        if !self.is_client_mirror {
+            self.pending_add_cancels.push(add_handle);
+        }
+    }
+
+    /// Drains this tick's born-config-`Add` cancel requests (GH #189 G5b). The
+    /// server bridge calls this after `CompositionDriver::run` to `cancel_scheduled`
+    /// each handle (a `mem::take` of the server-only `pending_add_cancels` scratch —
+    /// empty on a mirror and if called twice; not reset by `pre_core`, so a
+    /// pre-tick-apply push survives to the post-run bridge).
+    pub fn take_add_cancel_requests(&mut self) -> Vec<ScheduledMutationHandle> {
+        std::mem::take(&mut self.pending_add_cancels)
     }
 
     /// Mirror-side application of a broadcast
