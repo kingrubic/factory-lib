@@ -146,7 +146,8 @@ by the G5 test matrix, `factory-server/tests/client_server_integration.rs`):
   durable `Building` ghost is the **source of truth**; re-driving its build means
   the server re-schedules a *fresh* born-config `Add` (a new handle) for a
   `Building` ghost whose entity is absent. That re-emit is the one deliberately
-  deferred #189 item (the build-time parameter widens the window it covers).
+  deferred #189 item (the build-time parameter widens the window it covers) —
+  tracked in [#197](https://github.com/richkcho/factory-lib/issues/197).
 
 ## Forward direction (sketch — not built, not locked)
 
