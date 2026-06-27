@@ -4630,6 +4630,17 @@ pub fn drain_pending_cancellations_sim_inner(
             .request_to_handle
             .retain(|_, h| *h != handle);
 
+        // Drop any construction handle-match linkage for this terminally
+        // cancelled handle (GH #189). The `add_handle → ghost` entry is normally
+        // removed when the born-config `Add` applies (the handle-match teardown),
+        // but a cancelled `Add` — the G5b cancel-of-committed-`Add`, or an
+        // apply-failed `Add` whose world/segment was removed while `Building` —
+        // never applies, so that teardown never fires. Drop it here, symmetric
+        // with the server bridge (Part C + the dead-segment retain). Keyed by
+        // the handle (== `add_handle`); idempotent and a no-op for non-ghost
+        // handles.
+        sim_state.ghost_add_handles.remove(&handle);
+
         // Remove from the segment-scheduled queue.
         let mutation_tick =
             sim_state
