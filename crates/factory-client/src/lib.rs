@@ -1917,6 +1917,7 @@ impl NetworkedClient {
         // same `apply_wire_ghost_batch`; this authoritative stream acks the
         // originating request, surfaces per-op failures, and drops the
         // placeholder at the SAME tick the real ghost row appears (no flicker).
+        let mut id_mapping_drift = false;
         for applied in spatial.ghost_mutations_applied.iter() {
             // Ack OUR request only — guard by handle (request_id is client-local
             // and collides across originators; world recipients see other
@@ -1942,10 +1943,45 @@ impl NetworkedClient {
                 .split_overlay_and_pending_mut()
                 .pending_ghost_constructions
                 .drop_by_handle(applied.handle);
-            // GH #189 G2c: id_mappings cross-check deferred — per-world spatial checksum is the backstop (no cross-batch ghost refs in G2)
+            // GH #189 G3b: cross-check the authoritative id_mappings against the
+            // entry the client built locally at apply time. Lockstep guarantees
+            // identical GhostId allocations on every peer, so a mismatch means the
+            // client's deterministic apply diverged — request a resync now instead
+            // of waiting for the per-world spatial-checksum cadence (a diverged
+            // mapping can be consumed by a same/later-tick cross-batch
+            // `PendingInScheduled` configure before the checksum catches it).
+            // Mirrors the core segment family's drift detection. An absent local
+            // entry (client skipped inserting on a local apply failure) is not
+            // drift — the cross-batch resolver surfaces that as `UnresolvedHandle`.
+            if let Some(local) = self
+                .sim_state
+                .requests
+                .ghost_handle_mappings
+                .get(&applied.handle)
+                && local != &applied.id_mappings
+            {
+                warn!(
+                    "Client ghost id_mappings drift on handle {:?}: local != authoritative; \
+                     requesting resync",
+                    applied.handle,
+                );
+                id_mapping_drift = true;
+            }
             outputs.push(ClientOutput::GhostMutationApplied(Box::new(
                 applied.clone(),
             )));
+        }
+        // Id-mapping drift is a full-resync signal (the divergence could span any
+        // subscribed world). Mirrors the segment family's trigger.
+        if id_mapping_drift && !self.sim_state.awaiting_resync {
+            let at_tick = self.host.universe().current_tick();
+            let local_checksum = Some(self.spatial.state_hash(self.host.universe()));
+            self.sim_state.awaiting_resync = true;
+            outputs.push(ClientOutput::RequestResync {
+                at_tick,
+                local_checksum,
+                world_subset: None,
+            });
         }
         outputs
     }
