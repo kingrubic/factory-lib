@@ -265,6 +265,12 @@ pub struct SpatialWorldBundle {
     /// shipped so a subscribe-driven resync rehydrates the world's
     /// authoritative construction-flight state. Empty until dispatch lands.
     pub construction_flights: ConstructionFlightArrays,
+    /// This world's construction build time in ticks (GH #189 G5), or `0`
+    /// when unset. The per-world bucket of
+    /// `ConstructionSubsystem.construction_build_times`, shipped so a
+    /// subscribe-driven resync rehydrates the world's build time (which sizes
+    /// the cancel-of-committed-`Add` window). `0` ≡ today's behavior.
+    pub construction_build_time: Ticks,
     /// Client-originated ghost mutations scheduled for this world but not yet
     /// applied (GH #189 G2). The ghost-family sibling of
     /// `pending_spatial_segment_mutations`; the client rehydrates its

@@ -9114,6 +9114,149 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     );
 }
 
+/// GH #189 G5a (V2 — the round-1/round-2 BLOCKING regression): a client that
+/// **late-joins via full resync while a ghost is `Building`** (the drone
+/// arrived, the born-config `Add` is scheduled but not yet applied, so the live
+/// `GhostCommitting` fired *before* the join) must still tear the ghost down by
+/// handle-match when that `Add` applies. The `add_handle → ghost` linkage is
+/// learned only from live `GhostCommitting` and **cleared on full resync**, so
+/// the late-joiner rebuilds it from the canonical `Building` rows (which carry
+/// `add_handle`). Without the rebuild, the late-joiner would keep the ghost
+/// after the server drops it → per-world spatial checksum divergence.
+///
+/// A large `construction_build_time` widens the `Building` window so there is a
+/// deterministic interval to late-join into.
+#[test]
+fn construction_ghost_late_join_mid_building_tears_down_two_clients() {
+    let world = WorldId(0);
+    let (mut server, segment_id, cfg) = setup_production_server();
+    server.spatial_mut().set_construction_capacity(world, 1);
+    // Wide build time: the `Add` applies ~20 ticks after arrival, so the ghost
+    // sits `Building` long enough to late-join into.
+    server.spatial_mut().set_construction_build_time(world, 20);
+
+    let handle_a = ClientHandle(1);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    assert_server_client_converged(&server, &a, world, "baseline A");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    // Server-origin placement of a born-config storage.
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        factory_spatial::GlobalPosition::at_origin(7, 7),
+    );
+
+    // The first ghost lands at sequence 0; "Building" means the drone arrived and
+    // the born-config `Add` is scheduled (not yet applied).
+    let ghost_building = |s: &factory_drone::SpatialSim| -> bool {
+        s.segment_spatial(segment_id)
+            .map(|arc| {
+                matches!(
+                    arc.lock().unwrap().ghosts().state(0),
+                    Some(factory_drone::GhostState::Building { .. })
+                )
+            })
+            .unwrap_or(false)
+    };
+
+    // Drive A until the ghost is Building, then late-join C *mid-Building*.
+    let mut c: Option<NetworkedClient> = None;
+    let mut built_tick = None;
+    for i in 0..80 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        if let Some(ref mut c) = c {
+            dispatch_to_client(&mut server, &outs, ClientHandle(3), c);
+        }
+        assert_server_client_converged(&server, &a, world, &format!("A tick {i}"));
+        if let Some(ref c) = c {
+            assert_server_client_converged(&server, c, world, &format!("C tick {i}"));
+        }
+
+        // Late-join C the first tick the ghost is Building (and before the Add
+        // applies). C missed the live `GhostCommitting`, so it must rebuild the
+        // teardown linkage from the rehydrated `Building` rows.
+        if c.is_none() && ghost_building(server.spatial()) {
+            let late = join_client_via_snapshot(&mut server, ClientHandle(3), segment_id);
+            // C rehydrated the in-flight build: a `Building` ghost, no entity yet.
+            assert!(
+                ghost_building(late.spatial()),
+                "C rehydrated the Building ghost"
+            );
+            assert_eq!(
+                late.world(world)
+                    .unwrap()
+                    .storage_count(segment_id)
+                    .unwrap(),
+                storage_before,
+                "C: entity not built yet at join"
+            );
+            assert_server_client_converged(&server, &late, world, "C at join");
+            c = Some(late);
+        }
+
+        if server.universe().storage_count(segment_id).unwrap() > storage_before
+            && built_tick.is_none()
+        {
+            built_tick = Some(i);
+        }
+    }
+
+    let mut c = c.expect("ghost reached Building so C late-joined");
+    assert!(built_tick.is_some(), "born-config Add applied in window");
+
+    // The entity appeared on the server, A, and the LATE-JOINER C.
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before + 1
+    );
+    assert_eq!(
+        a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "A built the entity"
+    );
+    assert_eq!(
+        c.world(world).unwrap().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "late-joiner C built the entity"
+    );
+
+    // The ghost was torn down on every peer — including C, the late-joiner that
+    // rebuilt its `ghost_add_handles` from the `Building` rows (the BLOCKING fix).
+    for (name, sp) in [
+        ("server", server.spatial()),
+        ("A", a.spatial()),
+        ("C", c.spatial()),
+    ] {
+        assert!(
+            sp.construction().world_build_queue(world).is_empty(),
+            "{name} ghost torn down after build"
+        );
+        assert!(
+            sp.segment_spatial(segment_id)
+                .map(|arc| arc.lock().unwrap().ghosts().active_count() == 0)
+                .unwrap_or(true),
+            "{name} ghost row removed after build"
+        );
+    }
+
+    // Stays converged past the checksum interval; exactly one entity built.
+    for i in 0..20 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, ClientHandle(3), &mut c);
+        assert_server_client_converged(&server, &a, world, &format!("post A {i}"));
+        assert_server_client_converged(&server, &c, world, &format!("post C {i}"));
+    }
+    assert_eq!(
+        server.universe().storage_count(segment_id).unwrap(),
+        storage_before + 1,
+        "exactly one entity built"
+    );
+}
+
 /// Failure-path lockstep (GH #189 G1 — locks the codex-found bug): a
 /// born-config `Add` that applies with a per-op failure must tear the ghost
 /// down on the server bridge (Part B) AND the client (handle-match)
@@ -9553,16 +9696,17 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
     // The flight has ARRIVED when its row is `Construction` and the flight is
     // `Returning` (Outbound is still configurable under G4b — the lockout bites
     // only once the drone arrives + the born-config Add is committed).
-    let flight_returning = |s: &factory_drone::SpatialSim| -> bool {
+    // GH #189 G5: the drone's arrival now flips the ghost `Construction → Building`
+    // (the born-config `Add` is scheduled), so detect the arrived/committed state
+    // via `Building` rather than a `Returning` flight (the ghost no longer carries
+    // the flight ref once building). A `Building` ghost is `ConfigLocked`.
+    let ghost_building = |s: &factory_drone::SpatialSim| -> bool {
         s.segment_spatial(segment_id)
-            .and_then(|arc| match arc.lock().unwrap().ghosts().state(0) {
-                Some(factory_drone::GhostState::Construction { flight }) => Some(
-                    s.construction()
-                        .world_construction_flights(world)
-                        .state(flight)
-                        == Some(factory_drone::ConstructionFlightState::Returning),
-                ),
-                _ => None,
+            .map(|arc| {
+                matches!(
+                    arc.lock().unwrap().ghosts().state(0),
+                    Some(factory_drone::GhostState::Building { .. })
+                )
             })
             .unwrap_or(false)
     };
@@ -9577,10 +9721,10 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
 
         // The instant the flight arrives (Returning), submit a late reconfigure:
         // it applies at apply_at_tick ≥ arrival_tick + 2 ⇒ locked out on every peer.
-        if flight_returning(server.spatial()) && !configure_submitted {
-            // The replicated arrived-flight state is identical on every peer.
-            assert!(flight_returning(a.spatial()), "A sees Returning (tick {i})");
-            assert!(flight_returning(b.spatial()), "B sees Returning (tick {i})");
+        if ghost_building(server.spatial()) && !configure_submitted {
+            // The replicated `Building` state is identical on every peer.
+            assert!(ghost_building(a.spatial()), "A sees Building (tick {i})");
+            assert!(ghost_building(b.spatial()), "B sees Building (tick {i})");
             let cfg_req = factory_drone::mutation::GhostMutationRequest {
                 request_id: 1,
                 world_id: world,

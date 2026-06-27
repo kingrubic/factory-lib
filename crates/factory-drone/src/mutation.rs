@@ -474,6 +474,15 @@ pub enum GhostOp {
     /// ref (like `PlaceGhost`). Capacity stays spatial-tier (never core
     /// `StationSpec`), so `factory_protocol::PROTOCOL_VERSION` is untouched.
     SetConstructionCapacity { count: u16 },
+    /// Set this world's construction **build time** in ticks (**config-class** —
+    /// no `OpResult`; the world is the enclosing request's `world_id`). The
+    /// spatial-tier build-time config (GH #189 G5): the born-config `Add` is
+    /// scheduled `ticks` after the drone arrives (clamped up to the apply floor),
+    /// so a larger value opens the cancel-of-committed-`Add` window (G5b). `0` ≡
+    /// today's behavior (the `Add` applies at the apply floor after arrival).
+    /// Carries no ghost ref (like `SetConstructionCapacity`); spatial-tier, so
+    /// `factory_protocol::PROTOCOL_VERSION` is untouched.
+    SetConstructionBuildTime { ticks: Ticks },
 }
 
 /// Client → server request to place ghosts in a world. **World-scoped**
@@ -736,7 +745,9 @@ pub fn resolve_ghost_cross_batch_refs<H: GhostHandleMappingLookup>(
         let op_index = i as u32;
         match op {
             // No ref to resolve.
-            GhostOp::PlaceGhost { .. } | GhostOp::SetConstructionCapacity { .. } => {}
+            GhostOp::PlaceGhost { .. }
+            | GhostOp::SetConstructionCapacity { .. }
+            | GhostOp::SetConstructionBuildTime { .. } => {}
             // Configure accepts a cross-batch ref: rewrite it to `External`,
             // or fail it (the op is then skipped by the apply walk).
             GhostOp::ConfigureGhost { ghost, .. } => {
@@ -997,6 +1008,12 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                     GhostState::Construction { flight } => {
                         spatial.ghost_flight_is_outbound(universe, *id, flight)
                     }
+                    // Building (drone arrived, born-config `Add` scheduled): the
+                    // spec was captured into the commit at arrival, so a configure
+                    // can no longer change what the `Add` builds — always locked
+                    // (GH #189 G5). Only a whole-build cancel is meaningful once
+                    // committed (G5b).
+                    GhostState::Building { .. } => false,
                 };
                 if !configurable {
                     failures.push((
@@ -1112,6 +1129,14 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
                 // (`ConstructionDronePool.total`) converges. A pure function of
                 // the value, lockstep on both peers.
                 spatial.set_construction_capacity(world_id, *count);
+            }
+            GhostOp::SetConstructionBuildTime { ticks } => {
+                // Config-class spatial-tier build-time op (GH #189 G5): set this
+                // world's construction build time. Well-formed for any `ticks`;
+                // carries no ref + allocates no id_mapping. Replicated — server +
+                // every client apply the identical value at the same
+                // `apply_at_tick`, so the per-world hashed build time converges.
+                spatial.set_construction_build_time(world_id, *ticks);
             }
         }
     }

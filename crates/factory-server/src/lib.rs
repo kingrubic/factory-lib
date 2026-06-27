@@ -3081,6 +3081,7 @@ pub fn build_spatial_world_bundle(
     let construction_flights = spatial_sim
         .construction()
         .world_construction_flights(world_id);
+    let construction_build_time = spatial_sim.construction().world_build_time(world_id);
 
     // Client-origin pending ghost mutations scheduled for this world but not yet
     // applied (GH #189 G2). Reshipped so a resyncing/late-joining client applies
@@ -3134,6 +3135,7 @@ pub fn build_spatial_world_bundle(
         construction_build_queue,
         construction_drone_pool,
         construction_flights,
+        construction_build_time,
         pending_ghost_mutations,
         ghost_handle_mappings,
     })
@@ -4723,26 +4725,41 @@ fn run_construction_bridge(
     }
 
     // Each build-completion (a flight that arrived this tick) schedules a
-    // born-config `Add` and a matching handle-link-only `GhostCommitting`. The
-    // ghost is already `Construction` (set at dispatch), so the bridge no longer
-    // transitions it — it only records the `add_handle → ghost` linkage for the
-    // handle-match teardown.
+    // born-config `Add` delayed by this world's construction build time (GH #189
+    // G5), transitions the ghost `Construction → Building { add_apply_tick,
+    // add_handle }`, and broadcasts a matching `GhostCommitting` so the client
+    // mirrors the same transition + records the `add_handle → ghost` linkage for
+    // the handle-match teardown. `delay = build_time` (clamped up to the apply
+    // floor by `schedule_server_mutation`) sizes the cancel-of-committed-`Add`
+    // window (G5b).
     for commit in outputs.commits {
+        let build_time = spatial.construction().world_build_time(commit.world);
         match server.schedule_server_mutation(
             universe,
             spatial,
             commit.world,
             commit.target_segment,
             vec![commit.spec.to_add_op()],
-            0,
+            build_time,
         ) {
             Ok((handle, mut outs)) => {
+                // The born-config `Add` is structural (never `Immediate`), so it
+                // floors at `effective_floor()`; `schedule_server_mutation` applied
+                // `delay.max(floor)` to the pre-advance `current_tick()` (== this
+                // post-run value — scheduling does not advance the tick), so the
+                // apply tick is recovered identically.
+                let add_apply_tick =
+                    universe.current_tick() + build_time.max(server.effective_floor());
                 server.ghost_add_handles.insert(handle, commit.ghost_id);
+                // Hashed transition: set `Building` on the server (the client
+                // mirrors it via the `GhostCommitting` ingest below).
+                spatial.mark_ghost_building(commit.ghost_id, add_apply_tick, handle);
                 bridge_outputs.append(&mut outs);
                 buckets.entry(commit.world).or_default().push(
                     factory_drone::ConstructionEvent::GhostCommitting {
                         ghost_id: commit.ghost_id,
                         add_handle: handle,
+                        add_apply_tick,
                     },
                 );
             }
@@ -7739,6 +7756,7 @@ mod tests {
             spatial_bundle.construction_build_queue.clone(),
             spatial_bundle.construction_drone_pool,
             spatial_bundle.construction_flights.clone(),
+            spatial_bundle.construction_build_time,
         );
 
         // Per-world state hashes match — the lockstep oracle for
@@ -7794,6 +7812,7 @@ mod tests {
             spatial_bundle.construction_build_queue.clone(),
             spatial_bundle.construction_drone_pool,
             spatial_bundle.construction_flights.clone(),
+            spatial_bundle.construction_build_time,
         );
 
         // Re-apply the *same* bundle: still REPLACE — segments end up
@@ -7810,6 +7829,7 @@ mod tests {
             spatial_bundle.construction_build_queue.clone(),
             spatial_bundle.construction_drone_pool,
             spatial_bundle.construction_flights.clone(),
+            spatial_bundle.construction_build_time,
         );
         assert_eq!(
             client_universe.world_state_hash(world_id),

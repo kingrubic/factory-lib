@@ -1047,6 +1047,15 @@ impl SpatialSim {
         self.construction.set_construction_capacity(world, count);
     }
 
+    /// Sets `world`'s construction **build time** in ticks — the apply seam for
+    /// the spatial-tier [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp)
+    /// config op (GH #189 G5), called from the shared `apply_wire_ghost_batch` on
+    /// **both** server and every client mirror (replicated, lockstep). `0` clears
+    /// the entry (absent ≡ `0`).
+    pub fn set_construction_build_time(&mut self, world: WorldId, ticks: Ticks) {
+        self.construction.set_construction_build_time(world, ticks);
+    }
+
     /// Enqueues a server-origin ghost placement (GH #189 G1). The
     /// construction decider drains it at the next `pre_core`, allocating
     /// the [`GhostId`], pushing the per-segment
@@ -1492,6 +1501,60 @@ impl SpatialSim {
                     .reconfigure(ghost_id.sequence, spec)
             })
             .unwrap_or(false)
+    }
+
+    /// Transitions a ghost `Construction → Building { add_apply_tick, add_handle }`
+    /// (GH #189 G5): the drone arrived and the born-config `Add` was scheduled at
+    /// `add_apply_tick` under `add_handle`. Called on the **server** in the
+    /// construction bridge (after `CompositionDriver::run`, before the world
+    /// checksum) and on the **client** in the `GhostCommitting` ingest (post-run,
+    /// before the checksum) — the same replicated-transition slot as G4's
+    /// `GhostDispatched`, so the hashed row converges every tick. `add_handle` is
+    /// carried on the hashed row so a resyncing/late-joining client rebuilds its
+    /// `ghost_add_handles` index from the installed `Building` rows. Returns
+    /// `true` if a live row was transitioned; no-op if the segment is absent.
+    pub fn mark_ghost_building(
+        &mut self,
+        ghost_id: GhostId,
+        add_apply_tick: Ticks,
+        add_handle: ScheduledMutationHandle,
+    ) -> bool {
+        self.segment_spatial
+            .get(&ghost_id.originating_segment())
+            .map(|arc| {
+                arc.lock()
+                    .expect("spatial lock poisoned")
+                    .ghosts_mut()
+                    .set_state(
+                        ghost_id.sequence,
+                        GhostState::Building {
+                            add_apply_tick,
+                            add_handle,
+                        },
+                    )
+            })
+            .unwrap_or(false)
+    }
+
+    /// Collects the `(add_handle → ghost_id)` linkage of every live `Building`
+    /// ghost across all segments (GH #189 G5). A resyncing/late-joining client
+    /// calls this after installing the resync rows (and after any
+    /// `ghost_add_handles.clear()`) to rebuild its handle-match teardown index
+    /// from the canonical `Building` rows — the side map is learned only from
+    /// live `GhostCommitting` and is cleared on resync, so the rows are the
+    /// source of truth.
+    pub fn collect_building_ghost_links(&self) -> Vec<(ScheduledMutationHandle, GhostId)> {
+        let mut links = Vec::new();
+        for (&seg_id, arc) in &self.segment_spatial {
+            let guard = arc.lock().expect("spatial lock poisoned");
+            let ghosts = guard.ghosts();
+            for seq in ghosts.active_sequences() {
+                if let Some(GhostState::Building { add_handle, .. }) = ghosts.state(seq) {
+                    links.push((add_handle, GhostId::from_segment(seg_id, seq)));
+                }
+            }
+        }
+        links
     }
 
     /// Looks up a single flight by `(network_id, flight_id)`. Returns
@@ -4777,6 +4840,7 @@ impl SpatialSim {
         construction_build_queue: Vec<GhostId>,
         construction_drone_pool: Option<ConstructionDronePool>,
         construction_flights: ConstructionFlightArrays,
+        construction_build_time: Ticks,
     ) {
         // Drop the old segments' scheduler-facing spatial entries in
         // lockstep with the `world.segments.clear()` that
@@ -4836,6 +4900,7 @@ impl SpatialSim {
             construction_build_queue,
             construction_drone_pool,
             construction_flights,
+            construction_build_time,
         );
     }
 
@@ -4988,10 +5053,12 @@ impl SpatialSim {
             Vec<GhostId>,
             Option<ConstructionDronePool>,
             ConstructionFlightArrays,
+            Ticks,
         ) = (
             self.construction.world_build_queue(world_id).to_vec(),
             self.construction.world_drone_pool(world_id),
             self.construction.world_construction_flights(world_id),
+            self.construction.world_build_time(world_id),
         );
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&(segment_repr, construction_repr))
             .expect("per-world spatial repr rkyv serialization is infallible");

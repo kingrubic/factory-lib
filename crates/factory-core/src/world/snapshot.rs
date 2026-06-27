@@ -646,7 +646,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   bumps in parallel (the new `ConstructionEvent::GhostDispatched` wire variant
 //   + the dropped `GhostPlaced.wake_at_tick`); `factory_protocol::PROTOCOL_VERSION`
 //   unchanged (40).
-pub const SAVE_VERSION: u32 = 29;
+// - `30`: GH #189 G5a — construction build time + the `GhostState::Building`
+//   state. `GhostState` gains a third variant `Building { add_apply_tick,
+//   add_handle }` (the cancel-of-committed-`Add` window boundary + the
+//   handle-match teardown linkage carried on the hashed row), and
+//   `ConstructionSubsystem` gains a per-world `construction_build_times` map —
+//   both reshape the spatial archive via `SpatialSnapshot`. `SPATIAL_PROTOCOL_VERSION
+//   29 → 30` bumps in parallel (the new `GhostOp::SetConstructionBuildTime` op +
+//   the `GhostCommitting.add_apply_tick` field + the `SpatialWorldBundle.
+//   construction_build_time` resync field); `factory_protocol::PROTOCOL_VERSION`
+//   unchanged (build time is spatial-tier).
+pub const SAVE_VERSION: u32 = 30;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

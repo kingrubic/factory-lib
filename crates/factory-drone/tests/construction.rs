@@ -1869,3 +1869,75 @@ fn reconcile_drops_orphaned_flights_and_queue_entries() {
         );
     }
 }
+
+/// GH #189 G5a: the spatial-tier build-time config op round-trips through
+/// `world_build_time`, is folded into the per-world checksum, and `0` ≡ absent
+/// (hash-invariant), matching the capacity-pool empty-vs-absent discipline.
+#[test]
+fn set_construction_build_time_roundtrips_and_hashes() {
+    let mut spatial = SpatialSim::new();
+    let (universe, world, _segment_id) = build_universe_with_segment(&mut spatial);
+
+    // Default is 0 (absent ≡ today's behavior).
+    assert_eq!(spatial.construction().world_build_time(world), 0);
+    let h0 = spatial.world_state_hash(&universe, world);
+
+    spatial.set_construction_build_time(world, 25);
+    assert_eq!(spatial.construction().world_build_time(world), 25);
+    let h25 = spatial.world_state_hash(&universe, world);
+    assert_ne!(h0, h25, "build time is hashed into the per-world checksum");
+
+    // Reset to 0 clears the entry → byte-identical to never-set (absent ≡ 0).
+    spatial.set_construction_build_time(world, 0);
+    assert_eq!(spatial.construction().world_build_time(world), 0);
+    assert_eq!(
+        spatial.world_state_hash(&universe, world),
+        h0,
+        "reset-to-0 is byte-identical to never-set (absent ≡ 0)"
+    );
+}
+
+/// GH #189 G5a: the bridge's `Construction → Building { add_apply_tick,
+/// add_handle }` transition (`mark_ghost_building`) records the linkage on the
+/// hashed row, and `collect_building_ghost_links` rebuilds the `add_handle →
+/// ghost` index from the installed rows — the round-2 BLOCKING fix's source of
+/// truth (a resyncing client rebuilds `ghost_add_handles` from this).
+#[test]
+fn mark_ghost_building_sets_state_and_collects_link() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+    spatial.set_construction_capacity(world, 1);
+    spatial.request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    spatial.tick(&mut universe); // place + dispatch (ghost → Construction { flight })
+    let outs = spatial.take_construction_outputs();
+    let ghost_id = match &outs.placements[0] {
+        ConstructionEvent::GhostPlaced { ghost_id, .. } => *ghost_id,
+        other => panic!("expected GhostPlaced, got {other:?}"),
+    };
+
+    // No Building rows yet → no linkage to rebuild.
+    assert!(spatial.collect_building_ghost_links().is_empty());
+
+    // Simulate the bridge's Construction → Building transition.
+    let handle = ScheduledMutationHandle(42);
+    let add_apply_tick = 123;
+    assert!(spatial.mark_ghost_building(ghost_id, add_apply_tick, handle));
+    assert_eq!(
+        spatial.ghost_row_status(ghost_id).map(|(_, s)| s),
+        Some(GhostState::Building {
+            add_apply_tick,
+            add_handle: handle,
+        }),
+    );
+
+    // The linkage is now rebuildable from the canonical row.
+    assert_eq!(
+        spatial.collect_building_ghost_links(),
+        vec![(handle, ghost_id)],
+    );
+}

@@ -145,8 +145,14 @@ impl GhostId {
 /// Lifecycle state of a construction ghost.
 ///
 /// * `Intent` — queued, no construction drone assigned yet.
-/// * `Construction` — a construction drone is en route to build it,
-///   carrying the in-flight [`FlightId`].
+/// * `Construction` — a construction drone is in flight to build it,
+///   carrying the in-flight [`FlightId`] (recall while `Outbound`, GH #189 G4b).
+/// * `Building` — the drone has arrived and the born-config `Add` is scheduled
+///   (GH #189 G5). Carries the `Add`'s `add_apply_tick` (the cancel-of-committed-
+///   `Add` window boundary, G5b) and its `add_handle` (the handle-match teardown
+///   linkage, on the **canonical hashed row** so a resyncing/late-joining client
+///   rebuilds `ghost_add_handles` from the installed rows — the server-only side
+///   map is learned from live `GhostCommitting` and cleared on resync).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum GhostState {
     /// Queued, awaiting a free construction drone.
@@ -154,6 +160,18 @@ pub enum GhostState {
     Intent,
     /// A construction drone is in flight to build this ghost.
     Construction { flight: FlightId },
+    /// The drone arrived; the born-config `Add` is scheduled (GH #189 G5).
+    Building {
+        /// Tick the born-config `Add` applies (the entity materializes). The
+        /// cancel-of-committed-`Add` window is open while
+        /// `cancel_op.apply_at_tick < add_apply_tick` (G5b).
+        add_apply_tick: Ticks,
+        /// The scheduled born-config `Add`'s handle — the handle-match teardown
+        /// linkage, carried on the hashed row so it rehydrates with the ghost on
+        /// resync. Server-allocated + broadcast (`GhostCommitting`), so byte-
+        /// identical on every peer.
+        add_handle: ScheduledMutationHandle,
+    },
 }
 
 /// SoA (Structure-of-Arrays) storage for a segment's construction ghosts.
@@ -398,14 +416,19 @@ pub enum ConstructionEvent {
         return_tick: Ticks,
     },
     /// A ghost's build started: the server scheduled the born-config
-    /// `Add` under `add_handle`. **No hashed effect** — the client records
-    /// `add_handle → ghost_id` so it can drop the replicated ghost by
-    /// handle-match when the `Add` applies (the `docs/claude/overlay.md`
-    /// handle-match pattern). The ghost stays in the build queue until that
-    /// teardown, so the per-world checksum is unaffected by this event.
+    /// `Add` under `add_handle`, applying at `add_apply_tick` (GH #189 G5).
+    /// **Hashed effect** (GH #189 G5): both peers transition the ghost
+    /// `Construction → Building { add_apply_tick, add_handle }` — the server in
+    /// the bridge (post-`CompositionDriver::run`, before `world_state_hash`), the
+    /// client in this event's ingest (post-run, before the checksum) — the same
+    /// replicated-transition plumbing as G4's `GhostDispatched`. The client also
+    /// records `add_handle → ghost_id` for the handle-match teardown when the
+    /// `Add` applies (`docs/claude/overlay.md`).
     GhostCommitting {
         ghost_id: GhostId,
         add_handle: ScheduledMutationHandle,
+        /// Tick the born-config `Add` applies (drives `Building.add_apply_tick`).
+        add_apply_tick: Ticks,
     },
 }
 
@@ -706,6 +729,16 @@ pub struct ConstructionSubsystem {
     drone_pools: BTreeMap<WorldId, ConstructionDronePool>,
     /// Per-world in-flight construction flights (GH #189 G4).
     construction_flights: BTreeMap<WorldId, ConstructionFlightArrays>,
+    /// Per-world construction **build time** (GH #189 G5): ticks the born-config
+    /// `Add` is delayed *after* the drone arrives, before the entity
+    /// materializes. Set by the spatial-tier
+    /// [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp) config op;
+    /// the server bridge passes it as the `schedule_server_mutation` delay (clamped
+    /// up to the apply floor). A larger build time opens the cancel-of-committed-
+    /// `Add` window (G5b). **Only non-zero entries are stored** — absent ≡ `0`, so
+    /// the per-world hash is invariant (a world that never set a build time and one
+    /// reset to `0` are byte-identical).
+    construction_build_times: BTreeMap<WorldId, Ticks>,
 }
 
 impl ConstructionSubsystem {
@@ -720,6 +753,7 @@ impl ConstructionSubsystem {
         self.build_queue.is_empty()
             && self.drone_pools.is_empty()
             && self.construction_flights.is_empty()
+            && self.construction_build_times.is_empty()
     }
 
     /// A world's build queue (Intent ghosts awaiting a drone), in
@@ -768,6 +802,18 @@ impl ConstructionSubsystem {
             })
     }
 
+    /// A world's construction build time in ticks, or `0` when unset (GH #189 G5).
+    /// `0` ≡ today's behavior (the `Add` applies at `arrival + 1 + floor`); a
+    /// larger value delays the `Add` and opens the cancel-of-committed-`Add`
+    /// window. Used by the per-world checksum + resync bundle bucketing and read
+    /// by the server bridge as the `Add` schedule delay.
+    pub fn world_build_time(&self, world: WorldId) -> Ticks {
+        self.construction_build_times
+            .get(&world)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Installs a world's resync-bundle construction subset (per-world
     /// REPLACE), dropping the prior entries for that world first. Empty
     /// inputs leave the world absent from each map. Called by
@@ -778,6 +824,7 @@ impl ConstructionSubsystem {
         queue: Vec<GhostId>,
         pool: Option<ConstructionDronePool>,
         flights: ConstructionFlightArrays,
+        build_time: Ticks,
     ) {
         if queue.is_empty() {
             self.build_queue.remove(&world);
@@ -797,6 +844,12 @@ impl ConstructionSubsystem {
         } else {
             self.construction_flights.insert(world, flights);
         }
+        // Only non-zero build times are stored (absent ≡ 0, hash-invariant).
+        if build_time == 0 {
+            self.construction_build_times.remove(&world);
+        } else {
+            self.construction_build_times.insert(world, build_time);
+        }
     }
 
     /// Sets `world`'s construction-drone fleet size
@@ -809,6 +862,21 @@ impl ConstructionSubsystem {
     /// the hashed pool byte-identical.
     pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) {
         self.drone_pools.entry(world).or_default().total = count;
+    }
+
+    /// Sets `world`'s construction **build time** in ticks — the apply of the
+    /// spatial-tier [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp)
+    /// config op (GH #189 G5). `0` clears the entry (absent ≡ `0`, hash-invariant);
+    /// a non-zero value is stored and read by the server bridge as the born-config
+    /// `Add` schedule delay (sizing the cancel-of-committed-`Add` window). A pure
+    /// function of `ticks`, so server + every client mirror applying the identical
+    /// op at the same `apply_at_tick` keep the hashed build-time byte-identical.
+    pub fn set_construction_build_time(&mut self, world: WorldId, ticks: Ticks) {
+        if ticks == 0 {
+            self.construction_build_times.remove(&world);
+        } else {
+            self.construction_build_times.insert(world, ticks);
+        }
     }
 
     /// Adds `ghost` to `world`'s build queue, kept in canonical ascending

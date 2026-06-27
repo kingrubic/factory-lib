@@ -545,7 +545,14 @@ impl SpatialTick {
 ///   `wake_at_ticks` column and the now-non-empty flight SoA / pool become
 ///   reachable hashed+saved state. `factory_core::world::SAVE_VERSION 28 → 29`
 ///   bumps in parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (40).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 29;
+/// - `30`: GH #189 G5a — construction build time + the `GhostState::Building`
+///   state. New `GhostOp::SetConstructionBuildTime { ticks }` config op,
+///   `ConstructionEvent::GhostCommitting` gains `add_apply_tick` (and now sets
+///   the `Construction → Building { add_apply_tick, add_handle }` hashed
+///   transition), and `SpatialWorldBundle` gains a per-world
+///   `construction_build_time`. `factory_core::world::SAVE_VERSION 29 → 30` bumps
+///   in parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (40).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 30;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -703,6 +710,7 @@ mod tests {
                 ConstructionEvent::GhostCommitting {
                     ghost_id: GhostId::new(3, 0, 7),
                     add_handle: ScheduledMutationHandle(99),
+                    add_apply_tick: 80,
                 },
             ]),
             // GH #189 G2 ghost-apply carrier — a non-empty payload pins the new
@@ -755,6 +763,7 @@ mod tests {
             ConstructionEvent::GhostCommitting {
                 ghost_id: GhostId::new(3, 0, 7),
                 add_handle: ScheduledMutationHandle(99),
+                add_apply_tick: 80,
             }
         );
         assert_eq!(rt.spatial_world_checksums.len(), 2);

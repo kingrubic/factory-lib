@@ -1520,6 +1520,15 @@ impl NetworkedClient {
             &mut self.services,
             &mut self.spatial,
         ));
+        // GH #189 G5 (round-2 BLOCKING fix): a full resync cleared
+        // `ghost_add_handles` *after* installing the world rows, and a
+        // late-joiner never saw the live `GhostCommitting` for an in-flight
+        // build. Rebuild the handle-match teardown index from the installed
+        // `Building` rows (which carry `add_handle` on the hashed row), so a
+        // ghost whose born-config `Add` is still pending is torn down when that
+        // `Add` applies. Idempotent + complete (a full scan of all `Building`
+        // rows), covering both full + subscribe-driven resync.
+        rebuild_ghost_add_handles_from_rows(&mut self.sim_state, &self.spatial);
         outputs
     }
 
@@ -2297,11 +2306,14 @@ pub fn tick_sim_inner(
                 ConstructionEvent::GhostCommitting {
                     ghost_id,
                     add_handle,
+                    add_apply_tick,
                 } => {
-                    // Handle-link only (GH #189 G4): the ghost already went
-                    // `Construction` at its `GhostDispatched`, so this records
-                    // only the `add_handle → ghost` link for the later
-                    // handle-match teardown.
+                    // GH #189 G5: mirror the server's `Construction → Building`
+                    // transition (the same replicated-transition slot as
+                    // `GhostDispatched`), carrying the `Add`'s `add_apply_tick` +
+                    // `add_handle` onto the hashed row, and record the
+                    // `add_handle → ghost` link for the later handle-match teardown.
+                    spatial.mark_ghost_building(*ghost_id, *add_apply_tick, *add_handle);
                     sim_state.ghost_add_handles.insert(*add_handle, *ghost_id);
                 }
             }
@@ -3430,6 +3442,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         spatial.construction_build_queue,
         spatial.construction_drone_pool,
         spatial.construction_flights,
+        spatial.construction_build_time,
     );
     // Merge the bundle's filtered self-contained CancelOp queue into
     // the client's universe. Each op's
@@ -3579,6 +3592,8 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                     // A capacity config has no eager render (GH #189 G4); the
                     // reshipped op applies via `scheduled_ghost` below.
                     factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
+                    // Likewise the build-time config (GH #189 G5).
+                    factory_drone::mutation::GhostOp::SetConstructionBuildTime { .. } => {}
                 }
             }
         }
@@ -3656,7 +3671,29 @@ pub fn apply_deferred_world_bundles_inner(
             spatial,
         ));
     }
+    // GH #189 G5: a deferred bundle just installed (subscribe-driven) `Building`
+    // ghost rows whose `add_handle → ghost` linkage is not in the side map (it is
+    // learned only from live `GhostCommitting`). Rebuild the index from the
+    // installed rows so the handle-match teardown works on the newly-subscribed
+    // world.
+    rebuild_ghost_add_handles_from_rows(sim_state, spatial_sim);
     outputs
+}
+
+/// Rebuilds the client's `ghost_add_handles` index from the canonical `Building`
+/// ghost rows (GH #189 G5). The side map is the handle-match teardown fast path,
+/// learned from live `GhostCommitting` and **cleared on full resync** (the
+/// `ghost_add_handles.clear()` sites); a resyncing/late-joining client that
+/// missed the live `GhostCommitting` for an in-flight build must rebuild the
+/// linkage from the installed rows (which carry `add_handle` on the hashed
+/// `GhostState::Building`). A full clear-and-rebuild from **all** segments'
+/// `Building` rows is complete + idempotent — run it after any resync that
+/// installs rows.
+fn rebuild_ghost_add_handles_from_rows(sim_state: &mut SimState, spatial: &SpatialSim) {
+    sim_state.ghost_add_handles.clear();
+    for (add_handle, ghost_id) in spatial.collect_building_ghost_links() {
+        sim_state.ghost_add_handles.insert(add_handle, ghost_id);
+    }
 }
 
 #[doc(hidden)]

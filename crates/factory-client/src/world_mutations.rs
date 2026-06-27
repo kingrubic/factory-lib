@@ -1186,6 +1186,8 @@ impl<'a> WorldMutator<'a> {
                 // per-ghost placeholder; it applies at `apply_at_tick` and the
                 // replicated pool converges via the per-world checksum.
                 factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
+                // Likewise the build-time config (GH #189 G5) — no placeholder.
+                factory_drone::mutation::GhostOp::SetConstructionBuildTime { .. } => {}
             }
         }
 
