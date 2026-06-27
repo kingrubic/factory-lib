@@ -754,6 +754,19 @@ pub struct SimState {
     /// never hashed (the server's twin index is likewise unhashed); the
     /// hashed ghost rows + build queue ride the resync carriers instead.
     pub(crate) ghost_add_handles: std::collections::HashMap<ScheduledMutationHandle, GhostId>,
+    /// **Per-tick stash for the ghost id_mappings drift check** (GH #189 G3b).
+    /// The authoritative `(handle, id_mappings)` of this tick's
+    /// `SpatialTick.ghost_mutations_applied`, captured in `handle_spatial_tick`
+    /// (the `ReceiveAddonTick`, which lands *before* the paired `ReceiveTick`)
+    /// and drained in `handle_tick_post_sync_phase_inner` — *after* the sim
+    /// phase's local ghost apply has populated `requests.ghost_handle_mappings`,
+    /// so the cross-check actually has a local entry to compare against. Mirrors
+    /// the segment family's drift detection. Reassigned fresh each
+    /// `ReceiveAddonTick` (no stale carry-forward); never hashed/saved.
+    pub(crate) pending_ghost_mapping_crosscheck: Vec<(
+        ScheduledMutationHandle,
+        factory_drone::mutation::GhostIdMappings,
+    )>,
 }
 
 impl SimState {
@@ -876,6 +889,7 @@ impl NetworkedClient {
                 pending_supplier_evictions: None,
                 pending_construction_ingest: None,
                 ghost_add_handles: std::collections::HashMap::new(),
+                pending_ghost_mapping_crosscheck: Vec::new(),
             },
             services: ClientServices::new(),
         }
@@ -921,6 +935,7 @@ impl NetworkedClient {
                 pending_supplier_evictions: None,
                 pending_construction_ingest: None,
                 ghost_add_handles: std::collections::HashMap::new(),
+                pending_ghost_mapping_crosscheck: Vec::new(),
             },
             services: ClientServices::new(),
         }
@@ -1917,7 +1932,12 @@ impl NetworkedClient {
         // same `apply_wire_ghost_batch`; this authoritative stream acks the
         // originating request, surfaces per-op failures, and drops the
         // placeholder at the SAME tick the real ghost row appears (no flicker).
-        let mut id_mapping_drift = false;
+        // Reset the per-tick id_mappings drift-check stash. The authoritative
+        // results arrive here (`ReceiveAddonTick`), but the client's local ghost
+        // apply — which populates `requests.ghost_handle_mappings` — doesn't run
+        // until the paired `ReceiveTick`'s sim phase, so the actual comparison is
+        // deferred to `handle_tick_post_sync_phase_inner` (after that apply).
+        self.sim_state.pending_ghost_mapping_crosscheck.clear();
         for applied in spatial.ghost_mutations_applied.iter() {
             // Ack OUR request only — guard by handle (request_id is client-local
             // and collides across originators; world recipients see other
@@ -1943,45 +1963,16 @@ impl NetworkedClient {
                 .split_overlay_and_pending_mut()
                 .pending_ghost_constructions
                 .drop_by_handle(applied.handle);
-            // GH #189 G3b: cross-check the authoritative id_mappings against the
-            // entry the client built locally at apply time. Lockstep guarantees
-            // identical GhostId allocations on every peer, so a mismatch means the
-            // client's deterministic apply diverged — request a resync now instead
-            // of waiting for the per-world spatial-checksum cadence (a diverged
-            // mapping can be consumed by a same/later-tick cross-batch
-            // `PendingInScheduled` configure before the checksum catches it).
-            // Mirrors the core segment family's drift detection. An absent local
-            // entry (client skipped inserting on a local apply failure) is not
-            // drift — the cross-batch resolver surfaces that as `UnresolvedHandle`.
-            if let Some(local) = self
-                .sim_state
-                .requests
-                .ghost_handle_mappings
-                .get(&applied.handle)
-                && local != &applied.id_mappings
-            {
-                warn!(
-                    "Client ghost id_mappings drift on handle {:?}: local != authoritative; \
-                     requesting resync",
-                    applied.handle,
-                );
-                id_mapping_drift = true;
-            }
+            // Stash the authoritative (handle, id_mappings) for the post-apply
+            // drift check (GH #189 G3b); compared against the local
+            // `requests.ghost_handle_mappings` in
+            // `handle_tick_post_sync_phase_inner`.
+            self.sim_state
+                .pending_ghost_mapping_crosscheck
+                .push((applied.handle, applied.id_mappings.clone()));
             outputs.push(ClientOutput::GhostMutationApplied(Box::new(
                 applied.clone(),
             )));
-        }
-        // Id-mapping drift is a full-resync signal (the divergence could span any
-        // subscribed world). Mirrors the segment family's trigger.
-        if id_mapping_drift && !self.sim_state.awaiting_resync {
-            let at_tick = self.host.universe().current_tick();
-            let local_checksum = Some(self.spatial.state_hash(self.host.universe()));
-            self.sim_state.awaiting_resync = true;
-            outputs.push(ClientOutput::RequestResync {
-                at_tick,
-                local_checksum,
-                world_subset: None,
-            });
         }
         outputs
     }
@@ -2627,6 +2618,28 @@ pub fn handle_tick_post_sync_phase_inner(
             warn!(
                 "Client id_mappings drift on handle {:?}: local != authoritative; requesting resync",
                 applied.handle,
+            );
+            id_mapping_drift = true;
+        }
+    }
+    // GH #189 G3b: the ghost-family sibling of the segment drift check above. The
+    // authoritative `(handle, id_mappings)` were stashed in `handle_spatial_tick`
+    // (the `ReceiveAddonTick`, which lands before this `ReceiveTick`); compare
+    // them here — *after* the sim phase's local ghost apply populated
+    // `requests.ghost_handle_mappings` — and fold a mismatch into the same
+    // full-resync trigger. Without the eager check a diverged ghost free-list
+    // mapping could be consumed by a same/later-tick cross-batch
+    // `PendingInScheduled` configure before the checksum cadence catches it. An
+    // absent local entry (local apply failure / `WorldMissing` abort) is not
+    // drift — the cross-batch resolver surfaces it as `UnresolvedHandle`.
+    for (handle, authoritative) in std::mem::take(&mut sim_state.pending_ghost_mapping_crosscheck) {
+        if let Some(local) = sim_state.requests.ghost_handle_mappings.get(&handle)
+            && local != &authoritative
+        {
+            warn!(
+                "Client ghost id_mappings drift on handle {:?}: local != authoritative; \
+                 requesting resync",
+                handle,
             );
             id_mapping_drift = true;
         }

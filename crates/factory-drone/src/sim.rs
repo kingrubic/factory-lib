@@ -5228,13 +5228,6 @@ impl crate::composition::ScheduledApplyHook for SpatialSim {
         core: &mut Universe,
         world: WorldId,
     ) -> Option<factory_core::world::RemovedWorldCache> {
-        // Drop this world's construction buckets (build queue / drone pool /
-        // in-flight flights / build time) on BOTH peers, in lockstep with the
-        // replicated world removal (this hook rides the shared
-        // `apply_universe_op`). World-keyed construction state would otherwise
-        // linger after the world is gone, mirroring the drone-state cascade
-        // below. Lockstep-safe: both peers run the identical scrub.
-        self.construction.remove_world(world);
         // Server-only drone cascade BEFORE core drops the world (mirrors
         // the pre-extraction `apply_universe_op` ordering); the mirror's
         // own bookkeeping scrub rides inside `remove_world_cache`.
@@ -6056,6 +6049,15 @@ impl SpatialSim {
         // order, so dropping `segment_spatial` for those ids covers
         // exactly the removed world's segments.
         let removed = core.remove_world_cache(world_id)?;
+        // Drop this world's construction buckets (build queue / drone pool /
+        // in-flight flights / build time). Lives here — the shared mirror
+        // bookkeeping scrub — so BOTH the world-removal path
+        // (`on_world_removed`, both peers via `apply_universe_op`) and the
+        // client world-UNSUBSCRIBE path (`handle_world_unsubscribed_inner`) drop
+        // it; otherwise an unsubscribe would strand the world's construction
+        // pool/build-time (the stale-WorldId-reuse hazard). World-keyed, so
+        // independent of the segment scrubs below.
+        self.construction.remove_world(world_id);
         for seg in &removed.segments {
             self.segment_spatial.remove(seg);
         }

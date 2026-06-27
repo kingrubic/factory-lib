@@ -1724,6 +1724,52 @@ fn recall_and_return_each_free_the_pool_exactly_once() {
     );
 }
 
+/// `remove_world_cache` scrubs the world's construction buckets (build queue /
+/// drone pool / in-flight flights / build time). This is the seam shared by
+/// world removal (`on_world_removed`, both peers) and client world-unsubscribe
+/// (`handle_world_unsubscribed_inner`), so the per-world construction state is
+/// dropped on both paths instead of being stranded for a recycled `WorldId`.
+#[test]
+fn remove_world_cache_scrubs_construction_buckets() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+    spatial.set_construction_capacity(world, 2);
+    spatial.set_construction_build_time(world, 7);
+    spatial.request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    spatial.tick(&mut universe); // place + dispatch → pool + flight populated
+    let _ = spatial.take_construction_outputs();
+    assert!(spatial.construction().world_drone_pool(world).is_some());
+    assert_eq!(spatial.construction().world_build_time(world), 7);
+    assert!(
+        !spatial
+            .construction()
+            .world_construction_flights(world)
+            .is_empty(),
+        "a flight is in progress"
+    );
+
+    spatial.remove_world_cache(&mut universe, world);
+
+    assert!(
+        spatial.construction().is_empty(),
+        "no construction state remains for any world"
+    );
+    assert!(spatial.construction().world_drone_pool(world).is_none());
+    assert_eq!(spatial.construction().world_build_time(world), 0);
+    assert!(spatial.construction().world_build_queue(world).is_empty());
+    assert!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .is_empty()
+    );
+}
+
 /// The dedicated construction-flight SoA's read-only surface (G4a-i — `push`/
 /// the arrival-advance land in G4a-ii): a freshly-`new()` array is empty.
 #[test]
