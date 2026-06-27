@@ -1211,6 +1211,11 @@ impl SpatialSim {
     /// stamped `arrival_tick = A` flips + (server) emits its commit in the
     /// `pre_core` of the call at pre-increment `current == A`.
     fn advance_construction_flights(&mut self, core: &Universe) {
+        // Cheap when there is no construction work (symmetric with
+        // `reconcile_construction_orphans`): nothing to advance, no commits.
+        if self.construction.is_empty() {
+            return;
+        }
         let current = core.current_tick();
         let arrived = self.construction.advance_flights(current);
         if self.is_client_mirror {

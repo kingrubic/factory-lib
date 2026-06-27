@@ -22,7 +22,7 @@ use factory_drone::mutation::{
 };
 use factory_drone::{
     CONSTRUCTION_BUILD_TICKS, ConstructionDronePool, ConstructionEvent, ConstructionFlightArrays,
-    ConstructionFlightState, GhostArrays, GhostId, GhostState, SpatialSim,
+    ConstructionFlightState, ConstructionSubsystem, GhostArrays, GhostId, GhostState, SpatialSim,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{ScheduledMutationHandle, SegmentId, WorldId};
@@ -1607,6 +1607,120 @@ fn construction_drone_pool_available_is_total_minus_in_flight() {
         .available(),
         0,
         "saturating: total below in_flight clamps to 0, no underflow"
+    );
+}
+
+/// Lowering a world's capacity below a *live* `in_flight` (via
+/// `SetConstructionCapacity` while a drone is dispatched) clamps `available()`
+/// to 0 without underflow, preserves the in-flight drone, and lets it still
+/// return — the saturating path exercised through the real dispatch/advance
+/// flow, not just a `ConstructionDronePool` struct literal.
+#[test]
+fn lowering_capacity_below_in_flight_saturates_and_drone_still_returns() {
+    let mut spatial = SpatialSim::new();
+    let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+
+    spatial.set_construction_capacity(world, 1);
+    spatial.request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::FluidNode,
+        GlobalPosition::at_origin(0, 0),
+    );
+    spatial.tick(&mut universe); // place + dispatch (one drone Outbound)
+    let outs = spatial.take_construction_outputs();
+    let return_tick = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched { return_tick, .. } => *return_tick,
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
+    let pool = spatial.construction().world_drone_pool(world).unwrap();
+    assert_eq!((pool.total, pool.in_flight, pool.available()), (1, 1, 0));
+
+    // Lower the fleet to 0 while the drone is still out.
+    spatial.set_construction_capacity(world, 0);
+    let pool = spatial.construction().world_drone_pool(world).unwrap();
+    assert_eq!(
+        (pool.total, pool.in_flight, pool.available()),
+        (0, 1, 0),
+        "total drops below the live in_flight; available saturates to 0, in_flight preserved"
+    );
+
+    // Advance past the return tick: the drone returns, decrementing in_flight
+    // without underflowing the now-smaller total.
+    while universe.current_tick() <= return_tick {
+        spatial.tick(&mut universe);
+        let _ = spatial.take_construction_outputs();
+    }
+    let pool = spatial.construction().world_drone_pool(world).unwrap();
+    assert_eq!(
+        (pool.total, pool.in_flight, pool.available()),
+        (0, 0, 0),
+        "returned drone decremented in_flight to 0, no underflow"
+    );
+    assert_eq!(
+        spatial
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        0,
+        "flight completed + freed its slot"
+    );
+}
+
+/// Two pool-freeing paths around the same tick — a recall (cancel-while-Outbound)
+/// on one flight and the return-completion of another — each decrement
+/// `in_flight` exactly once (no double-decrement, no underflow). Driven on the
+/// `ConstructionSubsystem` decider primitives directly to control the timing.
+#[test]
+fn recall_and_return_each_free_the_pool_exactly_once() {
+    let mut sub = ConstructionSubsystem::new();
+    let world = WorldId(0);
+    let seg = SegmentId {
+        index: 0,
+        generation: 0,
+    };
+    let g_a = GhostId::from_segment(seg, 0);
+    let g_b = GhostId::from_segment(seg, 1);
+    sub.set_construction_capacity(world, 2);
+    sub.enqueue_build(world, g_a);
+    sub.enqueue_build(world, g_b);
+
+    // A: Outbound, arrives at 10 / returns at 20. B: Outbound, arrives at 5 /
+    // returns at 10. (`dispatch_next` pops the smallest GhostId first, so the
+    // first call dispatches A.)
+    let (da, fa) = sub.dispatch_next(world, 0, 10, 20).unwrap();
+    let (db, _fb) = sub.dispatch_next(world, 0, 5, 10).unwrap();
+    assert_eq!((da, db), (g_a, g_b));
+    assert_eq!(sub.world_drone_pool(world).unwrap().in_flight, 2);
+
+    // Tick 5: B flips Outbound → Returning; nothing completes yet.
+    let arrived = sub.advance_flights(5);
+    assert_eq!(arrived, vec![(world, g_b)]);
+    assert_eq!(sub.world_drone_pool(world).unwrap().in_flight, 2);
+
+    // Tick 10: recall A (still Outbound) AND B reaches its return tick in the
+    // same step — two frees via different paths. Recall first (the pre-tick
+    // cancel slot), then the advance completes B.
+    assert!(sub.recall(world, fa), "A was a live Outbound flight");
+    assert_eq!(
+        sub.world_drone_pool(world).unwrap().in_flight,
+        1,
+        "recall freed exactly one"
+    );
+    let arrived = sub.advance_flights(10);
+    assert!(
+        arrived.is_empty(),
+        "A recalled, B already Returning — no fresh arrival"
+    );
+    assert_eq!(
+        sub.world_drone_pool(world).unwrap().in_flight,
+        0,
+        "B's return freed the second; each flight freed the pool exactly once"
+    );
+    assert_eq!(
+        sub.world_construction_flights(world).active_count(),
+        0,
+        "both flight slots gone"
     );
 }
 

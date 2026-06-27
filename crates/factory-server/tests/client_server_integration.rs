@@ -9397,6 +9397,127 @@ fn construction_ghost_cancel_committed_add_two_clients() {
     }
 }
 
+/// GH #189 G5b (the window-CLOSED twin of
+/// [`construction_ghost_cancel_committed_add_two_clients`]): with
+/// `build_time < floor` the born-config `Add` is clamped up to the apply floor
+/// (`add_apply_tick = arrival + 1 + max(build_time, floor) = arrival + 1 + floor`),
+/// so a `CancelGhost` submitted the moment the ghost is `Building` cannot outrun
+/// the `Add` (its own apply latency is the same floor) — the cancel **locks**, the
+/// build **wins**, and the entity is built on every peer. Exercises the
+/// `.max(floor)` clamp-up branch end-to-end (the existing G5b tests all use
+/// `build_time > floor`).
+#[test]
+fn construction_ghost_cancel_committed_add_locks_when_build_time_below_floor() {
+    let world = WorldId(0);
+    let floor = 5;
+    let (mut server, segment_id, cfg) = setup_production_server_with_floor(floor);
+    server.spatial_mut().set_construction_capacity(world, 1);
+    // build_time (2) < floor (5): the schedule clamps up to the floor, closing the
+    // cancel-of-committed-`Add` window.
+    server.spatial_mut().set_construction_build_time(world, 2);
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_two_client_converge(&server, &a, &b, world, "baseline");
+    let storage_before = server.universe().storage_count(segment_id).unwrap();
+
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        factory_spatial::GlobalPosition::at_origin(7, 7),
+    );
+    let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
+
+    let ghost_building = |s: &factory_drone::SpatialSim| -> bool {
+        s.segment_spatial(segment_id)
+            .map(|arc| {
+                matches!(
+                    arc.lock().unwrap().ghosts().state(0),
+                    Some(factory_drone::GhostState::Building { .. })
+                )
+            })
+            .unwrap_or(false)
+    };
+
+    let mut cancel_submitted = false;
+    for i in 0..80 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
+
+        // Submit the cancel the instant the ghost is Building — the promptest
+        // possible cancel. Because build_time <= floor it still can't beat the
+        // (clamped) Add, so it locks.
+        if ghost_building(server.spatial()) && !cancel_submitted {
+            let cancel_req = factory_drone::mutation::GhostMutationRequest {
+                request_id: 1,
+                world_id: world,
+                operations: vec![factory_drone::mutation::GhostOp::CancelGhost {
+                    ghost: factory_drone::mutation::GhostIdRef::External {
+                        id: g0,
+                        generation: 0,
+                    },
+                }],
+            };
+            let o = server.process(factory_server::ServerInput::ClientAddonMutation {
+                client: handle_a,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(
+                    cancel_req,
+                )),
+            });
+            dispatch_to_client(&mut server, &o, handle_a, &mut a);
+            dispatch_to_client(&mut server, &o, handle_b, &mut b);
+            cancel_submitted = true;
+        }
+    }
+    assert!(
+        cancel_submitted,
+        "the ghost reached Building and a cancel was sent"
+    );
+
+    // The build won the race: exactly one entity built on every peer.
+    for (name, sc) in [
+        (
+            "server",
+            server.universe().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "A",
+            a.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+        (
+            "B",
+            b.world(world).unwrap().storage_count(segment_id).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            sc,
+            storage_before + 1,
+            "{name} built the entity (cancel locked — build_time <= floor)"
+        );
+    }
+
+    // The ghost dropped on every peer — via the Add's handle-match teardown, not
+    // the (locked) cancel.
+    for (name, sp) in [
+        ("server", server.spatial()),
+        ("A", a.spatial()),
+        ("B", b.spatial()),
+    ] {
+        assert!(
+            sp.segment_spatial(segment_id)
+                .map(|arc| arc.lock().unwrap().ghosts().active_count() == 0)
+                .unwrap_or(true),
+            "{name} ghost row removed (built, not cancelled)"
+        );
+    }
+}
+
 /// GH #189 G5d (V1 — the #189 HARD requirement): the **placing client can quit
 /// and drones keep building**. Client A places a ghost; once the build is under
 /// way A disconnects; the server keeps ticking and the born-config entity still

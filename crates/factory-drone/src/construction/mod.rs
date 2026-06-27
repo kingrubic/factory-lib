@@ -1082,7 +1082,13 @@ impl ConstructionSubsystem {
         let mut arrived: Vec<(WorldId, GhostId)> = Vec::new();
         for (world, flights) in self.construction_flights.iter_mut() {
             let mut completed: u16 = 0;
-            for flight in flights.active_flight_ids().collect::<Vec<_>>() {
+            // Index walk (not `active_flight_ids().collect()`): reading
+            // `capacity()` once frees the borrow so the body can mutate
+            // (`set_state` / `remove`) without the iterate-while-mutate conflict,
+            // and `state()` returns `None` for a tombstoned slot — zero per-tick
+            // allocation on the both-peers advance path.
+            for slot in 0..flights.capacity() as u32 {
+                let flight = FlightId(slot);
                 match flights.state(flight) {
                     Some(ConstructionFlightState::Outbound) => {
                         let arrival = flights
@@ -1134,8 +1140,13 @@ impl ConstructionSubsystem {
         // Construction orphans: tombstone dead-segment flights, freeing the pool.
         for (world, flights) in self.construction_flights.iter_mut() {
             let mut freed: u16 = 0;
-            for flight in flights.active_flight_ids().collect::<Vec<_>>() {
-                let ghost = flights.ghost_id(flight).expect("active flight has a ghost");
+            // Index walk (see `advance_flights`): zero-alloc, borrow-conflict-free;
+            // `ghost_id()` is `None` for a tombstoned slot.
+            for slot in 0..flights.capacity() as u32 {
+                let flight = FlightId(slot);
+                let Some(ghost) = flights.ghost_id(flight) else {
+                    continue;
+                };
                 if !segment_live(ghost.originating_segment()) {
                     flights.remove(flight);
                     freed += 1;
