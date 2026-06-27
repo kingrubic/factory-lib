@@ -1513,6 +1513,7 @@ impl NetworkedClient {
                 // ghost rows + build queue are rebuilt from the resync carriers).
                 self.sim_state.pending_construction_ingest = None;
                 self.sim_state.ghost_add_handles.clear();
+                self.sim_state.pending_ghost_mapping_crosscheck.clear();
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -3096,6 +3097,7 @@ pub fn handle_welcome_inner(
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
     sim_state.ghost_add_handles.clear();
+    sim_state.pending_ghost_mapping_crosscheck.clear();
 
     info!(
         "Received welcome with {} assigned worlds",
@@ -3799,6 +3801,7 @@ pub fn handle_universe_context_inner(
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
     sim_state.ghost_add_handles.clear();
+    sim_state.pending_ghost_mapping_crosscheck.clear();
     // Wholesale-clear overlay + pending constructions on a
     // full-resync context apply. The applier rebuilt the universe's
     // world set from scratch; every in-flight prediction was made
@@ -3869,6 +3872,7 @@ pub fn handle_spatial_universe_context_inner(
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
     sim_state.ghost_add_handles.clear();
+    sim_state.pending_ghost_mapping_crosscheck.clear();
     vec![]
 }
 
@@ -4898,6 +4902,7 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
     sim_state.ghost_add_handles.clear();
+    sim_state.pending_ghost_mapping_crosscheck.clear();
     vec![]
 }
 
