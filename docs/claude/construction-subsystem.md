@@ -150,6 +150,13 @@ by the G5 test matrix, `factory-server/tests/client_server_integration.rs`):
 
 ## Forward direction (sketch — not built, not locked)
 
+> **Tracked in [#192](https://github.com/richkcho/factory-lib/issues/192)** (the
+> construction-depots umbrella: powered depot building, per-dispatch origin +
+> distance travel, in-crate routing, materials, multi-depot / mobile-player
+> sources) **and [#191](https://github.com/richkcho/factory-lib/issues/191)**
+> (the `ActivePowerBuffer` + opt-in-reservations power-buffer convergence the
+> depot's power foot depends on). Both `parked` — consumer-gated.
+
 Goal: a **simpler embedder API** — factory-drone owns drone selection, routing,
 and travel time in-crate; the embedder just places buildings + ghosts and ticks.
 The schedule-as-broadcast model already supports this with no wire/determinism
