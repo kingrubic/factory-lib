@@ -656,7 +656,14 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   the `GhostCommitting.add_apply_tick` field + the `SpatialWorldBundle.
 //   construction_build_time` resync field); `factory_protocol::PROTOCOL_VERSION`
 //   unchanged (build time is spatial-tier).
-pub const SAVE_VERSION: u32 = 30;
+// - `31`: GH #198 D0 — per-slot storage filters. `Storage` gains a sparse
+//   `slot_filters: BTreeMap<u32, SlotFilter>` (keyed by slot index; empty =
+//   all-`Any`), reshaping the core `Storage` rkyv archive carried in
+//   `UniverseSnapshot`'s segment storages. `factory_protocol::PROTOCOL_VERSION
+//   40 → 41` bumps in parallel (the same `Storage` archive rides the resync
+//   `WorldSnapshotBundle`); `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
+//   unchanged (no spatial payload).
+pub const SAVE_VERSION: u32 = 31;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

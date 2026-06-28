@@ -610,7 +610,12 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION` unchanged (a transient wire op, never
 ///   persisted; no sim state field changed);
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged.
-pub const PROTOCOL_VERSION: u32 = 40;
+/// - `41`: GH #198 D0 — per-slot storage filters. `Storage` gains a sparse
+///   `slot_filters: BTreeMap<u32, SlotFilter>` (keyed by slot index), reshaping
+///   the core `Storage` rkyv archive that rides the resync `WorldSnapshotBundle`.
+///   `factory_core::world::SAVE_VERSION 30 → 31` bumps in parallel;
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged.
+pub const PROTOCOL_VERSION: u32 = 41;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake (#182 P3 / #185), binding `core_version` to

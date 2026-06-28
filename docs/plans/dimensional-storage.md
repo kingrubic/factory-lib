@@ -138,19 +138,22 @@ revisit if the audit-trail property is valued.
   the subsystem fills it from bucket `T`; belts draw out of it.
 - **One core change — per-slot filters (general primitive, not a whole-container
   filter):** `Storage.slots` is a bare `Vec<Option<Stack>>` today
-  (`logistics/storage.rs:84`) with no per-slot config. Add a parallel
-  `slot_filters: Vec<SlotFilter>` where
+  (`logistics/storage.rs:84`) with no per-slot config. Add a **sparse**
+  `slot_filters: BTreeMap<u32, SlotFilter>` (keyed by slot index; only non-`Any`
+  slots have an entry, empty = all unfiltered — storage never compacts, so a slot
+  index is a stable position the filter binds to), where
   `SlotFilter { Any /*default*/, Typed(ItemType), RejectAll }` — naming aligned
-  with the connection-level `BufferFilter` (`logistics/buffer.rs:45`), plus an
-  `Any` default. `can_accept`/`set_slot`/`push_stacks`
+  with the connection-level `BufferFilter` (`logistics/buffer.rs:45`).
+  `can_accept`/`set_slot`/`push` (and `push_stacks` via `push`)
   (`storage.rs:743,681,830`) consult it (item lands in slot `i` only if its
   filter is `Any` or `Typed(item)`); orthogonal to `slot_limit_config_id` (stack
-  *size* vs. *which item*). New `set_slot_filter` setter; one `SAVE_VERSION`
-  bump + `state_hash`/rkyv change. This is *not* a duplicate of the belt-endpoint
-  `BufferFilter`: it makes the lock **intrinsic to the storage slot** rather than
-  per-connection. Belt attach already works via `BufferRef::Storage`
-  (`logistics/buffer.rs:1200`). **[Scoping]** Only `Typed` is load-bearing here;
-  `RejectAll` (Factorio reserved-slot mechanic) is a cheap natural variant —
+  *size* vs. *which item*). New `set_slot_filter` setter (sets `Any` ⇒ removes the
+  entry); one `SAVE_VERSION` bump + `state_hash`/rkyv change. This is *not* a
+  duplicate of the belt-endpoint `BufferFilter`: it makes the lock **intrinsic to
+  the storage slot** rather than per-connection. Belt attach already works via
+  `BufferRef::Storage` (`logistics/buffer.rs:1200`). **[Scoping]** Only `Typed` is
+  load-bearing here; `RejectAll` (Factorio reserved-slot mechanic) is a cheap
+  natural variant —
   include now or defer.
 - **Endpoint identity** — "this storage is a dimensional endpoint for item `T`,
   role push/pull" — is dimensional-specific registry state in

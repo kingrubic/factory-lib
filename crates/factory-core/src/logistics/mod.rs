@@ -29,7 +29,7 @@ pub use router::{
     RouterClassificationResult, RouterInfo, RouterPortKind, RouterPortSlot,
 };
 pub use stack::{MultiStack, Stack};
-pub use storage::{ObservedStorageState, Storage, StorageMode};
+pub use storage::{ObservedStorageState, SlotFilter, Storage, StorageMode};
 pub use storage_arrays::StorageArrays;
 
 /// Re-exports of internal types for cross-crate testing.

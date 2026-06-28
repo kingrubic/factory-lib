@@ -12,6 +12,8 @@
 //! **LIFO**: Uses positional scanning. Items are pushed after the highest occupied slot and
 //! pulled from the highest occupied slot.
 
+use std::collections::BTreeMap;
+
 use crate::logistics::buffer::BeltSource;
 #[cfg(test)]
 use crate::logistics::config::SlotLimitConfigRegistry;
@@ -37,6 +39,11 @@ pub struct ObservedStorageState {
     pub total_item_count: u32,
     /// Full slot array indexed by position. Length equals capacity.
     pub slots: Vec<Option<Stack>>,
+    /// Sparse per-slot item filters, keyed by slot index (only non-`Any` slots
+    /// have an entry; empty = all unfiltered). Carried so the render/overlay
+    /// round-trip preserves slot locks and the client can render which slots are
+    /// filtered.
+    pub slot_filters: BTreeMap<u32, SlotFilter>,
     /// Index of the next slot that would be drained (`None` if empty).
     pub next_drain: Option<u32>,
     /// Index of the next slot that would be filled (`None` if full).
@@ -58,6 +65,7 @@ impl Default for ObservedStorageState {
             occupied_count: 0,
             total_item_count: 0,
             slots: Vec::new(),
+            slot_filters: BTreeMap::new(),
             next_drain: None,
             next_fill: None,
             slot_limit_config_id: SlotLimitConfigId::NONE,
@@ -73,6 +81,42 @@ pub enum StorageMode {
     Lifo,
 }
 
+/// Per-slot item filter — governs which item type may be stored in a given
+/// slot. The storage analog of the connection-level
+/// [`BufferFilter`](crate::logistics::buffer::BufferFilter), but it lives on
+/// the storage slot itself (intrinsic to the container) rather than on a belt
+/// connection.
+///
+/// **Contract:** the filter gates item *ingest* — `push` / `push_stacks` /
+/// `set_slot` and the `can_accept` gate consult it; an item lands in slot `i`
+/// only if `slot_filters[i].accepts(item)`. It does **not** eject items already
+/// present when a filter is later changed (matches Factorio/DSP), and it does
+/// **not** gate intra-storage relocation (`move_stack` / `split_stack` move
+/// items that already passed a filter at insert).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum SlotFilter {
+    /// Accepts any item type (default — unfiltered; today's behavior).
+    #[default]
+    Any,
+    /// Accepts only this item type (DSP / Terraria item-locked slot; the shape
+    /// dimensional-storage pusher/puller endpoints use).
+    Typed(ItemType),
+    /// Accepts nothing (Factorio reserved/disabled slot).
+    RejectAll,
+}
+
+impl SlotFilter {
+    /// Whether an item of `item_type` may be stored in a slot with this filter.
+    #[inline]
+    pub fn accepts(self, item_type: ItemType) -> bool {
+        match self {
+            SlotFilter::Any => true,
+            SlotFilter::Typed(t) => t == item_type,
+            SlotFilter::RejectAll => false,
+        }
+    }
+}
+
 /// A storage container with fixed-size indexed slots.
 ///
 /// Each slot can hold one `Stack` or be empty. Supports FIFO/LIFO extraction modes,
@@ -82,6 +126,13 @@ pub struct Storage {
     capacity: u32,
     /// Fixed-size slot array. Length always equals capacity.
     slots: Vec<Option<Stack>>,
+    /// Sparse per-slot item filters, keyed by slot index. Only non-`Any` slots
+    /// have an entry; an empty map = every slot unfiltered (the common case),
+    /// so unfiltered storages add nothing to the snapshot / `state_hash`. The
+    /// key is a stable slot position (storage never compacts — gaps persist), so
+    /// a filter stays bound to its slot across drain/refill. Gates item ingest
+    /// (`push`/`push_stacks`/`set_slot`/`can_accept`); see [`SlotFilter`].
+    slot_filters: BTreeMap<u32, SlotFilter>,
     /// Cached count of occupied (`Some`) slots for O(1) queries.
     occupied_count: u32,
     /// Cached sum of all item counts across all slots for O(1) queries.
@@ -105,6 +156,7 @@ impl Storage {
         Self {
             capacity,
             slots: vec![None; capacity as usize],
+            slot_filters: BTreeMap::new(),
             occupied_count: 0,
             total_item_count: 0,
             fill_cursor: 0,
@@ -132,6 +184,7 @@ impl Storage {
     pub(crate) fn clear_for_tombstone(&mut self) {
         self.capacity = 0;
         self.slots = Vec::new();
+        self.slot_filters = BTreeMap::new();
         self.occupied_count = 0;
         self.total_item_count = 0;
         self.fill_cursor = 0;
@@ -197,6 +250,45 @@ impl Storage {
     /// Replaces the slot limit config ID (e.g., for tier upgrades).
     pub fn set_slot_limit_config_id(&mut self, id: SlotLimitConfigId) {
         self.slot_limit_config_id = id;
+    }
+
+    /// The [`SlotFilter`] on slot `index` (`Any` if unfiltered / out of bounds).
+    pub fn slot_filter(&self, index: usize) -> SlotFilter {
+        self.slot_filters
+            .get(&(index as u32))
+            .copied()
+            .unwrap_or(SlotFilter::Any)
+    }
+
+    /// The sparse per-slot filter map, keyed by slot index. Only non-`Any` slots
+    /// have an entry; an empty map means every slot is unfiltered.
+    pub fn slot_filters(&self) -> &BTreeMap<u32, SlotFilter> {
+        &self.slot_filters
+    }
+
+    /// Sets the [`SlotFilter`] on slot `index` (no-op if out of bounds).
+    ///
+    /// Does not eject items already in the slot — the filter gates future ingest
+    /// only (see [`SlotFilter`]). Stored sparsely: setting `Any` removes the
+    /// entry, so unfiltered slots cost nothing.
+    pub fn set_slot_filter(&mut self, index: usize, filter: SlotFilter) {
+        if index >= self.capacity as usize {
+            return;
+        }
+        if filter == SlotFilter::Any {
+            self.slot_filters.remove(&(index as u32));
+        } else {
+            self.slot_filters.insert(index as u32, filter);
+        }
+    }
+
+    /// Whether slot `index` accepts `item_type` under its [`SlotFilter`].
+    /// Fast-paths the unfiltered (no entry) common case to `true`.
+    #[inline]
+    fn slot_accepts(&self, index: usize, item_type: ItemType) -> bool {
+        self.slot_filters
+            .get(&(index as u32))
+            .is_none_or(|f| f.accepts(item_type))
     }
 
     // =========================================================================
@@ -326,6 +418,7 @@ impl Storage {
             occupied_count: self.occupied_count,
             total_item_count: self.total_item_count,
             slots: self.slots.clone(),
+            slot_filters: self.slot_filters.clone(),
             next_drain: self.next_drain_index(),
             next_fill: self.next_fill_index(),
             slot_limit_config_id: self.slot_limit_config_id,
@@ -369,9 +462,14 @@ impl Storage {
         // against a malformed input by clipping/padding.
         let mut slots = observed.slots.clone();
         slots.resize(cap as usize, None);
+        // Drop any filter keyed past the (possibly clipped) capacity — defends
+        // against a malformed observed input, mirroring the slots resize above.
+        let mut slot_filters = observed.slot_filters.clone();
+        slot_filters.retain(|&idx, _| idx < cap);
         Self {
             capacity: cap,
             slots,
+            slot_filters,
             occupied_count: observed.occupied_count,
             total_item_count: observed.total_item_count,
             fill_cursor,
@@ -422,6 +520,30 @@ impl Storage {
         for i in 1..self.capacity {
             let idx = (start + i) % self.capacity;
             if self.slots[idx as usize].is_none() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Like [`find_next_empty_from`](Self::find_next_empty_from) but skips empty
+    /// slots whose [`SlotFilter`] rejects `item_type` (FIFO fill, filter-aware).
+    fn find_next_acceptable_empty_from(&self, start: u32, item_type: ItemType) -> Option<u32> {
+        for i in 0..self.capacity {
+            let idx = (start + i) % self.capacity;
+            if self.slots[idx as usize].is_none() && self.slot_accepts(idx as usize, item_type) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Like [`find_next_empty_after`](Self::find_next_empty_after) but skips
+    /// empty slots whose [`SlotFilter`] rejects `item_type` (LIFO fill).
+    fn find_next_acceptable_empty_after(&self, start: u32, item_type: ItemType) -> Option<u32> {
+        for i in 1..self.capacity {
+            let idx = (start + i) % self.capacity;
+            if self.slots[idx as usize].is_none() && self.slot_accepts(idx as usize, item_type) {
                 return Some(idx);
             }
         }
@@ -544,7 +666,9 @@ impl Storage {
         match self.mode {
             StorageMode::Fifo => {
                 while remaining > 0 && self.occupied_count < self.capacity {
-                    let Some(idx) = self.find_next_empty_from(self.fill_cursor) else {
+                    let Some(idx) =
+                        self.find_next_acceptable_empty_from(self.fill_cursor, item_type)
+                    else {
                         break;
                     };
                     let to_add = remaining.min(stack_limit);
@@ -558,9 +682,9 @@ impl Storage {
                 let mut top = self.find_highest_occupied();
                 while remaining > 0 && self.occupied_count < self.capacity {
                     let idx = if let Some(t) = top {
-                        self.find_next_empty_after(t)
+                        self.find_next_acceptable_empty_after(t, item_type)
                     } else {
-                        Some(0)
+                        self.find_next_acceptable_empty_from(0, item_type)
                     };
                     let Some(idx) = idx else { break };
                     let to_add = remaining.min(stack_limit);
@@ -688,6 +812,12 @@ impl Storage {
             return Some(stack);
         }
 
+        // Filter gate: a slot locked to another item (or RejectAll) refuses the
+        // placement — leave the slot untouched and hand the stack back.
+        if !self.slot_accepts(index, stack.item_type) {
+            return Some(stack);
+        }
+
         match &self.slots[index] {
             Some(existing) => {
                 if existing.item_type == stack.item_type {
@@ -746,12 +876,15 @@ impl Storage {
         }
         let stack_limit = config.get(item_type) as u32;
         let mut headroom: u32 = 0;
-        for slot in &self.slots {
+        for (i, slot) in self.slots.iter().enumerate() {
             match slot {
                 Some(stack) if stack.item_type == item_type => {
                     headroom += stack_limit.saturating_sub(stack.item_count as u32);
                 }
-                None => {
+                // Empty slots only contribute headroom if their filter accepts
+                // the item (an empty `Typed(other)` / `RejectAll` slot is not
+                // usable for this item — matches the filter-aware push fill).
+                None if self.slot_accepts(i, item_type) => {
                     headroom += stack_limit;
                 }
                 _ => {}
@@ -980,6 +1113,13 @@ impl Storage {
             self.capacity as usize,
             "slots.len()={} != capacity={}",
             self.slots.len(),
+            self.capacity
+        );
+
+        // 1b. Every per-slot filter is keyed within capacity.
+        debug_assert!(
+            self.slot_filters.keys().all(|&idx| idx < self.capacity),
+            "slot_filters has a key >= capacity={}",
             self.capacity
         );
 
@@ -2097,5 +2237,125 @@ mod tests {
             reconstructed.observe(storage_id),
             "post-op observed state must match between original and reconstructed",
         );
+    }
+
+    // =========================================================================
+    // Per-slot filters (GH #198 D0)
+    // =========================================================================
+
+    #[test]
+    fn slot_filter_default_is_any_and_accepts_everything() {
+        let cfg = cfg(64);
+        let st = Storage::new(2, TEST_CFG);
+        assert_eq!(st.slot_filter(0), SlotFilter::Any);
+        assert_eq!(st.slot_filter(1), SlotFilter::Any);
+        assert!(st.can_accept(7, 1, &cfg));
+        assert!(st.can_accept(99, 1, &cfg));
+    }
+
+    #[test]
+    fn typed_slot_accepts_only_matching_type() {
+        let cfg = cfg(64);
+        // A capacity-1 endpoint locked to item 5 (the dimensional pusher/puller shape).
+        let mut st = Storage::new(1, TEST_CFG);
+        st.set_slot_filter(0, SlotFilter::Typed(5));
+        assert_eq!(st.slot_filter(0), SlotFilter::Typed(5));
+
+        // Matching item is accepted.
+        assert_eq!(st.push(5, 10, &cfg), 0);
+        assert_eq!(st.item_count(5), 10);
+
+        // Non-matching item is rejected wholesale.
+        let mut other = Storage::new(1, TEST_CFG);
+        other.set_slot_filter(0, SlotFilter::Typed(5));
+        assert_eq!(other.push(6, 10, &cfg), 10);
+        assert!(other.is_empty());
+
+        // can_accept reflects the filter.
+        assert!(other.can_accept(5, 1, &cfg));
+        assert!(!other.can_accept(6, 1, &cfg));
+    }
+
+    #[test]
+    fn reject_all_slot_accepts_nothing() {
+        let cfg = cfg(64);
+        let mut st = Storage::new(1, TEST_CFG);
+        st.set_slot_filter(0, SlotFilter::RejectAll);
+        assert_eq!(st.push(5, 10, &cfg), 10);
+        assert!(st.is_empty());
+        assert!(!st.can_accept(5, 1, &cfg));
+    }
+
+    #[test]
+    fn push_skips_filtered_empty_slots_fifo() {
+        let cfg = cfg(64);
+        let mut st = Storage::new(3, TEST_CFG); // FIFO
+        st.set_slot_filter(0, SlotFilter::Typed(99)); // only item 99
+        st.set_slot_filter(1, SlotFilter::RejectAll); // nothing
+        // slot 2 stays Any.
+        // Item 5 may only land in slot 2 (cap 64) → 64 stored, 36 overflow.
+        assert_eq!(st.push(5, 100, &cfg), 36);
+        assert_eq!(st.item_count(5), 64);
+        assert!(st.slots()[0].is_none());
+        assert!(st.slots()[1].is_none());
+        assert!(st.slots()[2].is_some());
+    }
+
+    #[test]
+    fn lifo_push_respects_slot_filters() {
+        let cfg = cfg(64);
+        let mut st = Storage::new(3, TEST_CFG);
+        st.set_mode(StorageMode::Lifo);
+        st.set_slot_filter(2, SlotFilter::Typed(99)); // top slot refuses item 5
+        // Only slots 0 and 1 accept item 5: 2 * 64 = 128 stored, rest overflows.
+        assert_eq!(st.push(5, 200, &cfg), 200 - 128);
+        assert_eq!(st.item_count(5), 128);
+        assert!(st.slots()[2].is_none());
+    }
+
+    #[test]
+    fn set_slot_respects_filter() {
+        let cfg = cfg(64);
+        let mut st = Storage::new(2, TEST_CFG);
+        st.set_slot_filter(1, SlotFilter::Typed(3));
+        // Wrong type → returned unplaced, slot untouched.
+        assert_eq!(st.set_slot(1, s(7, 5), &cfg), Some(s(7, 5)));
+        assert!(st.slots()[1].is_none());
+        // Matching type → placed.
+        assert_eq!(st.set_slot(1, s(3, 5), &cfg), None);
+        assert_eq!(st.item_count(3), 5);
+    }
+
+    #[test]
+    fn slot_filter_change_does_not_eject_and_merge_follows_contents() {
+        let cfg = cfg(64);
+        let mut st = Storage::new(1, TEST_CFG);
+        assert_eq!(st.push(5, 10, &cfg), 0);
+        // Lock the (occupied) slot to a different type — existing items stay.
+        st.set_slot_filter(0, SlotFilter::Typed(99));
+        assert_eq!(st.item_count(5), 10);
+        // Topping off the existing same-type stack still merges: ingest into an
+        // occupied slot follows the slot's current contents, not the filter.
+        assert_eq!(st.push(5, 20, &cfg), 0);
+        assert_eq!(st.item_count(5), 30);
+        // A different item cannot open this (now occupied) slot.
+        assert_eq!(st.push(7, 3, &cfg), 3);
+    }
+
+    #[test]
+    fn observe_round_trip_preserves_slot_filters() {
+        let cfg = cfg(64);
+        let mut st = Storage::new(3, TEST_CFG);
+        st.set_slot_filter(0, SlotFilter::Typed(5));
+        st.set_slot_filter(1, SlotFilter::RejectAll);
+        // slot 2 stays Any.
+        assert_eq!(st.push(5, 7, &cfg), 0); // lands in slot 0
+        let id = StorageId::new(0);
+        let observed = st.observe(id);
+        let reconstructed = Storage::from_observed_state(&observed);
+        assert_eq!(st.observe(id), reconstructed.observe(id));
+        assert_eq!(reconstructed.slot_filter(0), SlotFilter::Typed(5));
+        assert_eq!(reconstructed.slot_filter(1), SlotFilter::RejectAll);
+        assert_eq!(reconstructed.slot_filter(2), SlotFilter::Any);
     }
 }
