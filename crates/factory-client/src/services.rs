@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+use factory_dimensional_storage::{DimensionalPoolMirror, DimensionalWireError};
+
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
@@ -117,6 +119,15 @@ pub struct ClientServices {
     /// `&mut OverlayRegistries` instead of three parallel borrows. See
     /// [`OverlayRegistries`].
     overlay_registries: OverlayRegistries,
+    /// (#198 D3) The thin client mirror of the universe-wide dimensional-storage
+    /// pool's advisory `{buckets, caps}`. A render-readable cache like the
+    /// others here — fed by the server's `SendDimensional` snapshot /
+    /// `BroadcastDimensional` delta (routed via
+    /// `NetworkedClient::apply_dimensional_advisory`), read for UI via
+    /// `NetworkedClient::dimensional`. Off the lockstep wire (advisory; no
+    /// determinism). Lives in `ClientServices` (not the sim slot) so the
+    /// concurrent wrapper's `RwLock<ClientServices>` already covers it.
+    dimensional: DimensionalPoolMirror,
 }
 
 /// The render-overlay value-prediction queue ([`OverlayService`]) plus the
@@ -179,6 +190,24 @@ impl ClientServices {
     /// `LocalClientEvent`s.
     pub fn overlay_mut(&mut self) -> &mut OverlayService {
         &mut self.overlay_registries.overlay
+    }
+
+    // === Dimensional-storage mirror (#198 D3) ===
+
+    /// The client mirror of the universe-wide dimensional-storage pool's
+    /// advisory `{buckets, caps}`. Surfaced via `NetworkedClient::dimensional`.
+    pub fn dimensional(&self) -> &DimensionalPoolMirror {
+        &self.dimensional
+    }
+
+    /// Apply an advisory dimensional-pool wire payload (a `SendDimensional`
+    /// snapshot REPLACE or a `BroadcastDimensional` delta merge) into the
+    /// mirror. Surfaced via `NetworkedClient::apply_dimensional_advisory`.
+    pub fn apply_dimensional_advisory(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), DimensionalWireError> {
+        self.dimensional.apply_advisory(payload)
     }
 
     /// Disjoint split: `(&mut OverlayRegistries, OverlayCacheView)` for

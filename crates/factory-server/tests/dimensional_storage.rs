@@ -23,9 +23,11 @@
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
-use factory_dimensional_storage::EndpointRole;
+use factory_dimensional_storage::{DimensionalPoolMirror, EndpointRole};
 use factory_drone::SpatialSim;
-use factory_server::{DEFAULT_MIN_APPLY_LATENCY, DedicatedServer};
+use factory_server::{
+    ClientHandle, DEFAULT_MIN_APPLY_LATENCY, DedicatedServer, ServerInput, ServerOutput,
+};
 use factory_spatial::WorldCoords;
 use factory_types::{ItemType, StorageId, StorageRef, WorldId};
 
@@ -316,4 +318,88 @@ fn reconcile_deterministic_sequential_vs_parallel() {
         dw.server.universe().storage_item_count(dw.puller).unwrap(),
         40,
     );
+}
+
+#[test]
+fn advisory_broadcast_keeps_client_mirror_in_sync() {
+    // GH #198 D3b — the periodic advisory broadcast converges a thin client
+    // `DimensionalPoolMirror`. A pusher feeds the pool via the reconcile-credit
+    // path; ongoing player deposits keep the ledger changing past the pusher's
+    // one-shot drain so deltas keep flowing every interval. Both credit paths
+    // mark the same dirty set. The mirror equals the authoritative pool at every
+    // broadcast tick (and tracks the cap).
+    const SEED: u16 = 40;
+    const CAP: u64 = 100_000;
+    let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(STACK_LIMIT));
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, IRON, SEED)
+        .build_for_world(&universe, world);
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let pusher = StorageRef::new(segment_id, StorageId::new(0));
+
+    let mut server = DedicatedServer::with_min_apply_latency_and_spatial(
+        universe,
+        DEFAULT_MIN_APPLY_LATENCY,
+        spatial,
+    );
+    server.dimensional_mut().set_cap(IRON, CAP);
+    server
+        .dimensional_mut()
+        .register_endpoint(pusher, IRON, EndpointRole::Push);
+
+    let mut mirror = DimensionalPoolMirror::new();
+    let mut broadcasts = 0;
+    for _ in 0..30 {
+        server.dimensional_mut().deposit(IRON, 5);
+        let outputs = server.force_tick();
+        for out in &outputs {
+            if let ServerOutput::BroadcastDimensional { payload, .. } = out {
+                mirror.apply_advisory(payload).unwrap();
+                broadcasts += 1;
+                // The mirror equals the authority at each broadcast.
+                assert_eq!(mirror.balance(IRON), server.dimensional().balance(IRON));
+                assert_eq!(mirror.cap(IRON), server.dimensional().cap(IRON));
+            }
+        }
+    }
+    assert!(
+        broadcasts >= 2,
+        "multiple advisory broadcasts fired over 30 ticks (interval = 10)",
+    );
+    // Non-vacuity: the pusher drain (40) + ongoing deposits are all reflected.
+    assert_eq!(mirror.balance(IRON), server.dimensional().balance(IRON));
+    assert!(mirror.balance(IRON) >= SEED as u64);
+    assert_eq!(mirror.cap(IRON), Some(CAP));
+}
+
+#[test]
+fn welcome_snapshot_seeds_client_mirror() {
+    // GH #198 D3b — the per-client welcome snapshot seeds a late-joiner's mirror
+    // with the full authoritative `{buckets, caps}` (player-deposited balances +
+    // caps that ride nowhere else).
+    let universe = Universe::new_sequential();
+    let mut server = DedicatedServer::new(universe);
+    server.dimensional_mut().set_cap(IRON, 500);
+    assert_eq!(server.dimensional_mut().deposit(IRON, 321), 321);
+
+    let outputs = server.process(ServerInput::ClientConnected {
+        client: ClientHandle(1),
+    });
+    let payload = outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::SendDimensional { client, payload } if *client == ClientHandle(1) => {
+                Some(payload.clone())
+            }
+            _ => None,
+        })
+        .expect("welcome stream carries a SendDimensional snapshot");
+
+    let mut mirror = DimensionalPoolMirror::new();
+    mirror.apply_advisory(&payload).unwrap();
+    assert_eq!(mirror.balance(IRON), 321);
+    assert_eq!(mirror.cap(IRON), Some(500));
 }

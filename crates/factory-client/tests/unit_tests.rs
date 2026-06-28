@@ -5216,3 +5216,35 @@ fn structural_only_batch_respects_shared_registry_cap() {
         "rejection is transactional — nothing captured",
     );
 }
+
+#[test]
+fn networked_client_mirrors_dimensional_advisory() {
+    // GH #198 D3b — the welcome `SendDimensional` snapshot feeds the client's
+    // thin `DimensionalPoolMirror` via `apply_dimensional_advisory`, read back
+    // through `dimensional()`. Proves the `NetworkedClient` → `ClientServices`
+    // delegation of the advisory pool mirror end-to-end against a real server.
+    use factory_client::factory_core::world::Universe;
+    use factory_server::{DedicatedServer, ServerOutput};
+
+    const IRON: u16 = 3;
+    let mut server = DedicatedServer::new(Universe::new_sequential());
+    server.dimensional_mut().set_cap(IRON, 500);
+    assert_eq!(server.dimensional_mut().deposit(IRON, 200), 200);
+
+    let outputs = server.process(ServerInput::ClientConnected {
+        client: ClientHandle(1),
+    });
+    let payload = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            ServerOutput::SendDimensional { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .expect("welcome stream carries a SendDimensional snapshot");
+
+    let mut client = NetworkedClient::new();
+    assert_eq!(client.dimensional().balance(IRON), 0, "mirror starts empty");
+    client.apply_dimensional_advisory(&payload).unwrap();
+    assert_eq!(client.dimensional().balance(IRON), 200);
+    assert_eq!(client.dimensional().cap(IRON), Some(500));
+}

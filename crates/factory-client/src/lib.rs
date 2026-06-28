@@ -180,6 +180,7 @@ use std::sync::Arc;
 
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame};
 use factory_core::world::{Universe, UniverseContext};
+use factory_dimensional_storage::{DimensionalPoolMirror, DimensionalWireError};
 use factory_drone::{ConstructionEvent, GhostId, SPATIAL_ADDON_TAG, SpatialSim};
 use factory_drone_protocol::{
     CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
@@ -939,6 +940,29 @@ impl NetworkedClient {
             },
             services: ClientServices::new(),
         }
+    }
+
+    /// The client mirror of the universe-wide dimensional-storage pool (#198
+    /// D3) — read the replicated advisory `{buckets, caps}` (balances + caps)
+    /// for UI. The endpoint *storages* themselves are lockstep-replicated core
+    /// state (contents / fullness / the per-slot item-lock come free through
+    /// the storage cache); this mirror adds only the off-segment-wire
+    /// aggregates. Empty until the first `SendDimensional` snapshot is applied.
+    pub fn dimensional(&self) -> &DimensionalPoolMirror {
+        self.services.dimensional()
+    }
+
+    /// Apply an advisory dimensional-pool wire payload (#198 D3) the embedder
+    /// received from the server — a `SendDimensional` snapshot (REPLACE, at
+    /// welcome / full-resync) or a `BroadcastDimensional` delta (merge). Updates
+    /// the mirror read via [`Self::dimensional`]. This is **advisory** off the
+    /// lockstep wire (no determinism, §6), so it is independent of the tick /
+    /// resync apply path — the embedder routes the payload bytes here directly.
+    pub fn apply_dimensional_advisory(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), DimensionalWireError> {
+        self.services.apply_dimensional_advisory(payload)
     }
 
     /// Sets this client's server-assigned identity. Transport layers

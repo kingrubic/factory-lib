@@ -53,7 +53,9 @@ use std::sync::Arc;
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::CHECKSUM_INTERVAL_TICKS;
 use factory_core::world::{LatencyClass, StationIdRef, Universe, UniverseContext, apply_world_ops};
-use factory_dimensional_storage::{DimensionalSaveError, DimensionalStorage};
+use factory_dimensional_storage::{
+    DIMENSIONAL_BROADCAST_INTERVAL, DimensionalSaveError, DimensionalStorage,
+};
 use factory_drone::{ActiveFlight, NetworkOutputs, SPATIAL_ADDON_TAG, SpatialSim, SpatialSnapshot};
 use factory_drone_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
@@ -307,6 +309,30 @@ pub enum ServerOutput {
     BroadcastCancelled {
         recipients: Vec<ClientHandle>,
         cancelled: Cancelled,
+    },
+    /// Broadcast an **advisory** dimensional-pool delta (#198 D3) — the changed
+    /// `{buckets, caps}` since the last flush. The pool is universe-scoped, so
+    /// this is universally addressed to every connected client (no per-world
+    /// filter; same recipient policy as
+    /// [`Self::BroadcastUniverseMutationScheduled`]). `payload` is the
+    /// `factory-dimensional-storage`-encoded delta — **opaque** to
+    /// `factory-server` / `factory-protocol` (advisory off-wire UI data; carries
+    /// no determinism, §6); the client routes it to its `DimensionalPoolMirror`.
+    /// Emitted on the `DIMENSIONAL_BROADCAST_INTERVAL` cadence when the dirty set
+    /// is non-empty.
+    BroadcastDimensional {
+        recipients: Vec<ClientHandle>,
+        payload: Vec<u8>,
+    },
+    /// Per-client **full** dimensional-pool snapshot (#198 D3) — the advisory
+    /// `{buckets, caps}` in full, emitted immediately after
+    /// [`Self::SendUniverseContext`] at welcome / full-resync so a late-joiner
+    /// starts from the authoritative universe-wide aggregate. The endpoint
+    /// registry is **not** included (server-only, never replicated, §3.3).
+    /// `payload` is the crate-encoded snapshot, opaque here.
+    SendDimensional {
+        client: ClientHandle,
+        payload: Vec<u8>,
     },
     /// Acknowledge a [`ServerInput::ClientSubscribeWorld`] success.
     SendWorldSubscribed {
@@ -1845,6 +1871,22 @@ impl ServerSubsystem {
         }
     }
 
+    /// The out-of-band [`DimensionalStorage`] subsystem (#198) — the
+    /// authoritative pool ledger + endpoint registry. Read pool balances/caps
+    /// through this. `factory-host::ListenHost` exposes it as the local
+    /// client's pool view (the shared-memory local client reads the
+    /// authoritative pool rather than a replicated mirror).
+    pub fn dimensional(&self) -> &DimensionalStorage {
+        &self.dimensional
+    }
+
+    /// Mutable view of the [`DimensionalStorage`] subsystem — register
+    /// endpoints, set caps, run player deposit/withdraw intents. (The reconcile
+    /// ledger settles itself in the tick bridge.)
+    pub fn dimensional_mut(&mut self) -> &mut DimensionalStorage {
+        &mut self.dimensional
+    }
+
     /// Allocates a fresh [`ScheduledMutationHandle`] inside
     /// [`SERVER_ORIGIN_PREFIX`]. Server is the sole handle allocator —
     /// every scheduled entry (client-originated or server-originated)
@@ -3265,6 +3307,15 @@ fn handle_client_connected_impl(
             client,
             context: Box::new(context),
         },
+        // (#198 D3) The advisory dimensional-pool full snapshot, right after the
+        // universe context (the pool is universe-tier, not per-world). Seeds the
+        // late-joiner's `DimensionalPoolMirror` with the authoritative
+        // `{buckets, caps}`; subsequent periodic deltas keep it current. The
+        // registry is server-only and stays off the wire (§3.3).
+        ServerOutput::SendDimensional {
+            client,
+            payload: server.dimensional.encode_snapshot(),
+        },
     ];
     // Ship in-flight universe-tier mutations to the
     // late-joiner so the client queues them and applies at the same
@@ -3590,6 +3641,16 @@ fn handle_client_request_resync_impl(
         outputs.push(ServerOutput::SendUniverseContext {
             client,
             context: Box::new(context),
+        });
+        // (#198 D3) The advisory dimensional-pool full snapshot, right after the
+        // universe context (universe-tier, mirrors the welcome path). A full
+        // resync replaces the client's `DimensionalPoolMirror` with the current
+        // authoritative `{buckets, caps}`. Subscribe-driven resync skips this
+        // (the universe-tier state is unchanged from the client's view — same
+        // reason it skips `SendUniverseContext`).
+        outputs.push(ServerOutput::SendDimensional {
+            client,
+            payload: server.dimensional.encode_snapshot(),
         });
         // Ship in-flight universe-tier mutations so the
         // resynced client queues them and applies at the same tick as
@@ -4925,6 +4986,8 @@ fn run_dimensional_bridge(
     spatial: &mut SpatialSim,
     applied: &[AppliedSegmentMutation],
 ) -> Vec<ServerOutput> {
+    let mut outputs = Vec::new();
+
     // Settle: harvest this tick's applied reconcile results by handle. The
     // dimensional ops are single-op batches, so the result is `op_results[0]`.
     for m in applied {
@@ -4933,9 +4996,28 @@ fn run_dimensional_bridge(
             .settle(m.handle, m.op_results.first().and_then(|r| r.as_ref()));
     }
 
+    // Advisory broadcast (#198 D3): every `DIMENSIONAL_BROADCAST_INTERVAL`
+    // ticks, flush the changed `{buckets, caps}` since the last flush to every
+    // connected client. Universe-wide advisory UI data off the lockstep wire
+    // (the pool is universe-scoped → universal recipients, no per-world filter;
+    // carries no determinism, §6). Drained here, after this tick's settle, so
+    // the delta carries the current committed balances. Player deposit/withdraw
+    // + cap changes (which can't be derived client-side from the segment ops)
+    // ride this same dirty set.
+    if universe
+        .current_tick()
+        .is_multiple_of(DIMENSIONAL_BROADCAST_INTERVAL)
+        && let Some(payload) = server.dimensional.take_advisory_delta()
+    {
+        let recipients: Vec<ClientHandle> = server.clients.keys().copied().collect();
+        outputs.push(ServerOutput::BroadcastDimensional {
+            recipients,
+            payload,
+        });
+    }
+
     // Plan: schedule next tick's reconcile ops server-origin (Immediate lane).
     let plans = server.dimensional.plan(universe);
-    let mut outputs = Vec::new();
     for plan in plans {
         match server.schedule_server_mutation(
             universe,
@@ -6497,8 +6579,9 @@ mod tests {
         // Expect exactly: SendWelcome + SendAddonUniverseCtx +
         // SendUniverseContext (uniform
         // spatial-then-core emit — the spatial sibling is emitted
-        // immediately *before* the core context) + SendWorldSubscribed.
-        assert_eq!(outputs.len(), 4);
+        // immediately *before* the core context) + SendDimensional
+        // (#198 D3, right after the universe context) + SendWorldSubscribed.
+        assert_eq!(outputs.len(), 5);
         match &outputs[0] {
             ServerOutput::SendWelcome {
                 client,
@@ -6540,7 +6623,16 @@ mod tests {
             }
             other => panic!("Expected SendUniverseContext, got {:?}", other),
         }
+        // #198 D3: the advisory dimensional-pool snapshot rides the welcome
+        // stream immediately after the universe context (universe-tier).
         match &outputs[3] {
+            ServerOutput::SendDimensional { client, payload } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert!(!payload.is_empty(), "snapshot payload is encoded");
+            }
+            other => panic!("Expected SendDimensional, got {:?}", other),
+        }
+        match &outputs[4] {
             ServerOutput::SendWorldSubscribed { client, ack } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(ack.world_id, factory_types::WorldId(0));
@@ -6623,9 +6715,15 @@ mod tests {
 
         assert_eq!(
             outputs.len(),
-            3,
-            "welcome + universe context + spatial universe context"
+            4,
+            "welcome + spatial universe context + universe context + dimensional snapshot"
         );
+        // #198 D3: the advisory dimensional-pool snapshot is the 4th welcome
+        // output (right after the universe context, universe-tier).
+        assert!(matches!(
+            &outputs[3],
+            ServerOutput::SendDimensional { client, .. } if *client == ClientHandle(1)
+        ));
         let welcome = match &outputs[0] {
             ServerOutput::SendWelcome {
                 client,

@@ -32,17 +32,33 @@
 
 #![forbid(unsafe_code)]
 
+mod mirror;
 mod pool;
 mod reconcile;
 mod save;
+mod wire;
 
+pub use mirror::DimensionalPoolMirror;
 pub use pool::DimensionalPool;
 pub use reconcile::{ReconcileIntent, ReconcilePlan};
 pub use save::{DIMENSIONAL_SAVE_VERSION, DimensionalSaveError};
+pub use wire::{DIMENSIONAL_WIRE_VERSION, DimensionalWireError};
 
 use factory_types::{ItemType, ScheduledMutationHandle, StorageRef};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeMap, HashMap};
+
+/// The advisory-broadcast cadence (in ticks): the dirty `{buckets, caps}`
+/// delta is flushed to clients every `DIMENSIONAL_BROADCAST_INTERVAL` ticks
+/// (design §5, OPEN-question §8.3 resolved 2026-06-28 to **periodic delta**).
+///
+/// `10` ticks (~0.3 s at 32 TPS) — aligned to the drone subsystem's
+/// `CAPACITY_BROADCAST_INTERVAL` (the closest existing low-rate advisory
+/// cadence; tied to a system-wide threshold rather than a magic number). The
+/// pool is player-facing advisory data with no `predict_*` optimistic path in
+/// D3, so this trades a little wire rate for snappy feedback on the acting
+/// player's own deposits/withdraws.
+pub const DIMENSIONAL_BROADCAST_INTERVAL: u32 = 10;
 
 /// Whether a dimensional endpoint **feeds** the pool (a pusher) or is **fed by**
 /// it (a puller). See design §3.3.

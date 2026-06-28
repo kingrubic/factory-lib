@@ -39,6 +39,9 @@ factory-composition = { workspace = true }
 factory-drone = { workspace = true, features = ["client-cache-tracking"] }
 factory-protocol = { workspace = true }
 factory-drone-protocol = { workspace = true }
+# #198 D3: the thin client-side `DimensionalPoolMirror` (advisory {buckets,
+# caps}) composed onto `NetworkedClient`.
+factory-dimensional-storage = { workspace = true }
 tracing = { workspace = true }
 # Powers `ConcurrentNetworkedClient` (Mutex<SimSlot> + RwLock<ClientServices>).
 # Mandatory because the wrapper is part of the always-compiled API surface.

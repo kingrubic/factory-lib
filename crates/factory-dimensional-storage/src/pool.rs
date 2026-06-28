@@ -11,7 +11,7 @@
 //! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/plans/dimensional-storage.md
 
 use factory_types::ItemType;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The per-item-type bucket ledger + soft caps + tentative withdraw
 /// reservations.
@@ -34,6 +34,17 @@ pub struct DimensionalPool {
     /// Outstanding tentative withdraw reservations per item type, kept sparse
     /// (a zero reservation has no entry). `available = balance − reserved`.
     reservations: BTreeMap<ItemType, u64>,
+    /// Items whose **balance** changed since the last advisory flush (D3) —
+    /// drained by [`take_dirty`](Self::take_dirty) into the periodic
+    /// `{buckets, caps}` broadcast delta. **Not** serialized (transient runtime
+    /// state; reconnecting clients receive a full snapshot, §5). Reservations
+    /// never mark dirty — they are server-only and never replicated, so only
+    /// committed balance changes ride the wire.
+    dirty_buckets: BTreeSet<ItemType>,
+    /// Items whose **cap** changed since the last advisory flush (D3). Tracked
+    /// separately from [`dirty_buckets`](Self::dirty_buckets) so the (almost
+    /// always empty) cap delta isn't dragged along by every bucket change.
+    dirty_caps: BTreeSet<ItemType>,
 }
 
 impl DimensionalPool {
@@ -85,14 +96,20 @@ impl DimensionalPool {
     // the player-deposit path; clients never enforce caps (they never reconcile).
     // =========================================================================
 
-    /// Set (or raise/lower) the soft cap for `item`.
+    /// Set (or raise/lower) the soft cap for `item`. Marks the cap dirty for
+    /// the next advisory flush only if the value actually changed.
     pub fn set_cap(&mut self, item: ItemType, cap: u64) {
-        self.caps.insert(item, cap);
+        if self.caps.insert(item, cap) != Some(cap) {
+            self.dirty_caps.insert(item);
+        }
     }
 
-    /// Remove the cap on `item` (back to unlimited).
+    /// Remove the cap on `item` (back to unlimited). Marks the cap dirty only if
+    /// a cap was actually present.
     pub fn clear_cap(&mut self, item: ItemType) {
-        self.caps.remove(&item);
+        if self.caps.remove(&item).is_some() {
+            self.dirty_caps.insert(item);
+        }
     }
 
     // =========================================================================
@@ -133,6 +150,7 @@ impl DimensionalPool {
     pub fn credit(&mut self, item: ItemType, amount: u64) {
         if amount > 0 {
             *self.buckets.entry(item).or_insert(0) += amount;
+            self.dirty_buckets.insert(item);
         }
     }
 
@@ -206,7 +224,28 @@ impl DimensionalPool {
             // zero-filtered like buckets/reservations.
             caps: caps.into_iter().collect(),
             reservations: collect(reservations),
+            // Dirty sets are transient runtime state — a fresh restore starts
+            // clean (reconnecting clients receive a full snapshot, §5).
+            dirty_buckets: BTreeSet::new(),
+            dirty_caps: BTreeSet::new(),
         }
+    }
+
+    // =========================================================================
+    // Advisory replication (D3) — the dirty drain feeding the periodic
+    // `{buckets, caps}` broadcast delta. The committed *balance* changes ride
+    // the wire; reservations never do (server-only).
+    // =========================================================================
+
+    /// Drain the dirty sets — the `(items whose balance changed, items whose
+    /// cap changed)` since the last call. The bridge encodes their current
+    /// `balance` / `cap` into the advisory delta (absolute values, so the delta
+    /// is idempotent and order-independent on the mirror).
+    pub(crate) fn take_dirty(&mut self) -> (BTreeSet<ItemType>, BTreeSet<ItemType>) {
+        (
+            std::mem::take(&mut self.dirty_buckets),
+            std::mem::take(&mut self.dirty_caps),
+        )
     }
 
     /// Release **all** outstanding reservations in full, without debiting — the
@@ -229,6 +268,9 @@ impl DimensionalPool {
         if amount == 0 {
             return;
         }
+        // A non-zero debit always changes the balance (callers only ever debit
+        // ≤ available ≤ balance, so the bucket is present and non-zero).
+        self.dirty_buckets.insert(item);
         match self.buckets.get_mut(&item) {
             Some(b) => {
                 debug_assert!(

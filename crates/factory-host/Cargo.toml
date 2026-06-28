@@ -26,6 +26,9 @@ factory-drone-protocol = { workspace = true }
 factory-protocol = { workspace = true }
 factory-client = { workspace = true }
 factory-server = { workspace = true }
+# #198 D3: expose the authoritative dimensional-storage pool to the local
+# client (shared-memory; no replicated mirror — see `ListenHost::dimensional`).
+factory-dimensional-storage = { workspace = true }
 # Powers `ConcurrentListenHost` (Mutex / RwLock primitives). Mandatory
 # because the wrapper is part of the always-compiled API surface; see the
 # matching note in factory-client/Cargo.toml.

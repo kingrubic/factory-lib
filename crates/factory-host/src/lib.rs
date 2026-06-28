@@ -417,6 +417,24 @@ impl ListenHost {
         &mut self.server
     }
 
+    /// The out-of-band dimensional-storage pool (#198) — the **authoritative**
+    /// subsystem the shared-memory loop runs. A listen-host has no replicated
+    /// `DimensionalPoolMirror`: server and client share one universe, so the
+    /// embedder reads pool balances/caps (and registers endpoints / runs player
+    /// intents via [`Self::dimensional_mut`]) straight off the authority. This
+    /// is the local-client analog of a networked client's `dimensional()`
+    /// mirror — same `balance` / `cap` read surface.
+    pub fn dimensional(&self) -> &factory_dimensional_storage::DimensionalStorage {
+        self.server.dimensional()
+    }
+
+    /// Mutable view of the authoritative dimensional-storage pool (#198) — the
+    /// embedder registers endpoints, sets caps, and runs player deposit/withdraw
+    /// intents through this. See [`Self::dimensional`].
+    pub fn dimensional_mut(&mut self) -> &mut factory_dimensional_storage::DimensionalStorage {
+        self.server.dimensional_mut()
+    }
+
     // Note: `min_apply_latency` is construction-only — set via
     // `with_min_apply_latency`. No runtime setter; see the field-level
     // doc on `ServerSubsystem::effective_floor` for rationale.
@@ -1523,7 +1541,15 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // Non-spatial-tag addon schedule broadcast (the local spatial
             // ack is handled by the guarded arm above; no other addon is
             // registered at N=1).
-            | ServerOutput::BroadcastAddonScheduled { .. } => {}
+            | ServerOutput::BroadcastAddonScheduled { .. }
+            // (#198 D3) The advisory dimensional-pool broadcast / snapshot are
+            // boundary-invisible: the listen-host's local client reads the
+            // *authoritative* pool directly (`ListenHost::dimensional()`), so
+            // there is no mirror to feed and no client-side event. (Remote
+            // clients of a listen-host receive these via the raw `ServerOutput`
+            // stream the embedder forwards, not this local-client translation.)
+            | ServerOutput::BroadcastDimensional { .. }
+            | ServerOutput::SendDimensional { .. } => {}
         }
     }
     events
