@@ -1554,14 +1554,14 @@ impl DedicatedServer {
     /// pool balances/caps through this; the per-tick reconcile is driven
     /// internally by `run_dimensional_bridge`.
     pub fn dimensional(&self) -> &DimensionalStorage {
-        &self.server.dimensional
+        self.server.dimensional()
     }
 
     /// Mutable view of the [`DimensionalStorage`] subsystem — the embedder
     /// registers endpoints, sets caps, and runs player deposit/withdraw intents
     /// through this. (The reconcile ledger settles itself in the tick bridge.)
     pub fn dimensional_mut(&mut self) -> &mut DimensionalStorage {
-        &mut self.server.dimensional
+        self.server.dimensional_mut()
     }
 
     /// Restore the out-of-band [`DimensionalStorage`] subsystem from a blob
@@ -4996,6 +4996,14 @@ fn run_dimensional_bridge(
             .settle(m.handle, m.op_results.first().and_then(|r| r.as_ref()));
     }
 
+    // Orphan reconcile (§4.1 total settlement): any reconcile op scheduled last
+    // tick that did NOT appear in this tick's `applied` (its apply failed —
+    // e.g. the endpoint segment was removed in the T→T+1 window — or it was
+    // cancelled / dropped) is an orphan that will never settle. Release it here
+    // so a removed-mid-window puller can't strand its withdraw reservation or
+    // leak the pending entry. A steady-state tick (all ops applied) releases 0.
+    server.dimensional.release_stale_pending();
+
     // Advisory broadcast (#198 D3): every `DIMENSIONAL_BROADCAST_INTERVAL`
     // ticks, flush the changed `{buckets, caps}` since the last flush to every
     // connected client. Universe-wide advisory UI data off the lockstep wire
@@ -5003,7 +5011,11 @@ fn run_dimensional_bridge(
     // carries no determinism, §6). Drained here, after this tick's settle, so
     // the delta carries the current committed balances. Player deposit/withdraw
     // + cap changes (which can't be derived client-side from the segment ops)
-    // ride this same dirty set.
+    // ride this same dirty set. The dirty set is drained on the interval
+    // regardless of recipients (bounding its memory); with no clients connected
+    // the broadcast rides empty `recipients` — emitted for completeness like
+    // `BroadcastSegmentMutationScheduled`, and a fresh joiner gets the full
+    // `SendDimensional` welcome snapshot, so nothing is lost.
     if universe
         .current_tick()
         .is_multiple_of(DIMENSIONAL_BROADCAST_INTERVAL)

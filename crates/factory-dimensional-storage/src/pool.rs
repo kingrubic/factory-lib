@@ -277,7 +277,15 @@ impl DimensionalPool {
                     *b >= amount,
                     "dimensional bucket {item} debit {amount} exceeds balance {b}"
                 );
-                *b = b.saturating_sub(amount);
+                let remaining = b.saturating_sub(amount);
+                *b = remaining;
+                // Prune a drained bucket so the map stays sparse (a 0 entry
+                // would otherwise linger in `bucket_entries`/saves and ride a
+                // redundant `(item, 0)` in the next delta). `unreserve` prunes
+                // the same way.
+                if remaining == 0 {
+                    self.buckets.remove(&item);
+                }
             }
             None => debug_assert!(false, "dimensional debit {amount} on absent bucket {item}"),
         }

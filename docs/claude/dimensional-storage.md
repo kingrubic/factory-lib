@@ -210,8 +210,11 @@ variants the embedder routes:
   connected client (the pool is universe-scoped → no per-world filter). Flushed by
   the bridge every `DIMENSIONAL_BROADCAST_INTERVAL = 10` ticks (= the drone
   `CAPACITY_BROADCAST_INTERVAL`, ~0.3 s) when the dirty set is non-empty. Bucket
-  values are **absolute**, so the stream is idempotent and order-independent on the
-  mirror.
+  values are **absolute**, so re-delivery is idempotent on the mirror. The
+  advisory channel is assumed **ordered + reliable** (it rides the tick
+  transport); a dropped or reordered delta is not self-healing (it leaves a stale
+  value until that item next changes or a full resync), but that does not arise on
+  the lockstep tick wire.
 - `SendDimensional { client, payload }` — a `DimensionalMessage::Snapshot` of the
   **full** `{buckets, caps}`, emitted per-client immediately after
   `SendUniverseContext` at welcome / full-resync (universe-tier; subscribe-driven

@@ -289,6 +289,61 @@ fn save_in_window_drops_pending_op_and_conserves() {
 }
 
 #[test]
+fn endpoint_removed_mid_withdraw_releases_orphan_reservation() {
+    // GH #198 review fix — the RUNNING-server analog of the save-in-window
+    // orphan release. A puller `StoragePushStacks` pending in the T→T+1 window
+    // whose endpoint segment is removed before apply fails at apply
+    // (SegmentMissing) and never settles via `applied`; the bridge's orphan
+    // reconcile (`release_stale_pending`) releases its reservation, so
+    // `available` recovers and `pending` does not leak.
+    const SEED: u16 = 40;
+    let mut dw = build_dim_world(Universe::new_sequential, SEED);
+
+    // Tick until a withdraw is in flight (reserved + a pending op).
+    let mut in_window = false;
+    for _ in 0..8 {
+        dw.server.force_tick();
+        if reserved(&dw, IRON) > 0 && dw.server.dimensional().pending_count() > 0 {
+            in_window = true;
+            break;
+        }
+    }
+    assert!(
+        in_window,
+        "expected an outstanding withdraw reservation with a pending op",
+    );
+    let pool_before = dw.server.dimensional().balance(IRON);
+    assert!(reserved(&dw, IRON) > 0);
+
+    // Remove the endpoint segment between schedule and apply — the in-flight
+    // `StoragePushStacks` now fails at apply (the batch returns SegmentMissing,
+    // producing no `AppliedSegmentMutation`, so the settle loop never sees it).
+    {
+        let (universe, spatial) = dw.server.universe_and_spatial_both_mut();
+        assert!(spatial.remove_segment(universe, dw.puller.segment));
+    }
+
+    // Apply tick: the orphaned op fails; the bridge releases its reservation.
+    dw.server.force_tick();
+
+    assert_eq!(
+        dw.server.dimensional().pending_count(),
+        0,
+        "no leaked pending handle after the orphaned op fails to apply",
+    );
+    assert_eq!(
+        reserved(&dw, IRON),
+        0,
+        "the orphaned withdraw reservation was released (available recovers)",
+    );
+    assert_eq!(
+        dw.server.dimensional().balance(IRON),
+        pool_before,
+        "items the dropped withdraw would have moved stay in the pool",
+    );
+}
+
+#[test]
 fn reconcile_deterministic_sequential_vs_parallel() {
     fn run(make: fn() -> Universe) -> u64 {
         let mut dw = build_dim_world(make, 40);

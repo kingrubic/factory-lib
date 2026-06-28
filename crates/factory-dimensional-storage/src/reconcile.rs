@@ -194,6 +194,33 @@ impl DimensionalStorage {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
+
+    /// Release every still-pending reconcile intent — the **orphan reconcile**
+    /// the server bridge runs each tick *after* settling this tick's applied
+    /// results and *before* planning the next. At that point every remaining
+    /// `pending` handle was scheduled last tick but did **not** appear in this
+    /// tick's `applied`: its op failed at apply (e.g. the endpoint segment was
+    /// removed in the `T→T+1` window), was cancelled, or was otherwise dropped —
+    /// an orphan that will never settle. Releasing it keeps settlement **total**
+    /// (§4.1): a `Withdraw` releases its reservation (the items stay in the pool,
+    /// the puller never received them); a `Deposit` is a no-op. Returns how many
+    /// were released — a steady-state tick (all ops applied) releases `0`.
+    ///
+    /// Without this, removing a continuously-active puller (which has a
+    /// `StoragePushStacks` in flight nearly every tick) would strand its
+    /// reservation — permanently shrinking that item's `available` balance — and
+    /// leak the `pending` entry. This is the running-server analog of the
+    /// from-disk orphan release in [`from_save_bytes`](Self::from_save_bytes).
+    pub fn release_stale_pending(&mut self) -> usize {
+        let n = self.pending.len();
+        let pool = &mut self.pool;
+        for (_handle, intent) in self.pending.drain() {
+            if let ReconcileIntent::Withdraw { item, reserved } = intent {
+                pool.release_reservation(item, reserved);
+            }
+        }
+        n
+    }
 }
 
 /// Total items represented by a `StoragePull` result (`item_count × multiplicity`
@@ -320,6 +347,37 @@ mod tests {
     fn settle_unknown_handle_is_noop() {
         let mut ds = DimensionalStorage::new();
         assert!(!ds.settle(handle(99), None));
+    }
+
+    #[test]
+    fn release_stale_pending_releases_orphans() {
+        // Orphan reconcile: handles that never settle (their op failed / was
+        // dropped at apply) are released — a withdraw returns its reservation,
+        // a deposit is a no-op; the pool keeps all its items.
+        let mut ds = DimensionalStorage::new();
+        ds.pool_mut().credit(IRON, 100);
+        assert_eq!(ds.pool_mut().reserve(IRON, 40), 40);
+        ds.record_pending(
+            handle(1),
+            ReconcileIntent::Withdraw {
+                item: IRON,
+                reserved: 40,
+            },
+        );
+        ds.record_pending(handle(2), ReconcileIntent::Deposit { item: IRON });
+        assert_eq!(ds.available(IRON), 60);
+        assert_eq!(ds.pending_count(), 2);
+
+        assert_eq!(ds.release_stale_pending(), 2);
+        assert_eq!(ds.pending_count(), 0);
+        assert_eq!(ds.balance(IRON), 100, "no items left the pool");
+        assert_eq!(ds.available(IRON), 100, "reservation released");
+    }
+
+    #[test]
+    fn release_stale_pending_empty_is_noop() {
+        let mut ds = DimensionalStorage::new();
+        assert_eq!(ds.release_stale_pending(), 0);
     }
 
     #[test]

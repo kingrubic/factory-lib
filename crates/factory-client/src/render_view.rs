@@ -352,6 +352,12 @@ impl<'a> RenderView<'a> {
         self.services.observed_fluid_tanks(world)
     }
 
+    /// The dimensional-storage pool mirror (#198) — the replicated universe-wide
+    /// `{buckets, caps}` for UI, alongside the other render-readable caches.
+    pub fn dimensional(&self) -> &factory_dimensional_storage::DimensionalPoolMirror {
+        self.services.dimensional()
+    }
+
     /// Underlying [`ClientServices`] — escape hatch for callers that need
     /// access not yet exposed on `RenderView`. Prefer the typed accessors
     /// above where possible.

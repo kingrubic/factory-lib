@@ -61,8 +61,10 @@ impl DimensionalPoolMirror {
     /// [`encode_snapshot`](crate::DimensionalStorage::encode_snapshot) /
     /// [`take_advisory_delta`](crate::DimensionalStorage::take_advisory_delta).
     /// The embedder routes the `BroadcastDimensional` / `SendDimensional`
-    /// payload bytes here. Delta bucket values are absolute, so out-of-order or
-    /// re-delivered deltas converge.
+    /// payload bytes here. Delta bucket values are absolute, so **re-delivery**
+    /// is idempotent; the advisory channel is assumed ordered + reliable (a
+    /// dropped/reordered delta is not self-healing, but that does not arise on
+    /// the lockstep tick transport it rides).
     pub fn apply_advisory(&mut self, bytes: &[u8]) -> Result<(), DimensionalWireError> {
         match decode(bytes)? {
             DimensionalMessage::Snapshot { buckets, caps } => {

@@ -424,6 +424,11 @@ impl ListenHost {
     /// intents via [`Self::dimensional_mut`]) straight off the authority. This
     /// is the local-client analog of a networked client's `dimensional()`
     /// mirror — same `balance` / `cap` read surface.
+    ///
+    /// **Read pool aggregates here, not via `client().dimensional()`:** the
+    /// embedded local client's own `DimensionalPoolMirror` is **never fed** (the
+    /// advisory broadcast is boundary-invisible in shared memory) and stays
+    /// empty.
     pub fn dimensional(&self) -> &factory_dimensional_storage::DimensionalStorage {
         self.server.dimensional()
     }

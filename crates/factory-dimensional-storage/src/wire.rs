@@ -6,7 +6,7 @@
 //! derived client-side from the replicated segment ops). They ride **no**
 //! lockstep wire and carry **no** determinism (design §5/§6); the registry is
 //! never on the wire (server-only, §3.3). The messages fold into this crate —
-//! there is no separate `-protocol` crate (decided 2026-06-28) — and stay
+//! there is no separate `-protocol` crate — and stay
 //! opaque to `factory-server` / `factory-protocol` (carried as a `Vec<u8>`
 //! payload the embedder routes to the [`DimensionalPoolMirror`]).
 //!
