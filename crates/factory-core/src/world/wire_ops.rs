@@ -342,7 +342,7 @@ pub enum SegmentOp {
 /// (#186 phase 2). The single `min_apply_latency` floor bundles four
 /// guarantees (lockstep delivery, a cancel window, the #172 reconfiguration
 /// drain horizon, and reservation settling); an op pays only for the ones it
-/// needs. See `docs/plans/combat-seam-latency-tiers.md` §5.
+/// needs. See `docs/claude/out-of-band-consumers.md` §3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatencyClass {
     /// Best-effort, fire-and-forget consumption that needs **none** of the
@@ -360,27 +360,38 @@ impl SegmentOp {
     /// Classify this op into its apply-latency lane (#186 phase 2).
     ///
     /// An op is [`LatencyClass::Immediate`] iff it satisfies **all** of the
-    /// §5.4 checklist (plan `docs/plans/combat-seam-latency-tiers.md`): not
+    /// §3.1 checklist (`docs/claude/out-of-band-consumers.md`): not
     /// cancellable, does not invalidate in-flight effects (no
     /// retype/remove/restructure), reserves nothing, is best-effort /
     /// infallible-at-apply (a clamped adjustment), and participates in no
     /// schedule-order=apply-order guard. The lane is **conservative by
     /// default** — anything not explicitly vetted here stays `Scheduled`.
     ///
-    /// The vetted segment-tier `Immediate` set is deliberately narrow — the
-    /// combat out-of-band consumer's ammo pull, [`SegmentOp::StoragePull`]
-    /// (best-effort item pull from a storage container). It does not target a
-    /// station slot's item **type**, so it cannot race a slot retype (the only
-    /// thing the `Immediate`-lane latency reduction would otherwise expose) and
-    /// is absent from the #174 reconfiguration conflict matrix. The combat
-    /// consumer's *energy* debit is the world-tier
+    /// The vetted segment-tier `Immediate` set is deliberately narrow — two
+    /// out-of-band consumers' best-effort storage moves. Both only add/remove
+    /// items in a storage container: neither targets a station slot's item
+    /// **type**, so neither can race a slot retype (the only thing the
+    /// `Immediate`-lane latency reduction would otherwise expose), both are
+    /// absent from the #174 reconfiguration conflict matrix, and both share the
+    /// exact apply-time gate (`resolve` → `is_valid` → silent-skip on a
+    /// removed/reused storage slot):
+    ///
+    /// - [`SegmentOp::StoragePull`] — the combat consumer's ammo pull (#186).
+    /// - [`SegmentOp::StoragePushStacks`] — the #198 dimensional-storage
+    ///   reconcile's puller writeback. A best-effort push that returns the
+    ///   leftover stacks via `OpResult::StoragePushStacks`; reserves nothing,
+    ///   restructures nothing.
+    ///
+    /// The combat consumer's *energy* debit is the world-tier
     /// `PowerTopologyOp::DrainActivePowerBuffer` (draining a turret's **active
     /// power buffer**, not a drone station) — its low-latency lane lives in
     /// `factory_server::world_batch_floor`, not here. Widen this set only by
-    /// re-running the §5.4 checklist for the new op.
+    /// re-running the §3.1 checklist for the new op.
     pub fn latency_class(&self) -> LatencyClass {
         match self {
-            SegmentOp::StoragePull { .. } => LatencyClass::Immediate,
+            SegmentOp::StoragePull { .. } | SegmentOp::StoragePushStacks { .. } => {
+                LatencyClass::Immediate
+            }
             _ => LatencyClass::Scheduled,
         }
     }

@@ -897,13 +897,15 @@ pub struct ServerSubsystem {
     /// on the world-power-topology tier) is a **second *fixed* lane** — not a
     /// variable/RTT floor — so schedule-order=apply-order still holds *within*
     /// each lane. Cross-lane reordering is safe because every `Immediate` op
-    /// (the segment-tier `StoragePull`, the world-tier `DrainActivePowerBuffer`)
-    /// is best-effort, clamped, reserve-free, and allocates no cross-batch
+    /// (the segment-tier `StoragePull`/`StoragePushStacks`, the world-tier
+    /// `DrainActivePowerBuffer`) is best-effort, clamped, reserve-free, and
+    /// allocates no cross-batch
     /// handles — no tier guard depends on a global cross-family apply order, and
     /// each op's target is generation-gated at apply against slot reuse
-    /// (`StoragePull` via the #119 station-generation gate; the drain via
+    /// (the segment storage ops via the storage-id `is_valid`/generation gate,
+    /// the same family as the #119 station-generation defense; the drain via
     /// `drain_active_power_buffer_checked`'s buffer-generation gate). See
-    /// `docs/plans/combat-seam-latency-tiers.md` §5.3.
+    /// `docs/claude/out-of-band-consumers.md` §3.2.
     min_apply_latency: Ticks,
     /// Monotonic sequence counter for server-origin
     /// [`ScheduledMutationHandle`] allocation. Combined with
@@ -1270,7 +1272,7 @@ pub const DEFAULT_MIN_APPLY_LATENCY: Ticks =
 /// `Immediate` best-effort consumption op needs none of (it neither retypes
 /// nor reserves, and is #119-generation-gated against a racing removal). So
 /// it rides the original, lockstep-proven floor while `Scheduled` ops keep
-/// the drone floor. See `docs/plans/combat-seam-latency-tiers.md` §5.5.
+/// the drone floor. See `docs/claude/out-of-band-consumers.md` §3.
 ///
 /// A deeper network tick-buffer would raise this to the buffer depth (still
 /// ≪ the reconfiguration floor); that RTT-observed variant is deferred.
@@ -6165,7 +6167,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::logistics::SlotLimitConfig;
+    use factory_core::logistics::{SlotLimitConfig, Stack};
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::{StorageIdRef, StorageSpec};
     use factory_types::{
@@ -6178,6 +6180,15 @@ mod tests {
             storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
             max_stacks: 1,
             stack_size: 1,
+        }
+    }
+    // The #198 dimensional-storage reconcile's puller writeback — a best-effort
+    // push that returns leftover stacks, vetted onto the segment Immediate lane
+    // alongside the combat ammo pull (out-of-band §3.1).
+    fn immediate_push_op() -> SegmentOp {
+        SegmentOp::StoragePushStacks {
+            storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
+            stacks: vec![Stack::new(1, 1)],
         }
     }
     fn scheduled_op() -> SegmentOp {
@@ -6206,8 +6217,11 @@ mod tests {
 
     #[test]
     fn latency_class_vets_only_the_narrow_immediate_set() {
-        // Segment tier: only `StoragePull` is Immediate (the ammo pull).
+        // Segment tier: the vetted Immediate set is `StoragePull` (the combat
+        // ammo pull) + `StoragePushStacks` (the #198 dimensional-storage puller
+        // writeback). Everything else stays Scheduled.
         assert_eq!(immediate_pull_op().latency_class(), LatencyClass::Immediate);
+        assert_eq!(immediate_push_op().latency_class(), LatencyClass::Immediate);
         assert_eq!(scheduled_op().latency_class(), LatencyClass::Scheduled);
         // World tier: only `DrainActivePowerBuffer` is Immediate (the energy
         // debit). Buffer lifecycle / topology ops stay Scheduled.
@@ -6230,9 +6244,25 @@ mod tests {
             segment_batch_floor(&[immediate_pull_op(), immediate_pull_op()], sched),
             IMMEDIATE_APPLY_LATENCY
         );
+        // A push-only batch (the dimensional puller writeback) also rides the
+        // Immediate lane — applies at current + IMMEDIATE_APPLY_LATENCY (= +1).
+        assert_eq!(
+            segment_batch_floor(&[immediate_push_op()], sched),
+            IMMEDIATE_APPLY_LATENCY
+        );
+        // A mixed pull+push batch is still all-Immediate.
+        assert_eq!(
+            segment_batch_floor(&[immediate_pull_op(), immediate_push_op()], sched),
+            IMMEDIATE_APPLY_LATENCY
+        );
         // One Scheduled op pulls the whole atomic batch onto the drone floor.
         assert_eq!(
             segment_batch_floor(&[immediate_pull_op(), scheduled_op()], sched),
+            sched
+        );
+        // A push + Scheduled op likewise falls onto the floor.
+        assert_eq!(
+            segment_batch_floor(&[immediate_push_op(), scheduled_op()], sched),
             sched
         );
         // Empty batch is conservatively Scheduled (never the fast lane).
