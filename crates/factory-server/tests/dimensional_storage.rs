@@ -14,8 +14,11 @@
 //! reconcile is deterministic across sequential vs parallel universe execution.
 //!
 //! The settle-at-apply leftover/release arithmetic (under-application, orphan
-//! release) is unit-tested in `factory-dimensional-storage` (`reconcile.rs`);
-//! the full save-in-window orphan round-trip is GH #198 D3.
+//! release) is unit-tested in `factory-dimensional-storage` (`reconcile.rs`).
+//! `save_in_window_drops_pending_op_and_conserves` (below, GH #198 D3a) is the
+//! end-to-end **save-in-window** round-trip deferred from D2: a withdraw op
+//! pending in the `T→T+1` window is dropped across a disk save, its reservation
+//! orphan-released on restore, and the total item count conserved.
 
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
@@ -191,6 +194,95 @@ fn soft_cap_admission_overshoots_but_stays_bounded() {
     assert!(
         pool <= CAP + 2 * STACK_LIMIT as u64,
         "overshoot bounded by active pushers × chunk",
+    );
+}
+
+/// The outstanding withdraw reservation against `item` (balance − available).
+fn reserved(dw: &DimWorld, item: ItemType) -> u64 {
+    dw.server.dimensional().balance(item) - dw.server.dimensional().available(item)
+}
+
+#[test]
+fn save_in_window_drops_pending_op_and_conserves() {
+    // GH #198 D3a — the full save-in-window orphan round-trip (§4.1 path b).
+    //
+    // Run until a puller `StoragePushStacks` is pending in the T→T+1 window
+    // (an outstanding reservation, op not yet applied). Save BOTH artifacts —
+    // the core⊕spatial blob and the parallel dimensional blob — then "restart"
+    // into a fresh server. The pending op rides neither save (pending scheduled
+    // mutations are not in the core `SaveBlob`), so it is dropped; the restore
+    // orphan-releases its reservation, leaving the items in the pool. Total item
+    // count (storages + pool) is conserved across the whole round-trip.
+    const SEED: u16 = 40;
+    let mut dw = build_dim_world(Universe::new_sequential, SEED);
+
+    // Tick until we're mid-window: the pool holds a balance and a puller
+    // withdraw is reserved + scheduled but not yet applied.
+    let mut in_window = false;
+    for _ in 0..8 {
+        dw.server.force_tick();
+        if reserved(&dw, IRON) > 0 && dw.server.dimensional().pending_count() > 0 {
+            in_window = true;
+            break;
+        }
+    }
+    assert!(
+        in_window,
+        "expected an outstanding withdraw reservation with a pending op (save-in-window)",
+    );
+
+    let total_at_save = total_iron(&dw);
+    let reserved_at_save = reserved(&dw, IRON);
+    let pool_at_save = dw.server.dimensional().balance(IRON);
+    assert_eq!(total_at_save, SEED as u64, "nothing lost before the save");
+    assert!(reserved_at_save > 0, "a withdraw is in flight");
+
+    // Persist both artifacts at the same between-tick instant.
+    let core_bytes = dw
+        .server
+        .spatial()
+        .to_save_bytes(dw.server.universe())
+        .unwrap();
+    let dim_bytes = dw.server.dimensional().to_save_bytes().unwrap();
+
+    // "Restart": fresh process restores the core⊕spatial universe, then the
+    // parallel dimensional artifact. The pending `StoragePushStacks` is dropped
+    // (in neither blob).
+    let (restored_universe, restored_spatial) = SpatialSim::from_save_bytes(&core_bytes).unwrap();
+    let mut restored_server = DedicatedServer::with_min_apply_latency_and_spatial(
+        restored_universe,
+        DEFAULT_MIN_APPLY_LATENCY,
+        restored_spatial,
+    );
+    restored_server.restore_dimensional(&dim_bytes).unwrap();
+
+    let restored = DimWorld {
+        server: restored_server,
+        world: dw.world,
+        pusher: dw.pusher,
+        puller: dw.puller,
+    };
+
+    // The registry came back with the dimensional blob (server-only, persisted).
+    assert_eq!(restored.server.dimensional().endpoint_count(), 2);
+    // The orphan reservation was released — no pending settle survives a restart.
+    assert_eq!(
+        reserved(&restored, IRON),
+        0,
+        "the orphaned withdraw reservation was released on restore",
+    );
+    assert_eq!(restored.server.dimensional().pending_count(), 0);
+    // The reserved items stayed in the pool (the puller never received them).
+    assert_eq!(
+        restored.server.dimensional().balance(IRON),
+        pool_at_save,
+        "items the dropped withdraw would have moved stay in the pool",
+    );
+    // Conservation across the entire save → drop → restore round-trip.
+    assert_eq!(
+        total_iron(&restored),
+        total_at_save,
+        "total IRON conserved across the save-in-window restart",
     );
 }
 

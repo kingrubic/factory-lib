@@ -9,6 +9,8 @@ repository.workspace = true
 [dependencies]
 factory-types = { workspace = true }
 factory-core = { workspace = true }
+rkyv = { workspace = true }
+flate2 = "1"
 
 [lints]
 workspace = true

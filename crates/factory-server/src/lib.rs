@@ -53,7 +53,7 @@ use std::sync::Arc;
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::CHECKSUM_INTERVAL_TICKS;
 use factory_core::world::{LatencyClass, StationIdRef, Universe, UniverseContext, apply_world_ops};
-use factory_dimensional_storage::DimensionalStorage;
+use factory_dimensional_storage::{DimensionalSaveError, DimensionalStorage};
 use factory_drone::{ActiveFlight, NetworkOutputs, SPATIAL_ADDON_TAG, SpatialSim, SpatialSnapshot};
 use factory_drone_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
@@ -1536,6 +1536,21 @@ impl DedicatedServer {
     /// through this. (The reconcile ledger settles itself in the tick bridge.)
     pub fn dimensional_mut(&mut self) -> &mut DimensionalStorage {
         &mut self.server.dimensional
+    }
+
+    /// Restore the out-of-band [`DimensionalStorage`] subsystem from a blob
+    /// produced by [`DimensionalStorage::to_save_bytes`] (GH #198 D3) — the
+    /// **parallel save artifact** the embedder persists alongside the core save
+    /// (`spatial().to_save_bytes(universe())`). REPLACE-applies the whole
+    /// subsystem; call after restoring the core universe + spatial state.
+    ///
+    /// The restore performs the §4.1 **orphan reconcile**: every saved withdraw
+    /// reservation is released (a disk save never carries the pending
+    /// `StoragePushStacks` that would settle it — items stay in the pool). The
+    /// pending-settle map starts empty. See [`DimensionalStorage::from_save_bytes`].
+    pub fn restore_dimensional(&mut self, bytes: &[u8]) -> Result<(), DimensionalSaveError> {
+        self.server.dimensional = DimensionalStorage::from_save_bytes(bytes)?;
+        Ok(())
     }
 
     /// Restores the paired spatial driver from a [`SpatialSnapshot`],

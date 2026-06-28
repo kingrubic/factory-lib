@@ -167,6 +167,58 @@ impl DimensionalPool {
     }
 
     // =========================================================================
+    // Persistence (driven by the crate save module, §5). The three maps are
+    // serialized as sorted `(item, value)` vectors; `BTreeMap` iteration is
+    // already deterministic, so the save bytes are stable.
+    // =========================================================================
+
+    /// The committed buckets as sorted `(item, balance)` pairs (for the save).
+    pub(crate) fn bucket_entries(&self) -> Vec<(ItemType, u64)> {
+        self.buckets.iter().map(|(&k, &v)| (k, v)).collect()
+    }
+
+    /// The soft caps as sorted `(item, cap)` pairs (for the save).
+    pub(crate) fn cap_entries(&self) -> Vec<(ItemType, u64)> {
+        self.caps.iter().map(|(&k, &v)| (k, v)).collect()
+    }
+
+    /// The outstanding reservations as sorted `(item, reserved)` pairs (for the
+    /// save). Faithfully serialized even though every reservation is released on
+    /// a from-disk restore (§4.1, [`release_all_reservations`](Self::release_all_reservations)).
+    pub(crate) fn reservation_entries(&self) -> Vec<(ItemType, u64)> {
+        self.reservations.iter().map(|(&k, &v)| (k, v)).collect()
+    }
+
+    /// Rebuild a pool from saved `(item, value)` vectors. Zero-valued entries
+    /// are dropped to keep the maps sparse (a faithful save never emits them,
+    /// but a hand-built or future blob might).
+    pub(crate) fn restore(
+        buckets: Vec<(ItemType, u64)>,
+        caps: Vec<(ItemType, u64)>,
+        reservations: Vec<(ItemType, u64)>,
+    ) -> Self {
+        let collect = |v: Vec<(ItemType, u64)>| -> BTreeMap<ItemType, u64> {
+            v.into_iter().filter(|&(_, n)| n != 0).collect()
+        };
+        Self {
+            buckets: collect(buckets),
+            // A cap of 0 is meaningful (hard "no deposits"), so caps are *not*
+            // zero-filtered like buckets/reservations.
+            caps: caps.into_iter().collect(),
+            reservations: collect(reservations),
+        }
+    }
+
+    /// Release **all** outstanding reservations in full, without debiting — the
+    /// orphan reconcile a from-disk restore performs (§4.1 path b). A disk save
+    /// never carries the pending scheduled ops that would settle these
+    /// reservations, so each is an orphan: dropping it leaves the items in the
+    /// pool (the puller never received them). Idempotent (no-op when empty).
+    pub(crate) fn release_all_reservations(&mut self) {
+        self.reservations.clear();
+    }
+
+    // =========================================================================
     // Internals
     // =========================================================================
 

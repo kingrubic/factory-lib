@@ -34,16 +34,22 @@
 
 mod pool;
 mod reconcile;
+mod save;
 
 pub use pool::DimensionalPool;
 pub use reconcile::{ReconcileIntent, ReconcilePlan};
+pub use save::{DIMENSIONAL_SAVE_VERSION, DimensionalSaveError};
 
 use factory_types::{ItemType, ScheduledMutationHandle, StorageRef};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// Whether a dimensional endpoint **feeds** the pool (a pusher) or is **fed by**
 /// it (a puller). See design §3.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `rkyv`-archivable: the endpoint registry is part of the crate's server-only
+/// save artifact (§5; it is *persisted* even though it is never replicated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum EndpointRole {
     /// A **pusher**: belts feed this capacity-1 storage; the reconcile withdraws
     /// from it (`SegmentOp::StoragePull`) → credits the bucket.
@@ -60,7 +66,7 @@ pub enum EndpointRole {
 /// state, replicated on the lockstep wire); this registry adds the
 /// dimensional-specific role (a locked chest and a dimensional endpoint look
 /// identical at the slot level), replicated as advisory data in D3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct Endpoint {
     /// The single item type this endpoint pushes or pulls.
     pub item: ItemType,
