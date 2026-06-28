@@ -13,7 +13,7 @@ use crate::wire::{DimensionalMessage, DimensionalWireError, decode};
 /// **not** the server [`DimensionalStorage`](crate::DimensionalStorage) and
 /// **not** an `is_client_mirror` flag on it: the client never reconciles,
 /// reserves, holds a registry, or runs the pool ledger — it only displays the
-/// universe-wide balances + caps the server broadcasts (design §2.3/§5).
+/// universe-wide balances + caps the server broadcasts (design §5).
 ///
 /// Endpoint *identity* (which storages are dimensional, push/pull) is
 /// embedder-owned client-side (§3.3); the endpoint *storages* themselves are

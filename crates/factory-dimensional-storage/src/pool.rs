@@ -8,7 +8,7 @@
 //! pusher, and a withdraw holds only a *tentative reservation* until its push
 //! applies. The committed balance is therefore always storage-consistent.
 //!
-//! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/plans/dimensional-storage.md
+//! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/dimensional-storage.md
 
 use factory_types::ItemType;
 use std::collections::{BTreeMap, BTreeSet};

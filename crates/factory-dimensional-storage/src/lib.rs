@@ -27,7 +27,7 @@
 //! storage-consistent. Replication + persistence + the client mirror are D3.
 //!
 //! [#198]: https://github.com/richkcho/factory-lib/issues/198
-//! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/plans/dimensional-storage.md
+//! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/dimensional-storage.md
 //! [`out-of-band-consumers.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/out-of-band-consumers.md
 
 #![forbid(unsafe_code)]
@@ -50,7 +50,8 @@ use std::collections::{BTreeMap, HashMap};
 
 /// The advisory-broadcast cadence (in ticks): the dirty `{buckets, caps}`
 /// delta is flushed to clients every `DIMENSIONAL_BROADCAST_INTERVAL` ticks
-/// (design §5, OPEN-question §8.3 resolved 2026-06-28 to **periodic delta**).
+/// (design §5.1; the cadence open question, resolved 2026-06-28 to a
+/// **periodic delta**).
 ///
 /// `10` ticks (~0.3 s at 32 TPS) — aligned to the drone subsystem's
 /// `CAPACITY_BROADCAST_INTERVAL` (the closest existing low-rate advisory

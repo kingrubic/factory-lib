@@ -15,4 +15,5 @@ Distinct from `docs/claude/`:
 ## Current plans
 
 - [`addon-decouple-182.md`](addon-decouple-182.md) — the addon/mod framework + pluggable-topology design plan for [#182](https://github.com/richkcho/factory-lib/issues/182) (under umbrella #150). Architecture distills to `docs/claude/addon-architecture.md` on completion; this plan is then pruned.
-- [`dimensional-storage.md`](dimensional-storage.md) — design (reviewed; tracker [#198](https://github.com/richkcho/factory-lib/issues/198)) for the universe-wide shared item pool as the first lib-resident **out-of-band addon**. Establishes the in-band/out-of-band addon taxonomy; per-item-type bucket ledger (crate-owned, advisory) + settle-at-apply `Immediate`-lane endpoint deltas + a client mirror. Only core change is the per-slot `SlotFilter`. Taxonomy distills to `docs/claude/out-of-band-consumers.md` on completion.
+
+*(The [#198](https://github.com/richkcho/factory-lib/issues/198) dimensional-storage plan landed D0–D4 and was pruned; its architecture lives in [`docs/claude/dimensional-storage.md`](../claude/dimensional-storage.md) + the taxonomy in [`docs/claude/out-of-band-consumers.md`](../claude/out-of-band-consumers.md).)*
