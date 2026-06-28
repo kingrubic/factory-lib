@@ -3,8 +3,14 @@
 > **Status:** design-reviewed, implementing. Tracker: [#198](https://github.com/richkcho/factory-lib/issues/198).
 > Grounded in an architecture audit (2026-06-28, §10) + the clarifying decisions
 > of 2026-06-28 (§1). Passed the constrained design-review (Codex, 2 rounds — GO
-> after the §4.1 settle-at-apply fix). Implementing **D0** (per-slot `SlotFilter`).
-> A few non-blocking **[OPEN]** items remain (§8).
+> after the §4.1 settle-at-apply fix). **D0–D2 landed** (per-slot filter; the
+> `StoragePushStacks` Immediate lane; the crate + `DimensionalPool` ledger +
+> server reconcile). **D3 next** (persistence + advisory replication + a thin
+> client mirror) — §2.3/§3.3/§5 reflect the locked 2026-06-28 D3 decisions:
+> **registry server-only** (embedder owns endpoint identity), a thin
+> **`DimensionalPoolMirror`** (not `is_client_mirror`), and the advisory wire
+> **folded into the main crate** (no `-protocol` crate). A few non-blocking
+> **[OPEN]** items remain (§8).
 
 ## 1. Problem, scope & decisions
 
@@ -29,8 +35,11 @@ Settled design parameters:
   slots, Factorio reserved slots), *not* a whole-container filter (which would
   duplicate the belt-endpoint `BufferFilter`). The substrate rejects wrong-item
   inserts at the slot.
-- **Replication + persistence** (decided): owned by the `factory-dimensional-storage`
-  crate (§5), not the embedder.
+- **Replication + persistence** (decided): the *pool* (buckets + caps) is
+  replicated + persisted by the `factory-dimensional-storage` crate (§5), not the
+  embedder. **Endpoint *identity*, however, is embedder-owned client-side**
+  (decided 2026-06-28): the registry stays server-only — persisted, but *not*
+  replicated (§3.3) — and the embedder maps its own machines to storage refs.
 - **Tier** (decided): the pool and its player-facing APIs are **universe-scoped
   and server-origin** — realized in `factory-dimensional-storage`, *not* on core
   `Universe` (which keeps the closed core free of a dimensional concept; see
@@ -75,17 +84,25 @@ A shared out-of-band *trait/harness* is **[DEFERRED]** until a 2nd lib-resident
 out-of-band addon exists — abstracting from N=1 is the mistake #188 cautions
 against. The category + naming + docs are the durable part now.
 
-### 2.3 Long-term home: a `factory-dimensional-storage` crate (+ client mirror)
+### 2.3 Long-term home: a `factory-dimensional-storage` crate (+ thin client mirror)
 
 A dedicated crate parallel to `factory-drone` but at the out-of-band layer.
-Depends on `factory-core` (Storage, the mutation API); composed by
+Depends on `factory-core` (Storage, the mutation API) on the server side; D3 adds
+`rkyv` for the save format and the (tiny) advisory messages. Composed by
 `factory-server` (`core ⊕ SpatialSim ⊕ DimensionalStorage`, authoritative) and by
-`factory-client` (a **client-mirror** mode, reconcile gated off — the
-`SpatialSim::is_client_mirror` pattern). It does **not** depend on
-`factory-composition`/`factory-drone` (it is not an in-band addon). A thin
-`factory-dimensional-storage-protocol` carries its advisory replication messages (§5);
-the determinism-critical wire stays the existing `StoragePull`/`StoragePushStacks`
-ops.
+`factory-client` (a thin **`DimensionalPoolMirror`** — just the replicated
+`{buckets, caps}` + reads; **not** the shared server type and **not** an
+`is_client_mirror` flag, because the server-only reconcile / registry / reservation
+state has no place on the client). It does **not** depend on
+`factory-composition`/`factory-drone` (it is not an in-band addon).
+
+**No separate `-protocol` crate** (decided 2026-06-28): the advisory wire is just
+changed `{buckets, caps}` + a resync snapshot — too small to warrant a sibling
+crate, so the messages fold into the main crate next to the pool they serialize
+(the crate gains `rkyv` for persistence regardless). The "no `factory-protocol`
+edge" one-way property holds either way. The determinism-critical item movement
+stays the existing `StoragePull`/`StoragePushStacks` ops on the lockstep wire;
+only the advisory `{buckets, caps}` ride this folded channel.
 
 ## 3. Data model
 
@@ -157,10 +174,15 @@ revisit if the audit-trail property is valued.
   include now or defer.
 - **Endpoint identity** — "this storage is a dimensional endpoint for item `T`,
   role push/pull" — is dimensional-specific registry state in
-  `factory-dimensional-storage` (`storage_id → {item_type, role}`), **replicated to
-  clients for rendering** (§5). The per-slot filter gives clients the item-lock
-  for free (it's core storage state); the registry adds the endpoint role (a
-  locked chest and a dimensional endpoint are identical at the slot level).
+  `factory-dimensional-storage` (`storage_id → {item_type, role}`). It is
+  **server-only** (decided 2026-06-28): the reconcile reads it and it is
+  *persisted* server-side, but it is **not replicated**. The **embedder owns
+  endpoint identity client-side** — it placed the machine, so it already knows
+  which storage refs are dimensional endpoints and their role, and joins that
+  against the replicated `{buckets, caps}` for rendering. The per-slot filter
+  still gives clients the item-lock for free (core storage state); a locked chest
+  and a dimensional endpoint are identical at the slot level, and the lib does not
+  try to disambiguate them on the wire.
 
 ## 4. Mechanism (per tick, server-only)
 
@@ -248,39 +270,51 @@ about the exact value (decided); default documented, left tunable.
 
 ## 5. Replication, persistence & the client mirror
 
-`factory-dimensional-storage` owns **all** of this; nothing rides the lockstep wire.
+`factory-dimensional-storage` owns **all** of this; nothing rides the lockstep
+wire. The endpoint *storages* are core sim state already replicated + cached on
+every client — the mirror core applies the same lockstep segment mutations,
+**including the reconcile's own server-origin `StoragePull`/`StoragePushStacks`** —
+so the client already has endpoint contents, fullness, and the per-slot item-lock
+(D0) for free. The advisory layer carries only the **global aggregates that live
+nowhere else**.
 
-- **Authoritative (server):** the `DimensionalPool` (buckets + caps) and the
-  endpoint registry.
-- **Replication (advisory):** a `factory-dimensional-storage-protocol` broadcast of
-  changed buckets + caps + endpoint-registry deltas, on change / low-rate;
-  full snapshot on client resync / late-join. Advisory because no peer's sim
-  reads it (§6).
-- **Client mirror:** `factory-dimensional-storage` in `is_client_mirror` mode holds the
-  replicated pool/caps/registry for the embedder's UI + rendering; reconcile
-  gated off. Composed by `factory-client`.
-- **Persistence:** the crate provides `to_save_bytes`/`from_save_bytes` for its
-  state — committed buckets + caps + endpoint registry + **outstanding withdraw
-  reservations** (§4.1) — saved by the server alongside the core save (a parallel
-  artifact, not part of the core `SaveBlob` — out-of-band addons aren't in
-  `addons`). On reload the server restores this state and **reconciles
-  reservations** (settle against a still-pending op, or release an orphan, §4.1);
-  clients re-receive the advisory snapshot.
+- **Authoritative (server):** the `DimensionalPool` (buckets + caps), the endpoint
+  registry, and the outstanding withdraw reservations.
+- **Replication (advisory):** a broadcast of **changed `{buckets, caps}`** — folded
+  into the main crate, **no `-protocol` crate** — on change / low-rate; full
+  snapshot on client resync / late-join. **No registry on the wire** (embedder-owned,
+  §3.3). The aggregate is irreducible: the two off-segment-wire balance sources —
+  player deposit/withdraw and cap changes — can't be derived client-side from the
+  replicated ops, so they must be broadcast. Advisory because no peer's sim reads
+  it (§6).
+- **Client mirror:** a thin **`DimensionalPoolMirror`** (the replicated
+  `{buckets, caps}` + `balance`/`cap` reads) — **not** the shared `DimensionalStorage`
+  type and **not** an `is_client_mirror` flag; the client never reconciles,
+  reserves, or holds a registry. Composed by `factory-client`; the embedder joins
+  its own machine → item mapping against the mirror's balances for the UI.
+- **Persistence (server-side):** the crate provides `to_save_bytes`/`from_save_bytes`
+  for its server state — committed buckets + caps + endpoint registry + **outstanding
+  withdraw reservations** (§4.1) — saved alongside the core save (a parallel
+  artifact, not part of the core `SaveBlob`). The registry is **saved here even
+  though it is not replicated** ("server-only" ≠ "not persisted"). On reload the
+  server restores this state and **reconciles reservations** (§4.1: a pending op
+  dropped across a disk save leaves an orphan reservation → released, items stay in
+  the pool); clients re-receive the advisory `{buckets, caps}` snapshot.
 
 ### 5.1 Client-side display layers (answers "do we want factory-client helpers?")
 
 | What the client shows | Source | New work? |
 |---|---|---|
 | Endpoint *fullness* (pusher/puller contents) | core `Storage` → existing `factory-client` cache + `OverlayService` projection | **none** — reuse |
-| Endpoint *identity* (which are dimensional, role, item) | `factory-dimensional-storage` registry (replicated) + core `item_filter` | registry replication |
-| Pool *balances* + *caps* (aggregate numbers) | `factory-dimensional-storage` client mirror (advisory) | the mirror + its wire |
-| Optimistic deposit/withdraw ("decrement before ack") | **player path only** — mirror `predict_deposit`/`predict_withdraw`, reconcile on broadcast | **[OPTIONAL]** thin helper |
+| Endpoint *item-lock* (which item) | core `SlotFilter::Typed` (D0) → lockstep storage state | **none** — reuse |
+| Endpoint *identity / role* (which are dimensional, push/pull) | **embedder-owned** (it placed the machine → storage ref) | **none in the lib** |
+| Pool *balances* + *caps* (aggregate numbers) | the thin `DimensionalPoolMirror` (advisory `{buckets, caps}`) | the mirror + its folded wire |
+| Optimistic deposit/withdraw ("decrement before ack") | **player path only** — decrement a number, reconcile on broadcast | **deferred** — not D3 |
 
 In-sim endpoint deltas are server-driven (the client receives, never submits),
 so there is nothing to predict there. Optimistic display is only meaningful for
-*player-initiated* pool moves, and it's just numbers — provide the mirror +
-reconcile-on-broadcast first; add the predict helper as a follow-up if UX needs
-it.
+*player-initiated* pool moves, and it's just numbers — **deferred out of D3** as a
+trivial follow-up if UX ever asks.
 
 ## 6. Determinism (why none of this is lockstep)
 
@@ -306,9 +340,10 @@ the closed core gains only the generic per-slot `SlotFilter`.
 - `SegmentOp::StoragePull` / `StoragePushStacks` — the out-of-band consumer seam
   (`crates/factory-server/tests/out_of_band_consumer.rs` is the template).
 - Single-capacity `Storage` + `BufferRef::Storage` belt attach — endpoints.
-- `factory-client` storage cache + `OverlayService` projection — endpoint display.
+- `factory-client` storage cache + `OverlayService` projection — endpoint display
+  (contents + the D0 item-lock come free; the client mirror core already applies
+  the reconcile's `StoragePull`/`StoragePushStacks` deltas).
 - The `Immediate` apply-latency tier (#186) — next-wave-head deltas.
-- The `SpatialSim::is_client_mirror` shape — the dimensional client mirror.
 
 **Genuinely new (confirmed *not* a degenerate drone network — drones are paired,
 conserved-per-flight, distance-costed point-to-point; this is a decoupled,
@@ -318,8 +353,9 @@ the nearest cousin, the fluid pool, is single-type + rate-based + segment-local)
   withdraw.
 - Per-slot `SlotFilter` on `Storage` (core, generic — DSP/Terraria/Factorio slot
   semantics; dimensional endpoints use `Typed`).
-- The `factory-dimensional-storage` crate (+ `-protocol` + client mirror): registry,
-  reconcile loop, advisory replication, persistence.
+- The `factory-dimensional-storage` crate: registry + reconcile loop +
+  settle-at-apply ledger (server); the **folded** advisory `{buckets, caps}` wire +
+  a thin `DimensionalPoolMirror` (client); and persistence. No `-protocol` crate.
 
 ## 8. Open questions (consolidated)
 
@@ -345,9 +381,14 @@ the nearest cousin, the fluid pool, is single-type + rate-based + segment-local)
   endpoints; non-vacuity with active endpoints) **and conservation** — total
   items (storages + pool) invariant across under-application and a save dropped
   in the `T→T+1` window (§4.1).
-- **D3 — replication + persistence + client mirror:** `factory-dimensional-storage-protocol`
-  advisory broadcast + resync snapshot; `is_client_mirror` mode; crate save/load;
-  compose mirror into `factory-client`. Optional `predict_*` helpers (§5.1).
+- **D3 — persistence + advisory replication + thin client mirror:** crate
+  save/load (buckets + caps + registry + reservations; **orphan-release on restore**
+  + the deferred save-in-window conservation test); the **folded** advisory
+  `{buckets, caps}` broadcast + resync snapshot (**no `-protocol` crate**); a thin
+  **`DimensionalPoolMirror`** composed into `factory-client` (**registry server-only
+  — not replicated**; the embedder owns endpoint identity). `predict_*` dropped
+  (deferred). A scoping pass + design confirmation precedes coding; §8.3
+  (replication cadence + resync shape) is the live open question.
 - **D4 — docs:** formalize the in-band/out-of-band taxonomy in
   `docs/claude/out-of-band-consumers.md`; add `factory-dimensional-storage` to the
   CLAUDE.md crate graph; distill enduring architecture out of this plan and prune
