@@ -33,11 +33,13 @@
 #![forbid(unsafe_code)]
 
 mod pool;
+mod reconcile;
 
 pub use pool::DimensionalPool;
+pub use reconcile::{ReconcileIntent, ReconcilePlan};
 
-use factory_types::{ItemType, StorageRef};
-use std::collections::BTreeMap;
+use factory_types::{ItemType, ScheduledMutationHandle, StorageRef};
+use std::collections::{BTreeMap, HashMap};
 
 /// Whether a dimensional endpoint **feeds** the pool (a pusher) or is **fed by**
 /// it (a puller). See design §3.3.
@@ -81,6 +83,12 @@ pub struct DimensionalStorage {
     /// `storage → {item, role}`. `BTreeMap` for deterministic iteration so the
     /// per-tick reconcile pass (and its withdraw-reservation order) is stable.
     registry: BTreeMap<StorageRef, Endpoint>,
+    /// Handle → intent for reconcile ops scheduled but not yet settled at apply
+    /// (settle-at-apply, §4.1). The server bridge records each scheduled op here
+    /// and drains it when the matching `AppliedSegmentMutation` arrives one tick
+    /// later. By-handle lookup only (never iterated for sim effect), so a
+    /// `HashMap` is fine — mirrors the construction subsystem's `ghost_add_handles`.
+    pending: HashMap<ScheduledMutationHandle, ReconcileIntent>,
 }
 
 impl DimensionalStorage {

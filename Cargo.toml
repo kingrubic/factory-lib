@@ -19,6 +19,7 @@ factory-spatial = { path = "crates/factory-spatial" }
 factory-addon-types = { path = "crates/factory-addon-types" }
 factory-composition = { path = "crates/factory-composition" }
 factory-drone = { path = "crates/factory-drone" }
+factory-dimensional-storage = { path = "crates/factory-dimensional-storage" }
 factory-core = { path = "crates/factory-core" }
 factory-protocol = { path = "crates/factory-protocol" }
 factory-drone-protocol = { path = "crates/factory-drone-protocol" }

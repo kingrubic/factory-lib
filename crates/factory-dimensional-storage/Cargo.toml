@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 factory-types = { workspace = true }
+factory-core = { workspace = true }
 
 [lints]
 workspace = true

@@ -53,6 +53,7 @@ use std::sync::Arc;
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::CHECKSUM_INTERVAL_TICKS;
 use factory_core::world::{LatencyClass, StationIdRef, Universe, UniverseContext, apply_world_ops};
+use factory_dimensional_storage::DimensionalStorage;
 use factory_drone::{ActiveFlight, NetworkOutputs, SPATIAL_ADDON_TAG, SpatialSim, SpatialSnapshot};
 use factory_drone_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
@@ -951,6 +952,17 @@ pub struct ServerSubsystem {
     /// Rebuilt from the durable ghosts on a server restart (re-drive); see
     /// GH #189's restart-safety design.
     ghost_add_handles: HashMap<ScheduledMutationHandle, factory_drone::GhostId>,
+    /// (#198 D2) The out-of-band dimensional-storage subsystem: the pool ledger,
+    /// the endpoint registry, and the pending-settle handles. Owned here —
+    /// alongside the scheduling/correlation state it is tightly coupled to (cf.
+    /// `ghost_add_handles`) — rather than on `DedicatedServer`, so `factory-host`
+    /// (which builds a bare `ServerSubsystem`) gets it for free and the
+    /// `run_dimensional_bridge` reconcile runs in the shared `execute_tick_impl`
+    /// without threading a new `ServerView`/addon field. Inert until the embedder
+    /// registers endpoints. **Server-only, advisory** — off the lockstep wire;
+    /// the endpoint-storage deltas it schedules ride the existing segment-mutation
+    /// broadcast. A client mirror is GH #198 D3.
+    dimensional: DimensionalStorage,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -1441,6 +1453,7 @@ impl DedicatedServer {
                 handle_index: HashMap::new(),
                 pending_research_bitmap_target: None,
                 ghost_add_handles: HashMap::new(),
+                dimensional: DimensionalStorage::new(),
             },
             spatial,
         }
@@ -1508,6 +1521,21 @@ impl DedicatedServer {
     /// floor atomically *before* swapping state.
     pub fn spatial_mut(&mut self) -> &mut SpatialSim {
         &mut self.spatial
+    }
+
+    /// Returns a reference to the out-of-band [`DimensionalStorage`] subsystem
+    /// (GH #198 D2) — the pool ledger + endpoint registry. The embedder reads
+    /// pool balances/caps through this; the per-tick reconcile is driven
+    /// internally by `run_dimensional_bridge`.
+    pub fn dimensional(&self) -> &DimensionalStorage {
+        &self.server.dimensional
+    }
+
+    /// Mutable view of the [`DimensionalStorage`] subsystem — the embedder
+    /// registers endpoints, sets caps, and runs player deposit/withdraw intents
+    /// through this. (The reconcile ledger settles itself in the tick bridge.)
+    pub fn dimensional_mut(&mut self) -> &mut DimensionalStorage {
+        &mut self.server.dimensional
     }
 
     /// Restores the paired spatial driver from a [`SpatialSnapshot`],
@@ -1798,6 +1826,7 @@ impl ServerSubsystem {
             handle_index: HashMap::new(),
             pending_research_bitmap_target: None,
             ghost_add_handles: HashMap::new(),
+            dimensional: DimensionalStorage::new(),
         }
     }
 
@@ -4859,6 +4888,61 @@ fn run_construction_bridge(
     (buckets, bridge_outputs)
 }
 
+/// (#198 D2) The out-of-band dimensional-storage reconcile bridge — the same
+/// in-tick shape as [`run_construction_bridge`]. Runs after the core+addon tick:
+///
+/// 1. **Settle** every reconcile op that applied this tick (`applied`) against
+///    the ledger, by handle ([`DimensionalStorage::settle`]). A best-effort
+///    `StoragePull`/`StoragePushStacks` always emits an `OpResult` on apply, so a
+///    `None` slot means the op didn't apply → credited / released as zero.
+/// 2. **Plan + schedule** next tick's `Immediate` item moves from the post-run
+///    snapshot. Each plan is scheduled **server-origin** (so it rides the segment
+///    `Immediate` lane and broadcasts to clients), recording the handle→intent
+///    for next tick's settle; a scheduling failure releases the intent so a
+///    withdraw reservation never leaks (§4.1 total settlement).
+///
+/// Returns the `BroadcastSegmentMutationScheduled` outputs, merged into the tick
+/// stream after the per-client `SendTick` fan-out (same wire ordering as the
+/// construction born-config `Add`s). Inert when no endpoints are registered.
+fn run_dimensional_bridge(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
+    applied: &[AppliedSegmentMutation],
+) -> Vec<ServerOutput> {
+    // Settle: harvest this tick's applied reconcile results by handle. The
+    // dimensional ops are single-op batches, so the result is `op_results[0]`.
+    for m in applied {
+        server
+            .dimensional
+            .settle(m.handle, m.op_results.first().and_then(|r| r.as_ref()));
+    }
+
+    // Plan: schedule next tick's reconcile ops server-origin (Immediate lane).
+    let plans = server.dimensional.plan(universe);
+    let mut outputs = Vec::new();
+    for plan in plans {
+        match server.schedule_server_mutation(
+            universe,
+            spatial,
+            plan.world,
+            plan.segment,
+            vec![plan.op],
+            0,
+        ) {
+            Ok((handle, mut scheduled_outs)) => {
+                server.dimensional.record_pending(handle, plan.intent);
+                outputs.append(&mut scheduled_outs);
+            }
+            // Scheduling failed (e.g. the world/segment vanished between the
+            // snapshot read and here): release the intent so a withdraw
+            // reservation isn't leaked.
+            Err(_) => server.dimensional.release_intent(plan.intent),
+        }
+    }
+    outputs
+}
+
 /// Free-function helper: run one simulation tick and collect outputs.
 fn execute_tick_impl(
     universe: &mut Universe,
@@ -4959,6 +5043,15 @@ fn execute_tick_impl(
     // `SendTick` fan-out (same wire ordering as the bitmap-detection path).
     let (construction_buckets, construction_bridge_outputs) =
         run_construction_bridge(universe, server, addons.spatial_mut(), &applied);
+
+    // (#198 D2) The out-of-band dimensional-storage reconcile. Same in-tick
+    // shape as the construction bridge: settle this tick's applied results
+    // (`&applied`) against the advisory ledger, then plan + schedule next tick's
+    // `Immediate` item moves from the post-run snapshot. Server-only; the
+    // scheduled `StoragePull`/`StoragePushStacks` ops replicate to clients via
+    // the existing segment-mutation broadcast (merged into `outputs` below).
+    let dimensional_bridge_outputs =
+        run_dimensional_bridge(universe, server, addons.spatial_mut(), &applied);
 
     // Research-blocked-bitmap detection. Runs *after*
     // `CompositionDriver::run` so `current_tick` already advanced to the
@@ -5171,6 +5264,10 @@ fn execute_tick_impl(
     // "tick payload → scheduled-mutation broadcast" wire ordering as the
     // segment / power-topology / bitmap-detection scheduling paths.
     outputs.extend(construction_bridge_outputs);
+    // (#198 D2) Dimensional-storage reconcile schedule broadcasts — same wire
+    // ordering (after the `SendTick` fan-out) as the construction born-config
+    // `Add`s, so server and clients schedule the `Immediate` ops in lockstep.
+    outputs.extend(dimensional_bridge_outputs);
 
     // Emit one BroadcastAppliedUniverseMutation per applied
     // universe op. Recipients are universal (every connected client) —
