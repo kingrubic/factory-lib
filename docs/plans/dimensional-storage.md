@@ -3,14 +3,15 @@
 > **Status:** design-reviewed, implementing. Tracker: [#198](https://github.com/richkcho/factory-lib/issues/198).
 > Grounded in an architecture audit (2026-06-28, §10) + the clarifying decisions
 > of 2026-06-28 (§1). Passed the constrained design-review (Codex, 2 rounds — GO
-> after the §4.1 settle-at-apply fix). **D0–D2 landed** (per-slot filter; the
+> after the §4.1 settle-at-apply fix). **D0–D3 landed** (per-slot filter; the
 > `StoragePushStacks` Immediate lane; the crate + `DimensionalPool` ledger +
-> server reconcile). **D3 next** (persistence + advisory replication + a thin
-> client mirror) — §2.3/§3.3/§5 reflect the locked 2026-06-28 D3 decisions:
+> server reconcile; persistence + the folded advisory wire + a thin client
+> mirror) — §2.3/§3.3/§5 reflect the locked 2026-06-28 D3 decisions:
 > **registry server-only** (embedder owns endpoint identity), a thin
 > **`DimensionalPoolMirror`** (not `is_client_mirror`), and the advisory wire
-> **folded into the main crate** (no `-protocol` crate). A few non-blocking
-> **[OPEN]** items remain (§8).
+> **folded into the main crate** (no `-protocol` crate). §8.3 (cadence + resync
+> shape) is **resolved**. **D4 next** (docs: taxonomy + crate graph + distill +
+> prune this plan).
 
 ## 1. Problem, scope & decisions
 
@@ -360,11 +361,17 @@ the nearest cousin, the fluid pool, is single-type + rate-based + segment-local)
 ## 8. Open questions (consolidated)
 
 1. **§3.2** Caps as crate-owned advisory (default) vs. `UniverseOp` for the audit
-   trail — confirm crate-owned is acceptable.
+   trail — confirm crate-owned is acceptable. *(Implemented crate-owned, D2/D3.)*
 2. **§4** Chunk rate / overshoot budget — a sensible default exists; confirm
-   nobody needs a specific value.
-3. **§5** Advisory replication cadence (on-change vs low-rate periodic) +
-   resync snapshot shape.
+   nobody needs a specific value. *(Default: chunk = single-stack capacity.)*
+3. **§5** Advisory replication cadence + resync snapshot shape. **RESOLVED**
+   (2026-06-28, D3b): **periodic delta** (dirty-set, flushed every
+   `DIMENSIONAL_BROADCAST_INTERVAL = 10` ticks = `CAPACITY_BROADCAST_INTERVAL`,
+   ~0.3 s) via a universe-wide `BroadcastDimensional`, plus a **per-client full
+   snapshot** (`SendDimensional`) emitted after `SendUniverseContext` at welcome
+   / full-resync (universe-tier — the pool is universe-wide, not per-world).
+   Delta bucket values are absolute, so the snapshot-then-deltas stream is
+   idempotent and converges; subscribe-driven resync skips the snapshot.
 
 ## 9. Phased implementation outline (sketch)
 
@@ -381,14 +388,24 @@ the nearest cousin, the fluid pool, is single-type + rate-based + segment-local)
   endpoints; non-vacuity with active endpoints) **and conservation** — total
   items (storages + pool) invariant across under-application and a save dropped
   in the `T→T+1` window (§4.1).
-- **D3 — persistence + advisory replication + thin client mirror:** crate
-  save/load (buckets + caps + registry + reservations; **orphan-release on restore**
-  + the deferred save-in-window conservation test); the **folded** advisory
-  `{buckets, caps}` broadcast + resync snapshot (**no `-protocol` crate**); a thin
-  **`DimensionalPoolMirror`** composed into `factory-client` (**registry server-only
-  — not replicated**; the embedder owns endpoint identity). `predict_*` dropped
-  (deferred). A scoping pass + design confirmation precedes coding; §8.3
-  (replication cadence + resync shape) is the live open question.
+- **D3 — persistence + advisory replication + thin client mirror:** **LANDED.**
+  - **D3a** (`e649a66`) — crate `to_save_bytes`/`from_save_bytes` (own
+    `FLIBDIMS` magic + `DIMENSIONAL_SAVE_VERSION = 1` + gzip-rkyv; buckets + caps
+    + registry + reservations), a parallel artifact persisted by `factory-server`
+    (`DedicatedServer::restore_dimensional`) alongside the core save —
+    **not** in the core `SaveBlob`. `from_save_bytes` performs the §4.1
+    **orphan-release** (a disk save never carries the pending op, so every saved
+    reservation is released → items stay in the pool). The deferred
+    save-in-window conservation round-trip lands here.
+  - **D3b** (`7d8d29d`) — the **folded** advisory wire (no `-protocol` crate):
+    `DimensionalMessage::{Snapshot, Delta}` + `DIMENSIONAL_WIRE_VERSION = 1`,
+    `DimensionalPool` dirty-tracking, the §8.3 broadcast/snapshot cadence, and a
+    thin **`DimensionalPoolMirror`** on `factory-client`'s `ClientServices`
+    (registry stays **server-only — not replicated**; the embedder owns endpoint
+    identity). `factory-host` exposes the **authoritative** pool to its
+    shared-memory local client (no mirror). `predict_*` dropped (deferred). No
+    core `SAVE_VERSION` / `PROTOCOL_VERSION` bump; #185 `BuildCompat` N/A
+    (out-of-band ⇒ embedder owns the dimensional version check).
 - **D4 — docs:** formalize the in-band/out-of-band taxonomy in
   `docs/claude/out-of-band-consumers.md`; add `factory-dimensional-storage` to the
   CLAUDE.md crate graph; distill enduring architecture out of this plan and prune
