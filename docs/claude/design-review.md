@@ -30,7 +30,7 @@ Triage extends the standing *"verify a must-fix vs source before acting"* rule w
 
 ## Reusable prompt template
 
-Fill the `<…>` slots, save to `.tmp/design-review-prompt.txt`, and pipe to the reviewer (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec --sandbox read-only -c model_reasoning_effort="high" -`, with `dangerouslyDisableSandbox: true`).
+Fill the `<…>` slots, save to `.tmp/design-review-prompt.txt`, and pipe to the reviewer (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec -m gpt-5.5 -c model_reasoning_effort="high" --sandbox read-only -`, with `dangerouslyDisableSandbox: true`). The `-m gpt-5.5` is the account's codex model — without an explicit `-m`, `codex exec` errors on this account (the default model 400s); use whatever model id the account accepts.
 
 ```
 You are an adversarial reviewer of a DESIGN DOCUMENT (not code) for factory-lib, BEFORE
@@ -60,4 +60,6 @@ Default to GO unless there is a BLOCKING finding. For each BLOCKING, cite the ex
 section and why it is fatal-now rather than deferrable.
 ```
 
-Rounds 2+: challenge each finding, demand specifics, drop undefendable ones (Codex `exec resume --last` mechanics per the commit-review skill's Step 2c) — but **the orchestrator decides GO**, and out-of-scope-but-valid findings are filed, not folded.
+Rounds 2+: challenge each finding, demand specifics, drop undefendable ones — but **the orchestrator decides GO**, and out-of-scope-but-valid findings are filed, not folded. A real round-1 BLOCKING makes round 2 mandatory.
+
+**Round-2 mechanics — prefer a fresh pass over resume.** The cleanest round 2 is a *new* `codex exec` invocation (same command as round 1) with a **self-contained** prompt: restate the round-1 finding + the fix you applied, then ask "(1) is the BLOCKING now closed? (2) did the fix introduce a new fatal flaw?", carrying the same constrained mandate + deferral list. A fresh adversarial read is more rigorous than having Codex rubber-stamp its own prior reasoning, and it sidesteps a `codex exec resume` quirk: `resume --last` rejects `--sandbox` / `-c` placed *after* `--last` (`Usage: codex exec resume --last [SESSION_ID] [PROMPT]`) — if you do resume, global flags must come **before** `resume`.
