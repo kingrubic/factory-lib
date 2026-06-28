@@ -1,0 +1,13 @@
+[package]
+name = "factory-dimensional-storage"
+description = "Out-of-band dimensional-storage subsystem (GH #198): a universe-wide shared item pool layered on factory-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+factory-types = { workspace = true }
+
+[lints]
+workspace = true
