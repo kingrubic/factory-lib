@@ -2620,6 +2620,17 @@ fn ingest_drone_outputs(
     for redeposit in &outputs.bounced_redeposits {
         spatial.apply_bounced_redeposit(core, redeposit);
     }
+
+    // #200 P2 withdraw-bounce sweeps: a supplier-side withdraw bounced on the
+    // server, so the paired (future-keyed) `PortDeposit` on `demander_seg`
+    // must be swept before it fabricates phantom cargo. Apply through the SAME
+    // path the server's withdraw-bounce react used locally — both peers remove
+    // the identical future-keyed effect at this tick, before this tick's wave,
+    // so their `state_hash` stays in lockstep. A partial mirror that doesn't
+    // hold `demander_seg` never enqueued the deposit, so the sweep is a no-op.
+    for sweep in &outputs.withdraw_sweeps {
+        spatial.apply_withdraw_bounce_sweep(core, sweep);
+    }
 }
 
 /// Post-sync wire bookkeeping phase of [`NetworkedClient::handle_tick`].

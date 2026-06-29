@@ -70,7 +70,7 @@ pub use flight::{
 pub use messages::{
     BouncedRedeposit, CancelFlightRef, CancelOp, CapacityUpdate, CargoDropped, DemandExpired,
     DemandRequest, DispatchFailure, DispatchFailureReason, FlightDirection, FlightDisposition,
-    FlightInfo,
+    FlightInfo, WithdrawBounceSweep,
 };
 pub use network::DroneNetwork;
 pub use policy::{

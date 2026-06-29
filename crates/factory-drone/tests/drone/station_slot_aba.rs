@@ -1358,19 +1358,31 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     );
 }
 
-/// X2: a flight decided for ITEM_A reserves while the slot is still ITEM_A,
-/// then the slot is re-typed ITEM_A→ITEM_B before the pickup applies. The
-/// withdraw-apply half of the guard must release the stale reservation and
-/// skip the type-blind removal (an ungated apply would drain 7 of the now-
-/// ITEM_B stock and clear the reservation).
+/// X2 (#200 P2a withdraw-bounce backstop): a PUSH flight decided for ITEM_A
+/// reserves while the supplier slot is still ITEM_A, then the slot is re-typed
+/// ITEM_A→ITEM_B before the pickup applies. The withdraw-apply guard releases
+/// the stale reservation, skips the type-blind removal, AND reports the bounce
+/// so the addon sweeps the paired (still-pending, future-keyed) `PortDeposit`
+/// at the demander — otherwise a type-blind deposit would fabricate 7 phantom
+/// items there even though nothing was withdrawn.
+///
+/// Asserts both halves: the supplier stock is untouched + its reservation
+/// released (the withdraw bounced), AND the demander never receives the swept
+/// deposit (no phantom), so the total is conserved.
 #[test]
-fn x2_withdraw_skipped_after_supplier_retyped_mid_flight() {
+fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
         setup_two_segment_pair(2000, 8);
     seed_supply(&mut universe, supplier_seg, 50);
 
+    let supplier_pre = station_item_count(&universe, supplier_seg, StationId::new(0));
+    let demander_pre = station_item_count(&universe, demander_seg, StationId::new(0));
+    let total_pre = supplier_pre + demander_pre;
+
     // Enqueue while the slot is still ITEM_A — the enqueue-half guard passes
-    // and reserves 7.
+    // and reserves 7. PUSH: withdraw at `dispatch_tick`, deposit at
+    // `dst_arrival_tick = dispatch_tick + 1` (so the deposit is strictly future
+    // when the withdraw bounces — sweepable by the post_core react).
     let dispatch_tick = universe.current_tick() + 3;
     let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 1, 200, 7, 1);
     spatial.enqueue_flight_events(&universe, &flight);
@@ -1388,17 +1400,17 @@ fn x2_withdraw_skipped_after_supplier_retyped_mid_flight() {
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
         .unwrap();
-    let pre = station_item_count(&universe, supplier_seg, StationId::new(0));
 
     // Tick through dispatch: the PortWithdraw fires but the slot is now
-    // ITEM_B != the flight's ITEM_A, so the removal is skipped and the stale
-    // reservation released.
+    // ITEM_B != the flight's ITEM_A, so the removal is skipped, the stale
+    // reservation released, and the bounce reported. The server's post_core
+    // react sweeps the paired pending deposit on the demander the same tick.
     while universe.current_tick() < dispatch_tick + 1 {
         spatial.tick(&mut universe);
     }
     assert_eq!(
         station_item_count(&universe, supplier_seg, StationId::new(0)),
-        pre,
+        supplier_pre,
         "supplier stock untouched — type-blind cross-item withdrawal skipped \
          (an ungated apply would have drained 7)",
     );
@@ -1406,5 +1418,24 @@ fn x2_withdraw_skipped_after_supplier_retyped_mid_flight() {
         station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
         0,
         "stale outgoing reservation released — no capacity leak",
+    );
+
+    // Tick well past the would-be deposit (`dst_arrival_tick`) and return: the
+    // paired deposit was swept, so the demander never receives the 7 phantom
+    // items, and the total is conserved.
+    while universe.current_tick() < dispatch_tick + 6 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        station_item_count(&universe, demander_seg, StationId::new(0)),
+        demander_pre,
+        "paired deposit swept — no phantom cargo fabricated at the demander \
+         (an unswept type-blind deposit would have added 7)",
+    );
+    let total_post = station_item_count(&universe, supplier_seg, StationId::new(0))
+        + station_item_count(&universe, demander_seg, StationId::new(0));
+    assert_eq!(
+        total_post, total_pre,
+        "conservation: nothing withdrawn + nothing deposited ⇒ total unchanged",
     );
 }

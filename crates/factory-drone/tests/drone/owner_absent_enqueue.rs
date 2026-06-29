@@ -27,7 +27,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{StationSpec, Universe};
-use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
+use factory_drone::{FlightDirection, FlightInfo, SpatialSim, WithdrawBounceSweep};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, RequestId, SegmentId, SlotLimitConfigId, StationId, StationRef,
@@ -206,8 +206,9 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
 /// UNSUBSCRIBED segment (`SegmentId::new(99, 0)`, absent) but whose supplier
 /// (= `dst`) is HELD must still enqueue + apply the held supplier `Withdraw`
 /// (and take its outgoing reserve). For PULL, `supplier_seg = dst` and the
-/// `Withdraw` fires at `dispatch_tick`. Pre-fix the owner-`else` wholesale
-/// `return` dropped it; post-fix it falls through. Also pins the
+/// `Withdraw` fires at `dst_arrival_tick` (#200 P2c distance-based pickup — the
+/// drone reaches the far supplier before withdrawing). Pre-fix the owner-`else`
+/// wholesale `return` dropped it; post-fix it falls through. Also pins the
 /// `active_flights` upsert despite the absent owner.
 ///
 /// Completing under `--features sanity-check` without panicking proves the
@@ -250,15 +251,91 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         "render registry upserted on the owner-absent PULL path",
     );
 
-    // Tick the mirror past `dispatch_tick`. The held supplier `Withdraw`
-    // (substrate) drains at the wave head and debits the supply slot.
-    while universe.current_tick() <= flight.dispatch_tick {
+    // Tick the mirror past `dst_arrival_tick` — the PULL pickup tick under #200
+    // P2c (the drone flies to the far supplier, then withdraws). The held
+    // supplier `Withdraw` (substrate) drains at the wave head and debits the
+    // supply slot.
+    while universe.current_tick() <= flight.dst_arrival_tick {
         spatial.tick(&mut universe);
     }
     assert_eq!(
         station_item_count(&universe, supplier_seg, StationId::new(0)),
         193,
-        "held supplier Withdraw applied at dispatch_tick (200 - 7; M2 fall-through; \
+        "held supplier Withdraw applied at dst_arrival_tick (200 - 7; M2 fall-through; \
          pre-fix the owner-absent return dropped it)",
     );
+}
+
+/// #200 P2a partial-mirror sweep: a mirror holding the DEMANDER receives a
+/// `WithdrawBounceSweep` and removes the paired pending `PortDeposit` before it
+/// fires, so no phantom cargo lands. A PUSH flight (owner = supplier ABSENT,
+/// demander HELD) enqueues the held demander deposit; the sweep (the server's
+/// broadcast that the supplier withdraw bounced) cancels it.
+#[test]
+fn demander_mirror_applies_withdraw_bounce_sweep() {
+    let (mut universe, mut spatial, demander_seg, drone_net) = build_demander_only_mirror();
+
+    let dispatch = universe.current_tick() + 1;
+    let flight = FlightInfo {
+        flight_id: FlightId(9),
+        request_id: RequestId::from_segment(demander_seg, 9),
+        network_id: drone_net,
+        // Owner/supplier on an ABSENT segment.
+        src: StationRef::new(SegmentId::new(99, 0), StationId::new(0)),
+        dst: StationRef::new(demander_seg, StationId::new(0)),
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
+        item_type: ITEM,
+        quantity: 7,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: GlobalPosition::at_origin(0, 0),
+        dst_pos: GlobalPosition::at_origin(10, 0),
+        energy_cost: 100,
+        dispatch_tick: dispatch,
+        dst_arrival_tick: dispatch + 2,
+        return_tick: dispatch + 4,
+    };
+    spatial.enqueue_flight_events(&universe, &flight);
+
+    // Apply the server's withdraw-bounce sweep (the supplier withdraw bounced):
+    // remove the paired pending deposit on the held demander.
+    spatial.apply_withdraw_bounce_sweep(
+        &universe,
+        &WithdrawBounceSweep {
+            correlation: flight.request_id,
+            demander_seg,
+        },
+    );
+
+    // Tick past the would-be delivery: the deposit was swept, so the demander
+    // never receives the 7 phantom items (without the sweep it would land 7).
+    while universe.current_tick() <= flight.dst_arrival_tick {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        station_item_count(&universe, demander_seg, StationId::new(0)),
+        0,
+        "paired deposit swept on the demander mirror — no phantom landed",
+    );
+}
+
+/// #200 P2a partial-mirror sweep no-op: a mirror that does NOT hold the
+/// demander segment never enqueued the paired deposit, so applying the
+/// `WithdrawBounceSweep` is a clean no-op (the early `segment_arc` miss), not a
+/// panic. Exercised on a supplier-only mirror against an absent demander.
+#[test]
+fn supplier_only_mirror_withdraw_bounce_sweep_noops() {
+    let (universe, spatial, _supplier_seg, _drone_net) = build_supplier_only_mirror();
+
+    // The demander segment is NOT held here — the sweep must early-return.
+    spatial.apply_withdraw_bounce_sweep(
+        &universe,
+        &WithdrawBounceSweep {
+            correlation: RequestId::from_segment(SegmentId::new(42, 0), 1),
+            demander_seg: SegmentId::new(42, 0),
+        },
+    );
+    // Reaching here without a panic is the assertion (the unheld-segment branch
+    // returns cleanly).
 }

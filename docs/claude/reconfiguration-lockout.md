@@ -1,9 +1,16 @@
 # Reconfiguration Lockout
 
 Concurrent-actor gating around a **scheduled station-slot reconfiguration** — a slot
-retype (`SetStationSlotItemType`) or mode change (`SetStationSlotMode`). Three
-layers, landed across the #172 family and #174, all reading or writing **one
-server-only lock structure**.
+retype (`SetStationSlotItemType`) or mode change (`SetStationSlotMode`). Landed
+across the #172 family and #174 around **one server-only lock structure**
+(`SpatialSim.reconfig_locks`). Today **two** gates read or write it: the
+`factory-core` op-gate (layer 1) and the `factory-server` player accept-gate
+(layer 3). A third — the `factory-drone` drone-scheduler suppression gate
+(layer 2, #172 P2-b) — was **removed in #200 P2b**; a mid-flight supplier retype
+is now caught by the drone subsystem's withdraw-bounce backstop (the correctness
+path) rather than suppressed ahead of time, so the store survives only to serve
+the accept-gate (plus its own normal-apply prune). The layer numbering is kept
+for continuity with the issue history.
 
 **This doc is the authoritative cross-crate placement map.** The mechanism spans
 `factory-core` ⊥ `factory-drone` ⊥ `factory-server` ⊥ `factory-protocol`, so a
@@ -25,8 +32,12 @@ Today the **server is the sole serializer**: every mutation is scheduled with a
 no *determinism* race. The lockout is therefore two different things for the two
 actors:
 
-- **Correctness, for drones.** The #170 phantom is a real conservation bug. The
-  drone-scheduler lock (layer 2) closes it.
+- **Correctness, for drones.** The #170 phantom is a real conservation bug. It was
+  originally closed by the drone-scheduler lock (layer 2); **since #200 P2b** it is
+  closed by the drone subsystem's **withdraw-bounce backstop** instead — a
+  cross-item supplier withdraw bounces at apply, the addon sweeps the paired
+  pending deposit (`WithdrawBounceSweep`), and no phantom can land. (See the #200
+  cargo-resilience workstream.) The lock no longer gates drone routing.
 - **Exclusivity policy, for players.** A conflicting player op otherwise resolves as
   a *defined, deterministic* `item_loss` (the retype rebuilds the slot's buffer
   filter at apply time; incompatible items land in `CommitResult::item_loss`). The
@@ -60,27 +71,43 @@ the accepted forgeable residual on the remaining `Scheduled` seam (sealing it is
 architecturally infeasible without relocating `apply_wire_segment_batch` into
 `factory-drone`).
 
-### 2. Drone-scheduler lock (#172 P2-b) — `factory-drone`
+### 2. Drone-scheduler lock (#172 P2-b) — `factory-drone` — **REMOVED in #200 P2b**
+
+The store itself lives here and **stays** (it backs the layer-3 accept-gate):
 
 ```rust
-// SpatialSim — server-only, NOT serialized, NOT hashed (its effect replicates
-// via the suppressed wire flights, exactly like last_outputs/scheduler_worker).
+// SpatialSim — server-only, NOT serialized, NOT hashed (mirrors never hold one).
 reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>
 struct ReconfigLock { apply_at_tick: Ticks }
 ```
 
-The drone scheduler's `fulfill_demand` skips a **supplier** slot whose lock is open
-in the **pickup horizon** `[A − D, A]` (`A` = `apply_at_tick`, `D` =
-`drone_pipeline_delay`), read via `ReconfigLockSnapshot::is_supplier_locked` over
-the frozen per-tick `SchedulerJob`. By `A` every reserved flight has fired its
-withdraw on the OLD item legitimately → no orphaned deposit → no phantom, for any
-decider. PULL falls back to an alternative supplier past a locked one (#178); PUSH
-naturally iterates-and-skips.
+**What was removed (#200 P2b):** the drone scheduler's supplier-suppression gate.
+It used to skip a **supplier** slot whose lock was open in the pickup horizon
+`[A − D, A]` (read via `ReconfigLockSnapshot::is_supplier_locked` over the frozen
+per-tick `SchedulerJob`). Under distance-based pickup (#200 P2c) the withdraw can
+fire at the far supplier's arrival rather than a fixed `enqueue + D`, so the
+`[A − D, A]` horizon no longer bounds it — the gate would **under-block**. The
+**withdraw-bounce backstop** is the correctness path instead: a cross-item
+supplier withdraw bounces at apply, the addon sweeps the paired pending deposit
+on both peers (`WithdrawBounceSweep`), and no phantom lands — timing-independent,
+distance-proof. `ReconfigLockSnapshot` / `is_supplier_locked` /
+`snapshot_active_locks` / the `SchedulerJob` lock-snapshot / the `network.rs`
+`fulfill_demand` gate are all gone.
 
-Install (`install_reconfig_locks_for_batch`, `factory-server`) happens at
+**What stays:** the `reconfig_locks` store, `install_reconfig_lock` /
+`remove_reconfig_locks_for_handle` / `reconfig_lock_count`, the station-removal
+scrub (ABA defense), and the **normal-apply lazy-prune** (relocated to
+`SpatialSim::prune_closed_reconfig_locks`, still run every tick at the `pre_core`
+hand-off) — all now in service of the layer-3 accept-gate only.
+
+Install (`install_reconfig_locks_for_batch`, `factory-server`) still happens at
 schedule-accept on **both** schedule paths (server- and client-origin); cleanup is
-lazy-prune-at-capture (normal apply), immediate on cancel/disconnect/apply-fail, and
+lazy-prune (normal apply), immediate on cancel/disconnect/apply-fail, and
 all-locks-for-station on station removal (the ABA defense).
+
+The `min_apply_latency_floor = drone_pipeline_delay + 2` is **kept by choice** as a
+conservative generic scheduled-op lead (it no longer serves this lock); relaxing it
+toward `1` is deferred to **#201**.
 
 ### 3. Player-mutation accept-gate (#174) — `factory-server` + `factory-drone`
 
@@ -130,9 +157,10 @@ reconfiguration conflict until #173 replicates the lock.
 | `AddStation` + all storage / factory / belt / fluid / router ops | no | different entity |
 
 **Window.** A lock is "in progress" for the accept-gate while `apply_at_tick >
-current_tick` (scheduled, not yet applied) — **distinct** from the drone gate's
-`[A − D, A]` pickup horizon. Once the reconfig applies (and the lock is pruned), the
-unit is free again.
+current_tick` (scheduled, not yet applied). (This was **distinct** from the
+now-removed drone gate's `[A − D, A]` pickup horizon — a narrower, earlier
+window.) Once the reconfig applies (and the normal-apply prune drops the lock),
+the unit is free again.
 
 #### Exclusivity semantics
 
@@ -159,7 +187,8 @@ need the hashed lock (#173) + the same-tick handle tiebreak (#175).
 | op-gate (`Direct` rejects retype) | `factory-core` | `commit_inner` + `ApplyContext` (`pub(crate)`) |
 | raw slot setters (gated `pub(crate)`) | `factory-core` | `StationConfigArrays::set_slot_{item_type,mode}` |
 | reconfig lock **state** | `factory-drone` | `SpatialSim.reconfig_locks` (server-only, non-serialized) |
-| drone-scheduler reader (`[A−D, A]`) | `factory-drone` | `ReconfigLockSnapshot::is_supplier_locked` |
+| normal-apply prune (store hygiene) | `factory-drone` | `SpatialSim::prune_closed_reconfig_locks` (every-tick hand-off) |
+| ~~drone-scheduler reader (`[A−D, A]`)~~ | — | **removed #200 P2b** (was `ReconfigLockSnapshot::is_supplier_locked`; backstop replaces it) |
 | **accept-gate reader** (`apply_at_tick > now`) | `factory-drone` | `SpatialSim::station_slot_reconfig_pending` (#174) |
 | lock **install** + cleanup | `factory-server` | `install_reconfig_locks_for_batch`, cancel/disconnect/removal hooks |
 | **accept-gate decision + conflict matrix** | `factory-server` | `reconfig_conflict_in_batch` + `handle_client_mutation_impl` (#174) |
@@ -194,5 +223,5 @@ between crates, update the [placement table](#cross-crate-placement-authoritativ
 in the same change — and if the substrate/consumer split itself shifts, reconcile
 the litmus in [closed-core-boundary.md](closed-core-boundary.md) /
 [spatial-boundary.md](spatial-boundary.md). Cross-check on any change to
-`ApplyContext`, `reconfig_locks`, `install_reconfig_locks_for_batch`, or
-`handle_client_mutation_impl`.
+`ApplyContext`, `reconfig_locks`, `prune_closed_reconfig_locks`,
+`install_reconfig_locks_for_batch`, or `handle_client_mutation_impl`.

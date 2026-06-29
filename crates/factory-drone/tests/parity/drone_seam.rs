@@ -191,46 +191,37 @@ fn station_removal_mid_flight() {
     assert_or_record("station_removal_mid_flight", &traj);
 }
 
-/// (#172 P2) A supplier-slot retype scheduled mid-flight with a
-/// reconfiguration lock installed. At `RECONFIG_AT` the lock is installed
-/// (simulating the server's schedule-accept) with `apply_at_tick = A`; the
-/// supplier gate then suppresses routing across the withdraw horizon
-/// `[A − D, A]` so no flight's withdraw can race the retype that applies at
-/// `A` (the #170/#167 phantom: an orphaned `PortDeposit` after a skipped
-/// cross-item withdraw). New golden — P2 changes the scheduler's routing in
-/// the lock window and retypes the supplier at `A` (so the existing 7 goldens,
-/// which schedule no reconfig, stay byte-identical while this one records the
-/// lock-aware trajectory). Both execution modes record identical state because
-/// the lock is server-only deterministic state read off `apply_at_tick`.
+/// A supplier-slot retype scheduled mid-flight, exercising the #200 P2
+/// withdraw-bounce backstop with the #172 drone-scheduler lock REMOVED (P2b).
+/// At `apply_at` (`A`) the supplier slot is re-typed ITEM→OTHER_ITEM through the
+/// scheduled commit path, while drone flights are in transit. Pre-#200 this
+/// scenario relied on the #172 P2-b lock SUPPRESSING routing across the withdraw
+/// horizon `[A − D, A]` so no flight's withdraw could race the retype. #200 P2b
+/// removed that gate: flights now route freely through the window, and a flight
+/// whose withdraw lands on the re-typed slot BOUNCES — the P2a backstop releases
+/// the reservation, skips the type-blind removal, and sweeps the paired deposit,
+/// conserving cargo without a phantom. This golden pins that lock-free
+/// trajectory. Both execution modes record identical state (the determinism the
+/// sort-before-react in `react_to_withdraw_bounces` preserves).
 fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
     // A different item so the post-retype supplier no longer matches the
     // ITEM demanders — routing stops cleanly after the retype.
     const OTHER_ITEM: ItemType = ITEM + 1;
     const RECONFIG_AT: Ticks = 60;
-    // ≥ drone_pipeline_delay + 2 (the P1 floor); default delay D = 1.
+    // The retype lands a few ticks after RECONFIG_AT (the original #172
+    // schedule-accept→apply lead; kept so the retype tick is unchanged).
     const DELAY: Ticks = 4;
     let apply_at = RECONFIG_AT + DELAY;
     let supplier_seg = SegmentId::new(0, 0);
-    let supplier = StationRef {
-        segment: supplier_seg,
-        local: StationId::new(0),
-    };
-    let handle = ScheduledMutationHandle(1);
-    let mut installed = false;
     let mut applied = false;
 
     let (u, s) = build_drone_universe(thread_count);
     let traj = record(u, s, DRONE_TICK_COUNT, |u, s, _tick| {
         let ct = u.current_tick();
-        if ct == RECONFIG_AT && !installed {
-            // Server schedule-accept: install the supplier reconfiguration lock.
-            s.install_reconfig_lock(supplier, StationSlotId(0), handle, apply_at);
-            installed = true;
-        }
         if ct == apply_at && !applied {
-            // The scheduled mutation applies at A (before this tick's
-            // scheduler hand-off prunes the now-closed lock). Retype A→B
-            // through the scheduled commit path (the op-gate accepts it).
+            // The scheduled mutation applies at A. Retype A→B through the
+            // scheduled commit path (the #172 P2-a core op-gate accepts a
+            // scheduled retype; only the drone-scheduler gate was removed).
             let mut batch = SegmentMutationBatch::new();
             batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(OTHER_ITEM));
             s.commit_segment_batch_paired_scheduled(u, supplier_seg, batch)
@@ -239,9 +230,8 @@ fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
             applied = true;
         }
     });
-    // The lock must have been installed and the retype applied — a degenerate
-    // golden (window never reached) would silently pass.
-    assert!(installed, "reconfig lock was never installed");
+    // The retype must have applied — a degenerate golden (window never reached)
+    // would silently pass.
     assert!(applied, "scheduled retype was never applied");
     assert_or_record(golden, &traj);
 }

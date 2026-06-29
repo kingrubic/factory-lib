@@ -17,7 +17,6 @@ use crate::messages::{
     CancelOp, CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition,
     FlightInfo,
 };
-use crate::sim::ReconfigLockSnapshot;
 use crate::transport::TransportDistance;
 use crate::transport_cost::TransportCostConfig;
 use factory_core::power::node_graph::bump_generation_on_allocate;
@@ -530,36 +529,13 @@ impl DroneNetwork {
         cost_config: &TransportCostConfig,
         drone_pipeline_delay: Ticks,
     ) -> FlightInfoBatch {
-        // No reconfiguration locks (#172 P2) on this entry — the production
-        // scheduler pass uses `schedule_trips_with_locks`, threading the
-        // per-job snapshot. This bare entry (tests / lock-free callers) gates
-        // nothing.
-        self.schedule_trips_with_locks(
-            cost_config,
-            drone_pipeline_delay,
-            &ReconfigLockSnapshot::default(),
-        )
-    }
-
-    /// (#172 P2) `schedule_trips` carrying the frozen supplier
-    /// reconfiguration-lock snapshot the [`fulfill_demand`](Self::fulfill_demand)
-    /// gate consults. The production scheduler pass
-    /// ([`SpatialSim::run_drone_networks_with_pending`]) calls this so a slot
-    /// mid-reconfiguration is skipped as a supplier; [`Self::schedule_trips`]
-    /// delegates here with an empty snapshot.
-    pub(crate) fn schedule_trips_with_locks(
-        &mut self,
-        cost_config: &TransportCostConfig,
-        drone_pipeline_delay: Ticks,
-        reconfig_locks: &ReconfigLockSnapshot,
-    ) -> FlightInfoBatch {
         let mut flights = Vec::new();
 
         // Phase 1: PULL - demanders with available drones
-        flights.extend(self.schedule_pull_trips(cost_config, drone_pipeline_delay, reconfig_locks));
+        flights.extend(self.schedule_pull_trips(cost_config, drone_pipeline_delay));
 
         // Phase 2: PUSH - suppliers with drones for remaining demands
-        flights.extend(self.schedule_push_trips(cost_config, drone_pipeline_delay, reconfig_locks));
+        flights.extend(self.schedule_push_trips(cost_config, drone_pipeline_delay));
 
         flights
     }
@@ -580,7 +556,6 @@ impl DroneNetwork {
         &mut self,
         cost_config: &TransportCostConfig,
         drone_pipeline_delay: Ticks,
-        reconfig_locks: &ReconfigLockSnapshot,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -613,34 +588,25 @@ impl DroneNetwork {
                 continue;
             };
 
-            // (#178) Enumerate suppliers in scheduler-preference order (the
-            // same ranking `find_supplier_any_global_position` returns the
-            // single best of, but ALL of them) so a reconfiguration-locked
-            // best supplier falls back to the next-best, mirroring PUSH's
-            // iterate-and-skip. The first element equals the pre-#178 single
-            // best, and ONLY reconfiguration-locked candidates are skipped —
-            // the first non-locked candidate is handled exactly as before
-            // (today's transport-mode / min_batch give-up preserved), so this
-            // pass stays byte-identical whenever no lock is hit.
-            let candidates_sorted = self
+            // The single best supplier decides this demand. (#178 added a
+            // sorted enumeration so a reconfiguration-locked best supplier could
+            // fall back to the next-best, but #200 P2b removed the
+            // drone-scheduler reconfiguration lock — the only skip reason — so
+            // the best candidate is taken directly, exactly as pre-#178. A
+            // mid-flight supplier retype is now handled by the P2a
+            // withdraw-bounce backstop, not by skipping the route here.)
+            let best_candidate = self
                 .supplier_cache
                 .find_suppliers_any_global_position_sorted(
                     request.item_type,
                     request.quantity.min(request.min_batch),
                     demander_coords,
                     &self.station_coords,
-                );
+                )
+                .into_iter()
+                .next();
 
-            for candidate in candidates_sorted {
-                // (#178) Skip a reconfiguration-locked supplier and try the
-                // next-best. `fulfill_demand` gates the lock internally too,
-                // but this pre-check is what enables the fallback: an internal
-                // `None` is indistinguishable from a min_batch reject (which
-                // must NOT fall back — that would change non-locked behavior).
-                if reconfig_locks.is_supplier_locked(candidate.station, candidate.slot) {
-                    continue;
-                }
-
+            if let Some(candidate) = best_candidate {
                 let distance = TransportDistance::between(&demander_coords, &candidate.coordinates);
 
                 // Read the demander's current per-pass budget.
@@ -653,20 +619,15 @@ impl DroneNetwork {
                 let has_global = budget.1 > 0;
                 let avail_energy = budget.2;
 
-                let Some(transport_mode) = cost_config.determine_transport_mode(
+                // PULL: demander dispatches and owns the drone. A
+                // transport-mode-infeasible budget (or a quantity reject inside
+                // `fulfill_demand`) leaves the demand pending for a later pass.
+                if let Some(transport_mode) = cost_config.determine_transport_mode(
                     distance,
                     has_local,
                     has_global,
                     avail_energy,
-                ) else {
-                    // Transport-mode infeasible for the demander's budget —
-                    // give up on this demand (pre-#178 behavior; the fallback
-                    // is for locks only, not for mode/quantity rejection).
-                    break;
-                };
-
-                // PULL: demander dispatches and owns the drone.
-                if let Some(request_id) = Self::fulfill_demand(
+                ) && let Some(request_id) = Self::fulfill_demand(
                     &mut self.flight_arrays,
                     &mut self.supplier_cache,
                     self.id,
@@ -680,7 +641,6 @@ impl DroneNetwork {
                     cost_config,
                     FlightDirection::Pull,
                     &mut flights,
-                    reconfig_locks,
                 ) {
                     fulfilled_keys.push(request_id);
                     // Decrement the demander's running budget by exactly
@@ -695,12 +655,6 @@ impl DroneNetwork {
                     }
                     budget.2 = budget.2.saturating_sub(energy_cost);
                 }
-
-                // The first non-locked candidate decides this demand —
-                // whether it fulfilled or was rejected for quantity. Only a
-                // reconfiguration lock (the `continue` above) advances to the
-                // next candidate.
-                break;
             }
         }
 
@@ -720,7 +674,6 @@ impl DroneNetwork {
         &mut self,
         cost_config: &TransportCostConfig,
         drone_pipeline_delay: Ticks,
-        reconfig_locks: &ReconfigLockSnapshot,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -785,7 +738,6 @@ impl DroneNetwork {
                     cost_config,
                     FlightDirection::Push,
                     &mut flights,
-                    reconfig_locks,
                 ) {
                     fulfilled_keys.push(request_id);
                     break;
@@ -824,24 +776,19 @@ impl DroneNetwork {
         cost_config: &TransportCostConfig,
         direction: FlightDirection,
         flights: &mut FlightInfoBatch,
-        reconfig_locks: &ReconfigLockSnapshot,
     ) -> Option<RequestId> {
-        // (#172 P2) Supplier reconfiguration gate. If the supply slot is
-        // mid-reconfiguration (a scheduled retype whose apply lands within the
-        // withdraw horizon of THIS enqueue tick), skip the match: routing a
-        // flight now would stamp its withdraw at/after the retype and orphan
-        // the paired deposit (#170/#167). `current_tick` here is the enqueue
-        // clock (set via `network.set_tick(enqueue_tick)`), and the snapshot
-        // was pre-filtered to slots blocked at exactly this enqueue tick — so
-        // this is an O(log n) set lookup. Check ONLY the supplier endpoint
-        // (`candidate`), the same in PUSH and PULL; the demander side has a
-        // different (out-of-P2-scope) hazard.
-        if reconfig_locks.is_supplier_locked(candidate.station, candidate.slot) {
-            return None;
-        }
         let trip_cost = cost_config.cost_for_distance(distance).round_trip();
         let energy_cost = trip_cost.energy_cost;
-        let travel_ticks = trip_cost.travel_ticks / 2;
+        // Minimum 1-tick flight leg (#200 P2). A `travel_ticks == 0` flight
+        // (co-located stations — the cost config allows it) would collapse
+        // `dst_arrival_tick == return_tick == dispatch_tick`, putting the
+        // (distance-based) PULL withdraw and its paired deposit in the SAME
+        // wave — un-sweepable by the `post_core` withdraw-bounce react. The
+        // floor keeps `deposit_tick >= withdraw_tick + 1` for both directions
+        // so the paired deposit is always still pending when a bounce fires.
+        // A flight leg taking >=1 tick is physically sensible; energy_cost
+        // (distance-based) is unchanged.
+        let travel_ticks = (trip_cost.travel_ticks / 2).max(1);
         // `Ticks` is `u32` (~4.25 years at 32 TPS); wrap never fires in
         // practice. `wrapping_*` matches the surrounding drone-module
         // convention (cf. `set_tick`, `expire_old_demands` aging math)

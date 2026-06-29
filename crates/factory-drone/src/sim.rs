@@ -14,10 +14,12 @@ use std::thread::JoinHandle;
 
 use crate::messages::{
     BouncedRedeposit, CancelFlightRef, CancelOp, CapacityUpdate, CargoDropped, DemandExpired,
-    FlightDirection, FlightDisposition, FlightInfo,
+    FlightDirection, FlightDisposition, FlightInfo, WithdrawBounceSweep,
 };
 use factory_core::drone::effect::StructuralEvent;
-use factory_core::drone::effect::{CoreEffect, CorePort, EffectKind, EnqueuedEffect};
+use factory_core::drone::effect::{
+    CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
+};
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DepositBounce, DroneError, StationInfo};
 use factory_core::utils::TombstonedArrays;
@@ -432,40 +434,15 @@ struct ReconfigLock {
     apply_at_tick: Ticks,
 }
 
-/// (#172 P2) The frozen set of supplier slots whose routing is suppressed for
-/// one scheduler job. Flattened into [`SchedulerJob`] at the `pre_core`
-/// hand-off so the worker reads a stable input (the canonical lock store stays
-/// on the driver thread). Pre-computed by
-/// [`SpatialSim::snapshot_active_locks`] against the job's `enqueue_tick`: a
-/// supplier `(station, slot)` is blocked iff it has a lock with
-/// `A − D ≤ enqueue_tick ≤ A` (the withdraw-horizon window, in the enqueue
-/// frame). Because `enqueue_tick` and `D` are fixed for the whole job, the
-/// window can be evaluated once at snapshot time, leaving the gate an O(log n)
-/// set lookup.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ReconfigLockSnapshot {
-    blocked_suppliers: BTreeSet<(StationRef, StationSlotId)>,
-}
-
-impl ReconfigLockSnapshot {
-    /// Whether the supplier endpoint `(station, slot)` is reconfiguration-
-    /// locked for this job — the scheduler must skip a match that would source
-    /// a flight from it (routing now would stamp the withdraw at/after the
-    /// retype and orphan the paired deposit, #170/#167).
-    pub(crate) fn is_supplier_locked(&self, station: StationRef, slot: StationSlotId) -> bool {
-        self.blocked_suppliers.contains(&(station, slot))
-    }
-}
-
 /// One hand-off to the persistent scheduler worker. Owns
 /// everything the scheduler pass reads: the frozen per-segment
 /// `collected` snapshot, `Arc` clones of the network list (the worker
 /// owns `DroneNetwork` state from hand-off to join — the documented
 /// ownership contract on [`SpatialSim::drone_networks_iter`]), the two
 /// split clocks (see [`SpatialSim::run_drone_networks_with_pending`]),
-/// the delay, a clone of the transport-cost registry (small config
+/// the delay, and a clone of the transport-cost registry (small config
 /// struct; cloned per hand-off — revisit as `Arc` only if profiling
-/// objects), and the frozen reconfiguration-lock snapshot (#172 P2).
+/// objects).
 struct SchedulerJob {
     collected: CollectedPending,
     networks: Vec<(DroneNetworkId, Arc<Mutex<DroneNetwork>>)>,
@@ -473,7 +450,6 @@ struct SchedulerJob {
     decide_tick: Ticks,
     delay: Ticks,
     registry: TransportCostConfigRegistry,
-    reconfig_locks: ReconfigLockSnapshot,
 }
 
 /// The persistent SpatialSim-owned scheduler worker thread.
@@ -674,6 +650,14 @@ pub struct SpatialSim {
     /// non-projected lifecycle as `last_capacity_updates`. Only populated on the
     /// server; empty on a mirror.
     last_cargo_dropped: Vec<CargoDropped>,
+    /// **Non-projected transient scratch** (#200 P2 withdraw-bounce carrier,
+    /// server side). This tick's withdraw-bounce sweeps decided by the
+    /// withdraw-bounce react in `post_core`; stashed for the per-client
+    /// `DroneSegmentOutputs.withdraw_sweeps` wire carrier and drained by
+    /// [`Self::take_withdraw_sweeps`] after `tick()`. Same non-projected lifecycle
+    /// as `last_capacity_updates`. Only populated on the server; empty on a mirror
+    /// (which applies the wire op rather than reacting to its own log).
+    last_withdraw_sweeps: Vec<WithdrawBounceSweep>,
     /// Cross-segment construction-request (ghost) state (GH #189): the
     /// per-world build queue + construction-drone pool. Per-ghost rows
     /// live per-segment on [`SegmentSpatialState`]'s `GhostArrays`.
@@ -743,6 +727,7 @@ impl SpatialSim {
             pending_add_cancels: Vec::new(),
             last_bounced_redeposits: Vec::new(),
             last_cargo_dropped: Vec::new(),
+            last_withdraw_sweeps: Vec::new(),
         }
     }
 
@@ -867,6 +852,15 @@ impl SpatialSim {
     /// empty on a mirror and if called twice. See the field doc.
     pub fn take_cargo_dropped(&mut self) -> Vec<CargoDropped> {
         std::mem::take(&mut self.last_cargo_dropped)
+    }
+
+    /// Takes this tick's withdraw-bounce sweeps (#200 P2 carrier). The server
+    /// calls this after `tick()` to build the per-client
+    /// `DroneSegmentOutputs.withdraw_sweeps` wire payload (bucketed by
+    /// `demander_seg`'s world). `mem::take` of the non-projected
+    /// `last_withdraw_sweeps` scratch — empty on a mirror and if called twice.
+    pub fn take_withdraw_sweeps(&mut self) -> Vec<WithdrawBounceSweep> {
+        std::mem::take(&mut self.last_withdraw_sweeps)
     }
 
     /// Stashes wire-carried supplier evictions (GH #180 eviction carrier) for
@@ -2126,16 +2120,31 @@ impl SpatialSim {
                 None
             };
 
-        // Direction selects which endpoint is supplier vs demander.
-        // Pickup tick is always `dispatch_tick` (supply commitment).
-        // Delivery tick is direction-dependent — see method docs.
-        let (supplier_seg, demander_seg, delivery_tick) = match flight.direction {
+        // Direction selects which endpoint is supplier vs demander, and the
+        // pickup + delivery ticks (#200 P2 distance-based pickup):
+        //  - PUSH: owner == supplier (`src`) — the drone picks up at home, so
+        //    the withdraw fires at `dispatch_tick`; it delivers at the far
+        //    demander on `dst_arrival_tick`.
+        //  - PULL: supplier is the FAR endpoint (`dst`) — the drone must fly
+        //    there first, so the withdraw fires at `dst_arrival_tick` (when it
+        //    physically reaches the supplier), NOT at `dispatch_tick`; it
+        //    delivers back at the owner/home (`src`) on `return_tick`.
+        // The minimum 1-tick flight leg (network.rs `fulfill_demand`)
+        // guarantees `delivery_tick > pickup_tick`, so a bounced withdraw's
+        // paired deposit is always still pending for the `post_core` react.
+        let (supplier_seg, demander_seg, pickup_tick, delivery_tick) = match flight.direction {
             FlightDirection::Push => (
                 flight.src.segment,
                 flight.dst.segment,
+                flight.dispatch_tick,
                 flight.dst_arrival_tick,
             ),
-            FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
+            FlightDirection::Pull => (
+                flight.dst.segment,
+                flight.src.segment,
+                flight.dst_arrival_tick,
+                flight.return_tick,
+            ),
         };
 
         // Reserve the supplier's outgoing cargo, mirroring the energy
@@ -2212,11 +2221,13 @@ impl SpatialSim {
             .entry(flight.src.segment)
             .or_default()
             .push((flight.dispatch_tick, EffectKind::EnergyWithdraw));
-        // Pickup-tick (= dispatch_tick) on supplier: substrate cargo withdraw.
+        // Pickup-tick on supplier: substrate cargo withdraw. PUSH picks up at
+        // home (`dispatch_tick`); PULL picks up at the far supplier on arrival
+        // (`dst_arrival_tick`) — #200 P2 distance-based pickup.
         substrate_per_segment
             .entry(supplier_seg)
             .or_default()
-            .push((flight.dispatch_tick, EffectKind::Withdraw));
+            .push((pickup_tick, EffectKind::Withdraw));
         // Delivery-tick on demander: substrate cargo deposit.
         substrate_per_segment
             .entry(demander_seg)
@@ -2628,6 +2639,78 @@ impl SpatialSim {
         }
         self.last_bounced_redeposits = redeposits;
         self.last_cargo_dropped = drops;
+    }
+
+    /// Applies a [`WithdrawBounceSweep`] (#200 P2): sweeps the paired pending
+    /// `PortDeposit` (by `correlation`) from `demander_seg`'s effect queue,
+    /// **iff this peer holds `demander_seg`**. The single sweep path shared by
+    /// the server (its `post_core` withdraw-bounce react) and every client
+    /// mirror (its wire ingest), so both remove the identical future-keyed
+    /// effect at the same tick `T` — keeping `state_hash` in lockstep.
+    ///
+    /// `&self`: mutates only the target core segment through its interior
+    /// `Arc<Mutex<Segment>>`. The swept entries are dropped: the mask is
+    /// `[Deposit]` only (no `PortEnergyWithdraw`, so no `reserved_energy` to
+    /// release — the `#[must_use]` contract concerns that case), and the
+    /// demander's `reserved_incoming` is released independently by the flight's
+    /// per-delivery `DeliveryCleanup` (untouched by this core sweep). A partial
+    /// mirror that doesn't hold `demander_seg` never enqueued the deposit, so the
+    /// sweep is a no-op there.
+    pub fn apply_withdraw_bounce_sweep(&self, core: &Universe, op: &WithdrawBounceSweep) {
+        let Some(seg_arc) = core.segment_arc(op.demander_seg) else {
+            return; // demander segment not held on this peer — partial mirror
+        };
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
+        let _swept = seg
+            .port_state_mut()
+            .sweep_effects(op.correlation, &[EffectKind::Deposit]);
+    }
+
+    /// Server-authoritative reaction to this tick's core withdraw bounces
+    /// (#200 P2), run from `post_core` after the scheduler barrier. A withdraw
+    /// bounce (supplier slot retyped before the distance-based pickup) means no
+    /// cargo was picked up, but the paired `PortDeposit` is still pending (a
+    /// strictly-future tick, by the min 1-tick leg). Sweep that deposit on both
+    /// peers so it cannot fabricate phantom cargo, and broadcast the op.
+    ///
+    /// Bounces arrive in non-deterministic worker-grab order; sort by
+    /// `correlation` (unique per flight) so the local sweep order and the wire
+    /// op order are reproducible (the P1 determinism lesson). The flight's
+    /// demander segment is recovered from `active_flights`: PUSH delivers at the
+    /// far demander (`dst`), PULL at the owner/home (`src`).
+    fn react_to_withdraw_bounces(&mut self, core: &Universe, mut bounces: Vec<CoreCorrelationId>) {
+        bounces.sort_unstable();
+        let mut sweeps: Vec<WithdrawBounceSweep> = Vec::new();
+        for correlation in bounces {
+            let demander_seg = self
+                .active_flights
+                .values()
+                .find(|af| af.flight.request_id == correlation)
+                .map(|af| match af.flight.direction {
+                    FlightDirection::Push => af.flight.dst.segment,
+                    FlightDirection::Pull => af.flight.src.segment,
+                });
+            let Some(demander_seg) = demander_seg else {
+                // A withdraw bounce fires at pickup, well before the flight's
+                // return — so the flight is always live in `active_flights`.
+                // Defensive: if it is somehow gone, the paired deposit would
+                // phantom; loud in debug, skip in release.
+                debug_assert!(
+                    false,
+                    "withdraw bounce correlation {correlation:?} has no active flight"
+                );
+                continue;
+            };
+            let op = WithdrawBounceSweep {
+                correlation,
+                demander_seg,
+            };
+            // Sweep locally through the SAME path the client wire ingest uses,
+            // then broadcast the op.
+            self.apply_withdraw_bounce_sweep(core, &op);
+            sweeps.push(op);
+        }
+        self.last_withdraw_sweeps = sweeps;
     }
 
     /// Schedules a self-contained [`CancelOp`] for
@@ -3781,37 +3864,26 @@ impl SpatialSim {
             .max()
     }
 
-    /// (#172 P2) Flattens the still-open reconfiguration locks into a frozen
-    /// per-job [`ReconfigLockSnapshot`] AND lazy-prunes the now-closed ones
-    /// from the canonical store. A lock is:
+    /// (#174) Lazy-prunes the now-closed reconfiguration locks from the
+    /// canonical store: a lock is removed iff `apply_at_tick < enqueue_tick` —
+    /// its reconfiguration has already applied in core (before this hand-off),
+    /// so it is no longer "in progress" for the player accept-gate. This is the
+    /// **sole normal-apply removal** (cancel/disconnect remove by handle;
+    /// station removal scrubs all of a station's locks).
     ///
-    /// * **pruned** iff `apply_at_tick < enqueue_tick` — its reconfiguration
-    ///   has already applied in core (before this hand-off), so the window has
-    ///   passed; this is the sole normal-apply removal;
-    /// * otherwise **kept**, and marked **blocking** for this job iff
-    ///   `apply_at_tick ≤ enqueue_tick + drone_pipeline_delay` (equivalently
-    ///   `A − D ≤ enqueue_tick ≤ A`, since a kept lock has `A ≥ enqueue_tick`).
-    ///   A far-future lock (`A > enqueue_tick + D`) is kept but not yet
-    ///   blocking — it starts blocking on a later tick when its window opens.
-    fn snapshot_active_locks(
-        &mut self,
-        enqueue_tick: Ticks,
-        drone_pipeline_delay: Ticks,
-    ) -> ReconfigLockSnapshot {
-        let mut blocked_suppliers = BTreeSet::new();
-        let horizon = enqueue_tick.saturating_add(drone_pipeline_delay);
+    /// Runs EVERY tick at the `pre_core` hand-off — not only when a scheduler
+    /// job is dispatched — so a network-less or otherwise-idle server cannot
+    /// accumulate expired locks. On a client mirror / lock-free server the store
+    /// is empty, so it is an O(1) no-op.
+    ///
+    /// Historically this also flattened the open locks into a per-job snapshot
+    /// for the #172 P2 drone-scheduler supplier gate; that gate was removed in
+    /// #200 P2b (the withdraw-bounce backstop is now the correctness path), so
+    /// only the store-hygiene prune remains — its sole consumer is the #174
+    /// accept-gate (`station_slot_reconfig_pending` / `station_reconfig_pending`).
+    fn prune_closed_reconfig_locks(&mut self, enqueue_tick: Ticks) {
         self.reconfig_locks
-            .retain(|(station, slot, _handle), lock| {
-                if lock.apply_at_tick < enqueue_tick {
-                    false
-                } else {
-                    if lock.apply_at_tick <= horizon {
-                        blocked_suppliers.insert((*station, *slot));
-                    }
-                    true
-                }
-            });
-        ReconfigLockSnapshot { blocked_suppliers }
+            .retain(|_, lock| lock.apply_at_tick >= enqueue_tick);
     }
 
     /// Processes drone networks using pre-collected pending data.
@@ -3853,7 +3925,6 @@ impl SpatialSim {
         decide_tick: Ticks,
         drone_pipeline_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
-        reconfig_locks: &ReconfigLockSnapshot,
     ) -> NetworkOutputs {
         // Scheduler decide-cost (`T_sched`) for the pipeline-overlap
         // analysis (GH #171). Runs on the `drone-scheduler` worker
@@ -3912,15 +3983,12 @@ impl SpatialSim {
             // Look up this network's transport cost config
             let cost_config = transport_cost_registry.get(network.transport_cost_config_id());
 
-            // Ingest demand requests and run scheduling. Pass the frozen
-            // reconfiguration-lock snapshot (#172 P2) so the supplier gate in
-            // `fulfill_demand` skips slots mid-reconfiguration.
+            // Ingest demand requests and run scheduling. The #172 P2
+            // drone-scheduler reconfiguration lock was removed in #200 P2b — a
+            // mid-flight supplier retype is now handled by the P2a
+            // withdraw-bounce backstop, not by gating the route here.
             network.ingest_demand_requests(&network_demand_requests);
-            let new_flights = network.schedule_trips_with_locks(
-                cost_config,
-                drone_pipeline_delay,
-                reconfig_locks,
-            );
+            let new_flights = network.schedule_trips(cost_config, drone_pipeline_delay);
             outputs.flights.extend(new_flights);
 
             // Drop pending demands that aged past the network expiry and route a
@@ -3987,7 +4055,6 @@ impl SpatialSim {
                             decide_tick,
                             delay,
                             registry,
-                            reconfig_locks,
                         } = job;
                         let outputs = SpatialSim::run_drone_networks_with_pending(
                             &networks,
@@ -3996,7 +4063,6 @@ impl SpatialSim {
                             decide_tick,
                             delay,
                             &registry,
-                            &reconfig_locks,
                         );
                         if out_tx.send(outputs).is_err() {
                             break;
@@ -4717,14 +4783,26 @@ impl SpatialSim {
         substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>>,
         spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
     ) {
-        // Direction selects which endpoint is supplier vs demander.
-        let (supplier_seg, demander_seg, delivery_tick) = match flight.direction {
+        // Direction selects which endpoint is supplier vs demander, and the
+        // pickup + delivery ticks. MUST match `enqueue_flight_events` exactly
+        // (the client wire-ingress path) or server and mirror diverge: PUSH
+        // picks up at home (`dispatch_tick`) and delivers at the far demander
+        // (`dst_arrival_tick`); PULL picks up at the far supplier on arrival
+        // (`dst_arrival_tick`, #200 P2 distance-based pickup) and delivers back
+        // home (`return_tick`).
+        let (supplier_seg, demander_seg, pickup_tick, delivery_tick) = match flight.direction {
             FlightDirection::Push => (
                 flight.src.segment,
                 flight.dst.segment,
+                flight.dispatch_tick,
                 flight.dst_arrival_tick,
             ),
-            FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
+            FlightDirection::Pull => (
+                flight.dst.segment,
+                flight.src.segment,
+                flight.dst_arrival_tick,
+                flight.return_tick,
+            ),
         };
 
         // Substrate effects — same per-flight order as
@@ -4739,7 +4817,7 @@ impl SpatialSim {
         substrate_per_segment
             .entry(supplier_seg)
             .or_default()
-            .push((flight.dispatch_tick, EffectKind::Withdraw, flight_idx));
+            .push((pickup_tick, EffectKind::Withdraw, flight_idx));
         substrate_per_segment
             .entry(demander_seg)
             .or_default()
@@ -6479,6 +6557,15 @@ impl crate::composition::Addon for SpatialSim {
                  (len={deposit_bounces_len}) — last tick's post_core didn't drain it, \
                  OR a new pusher leaked",
             );
+            // The #200 P2 withdraw-bounce log shares the same lifecycle +
+            // tick-boundary invariant.
+            let withdraw_bounces_len = seg.withdraw_bounces_len_for_sanity_check();
+            debug_assert!(
+                withdraw_bounces_len == 0,
+                "Segment.withdraw_bounces non-empty at tick start for segment {seg_id:?} \
+                 (len={withdraw_bounces_len}) — last tick's post_core didn't drain it, \
+                 OR a new pusher leaked",
+            );
         }
 
         // (Wake-trace ambient tick: owned by `CompositionDriver::run`,
@@ -6600,20 +6687,19 @@ impl crate::composition::Addon for SpatialSim {
         // hand-off to join), and a registry clone. The worker computes
         // during `core_pre` + the wave + post_core's demand-gen;
         // `post_core`'s tail joins.
-        // (#172 P2) Flatten the open reconfiguration locks into a frozen
-        // snapshot for the worker (a stable, driver-owned input) AND lazy-
-        // prune the now-closed ones from the canonical store. This runs EVERY
-        // tick — not only when a scheduler job is handed off below — so a
-        // network-less or otherwise-idle server cannot accumulate expired
-        // locks (the prune is the sole normal-apply removal). On a client
-        // mirror / lock-free server the store is empty, so it is an O(1)
-        // no-op. No ordering hole: a scheduled reconfig applies in core at
-        // tick `A` (before this hand-off), and this hand-off (`enqueue_tick =
-        // A + 1 > A`) prunes its lock; the last decision the lock must block
-        // (`enqueue_tick = A`) was captured at the PREVIOUS tick's hand-off.
+        // (#174) Lazy-prune the now-closed reconfiguration locks from the
+        // canonical store. This runs EVERY tick — not only when a scheduler job
+        // is handed off below — so a network-less or otherwise-idle server
+        // cannot accumulate expired locks (the prune is the sole normal-apply
+        // removal). On a client mirror / lock-free server the store is empty, so
+        // it is an O(1) no-op. A scheduled reconfig applies in core at tick `A`
+        // (before this hand-off), and this hand-off (`enqueue_tick = A + 1 > A`)
+        // prunes its lock — so the accept-gate's `apply_at_tick > now` query
+        // never sees a stale lock. (Pre-#200 this also built the drone-scheduler
+        // supplier-gate snapshot; that gate was removed in P2b.)
         let enqueue_tick = current_tick.wrapping_add(1);
         let delay = self.drone_pipeline_delay;
-        let reconfig_locks = self.snapshot_active_locks(enqueue_tick, delay);
+        self.prune_closed_reconfig_locks(enqueue_tick);
 
         let collected = self.collect_pending_from_segments(core);
         if self.is_client_mirror || (self.drone_networks.is_empty() && collected.is_empty()) {
@@ -6631,7 +6717,6 @@ impl crate::composition::Addon for SpatialSim {
                 decide_tick: current_tick,
                 delay,
                 registry: self.transport_cost_registry.clone(),
-                reconfig_locks,
             };
             self.hand_off_scheduler_job(job);
         }
@@ -6796,9 +6881,15 @@ impl crate::composition::Addon for SpatialSim {
         // locked when a segment actually bounced.
         let collect_bounces = !self.is_client_mirror;
         let bounce_sink: Mutex<Vec<(SegmentId, DepositBounce)>> = Mutex::new(Vec::new());
+        // #200 P2 withdraw-bounce sink (sibling of `bounce_sink`): the supplier
+        // segments whose `PortWithdraw` bounced this tick. Only the correlation
+        // is collected — the post-barrier react recovers the demander segment
+        // from the flight row. Same server-collect / mirror-discard discipline.
+        let withdraw_bounce_sink: Mutex<Vec<CoreCorrelationId>> = Mutex::new(Vec::new());
         {
             let _span = info_span!("segment_post_gen").entered();
             let bounce_sink = &bounce_sink;
+            let withdraw_bounce_sink = &withdraw_bounce_sink;
             let segment_spatial = &self.segment_spatial;
             let transport_cost_registry = &self.transport_cost_registry;
             let network_config_ids = &self.network_config_ids;
@@ -6826,6 +6917,17 @@ impl crate::composition::Addon for SpatialSim {
                         .lock()
                         .expect("bounce sink poisoned")
                         .extend(deposit_bounces.into_iter().map(|b| (seg_id, b)));
+                }
+                // Drain this segment's #200 P2 withdraw-bounce log (same
+                // once-per-tick / both-peers contract). Server stashes for the
+                // post-barrier sweep react; a mirror discards (it applies the
+                // wire `WithdrawBounceSweep` op instead).
+                let withdraw_bounces = segment.take_withdraw_bounces();
+                if collect_bounces && !withdraw_bounces.is_empty() {
+                    withdraw_bounce_sink
+                        .lock()
+                        .expect("withdraw bounce sink poisoned")
+                        .extend(withdraw_bounces);
                 }
                 // Drain the `Segment.port_observables` **tick-time**
                 // wake channel. The commit-time half is
@@ -6937,101 +7039,12 @@ impl crate::composition::Addon for SpatialSim {
             // tick boundary even if the server skipped a drain.
             let bounces = bounce_sink.into_inner().expect("bounce sink poisoned");
             self.react_to_deposit_bounces(core, current_tick, bounces);
+            // #200 P2: sweep the paired deposit of every supplier-side withdraw
+            // bounce (assigns `last_withdraw_sweeps`, empty on a no-bounce tick).
+            let withdraw_bounces = withdraw_bounce_sink
+                .into_inner()
+                .expect("withdraw bounce sink poisoned");
+            self.react_to_withdraw_bounces(core, withdraw_bounces);
         }
-    }
-}
-
-#[cfg(test)]
-mod reconfig_lock_window_tests {
-    //! (#172 P2) Exact window-boundary unit tests for
-    //! [`SpatialSim::snapshot_active_locks`] — the load-bearing gate math, in
-    //! isolation from the timing-fragile real scheduler. Pins
-    //! `block iff A − D ≤ enqueue_tick ≤ A` and `prune iff apply_at <
-    //! enqueue_tick` at the exact tick boundaries, so an off-by-one (e.g.
-    //! `<= horizon` → `< horizon`) is caught.
-    use super::*;
-    use factory_types::{StationId, StationSlotId};
-
-    fn supplier() -> StationRef {
-        StationRef {
-            segment: SegmentId::new(0, 0),
-            local: StationId::new(0),
-        }
-    }
-
-    #[test]
-    fn snapshot_active_locks_window_boundaries() {
-        const D: Ticks = 4;
-        const A: Ticks = 100;
-        let slot = StationSlotId(0);
-        let mut sim = SpatialSim::new();
-        sim.install_reconfig_lock(supplier(), slot, ScheduledMutationHandle(1), A);
-
-        // enqueue = A − D − 1 → withdraw at A − 1 (before the retype): SAFE,
-        // must NOT block; the lock is kept (still open).
-        let snap = sim.snapshot_active_locks(A - D - 1, D);
-        assert!(
-            !snap.is_supplier_locked(supplier(), slot),
-            "A − D − 1 must NOT block (its withdraw fires at A − 1, before the retype)",
-        );
-        assert_eq!(sim.reconfig_lock_count(), 1, "far-from-window lock is kept");
-
-        // enqueue = A − D → withdraw at A (== retype tick): UNSAFE, must block.
-        // This is the boundary an `apply_at <= horizon` → `< horizon` bug
-        // would wrongly let through.
-        let snap = sim.snapshot_active_locks(A - D, D);
-        assert!(
-            snap.is_supplier_locked(supplier(), slot),
-            "A − D must block (its withdraw fires at A, racing the retype)",
-        );
-        assert_eq!(sim.reconfig_lock_count(), 1);
-
-        // enqueue = A → the conservative upper bound: must block, kept.
-        let snap = sim.snapshot_active_locks(A, D);
-        assert!(
-            snap.is_supplier_locked(supplier(), slot),
-            "A must block (conservative upper bound)",
-        );
-        assert_eq!(
-            sim.reconfig_lock_count(),
-            1,
-            "lock kept while apply_at >= enqueue_tick"
-        );
-
-        // enqueue = A + 1 → the window has passed: must NOT block, and the
-        // lock is lazy-pruned (apply_at < enqueue_tick).
-        let snap = sim.snapshot_active_locks(A + 1, D);
-        assert!(
-            !snap.is_supplier_locked(supplier(), slot),
-            "A + 1 is past the window — must not block",
-        );
-        assert_eq!(
-            sim.reconfig_lock_count(),
-            0,
-            "the lock is lazy-pruned once apply_at < enqueue_tick",
-        );
-    }
-
-    #[test]
-    fn snapshot_active_locks_scopes_to_the_locked_endpoint() {
-        const D: Ticks = 2;
-        const A: Ticks = 50;
-        let mut sim = SpatialSim::new();
-        sim.install_reconfig_lock(supplier(), StationSlotId(0), ScheduledMutationHandle(1), A);
-        let snap = sim.snapshot_active_locks(A, D);
-
-        assert!(snap.is_supplier_locked(supplier(), StationSlotId(0)));
-        assert!(
-            !snap.is_supplier_locked(supplier(), StationSlotId(1)),
-            "a different slot on the same station is not locked",
-        );
-        let other_station = StationRef {
-            segment: SegmentId::new(0, 0),
-            local: StationId::new(1),
-        };
-        assert!(
-            !snap.is_supplier_locked(other_station, StationSlotId(0)),
-            "a different station is not locked",
-        );
     }
 }

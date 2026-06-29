@@ -29,6 +29,7 @@
 // API parity — consumers see `factory_drone_protocol::mutation::*`.
 pub use factory_drone::mutation;
 
+pub use factory_drone::WithdrawBounceSweep;
 pub use factory_drone::{BouncedRedeposit, CancelFlightRef, CancelOp, CargoDropped};
 pub use factory_drone::{CapacityUpdate, ConstructionEvent, DemandExpired, FlightInfo};
 pub use factory_drone::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
@@ -82,6 +83,16 @@ pub struct DroneSegmentOutputs {
     /// so the peer needs no flight row — the `CancelOp` precedent on the
     /// same lane. Empty on ticks with no bounce. See [`BouncedRedeposit`].
     pub bounced_redeposits: Vec<BouncedRedeposit>,
+    /// Server-authoritative withdraw-bounce sweeps (#200 P2), the reaction
+    /// to a supplier-side withdraw bounce (mid-flight supplier retype under
+    /// distance-based pickup). Each entry is delivered to every client
+    /// whose `assigned_worlds` covers `demander_seg`'s world; that peer
+    /// **immediately** sweeps the paired (future-keyed) pending
+    /// `PortDeposit` on `demander_seg` (if held) via
+    /// `SpatialSim::apply_withdraw_bounce_sweep`, so it cannot fabricate
+    /// phantom cargo. Empty on ticks with no withdraw bounce. See
+    /// [`WithdrawBounceSweep`].
+    pub withdraw_sweeps: Vec<WithdrawBounceSweep>,
 }
 
 /// Per-tick spatial envelope — the
@@ -589,7 +600,18 @@ impl SpatialTick {
 ///   stays flight-ignorant: it only makes `PortDeposit` fallible (a transient
 ///   `deposit_bounces` log, unsaved). Wire-only: `factory_core::world::SAVE_VERSION`
 ///   stays 31; `factory_protocol::PROTOCOL_VERSION` stays 41.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 32;
+/// - `33`: GH #200 P2 — distance-based logistics pickup + supplier-side
+///   withdraw-bounce + #172 lock removal. `DroneSegmentOutputs` gains
+///   `withdraw_sweeps: Vec<WithdrawBounceSweep>` (the server-authoritative
+///   sweep of a paired pending `PortDeposit` when the supplier withdraw bounces;
+///   applied immediately on both peers against the future-keyed deposit). Core
+///   makes `PortWithdraw` report its existing cross-item skip via a transient
+///   `withdraw_bounces` log (unsaved); the PULL pickup tick moves to
+///   `dst_arrival_tick` and a minimum 1-tick flight leg is enforced; the #172
+///   drone-scheduler lock is removed (runtime-only, byte-neutral). Wire-only:
+///   `factory_core::world::SAVE_VERSION` stays 31; `factory_protocol::PROTOCOL_VERSION`
+///   stays 41.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 33;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -657,6 +679,10 @@ mod tests {
                 station_generation: factory_types::StationGeneration::ZERO,
                 at_tick: 20,
             }],
+            withdraw_sweeps: vec![WithdrawBounceSweep {
+                correlation: RequestId::new(2, 5, 77),
+                demander_seg: SegmentId::new(8, 3),
+            }],
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
@@ -666,6 +692,8 @@ mod tests {
         assert_eq!(rt.flights[0], flight);
         assert_eq!(rt.bounced_redeposits.len(), 1);
         assert_eq!(rt.bounced_redeposits[0], outputs.bounced_redeposits[0]);
+        assert_eq!(rt.withdraw_sweeps.len(), 1);
+        assert_eq!(rt.withdraw_sweeps[0], outputs.withdraw_sweeps[0]);
     }
 
     #[test]

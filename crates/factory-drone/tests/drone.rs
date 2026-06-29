@@ -23,5 +23,6 @@ mod drone {
     mod station_slot_aba;
     mod supplier_cache_invalidation;
     mod wave_apply;
+    mod withdraw_bounce;
     mod world_removal_cascade;
 }

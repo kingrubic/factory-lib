@@ -1,7 +1,7 @@
 use crate::drone::config::StationConfig;
 use crate::drone::{
-    CoreEffect, DepositBounce, PortObservable, SegmentPortState, StationInfoCoreFields,
-    StationSlotInfo,
+    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState,
+    StationInfoCoreFields, StationSlotInfo,
 };
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
@@ -318,6 +318,33 @@ pub struct Segment {
     #[cfg(debug_assertions)]
     #[rkyv(with = rkyv::with::Skip)]
     deposit_bounces_drain_count: u8,
+    /// The per-tick withdraw-bounce log — one [`CoreCorrelationId`] per
+    /// `CoreEffect::PortWithdraw` the wave-head
+    /// [`Self::apply_due_port_effects`] could not apply because the
+    /// supplier slot was **re-typed** since the flight was scheduled (the
+    /// cross-item withdraw guard). The supplier-side analog of
+    /// [`Self::deposit_bounces`] (#200 P2): on a bounce the withdraw
+    /// removes nothing and releases the stale outgoing reservation,
+    /// reporting the bare `correlation` here so the spatial addon can
+    /// sweep the paired (still-pending, future-keyed) `PortDeposit` before
+    /// it fabricates phantom cargo at the demander. Only the correlation
+    /// is needed — the addon recovers the demander segment from its flight
+    /// row. Filled during `run_closed_tick_core_wave`, drained once per
+    /// tick by the addon's `post_core` (`take_withdraw_bounces()`), empty
+    /// at every tick boundary by construction.
+    ///
+    /// `#[rkyv(with = Skip)]` ⇒ excluded from snapshot / save /
+    /// `state_hash`. The `SpatialSim::pre_core` sanity-check enforces
+    /// "empty at tick start" via
+    /// [`Self::withdraw_bounces_len_for_sanity_check`].
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) withdraw_bounces: Vec<CoreCorrelationId>,
+    /// Channel-ownership debug counter for
+    /// [`Self::take_withdraw_bounces`]. Reset by
+    /// [`Self::reset_per_tick_drain_counters`].
+    #[cfg(debug_assertions)]
+    #[rkyv(with = rkyv::with::Skip)]
+    withdraw_bounces_drain_count: u8,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     #[rkyv(with = rkyv::with::Skip)]
@@ -706,6 +733,11 @@ impl Segment {
             deposit_bounces: Vec::new(),
             #[cfg(debug_assertions)]
             deposit_bounces_drain_count: 0,
+            // Per-tick withdraw-bounce log (#200 P2), sibling of
+            // `deposit_bounces`, same lifecycle.
+            withdraw_bounces: Vec::new(),
+            #[cfg(debug_assertions)]
+            withdraw_bounces_drain_count: 0,
             // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: FlatVecMap::new(),
             factory_to_downstream_belts: FlatVecMap::new(),
@@ -2177,6 +2209,12 @@ impl Segment {
                             qty,
                         );
                         self.mark_station_dirty(st);
+                        // Report the bounce (#200 P2) so the spatial addon
+                        // sweeps the paired (future-keyed) `PortDeposit`
+                        // before it fabricates phantom cargo at the demander.
+                        // Only the correlation is needed — the addon recovers
+                        // the demander segment from its flight row.
+                        self.withdraw_bounces.push(ee.correlation);
                         continue;
                     }
                     self.port_state
@@ -2432,11 +2470,44 @@ impl Segment {
         self.deposit_bounces.len()
     }
 
-    /// Reset the per-tick drain counters for the four
+    /// Cross-crate drain of the per-segment per-tick withdraw-bounce log
+    /// ([`CoreCorrelationId`]s) filled by the wave-head
+    /// [`Self::apply_due_port_effects`] on a cross-item withdraw bounce
+    /// (#200 P2). Called by `factory_drone::SpatialSim::post_core`: the
+    /// **server** reacts (sweep the paired pending `PortDeposit` + emit the
+    /// `WithdrawBounceSweep` op); a client mirror drains-and-discards (it
+    /// reacts to the wire op, not this log). Same channel-ownership
+    /// contract + lifecycle as [`Self::take_deposit_bounces`].
+    pub fn take_withdraw_bounces(&mut self) -> Vec<CoreCorrelationId> {
+        #[cfg(debug_assertions)]
+        {
+            self.withdraw_bounces_drain_count = self.withdraw_bounces_drain_count.saturating_add(1);
+            debug_assert!(
+                self.withdraw_bounces_drain_count == 1,
+                "Segment::take_withdraw_bounces called {} times this orchestrator tick \
+                 on segment {:?} — channel-ownership contract violated. At most one \
+                 composition addon may drain `withdraw_bounces` per tick (see \
+                 CompositionDriver / Addon docs in factory-drone).",
+                self.withdraw_bounces_drain_count,
+                self.id
+            );
+        }
+        std::mem::take(&mut self.withdraw_bounces)
+    }
+
+    /// Non-destructive length read of the `withdraw_bounces` field for the
+    /// `factory_drone::SpatialSim::pre_core` "empty at tick boundary"
+    /// sanity-check (same shape as
+    /// [`Self::deposit_bounces_len_for_sanity_check`]).
+    pub fn withdraw_bounces_len_for_sanity_check(&self) -> usize {
+        self.withdraw_bounces.len()
+    }
+
+    /// Reset the per-tick drain counters for the five
     /// `Segment`-resident channel-ownership debug-asserts
     /// ([`Self::take_port_observables`] +
     /// [`Self::take_applied_port_withdraws`] +
-    /// [`Self::take_deposit_bounces`] +
+    /// [`Self::take_deposit_bounces`] + [`Self::take_withdraw_bounces`] +
     /// [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)).
     /// Invoked per-segment by `CompositionDriver::run` at tick start
     /// via
@@ -2448,6 +2519,7 @@ impl Segment {
             self.port_observables_drain_count = 0;
             self.applied_port_withdraws_drain_count = 0;
             self.deposit_bounces_drain_count = 0;
+            self.withdraw_bounces_drain_count = 0;
         }
         self.port_state.reset_per_tick_drain_counters();
     }

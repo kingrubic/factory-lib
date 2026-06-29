@@ -569,6 +569,40 @@ pub struct BouncedRedeposit {
     pub at_tick: Ticks,
 }
 
+/// A **withdraw-bounce sweep** op (#200 P2) — the server-authoritative
+/// reaction to a supplier-side withdraw bounce (a mid-flight supplier
+/// **retype** caught at pickup under distance-based pickup). When the
+/// withdraw bounces, nothing is picked up, but the paired `PortDeposit`
+/// is still pending (a strictly-future tick, guaranteed by the minimum
+/// 1-tick flight leg). This op tells every peer holding the demander
+/// segment to **sweep that pending deposit** so it cannot fabricate
+/// phantom cargo.
+///
+/// **Applied IMMEDIATELY on both peers at the bounce tick** (server in
+/// `post_core`, client in its drone-outputs ingest), removing the
+/// future-keyed deposit before its wave — the same "act at tick `T` on a
+/// future-keyed effect" discipline as [`BouncedRedeposit`], here a
+/// *removal* (`sweep_effects(correlation, [Deposit])`) instead of an
+/// insert. Because the deposit is keyed at `> T`, sweeping before vs after
+/// `T`'s wave yields an identical effect queue at the `T` boundary, so
+/// there is no server-now / client-later byte-identity gap (and no
+/// deferred `CancelOp`-style `apply_at_tick` is needed). The flight
+/// otherwise returns normally; the demander's incoming reservation is
+/// released by the existing per-delivery cleanup.
+///
+/// Delivered to every client whose `assigned_worlds` covers
+/// `demander_seg`'s world (a peer that doesn't hold `demander_seg` never
+/// enqueued the deposit, so its sweep is a no-op). One flight ⇒ one
+/// `correlation`, so the sweep removes exactly the paired deposit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct WithdrawBounceSweep {
+    /// The bounced flight's correlation (`= RequestId`). The paired
+    /// `PortDeposit` carries the same correlation; the sweep targets it.
+    pub correlation: RequestId,
+    /// The demander segment whose pending `PortDeposit` is swept.
+    pub demander_seg: SegmentId,
+}
+
 /// An **observational** cargo-drop notification (#200) — the embedder
 /// signal that in-flight cargo left the simulation deterministically (no
 /// redirect was possible). Emitted on a PULL `DepositBounce` (the

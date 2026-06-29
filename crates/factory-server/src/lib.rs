@@ -1103,6 +1103,11 @@ impl<'a> ServerAddons<'a> {
         // cargo-drop notifications (ride `SpatialTick.cargo_dropped`).
         let bounced_redeposits = self.spatial.take_bounced_redeposits();
         let cargo_dropped = self.spatial.take_cargo_dropped();
+        // #200 P2 withdraw-bounce sweeps: this tick's server-authoritative
+        // sweeps of a paired pending `PortDeposit` when a supplier withdraw
+        // bounced (ride the per-world drone-outputs lane, bucketed by
+        // `demander_seg`'s world — the `bounced_redeposits` precedent).
+        let withdraw_sweeps = self.spatial.take_withdraw_sweeps();
         let world_member_networks = if capacity_updates.is_empty() {
             BTreeMap::new()
         } else {
@@ -1166,8 +1171,12 @@ impl<'a> ServerAddons<'a> {
         // Pre-bucket drone outputs by owning world once per tick. Per-client
         // fan-out below just flattens the buckets for each client's
         // `assigned_worlds`.
-        let drone_buckets =
-            bucket_drone_outputs_by_world(universe, &network_outputs, &bounced_redeposits);
+        let drone_buckets = bucket_drone_outputs_by_world(
+            universe,
+            &network_outputs,
+            &bounced_redeposits,
+            &withdraw_sweeps,
+        );
 
         // #200 cargo-drop carrier: bucket the observational notifications by
         // the owner station's world (carried on each `CargoDropped`), same
@@ -1298,17 +1307,27 @@ impl<'a> ServerAddons<'a> {
     }
 }
 
-/// Lower bound on `min_apply_latency` for the mutation lead-time
-/// contract (GH #172). Every scheduled mutation must have at least this
-/// many ticks of lead so a reconfiguration lock (P2) can be installed
-/// strictly before its drain window opens: with `drain_horizon =
-/// drone_pipeline_delay + 1` (a pending scheduler decision's withdraw
-/// fires one tick after enqueue, and mutation-apply precedes the
-/// same-tick wave-head drain), the lock's `lock_start = apply_at_tick -
-/// drain_horizon` must exceed the schedule-accept tick — i.e.
-/// `min_apply_latency > drain_horizon` — so the floor is
-/// `drone_pipeline_delay + 2`. Below it, a mid-flight supply-slot retype
-/// reopens the #170 cross-item-withdrawal phantom.
+/// Lower bound on `min_apply_latency` for scheduled mutations, retained as a
+/// conservative generic lead.
+///
+/// **Historical origin (GH #172):** the floor's `drone_pipeline_delay + 2` was
+/// the lead the #172 P2-b drone-scheduler reconfiguration lock needed to install
+/// strictly before its drain window opened (with `drain_horizon =
+/// drone_pipeline_delay + 1`, the lock's start `apply_at_tick − drain_horizon`
+/// had to exceed the schedule-accept tick, i.e. `min_apply_latency >
+/// drain_horizon`).
+///
+/// **As of #200 P2b that gate was removed** — a mid-flight supply-slot retype
+/// is now caught by the P2a withdraw-bounce backstop (the correctness path),
+/// not by suppressing the route ahead of time — so the floor no longer serves a
+/// drone-scheduler lock. It is **kept at `drone_pipeline_delay + 2` by choice**,
+/// as a conservative single scalar covering *all* `Scheduled` ops: every
+/// *current* op is correct at `1` (lockstep/cancel are satisfied at `1`; the
+/// drone reservation runs on the `drone_pipeline_delay` cadence, not this
+/// scalar), but relaxing it would expose any *future* reconfiguration op that
+/// needs genuine drain lead, and the backstop only covers the supplier
+/// withdraw/retype race. Relaxing the floor toward `1` (or splitting it per
+/// op-class) is a separable optimization, **deferred to #201**.
 pub const fn min_apply_latency_floor(drone_pipeline_delay: Ticks) -> Ticks {
     drone_pipeline_delay + 2
 }
@@ -6078,6 +6097,11 @@ struct BucketedDroneOutputs {
     /// / cancels (which fan to both endpoint worlds), a redirect targets
     /// exactly one segment, so each op lands in exactly one bucket.
     bounced_redeposits: BTreeMap<WorldId, Vec<factory_drone::BouncedRedeposit>>,
+    /// #200 P2 withdraw-bounce sweeps, bucketed by `demander_seg`'s owning
+    /// world (the single world holding the paired pending `PortDeposit` to
+    /// sweep). Same single-bucket shape as `bounced_redeposits` — a sweep
+    /// targets exactly one segment, so each op lands in exactly one bucket.
+    withdraw_sweeps: BTreeMap<WorldId, Vec<factory_drone::WithdrawBounceSweep>>,
 }
 
 /// Pre-buckets [`NetworkOutputs`] by owning
@@ -6087,6 +6111,7 @@ fn bucket_drone_outputs_by_world(
     universe: &Universe,
     network_outputs: &NetworkOutputs,
     bounced_redeposits: &[factory_drone::BouncedRedeposit],
+    withdraw_sweeps: &[factory_drone::WithdrawBounceSweep],
 ) -> BucketedDroneOutputs {
     let mut flights: BTreeMap<WorldId, Vec<factory_drone::FlightInfo>> = BTreeMap::new();
     for flight in &network_outputs.flights {
@@ -6143,10 +6168,23 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
+    // #200 P2 withdraw-bounce sweeps: bucket by `demander_seg`'s world (the
+    // single world holding the paired pending deposit). A sweep whose
+    // demander segment has no owning world (removed) is dropped — fail-closed,
+    // matching `bounced_redeposits`; the deposit was already swept
+    // server-locally regardless.
+    let mut sweeps: BTreeMap<WorldId, Vec<factory_drone::WithdrawBounceSweep>> = BTreeMap::new();
+    for op in withdraw_sweeps {
+        if let Some(w) = universe.world_for_segment(op.demander_seg) {
+            sweeps.entry(w).or_default().push(*op);
+        }
+    }
+
     BucketedDroneOutputs {
         demand_expirations,
         flights,
         bounced_redeposits: bounced,
+        withdraw_sweeps: sweeps,
     }
 }
 
@@ -6322,10 +6360,21 @@ fn filter_drone_outputs_for_client(
             bounced_redeposits.extend_from_slice(b);
         }
     }
+    // #200 P2 withdraw-bounce sweeps. Each op is bucketed under exactly one
+    // world (`demander_seg`'s), so flattening over the client's distinct
+    // `assigned_worlds` yields each op at most once — no dedup needed (the
+    // `bounced_redeposits` precedent).
+    let mut withdraw_sweeps: Vec<factory_drone::WithdrawBounceSweep> = Vec::new();
+    for w in assigned_worlds {
+        if let Some(b) = buckets.withdraw_sweeps.get(w) {
+            withdraw_sweeps.extend_from_slice(b);
+        }
+    }
     DroneSegmentOutputs {
         flights,
         demand_expirations,
         bounced_redeposits,
+        withdraw_sweeps,
     }
 }
 
@@ -9874,7 +9923,7 @@ mod tests {
             ..Default::default()
         };
 
-        let buckets = bucket_drone_outputs_by_world(&universe, &outputs, &[]);
+        let buckets = bucket_drone_outputs_by_world(&universe, &outputs, &[], &[]);
         let both = filter_drone_outputs_for_client(&buckets, &[world_a, world_b]);
         assert_eq!(
             both.demand_expirations.len(),
@@ -9932,7 +9981,7 @@ mod tests {
             at_tick: 42,
         };
         let outputs = NetworkOutputs::default();
-        let buckets = bucket_drone_outputs_by_world(&universe, &outputs, &[redirect]);
+        let buckets = bucket_drone_outputs_by_world(&universe, &outputs, &[redirect], &[]);
 
         // A client in world_a (the supplier/origin world) receives the op...
         let in_origin = filter_drone_outputs_for_client(&buckets, &[world_a]);
