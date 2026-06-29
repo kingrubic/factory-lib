@@ -66,12 +66,14 @@ fn build_dim_world(make_universe: impl FnOnce() -> Universe, seed: u16) -> DimWo
         DEFAULT_MIN_APPLY_LATENCY,
         spatial,
     );
+    let pusher_gen = server.universe().storage_generation(pusher).unwrap();
+    let puller_gen = server.universe().storage_generation(puller).unwrap();
     server
         .dimensional_mut()
-        .register_endpoint(pusher, IRON, EndpointRole::Push);
+        .register_endpoint(pusher, IRON, EndpointRole::Push, pusher_gen);
     server
         .dimensional_mut()
-        .register_endpoint(puller, IRON, EndpointRole::Pull);
+        .register_endpoint(puller, IRON, EndpointRole::Pull, puller_gen);
 
     DimWorld {
         server,
@@ -165,12 +167,14 @@ fn soft_cap_admission_overshoots_but_stays_bounded() {
         spatial,
     );
     server.dimensional_mut().set_cap(IRON, CAP);
+    let gen_a = server.universe().storage_generation(pusher_a).unwrap();
+    let gen_b = server.universe().storage_generation(pusher_b).unwrap();
     server
         .dimensional_mut()
-        .register_endpoint(pusher_a, IRON, EndpointRole::Push);
+        .register_endpoint(pusher_a, IRON, EndpointRole::Push, gen_a);
     server
         .dimensional_mut()
-        .register_endpoint(pusher_b, IRON, EndpointRole::Push);
+        .register_endpoint(pusher_b, IRON, EndpointRole::Push, gen_b);
 
     let total_before = SEED_EACH as u64 * 2;
     for _ in 0..6 {
@@ -376,6 +380,58 @@ fn reconcile_deterministic_sequential_vs_parallel() {
 }
 
 #[test]
+fn stale_generation_registration_is_inert_and_pruned() {
+    // GH #198 review — the registry generation-stamp ABA defense. An endpoint
+    // whose stamped generation does not match the live storage (its StorageId
+    // slot was reused, or the embedder passed a stale stamp without
+    // unregistering) is never operated on: the reconcile skips it and prunes the
+    // stale registration rather than pushing/pulling the reused slot's new
+    // occupant.
+    const SEED: u16 = 40;
+    let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(STACK_LIMIT));
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, IRON, SEED)
+        .build_for_world(&universe, world);
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let pusher = StorageRef::new(segment_id, StorageId::new(0));
+
+    let mut server = DedicatedServer::with_min_apply_latency_and_spatial(
+        universe,
+        DEFAULT_MIN_APPLY_LATENCY,
+        spatial,
+    );
+    // Register with a generation that does NOT match the live storage (a valid
+    // registration would pull from this full pusher every tick).
+    let live_gen = server.universe().storage_generation(pusher).unwrap();
+    server.dimensional_mut().register_endpoint(
+        pusher,
+        IRON,
+        EndpointRole::Push,
+        live_gen.wrapping_add(1),
+    );
+    assert_eq!(server.dimensional().endpoint_count(), 1);
+
+    for _ in 0..4 {
+        server.force_tick();
+    }
+
+    assert_eq!(
+        server.universe().storage_item_count(pusher).unwrap(),
+        SEED as u32,
+        "stale-generation pusher never had items pulled",
+    );
+    assert_eq!(server.dimensional().balance(IRON), 0, "pool untouched");
+    assert_eq!(
+        server.dimensional().endpoint_count(),
+        0,
+        "the stale registration was pruned",
+    );
+}
+
+#[test]
 fn advisory_broadcast_keeps_client_mirror_in_sync() {
     // GH #198 D3b — the periodic advisory broadcast converges a thin client
     // `DimensionalPoolMirror`. A pusher feeds the pool via the reconcile-credit
@@ -401,9 +457,10 @@ fn advisory_broadcast_keeps_client_mirror_in_sync() {
         spatial,
     );
     server.dimensional_mut().set_cap(IRON, CAP);
+    let pusher_gen = server.universe().storage_generation(pusher).unwrap();
     server
         .dimensional_mut()
-        .register_endpoint(pusher, IRON, EndpointRole::Push);
+        .register_endpoint(pusher, IRON, EndpointRole::Push, pusher_gen);
 
     let mut mirror = DimensionalPoolMirror::new();
     let mut broadcasts = 0;

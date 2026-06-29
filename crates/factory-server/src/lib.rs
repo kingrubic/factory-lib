@@ -4999,9 +4999,19 @@ fn run_dimensional_bridge(
     // Orphan reconcile (§4.1 total settlement): any reconcile op scheduled last
     // tick that did NOT appear in this tick's `applied` (its apply failed —
     // e.g. the endpoint segment was removed in the T→T+1 window — or it was
-    // cancelled / dropped) is an orphan that will never settle. Release it here
-    // so a removed-mid-window puller can't strand its withdraw reservation or
-    // leak the pending entry. A steady-state tick (all ops applied) releases 0.
+    // cancelled / dropped) is an orphan that will never settle. The core apply
+    // path routes successes into `applied` and failures out a separate
+    // rejection/cancel channel, so iterating `applied` alone misses them.
+    // Release the orphans here so a removed-mid-window puller can't strand its
+    // withdraw reservation or leak the pending entry. A steady-state tick (all
+    // ops applied) releases 0.
+    //
+    // Safe to drain *everything* still pending because dimensional ops are
+    // delay=0 → due exactly next tick, so a handle outstanding after this tick's
+    // settle is necessarily an orphan. (Contrast #189's construction
+    // `ghost_add_handles`: scheduled at build-completion, they stay pending for
+    // the whole build, so that bridge GCs stale linkage by a segment-gone
+    // `retain` instead — drain-after-settle would wrongly drop them mid-build.)
     server.dimensional.release_stale_pending();
 
     // Advisory broadcast (#198 D3): every `DIMENSIONAL_BROADCAST_INTERVAL`

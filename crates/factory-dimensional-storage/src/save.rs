@@ -35,7 +35,7 @@ pub(crate) const DIMENSIONAL_SAVE_MAGIC: &[u8; 8] = b"FLIBDIMS";
 /// a core save bump and vice-versa. The embedder owns persisting + version-
 /// matching both artifacts (out-of-band ⇒ embedder-owned versioning, see
 /// `out-of-band-consumers.md`).
-pub const DIMENSIONAL_SAVE_VERSION: u32 = 1;
+pub const DIMENSIONAL_SAVE_VERSION: u32 = 2;
 
 /// The serialized dimensional-storage state. Sorted `(item, value)` vectors
 /// (`BTreeMap` iteration order) keep the bytes deterministic.
@@ -203,8 +203,8 @@ mod tests {
         ds.pool_mut().credit(IRON, 500);
         ds.pool_mut().credit(COPPER, 250);
         ds.set_cap(IRON, 1000);
-        ds.register_endpoint(store(0, 0), IRON, EndpointRole::Push);
-        ds.register_endpoint(store(1, 3), COPPER, EndpointRole::Pull);
+        ds.register_endpoint(store(0, 0), IRON, EndpointRole::Push, 4);
+        ds.register_endpoint(store(1, 3), COPPER, EndpointRole::Pull, 7);
 
         let bytes = ds.to_save_bytes().unwrap();
         let restored = DimensionalStorage::from_save_bytes(&bytes).unwrap();
@@ -214,18 +214,21 @@ mod tests {
         assert_eq!(restored.cap(IRON), Some(1000));
         assert_eq!(restored.cap(COPPER), None);
         assert_eq!(restored.endpoint_count(), 2);
+        // The generation stamp round-trips with the registry.
         assert_eq!(
             restored.endpoint(store(0, 0)),
             Some(Endpoint {
                 item: IRON,
-                role: EndpointRole::Push
+                role: EndpointRole::Push,
+                generation: 4,
             })
         );
         assert_eq!(
             restored.endpoint(store(1, 3)),
             Some(Endpoint {
                 item: COPPER,
-                role: EndpointRole::Pull
+                role: EndpointRole::Pull,
+                generation: 7,
             })
         );
     }

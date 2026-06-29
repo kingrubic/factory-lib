@@ -81,13 +81,21 @@ pub enum EndpointRole {
 /// The slot filter gives clients the item-lock for free (it is core storage
 /// state, replicated on the lockstep wire); this registry adds the
 /// dimensional-specific role (a locked chest and a dimensional endpoint look
-/// identical at the slot level), replicated as advisory data in D3.
+/// identical at the slot level). The registry is **server-only** (persisted,
+/// not replicated — §3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct Endpoint {
     /// The single item type this endpoint pushes or pulls.
     pub item: ItemType,
     /// Push (deposit into the pool) or pull (withdraw from the pool).
     pub role: EndpointRole,
+    /// The endpoint storage's generation at registration (raw, from
+    /// `Universe::storage_generation`). The reconcile validates the **live**
+    /// generation against this stamp and drops the registration on a mismatch,
+    /// so a stale entry (the embedder removed the endpoint without
+    /// unregistering) can never alias a **reused** `StorageId` slot's new
+    /// occupant (slot-reuse ABA). See [`DimensionalStorage::register_endpoint`].
+    pub generation: u16,
 }
 
 /// The server-authoritative dimensional-storage subsystem: the [`DimensionalPool`]
@@ -138,11 +146,33 @@ impl DimensionalStorage {
     // =========================================================================
 
     /// Register a capacity-1 endpoint storage as a dimensional pusher/puller for
-    /// `item`. Overwrites any prior registration for the same storage (e.g. a
-    /// role/item retype). The caller is responsible for having locked the
-    /// storage's slot to `item` via the core `SlotFilter::Typed`.
-    pub fn register_endpoint(&mut self, storage: StorageRef, item: ItemType, role: EndpointRole) {
-        self.registry.insert(storage, Endpoint { item, role });
+    /// `item`, stamping its current `generation` (the embedder passes
+    /// `Universe::storage_generation(storage)`). Overwrites any prior
+    /// registration for the same storage (e.g. a role/item retype). The caller
+    /// is responsible for having locked the storage's slot to `item` via the
+    /// core `SlotFilter::Typed`.
+    ///
+    /// The generation stamp is the **slot-reuse ABA defense**: the embedder owns
+    /// endpoint identity and should unregister on removal, but if it removes the
+    /// endpoint *without* unregistering and the `StorageId` slot is later reused,
+    /// the reconcile sees the live generation differ from this stamp and drops
+    /// the stale registration rather than operating on the new (unrelated)
+    /// storage. (A wrong stamp simply makes the endpoint inert — fail-safe.)
+    pub fn register_endpoint(
+        &mut self,
+        storage: StorageRef,
+        item: ItemType,
+        role: EndpointRole,
+        generation: u16,
+    ) {
+        self.registry.insert(
+            storage,
+            Endpoint {
+                item,
+                role,
+                generation,
+            },
+        );
     }
 
     /// Drop an endpoint registration (e.g. the machine was removed). Returns the
@@ -235,21 +265,23 @@ mod tests {
         let mut ds = DimensionalStorage::new();
         let pusher = store(0, 0);
         let puller = store(0, 1);
-        ds.register_endpoint(pusher, IRON, EndpointRole::Push);
-        ds.register_endpoint(puller, IRON, EndpointRole::Pull);
+        ds.register_endpoint(pusher, IRON, EndpointRole::Push, 0);
+        ds.register_endpoint(puller, IRON, EndpointRole::Pull, 0);
         assert_eq!(ds.endpoint_count(), 2);
         assert_eq!(
             ds.endpoint(pusher),
             Some(Endpoint {
                 item: IRON,
-                role: EndpointRole::Push
+                role: EndpointRole::Push,
+                generation: 0,
             })
         );
         assert_eq!(
             ds.endpoint(puller),
             Some(Endpoint {
                 item: IRON,
-                role: EndpointRole::Pull
+                role: EndpointRole::Pull,
+                generation: 0,
             })
         );
         assert_eq!(ds.endpoint(store(0, 2)), None);
@@ -259,14 +291,15 @@ mod tests {
     fn register_overwrites_same_storage() {
         let mut ds = DimensionalStorage::new();
         let s = store(0, 0);
-        ds.register_endpoint(s, IRON, EndpointRole::Push);
-        ds.register_endpoint(s, 9, EndpointRole::Pull); // retype
+        ds.register_endpoint(s, IRON, EndpointRole::Push, 0);
+        ds.register_endpoint(s, 9, EndpointRole::Pull, 0); // retype
         assert_eq!(ds.endpoint_count(), 1);
         assert_eq!(
             ds.endpoint(s),
             Some(Endpoint {
                 item: 9,
-                role: EndpointRole::Pull
+                role: EndpointRole::Pull,
+                generation: 0,
             })
         );
     }
@@ -275,12 +308,13 @@ mod tests {
     fn unregister_removes_and_returns() {
         let mut ds = DimensionalStorage::new();
         let s = store(3, 7);
-        ds.register_endpoint(s, IRON, EndpointRole::Push);
+        ds.register_endpoint(s, IRON, EndpointRole::Push, 0);
         assert_eq!(
             ds.unregister_endpoint(s),
             Some(Endpoint {
                 item: IRON,
-                role: EndpointRole::Push
+                role: EndpointRole::Push,
+                generation: 0,
             })
         );
         assert_eq!(ds.endpoint_count(), 0);
@@ -291,9 +325,9 @@ mod tests {
     fn endpoints_iterate_in_deterministic_storage_order() {
         let mut ds = DimensionalStorage::new();
         // Insert out of order; BTreeMap yields sorted (segment, local).
-        ds.register_endpoint(store(1, 0), IRON, EndpointRole::Pull);
-        ds.register_endpoint(store(0, 5), IRON, EndpointRole::Push);
-        ds.register_endpoint(store(0, 1), IRON, EndpointRole::Push);
+        ds.register_endpoint(store(1, 0), IRON, EndpointRole::Pull, 0);
+        ds.register_endpoint(store(0, 5), IRON, EndpointRole::Push, 0);
+        ds.register_endpoint(store(0, 1), IRON, EndpointRole::Push, 0);
         let order: Vec<StorageRef> = ds.endpoints().map(|(s, _)| s).collect();
         assert_eq!(order, vec![store(0, 1), store(0, 5), store(1, 0)]);
     }

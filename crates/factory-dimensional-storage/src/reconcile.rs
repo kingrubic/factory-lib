@@ -10,7 +10,7 @@
 //! applies anything itself — `factory-core` / `factory-server` own that — so it
 //! stays a thin `factory-core`-only consumer.
 
-use crate::{DimensionalStorage, EndpointRole};
+use crate::{DimensionalStorage, Endpoint, EndpointRole};
 use factory_core::logistics::{MultiStack, SlotFilter, Stack};
 use factory_core::world::mutation::{OpResult, StorageIdRef};
 use factory_core::world::{SegmentOp, Universe};
@@ -63,23 +63,33 @@ impl DimensionalStorage {
     /// reservation never leaks).
     pub fn plan(&mut self, universe: &Universe) -> Vec<ReconcilePlan> {
         // Snapshot the registry first so the loop can mutate `self.pool`
-        // (reservations) without aliasing the registry borrow.
-        let endpoints: Vec<(StorageRef, EndpointRole, ItemType)> = self
-            .registry
-            .iter()
-            .map(|(&s, e)| (s, e.role, e.item))
-            .collect();
+        // (reservations) and prune stale entries without aliasing the registry
+        // borrow.
+        let endpoints: Vec<(StorageRef, Endpoint)> =
+            self.registry.iter().map(|(&s, &e)| (s, e)).collect();
 
         let mut plans = Vec::new();
-        for (storage, role, item) in endpoints {
+        // Registrations whose storage is gone / slot-reused — dropped after the
+        // loop to bound the registry and to never operate on a reused slot's new
+        // occupant (slot-reuse ABA defense; see `register_endpoint`).
+        let mut stale: Vec<StorageRef> = Vec::new();
+        for (storage, endpoint) in endpoints {
+            let (role, item, stamp) = (endpoint.role, endpoint.item, endpoint.generation);
             let Some(world) = universe.world_for_segment(storage.segment) else {
-                continue; // orphan segment — skip
+                stale.push(storage); // segment (hence the endpoint) gone
+                continue;
             };
-            let Some(generation) = universe.storage_generation(storage) else {
-                continue; // storage gone — skip (the embedder should unregister it)
-            };
+            // Slot-reuse ABA defense: the live generation must equal the stamp
+            // captured at registration. A mismatch (storage removed — gone, or
+            // its `StorageId` slot reused by a new storage) means a stale
+            // registration the embedder never unregistered; drop it and skip
+            // rather than operating on the reused slot's new occupant.
+            if universe.storage_generation(storage) != Some(stamp) {
+                stale.push(storage);
+                continue;
+            }
             let storage_ref =
-                StorageIdRef::existing(storage.local, StorageGeneration::from_raw(generation));
+                StorageIdRef::existing(storage.local, StorageGeneration::from_raw(stamp));
             match role {
                 EndpointRole::Push => {
                     // Soft-cap admission: skip if the bucket is already at/over cap.
@@ -139,6 +149,12 @@ impl DimensionalStorage {
                     });
                 }
             }
+        }
+        // Drop stale registrations (gone / slot-reused storage). Bounded: at
+        // most one entry per registered endpoint, and only entries whose storage
+        // no longer matches their registration are removed.
+        for s in stale {
+            self.registry.remove(&s);
         }
         plans
     }

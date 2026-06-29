@@ -92,14 +92,26 @@ plus a registry entry:
 - A **puller** — the reconcile fills it from bucket `T` (`StoragePushStacks`);
   belts draw out of it.
 
-The registry (`storage_id → {item, role}`) is dimensional-specific state in the
-crate. It is **server-only**: the reconcile reads it and it is *persisted*
-(§5.3), but it is **not replicated**. The embedder owns endpoint identity
-client-side — it placed the machine, so it already knows which storage refs are
-dimensional endpoints and joins that against the replicated `{buckets, caps}` for
-rendering. The per-slot filter still gives clients the item-lock for free (core
-storage state); a locked chest and a dimensional endpoint are identical at the
-slot level, and the lib does not disambiguate them on the wire.
+The registry (`storage_id → {item, role, generation}`) is dimensional-specific
+state in the crate. It is **server-only**: the reconcile reads it and it is
+*persisted* (§5.3), but it is **not replicated**. The embedder owns endpoint
+identity client-side — it placed the machine, so it already knows which storage
+refs are dimensional endpoints and joins that against the replicated
+`{buckets, caps}` for rendering. The per-slot filter still gives clients the
+item-lock for free (core storage state); a locked chest and a dimensional
+endpoint are identical at the slot level, and the lib does not disambiguate them
+on the wire.
+
+**Slot-reuse ABA defense.** `register_endpoint` stamps the storage's current
+`generation` (from `Universe::storage_generation`). Each tick `plan()` validates
+the **live** generation against the stamp; on a mismatch — the storage was
+removed (gone), or its `StorageId` slot was reused by a new storage, since
+registration — it **drops the stale registration and skips** rather than
+operating on the reused slot's new occupant. The embedder still owns identity and
+should unregister on removal, but this closes the ABA window for an embedder that
+doesn't (and bounds the registry against stale-entry accumulation), consistent
+with the codebase's generation-gate culture (#119, the storage-op gates, #189's
+retain). A wrong stamp simply makes the endpoint inert — fail-safe.
 
 ## 4. Mechanism — the per-tick reconcile (server only)
 
