@@ -68,8 +68,9 @@ pub use flight::{
     ObservedFlightState,
 };
 pub use messages::{
-    CancelFlightRef, CancelOp, CapacityUpdate, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchFailureReason, FlightDirection, FlightDisposition, FlightInfo,
+    BouncedRedeposit, CancelFlightRef, CancelOp, CapacityUpdate, CargoDropped, DemandExpired,
+    DemandRequest, DispatchFailure, DispatchFailureReason, FlightDirection, FlightDisposition,
+    FlightInfo,
 };
 pub use network::DroneNetwork;
 pub use policy::{

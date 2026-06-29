@@ -790,6 +790,15 @@ impl Addon for CollidingDepositAddon {
             .station_arrays()
             .generation(self.target_port.port.station.idx())
             .expect("target station is live");
+        // Deposit the item the demander slot is actually typed for — a real
+        // flight's deposit item always equals the demander's configured type,
+        // so this clears the #200 cross-item deposit guard (a mistyped deposit
+        // would bounce instead of landing). The `pending_requests`-untouched
+        // invariant this addon exercises holds regardless of the item value.
+        let item = port
+            .station_arrays()
+            .slot_item_type(self.target_port.port.station, self.target_port.port.slot)
+            .expect("target demander slot is typed");
         port.enqueue_effect(
             self.target_tick,
             EnqueuedEffect {
@@ -797,7 +806,7 @@ impl Addon for CollidingDepositAddon {
                 effect: CoreEffect::PortDeposit {
                     port: self.target_port,
                     station_generation,
-                    item: 0,
+                    item,
                     qty: self.qty,
                 },
             },

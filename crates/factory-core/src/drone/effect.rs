@@ -48,7 +48,10 @@
 //! `DemandExpired` — consumer vocabulary, never read by core (the
 //! cancel sweeps here take a bare correlation + kind mask).
 
-use factory_types::{CompactEnergy, ItemType, PortId, RequestId, SegmentId, StationGeneration};
+use factory_types::{
+    CompactEnergy, ItemType, PortId, RequestId, SegmentId, StationGeneration, StationId,
+    StationSlotId,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Opaque-to-core correlation id. Equals `FlightInfo.request_id`: a
@@ -267,6 +270,52 @@ pub struct PortObservable {
     /// `true` iff the slot went from empty to non-empty since the
     /// last per-slot consume.
     pub became_non_empty: bool,
+}
+
+/// A **deposit bounce** report — the substrate's "this `PortDeposit`
+/// could not land" signal, the deposit-side analog of the
+/// applied-withdraw log. Pushed by the wave-head
+/// [`crate::world::Segment::apply_due_port_effects`] when a queued
+/// `PortDeposit` survives the station-slot ABA gate (the demander slot
+/// is still live) but its slot has been **re-typed** since the flight
+/// was scheduled (`slot_item_type != Some(item)`). On a bounce the
+/// deposit applies **no** `add_items` and skips the wake — it reports
+/// here instead of committing a cross-item phantom (the deposit-side
+/// mirror of the [`CoreEffect::PortWithdraw`] cross-item guard).
+///
+/// **Core stays flight-ignorant.** The report names only the substrate
+/// (`{correlation, item, qty, station, slot}`): the demander port that
+/// could not receive (`station`/`slot` are segment-local — the owning
+/// segment is implicit, it is the segment this log lives on), the cargo
+/// (`item`/`qty`) that did not land, and the opaque
+/// [`CoreCorrelationId`] the consumer uses to recover the flight (hence
+/// the origin) for its server-authoritative react. Core never learns
+/// the flight, the pair, or the origin — see `correlation`'s namespace
+/// contract above. Self-contained (carries `item`/`qty`) so the
+/// consumer's react needs no flight-row read for the cargo, mirroring
+/// the self-contained `CancelOp` philosophy.
+///
+/// **Transient** — recomputed deterministically each tick, drained once
+/// per tick by the consumer's `post_core`
+/// ([`crate::world::Segment::take_deposit_bounces`]), `#[rkyv(with =
+/// Skip)]` on the field so it is excluded from snapshot / save /
+/// `state_hash`. Empty at every tick boundary by construction (the
+/// sibling of the applied-withdraw log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepositBounce {
+    /// The opaque per-flight correlation (`= RequestId` in the drone
+    /// namespace; see [`CoreCorrelationId`]) the bounced
+    /// `PortDeposit` carried. The consumer recovers the flight from it.
+    pub correlation: CoreCorrelationId,
+    /// The item type the deposit would have added.
+    pub item: ItemType,
+    /// The quantity the deposit would have added.
+    pub qty: u16,
+    /// The demander station the deposit targeted (segment-local; the
+    /// segment is the one this log lives on).
+    pub station: StationId,
+    /// The demander slot the deposit targeted.
+    pub slot: StationSlotId,
 }
 
 /// Generic core→spatial port-lifecycle event.

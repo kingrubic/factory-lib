@@ -2738,6 +2738,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     let bundle = || DroneSegmentOutputs {
         flights: vec![flight],
         demand_expirations: vec![],
+        bounced_redeposits: vec![],
     };
 
     // First delivery: tick=2, cursor was 0 → applies. Sample the
@@ -3084,6 +3085,7 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
             DroneSegmentOutputs {
                 flights: vec![flight],
                 demand_expirations: vec![],
+                bounced_redeposits: vec![],
             },
         )),
     });

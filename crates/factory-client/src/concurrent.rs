@@ -290,6 +290,7 @@ impl ConcurrentNetworkedClient {
                     spatial.capacity_updates,
                     spatial.evicted_suppliers,
                     spatial.construction_events,
+                    spatial.cargo_dropped,
                 );
                 // Mirror the bare-client path's
                 // stash of the per-world spatial checksums for the
@@ -597,6 +598,12 @@ impl ConcurrentNetworkedClient {
                             // same-`StationRef` row). Mirrors the bare
                             // `NetworkedClient::handle_resync_complete`.
                             sim_state.pending_supplier_evictions = None;
+                            // GH #189 / #200: drop the stashed ghost-event and
+                            // cargo-drop notifications too — both are pre-resync
+                            // and the resync carriers rebuild the relevant state
+                            // (matches the bare `handle_resync_complete`).
+                            sim_state.pending_construction_ingest = None;
+                            sim_state.pending_cargo_dropped = None;
                         }
                         factory_protocol::ResyncKind::SubscribeDriven => {
                             // No cursor jump — buffered ticks

@@ -1,6 +1,7 @@
 use crate::drone::config::StationConfig;
 use crate::drone::{
-    CoreEffect, PortObservable, SegmentPortState, StationInfoCoreFields, StationSlotInfo,
+    CoreEffect, DepositBounce, PortObservable, SegmentPortState, StationInfoCoreFields,
+    StationSlotInfo,
 };
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
@@ -289,6 +290,34 @@ pub struct Segment {
     #[cfg(debug_assertions)]
     #[rkyv(with = rkyv::with::Skip)]
     applied_port_withdraws_drain_count: u8,
+    /// The per-tick deposit-bounce log — one [`DepositBounce`] record per
+    /// `CoreEffect::PortDeposit` the wave-head
+    /// [`Self::apply_due_port_effects`] could not land because the
+    /// demander slot was **re-typed** since the flight was scheduled
+    /// (live slot, wrong item type). The deposit-side analog of
+    /// [`Self::applied_port_withdraws`] (#200): on a bounce the deposit
+    /// applies no `add_items` and skips the wake, reporting here instead
+    /// of committing a cross-item phantom. Filled during
+    /// `run_closed_tick_core_wave` (the wave-head apply), drained once
+    /// per tick by the spatial addon's `post_core`
+    /// (`take_deposit_bounces()` → the server-authoritative
+    /// bounce-react: PUSH carry-home redirect / PULL drop; the client
+    /// drains-and-discards, reacting to the wire `BouncedRedeposit`
+    /// instead), empty at every tick boundary by construction.
+    ///
+    /// `#[rkyv(with = Skip)]` ⇒ excluded from snapshot / save /
+    /// `state_hash` (pure within-tick scratch). The sanity-check assert
+    /// in `SpatialSim::pre_core` enforces "empty at tick start" via
+    /// [`Self::deposit_bounces_len_for_sanity_check`].
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) deposit_bounces: Vec<DepositBounce>,
+    /// Channel-ownership debug counter for
+    /// [`Self::take_deposit_bounces`] (same shape as
+    /// [`Self::applied_port_withdraws_drain_count`]). Reset by
+    /// [`Self::reset_per_tick_drain_counters`].
+    #[cfg(debug_assertions)]
+    #[rkyv(with = rkyv::with::Skip)]
+    deposit_bounces_drain_count: u8,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     #[rkyv(with = rkyv::with::Skip)]
@@ -672,6 +701,11 @@ impl Segment {
             applied_port_withdraws: Vec::new(),
             #[cfg(debug_assertions)]
             applied_port_withdraws_drain_count: 0,
+            // Per-tick deposit-bounce log (#200), sibling of
+            // `applied_port_withdraws`, same lifecycle.
+            deposit_bounces: Vec::new(),
+            #[cfg(debug_assertions)]
+            deposit_bounces_drain_count: 0,
             // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: FlatVecMap::new(),
             factory_to_downstream_belts: FlatVecMap::new(),
@@ -2107,21 +2141,29 @@ impl Segment {
                     {
                         continue;
                     }
-                    // Cross-item-withdrawal guard (withdraw-apply half).
-                    // The supply slot may have been re-typed AFTER this
-                    // flight reserved its cargo but before the pickup
-                    // applies (the enqueue-half guard in
-                    // `reserve_flight_outgoing` only covers re-typing
-                    // before enqueue). `remove_items` is type-blind, so
-                    // committing here would drain the slot's now-different
-                    // stock and deliver it as `item`. Release the stale
-                    // outgoing reservation (which the normal `remove_items`
-                    // would have cleared) and skip the withdraw — no
-                    // cross-item removal, no rebroadcast against the stale
-                    // identity. The far-side delivery still deposits
-                    // `item` (the demander gains phantom items the supplier
-                    // never sourced); fully cancelling the in-flight leg on
-                    // a mid-flight re-type is tracked in #170.
+                    // Cross-item-withdrawal guard (withdraw-apply half) —
+                    // defense-in-depth. `remove_items` is type-blind, so if
+                    // the supply slot were re-typed between this flight
+                    // reserving its cargo and the pickup applying, committing
+                    // would drain the slot's now-different stock and deliver
+                    // it as `item`. Release the stale outgoing reservation and
+                    // skip the withdraw — no cross-item removal, no rebroadcast
+                    // against the stale identity.
+                    //
+                    // This guard ALONE is incomplete: the paired far-side
+                    // `PortDeposit` still fires its `qty`, so a trigger here
+                    // would leave phantom items at the demander. In the
+                    // server-authoritative model the drone scheduler's
+                    // reconfiguration lock suppresses any flight whose withdraw
+                    // would land at/after a scheduled retype (the `[A-D, A]`
+                    // pickup horizon over the FIXED
+                    // `enqueue + drone_pipeline_delay` withdraw stamp), so the
+                    // slot still holds `item` here. Distance-based pickup travel
+                    // or a consumer emitting `PortWithdraw` without that lock
+                    // would reopen it, and need the paired deposit redirected to
+                    // the flight origin or dropped (drone-owns-cargo) — not
+                    // orphaned (the demander side of that model is the deposit
+                    // cross-item guard below).
                     if qty > 0
                         && self
                             .port_state
@@ -2157,8 +2199,8 @@ impl Segment {
                 CoreEffect::PortDeposit {
                     port: cp,
                     station_generation,
+                    item,
                     qty,
-                    ..
                 } => {
                     debug_assert_eq!(
                         cp.segment, self.id,
@@ -2178,6 +2220,37 @@ impl Segment {
                         .station_arrays
                         .station_aba_ok(st, station_generation)
                     {
+                        continue;
+                    }
+                    // Cross-item-deposit guard (deposit-apply half, #200) —
+                    // the demander-side mirror of the `PortWithdraw` arm's
+                    // cross-item guard. `add_items` is type-blind, so if the
+                    // demander slot were re-typed between this flight being
+                    // scheduled and the deposit applying, committing would
+                    // deliver `item` into a slot now holding a different
+                    // type (an item-mix phantom). The ABA gate above already
+                    // handled station REMOVAL/reuse (silent skip); this guard
+                    // handles a still-live-but-RE-TYPED slot. On a bounce:
+                    // do NOT `add_items`, do NOT wake — instead report on the
+                    // transient `deposit_bounces` log so the spatial addon
+                    // can redirect the cargo home (PUSH) or drop it (PULL).
+                    // The "drone owns its cargo in transit" model: a deposit
+                    // is ATTEMPTED at apply against live slot state and
+                    // BOUNCES on failure rather than fabricating items.
+                    if qty > 0
+                        && self
+                            .port_state
+                            .station_arrays
+                            .slot_item_type(st, cp.port.slot)
+                            != Some(item)
+                    {
+                        self.deposit_bounces.push(DepositBounce {
+                            correlation: ee.correlation,
+                            item,
+                            qty,
+                            station: st,
+                            slot: cp.port.slot,
+                        });
                         continue;
                     }
                     self.port_state
@@ -2319,10 +2392,51 @@ impl Segment {
         self.applied_port_withdraws.len()
     }
 
-    /// Reset the per-tick drain counters for the three
+    /// Cross-crate drain of the per-segment per-tick deposit-bounce log
+    /// ([`DepositBounce`] records) filled by the wave-head
+    /// [`Self::apply_due_port_effects`] on a cross-item deposit bounce
+    /// (#200). Called by `factory_drone::SpatialSim::post_core`: the
+    /// **server** reacts (PUSH carry-home redirect / PULL drop); a
+    /// client mirror drains-and-discards (it reacts to the wire
+    /// `BouncedRedeposit`, not this log).
+    ///
+    /// Returns the current Vec and replaces the field with an empty Vec
+    /// — the post-drain invariant is `deposit_bounces.is_empty()`.
+    ///
+    /// **Channel-ownership contract:** at most one orchestrator-side
+    /// caller (composition addon) may drain this channel per orchestrator
+    /// tick; a second tick-time call fires `debug_assert!`. Reset per
+    /// tick by [`Self::reset_per_tick_drain_counters`].
+    pub fn take_deposit_bounces(&mut self) -> Vec<DepositBounce> {
+        #[cfg(debug_assertions)]
+        {
+            self.deposit_bounces_drain_count = self.deposit_bounces_drain_count.saturating_add(1);
+            debug_assert!(
+                self.deposit_bounces_drain_count == 1,
+                "Segment::take_deposit_bounces called {} times this orchestrator tick \
+                 on segment {:?} — channel-ownership contract violated. At most one \
+                 composition addon may drain `deposit_bounces` per tick (see \
+                 CompositionDriver / Addon docs in factory-drone).",
+                self.deposit_bounces_drain_count,
+                self.id
+            );
+        }
+        std::mem::take(&mut self.deposit_bounces)
+    }
+
+    /// Non-destructive length read of the `deposit_bounces` field for the
+    /// `factory_drone::SpatialSim::pre_core` "empty at tick boundary"
+    /// sanity-check (same shape as
+    /// [`Self::applied_port_withdraws_len_for_sanity_check`]).
+    pub fn deposit_bounces_len_for_sanity_check(&self) -> usize {
+        self.deposit_bounces.len()
+    }
+
+    /// Reset the per-tick drain counters for the four
     /// `Segment`-resident channel-ownership debug-asserts
     /// ([`Self::take_port_observables`] +
     /// [`Self::take_applied_port_withdraws`] +
+    /// [`Self::take_deposit_bounces`] +
     /// [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)).
     /// Invoked per-segment by `CompositionDriver::run` at tick start
     /// via
@@ -2333,6 +2447,7 @@ impl Segment {
         {
             self.port_observables_drain_count = 0;
             self.applied_port_withdraws_drain_count = 0;
+            self.deposit_bounces_drain_count = 0;
         }
         self.port_state.reset_per_tick_drain_counters();
     }

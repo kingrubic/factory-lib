@@ -29,7 +29,7 @@
 // API parity — consumers see `factory_drone_protocol::mutation::*`.
 pub use factory_drone::mutation;
 
-pub use factory_drone::{CancelFlightRef, CancelOp};
+pub use factory_drone::{BouncedRedeposit, CancelFlightRef, CancelOp, CargoDropped};
 pub use factory_drone::{CapacityUpdate, ConstructionEvent, DemandExpired, FlightInfo};
 pub use factory_drone::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 
@@ -72,6 +72,16 @@ pub struct DroneSegmentOutputs {
     /// so server and client sweep identically at every
     /// `drone_pipeline_delay`.
     pub demand_expirations: Vec<CancelOp>,
+    /// Server-authoritative cargo carry-home redirects (#200), the
+    /// reaction to a PUSH deposit bounce (mid-flight demander retype).
+    /// Each entry is delivered to every client whose `assigned_worlds`
+    /// covers `origin_seg`'s world; that peer enqueues the
+    /// **byte-identical** redirect `PortDeposit` on `origin_seg` (if held)
+    /// via `SpatialSim::apply_bounced_redeposit`. The op is fully
+    /// self-contained (carries the ABA `station_generation` + `at_tick`),
+    /// so the peer needs no flight row — the `CancelOp` precedent on the
+    /// same lane. Empty on ticks with no bounce. See [`BouncedRedeposit`].
+    pub bounced_redeposits: Vec<BouncedRedeposit>,
 }
 
 /// Per-tick spatial envelope — the
@@ -180,6 +190,17 @@ pub struct SpatialTick {
     /// the affected world (same per-world bucket as `drone_outputs`). Empty
     /// `Arc<[_]>` on ticks with no client-origin ghost apply for the client.
     pub ghost_mutations_applied: Arc<[AppliedGhostMutation]>,
+    /// Per-tick **observational** cargo-drop notifications (#200): cargo
+    /// that left the sim deterministically because no redirect was
+    /// possible (a PULL deposit bounce, or a PUSH redirect re-bounce).
+    /// **No hashed effect** — the drop itself is deterministic by
+    /// omission on every peer (neither re-issues); only this notification
+    /// rides the wire, surfaced as `ClientOutput::CargoDropped` (the
+    /// `ConstructionEvent::GhostBuildFailed` precedent). Filtered
+    /// server-side per client by the affected world (same per-world bucket
+    /// as `drone_outputs`); gated by the same replay cursor (`tick`).
+    /// Empty `Arc<[_]>` on ticks with no drop for the client.
+    pub cargo_dropped: Arc<[CargoDropped]>,
 }
 
 impl SpatialTick {
@@ -201,6 +222,7 @@ impl SpatialTick {
             evicted_suppliers: Arc::from(Vec::new()),
             construction_events: Arc::from(Vec::new()),
             ghost_mutations_applied: Arc::from(Vec::new()),
+            cargo_dropped: Arc::from(Vec::new()),
         }
     }
 }
@@ -558,7 +580,16 @@ impl SpatialTick {
 ///   the ghost-drop is the unconditional handle-match teardown). Wire-only:
 ///   `factory_core::world::SAVE_VERSION` stays 30; `factory_protocol::PROTOCOL_VERSION`
 ///   stays 40.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 31;
+/// - `32`: GH #200 P1 — drone cargo resilience to a mid-flight demander retype.
+///   `DroneSegmentOutputs` gains `bounced_redeposits: Vec<BouncedRedeposit>` (the
+///   server-authoritative PUSH carry-home redirect, conserved-state on the
+///   per-world drone-outputs lane — the `CancelOp` precedent) and `SpatialTick`
+///   gains `cargo_dropped: Arc<[CargoDropped]>` (the **observational** PULL/re-bounce
+///   drop notification, no hashed effect — the `GhostBuildFailed` precedent). Core
+///   stays flight-ignorant: it only makes `PortDeposit` fallible (a transient
+///   `deposit_bounces` log, unsaved). Wire-only: `factory_core::world::SAVE_VERSION`
+///   stays 31; `factory_protocol::PROTOCOL_VERSION` stays 41.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 32;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -616,6 +647,16 @@ mod tests {
         let outputs = DroneSegmentOutputs {
             flights: vec![flight],
             demand_expirations: vec![],
+            bounced_redeposits: vec![BouncedRedeposit {
+                correlation: RequestId::new(2, 5, 99),
+                origin_seg: SegmentId::new(7, 3),
+                station: StationId(11),
+                slot: StationSlotId(0),
+                item: 42,
+                qty: 13,
+                station_generation: factory_types::StationGeneration::ZERO,
+                at_tick: 20,
+            }],
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
@@ -623,6 +664,8 @@ mod tests {
         assert_eq!(rt.flights.len(), 1);
         assert_eq!(rt.demand_expirations.len(), 0);
         assert_eq!(rt.flights[0], flight);
+        assert_eq!(rt.bounced_redeposits.len(), 1);
+        assert_eq!(rt.bounced_redeposits[0], outputs.bounced_redeposits[0]);
     }
 
     #[test]
@@ -636,6 +679,7 @@ mod tests {
             evicted_suppliers: Arc::from(Vec::new()),
             construction_events: Arc::from(Vec::new()),
             ghost_mutations_applied: Arc::from(Vec::new()),
+            cargo_dropped: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -647,6 +691,7 @@ mod tests {
         assert!(archived.evicted_suppliers.is_empty());
         assert!(archived.construction_events.is_empty());
         assert!(archived.ghost_mutations_applied.is_empty());
+        assert!(archived.cargo_dropped.is_empty());
     }
 
     /// Round-trip with a non-empty
@@ -741,10 +786,23 @@ mod tests {
                     placements: vec![(0, GhostId::new(3, 0, 0), 0)],
                 },
             }]),
+            // GH #200 cargo-drop carrier — a non-empty payload pins the new
+            // observational wire field's round-trip.
+            cargo_dropped: Arc::from(vec![CargoDropped {
+                correlation: factory_types::RequestId::new(3, 0, 17),
+                world: WorldId(0),
+                station: StationRef::new(SegmentId::new(3, 0), StationId::new(1)),
+                item: 7,
+                qty: 5,
+            }]),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(rt.tick, 64);
+        assert_eq!(rt.cargo_dropped.len(), 1);
+        assert_eq!(rt.cargo_dropped[0].item, 7);
+        assert_eq!(rt.cargo_dropped[0].qty, 5);
+        assert_eq!(rt.cargo_dropped[0].world, WorldId(0));
         assert_eq!(rt.construction_events.len(), 3);
         assert_eq!(rt.ghost_mutations_applied.len(), 1);
         assert_eq!(rt.ghost_mutations_applied[0].request_id, 5);

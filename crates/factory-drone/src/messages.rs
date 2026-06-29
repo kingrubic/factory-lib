@@ -5,8 +5,8 @@
 
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef,
-    StationSlotId, Ticks, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationGeneration,
+    StationId, StationRef, StationSlotId, Ticks, TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -502,4 +502,102 @@ pub struct CancelFlightRef {
     pub dst_segment: SegmentId,
     pub src_station: StationId,
     pub transport_mode: TransportMode,
+}
+
+// =============================================================================
+// Cargo-bounce wire carriers (#200) — the server-authoritative reaction to a
+// core deposit bounce. Ride the same DroneSegmentOutputs / SpatialTick carriers
+// next to their cancel-lane sibling CancelOp.
+// =============================================================================
+
+/// A **carry-home redirect** op (#200) — the server-authoritative
+/// reaction to a PUSH `DepositBounce` (a mid-flight demander **retype**).
+/// When the deposit bounces at the far demander, the cargo rides home on
+/// the return leg the drone was flying anyway: the server enqueues a
+/// `PortDeposit` back into the flight's **owner** slot (the supplier the
+/// cargo came from) and broadcasts this op so every peer holding the
+/// owner's world enqueues the **byte-identical** redirect.
+///
+/// **Fully self-contained** — it carries everything the deposit's
+/// [`factory_core::drone::CoreEffect::PortDeposit`] needs (the `correlation` +
+/// `station_generation` ABA stamp included), so a peer applies exactly
+/// what the server enqueued with no flight-row read (the
+/// `CancelOp`-self-contained philosophy). The peer enqueues the deposit
+/// on `origin_seg`'s `effect_apply_queue` iff it holds that segment;
+/// per-world delivery (bucketed by `origin_seg`'s world) reaches every
+/// owner-world subscriber, since a world subscription materializes all
+/// its segments.
+///
+/// **`at_tick` is strictly future-stamped** (`max(return_arrival,
+/// decide_tick + 1)`): a 0-tick return leg is legal (co-located
+/// stations), and a same-tick redirect would diverge — the server's
+/// `post_core` enqueue would be a stale key that never fires, while a
+/// peer ingests this op before its paired wave and would fire it the same
+/// tick. The server enqueues locally + emits this op in the *same*
+/// `post_core` with one shared `at_tick`, so the two never diverge.
+///
+/// **Not saved** — the redirect's *effect* already rides the core save
+/// via the owner segment's `effect_apply_queue`; a peer that misses this
+/// op across a save reconverges via the existing mirror resync (like a
+/// missed `CancelOp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct BouncedRedeposit {
+    /// The bounced flight's correlation (`= RequestId`). Carried so peers
+    /// enqueue the redirect `PortDeposit` with the **identical**
+    /// `EnqueuedEffect.correlation` the server used — the effect queue is
+    /// saved/hashed, so a differing correlation would diverge `state_hash`.
+    pub correlation: RequestId,
+    /// The flight's **owner** segment — where the redirect deposit lands
+    /// (the supplier/home the cargo came from; `FlightInfo.src.segment`).
+    pub origin_seg: SegmentId,
+    /// The owner station (`FlightInfo.src.local`).
+    pub station: StationId,
+    /// The owner slot the cargo returns to (`FlightInfo.src_slot`).
+    pub slot: StationSlotId,
+    /// Item type carried home.
+    pub item: ItemType,
+    /// Quantity carried home (unreserved overflow deposit — saturates
+    /// only at `u16::MAX`, never the soft cap).
+    pub qty: u16,
+    /// The owner station's generation at react time, the ABA stamp the
+    /// redirect's `PortDeposit` carries (read once by the server, shared
+    /// by the local enqueue and this op for byte-identity).
+    pub station_generation: StationGeneration,
+    /// The future tick the redirect deposit applies at — `max(return
+    /// arrival, decide_tick + 1)`, the same value the server enqueued
+    /// locally with.
+    pub at_tick: Ticks,
+}
+
+/// An **observational** cargo-drop notification (#200) — the embedder
+/// signal that in-flight cargo left the simulation deterministically (no
+/// redirect was possible). Emitted on a PULL `DepositBounce` (the
+/// demander/home retyped, P1 drops rather than scheduling a new return
+/// flight) and on a PUSH **re-bounce** (the redirect's owner slot was
+/// also retyped — bounded one-hop recursion terminating in a drop).
+///
+/// **No hashed effect** — "drop" is deterministic by omission (neither
+/// peer re-issues, so the cargo simply leaves the sim identically on
+/// both; `state_hash` stays in lockstep). Only this notification rides
+/// the wire (the observational, non-hashed channel — the
+/// `ConstructionEvent::GhostBuildFailed` precedent), so the embedder can
+/// decide drop-vs-disappear (e.g. spawn a ground pickup) without
+/// perturbing determinism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct CargoDropped {
+    /// The dropped flight's correlation (`= RequestId`), for embedder
+    /// correlation to its own flight bookkeeping.
+    pub correlation: RequestId,
+    /// The world the drop is attributed to (the drop station's world) — the
+    /// per-world bucket key for wire delivery.
+    pub world: WorldId,
+    /// The station the drop is attributed to: the flight's owner/home (where
+    /// the deposit bounced) for a PULL bounce or a PUSH re-bounce; the
+    /// demander where the original deposit bounced for a PUSH original whose
+    /// carry-home redirect could not complete (dead owner / flight gone).
+    pub station: StationRef,
+    /// Item type dropped.
+    pub item: ItemType,
+    /// Quantity dropped.
+    pub qty: u16,
 }

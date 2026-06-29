@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use crate::messages::{
-    CancelFlightRef, CancelOp, CapacityUpdate, DemandExpired, FlightDirection, FlightDisposition,
-    FlightInfo,
+    BouncedRedeposit, CancelFlightRef, CancelOp, CapacityUpdate, CargoDropped, DemandExpired,
+    FlightDirection, FlightDisposition, FlightInfo,
 };
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{CoreEffect, CorePort, EffectKind, EnqueuedEffect};
 use factory_core::drone::station::StationSlotOps;
-use factory_core::drone::{DroneError, StationInfo};
+use factory_core::drone::{DepositBounce, DroneError, StationInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
     CommitFailures, CommitResult, ConstructionSpec, DroneCountChange, PendingStationId, Segment,
@@ -29,7 +29,7 @@ use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
     StationGeneration, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
-    TransportMode, WorldId,
+    TransportMode, WorldId, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -656,6 +656,24 @@ pub struct SpatialSim {
     /// per-segment supplier caches inside `pre_core` and cleared there.
     /// Excluded from snapshot/hash/save by construction. Empty on the server.
     pending_wire_evictions: Vec<StationRef>,
+    /// **Non-projected transient scratch** (#200 cargo-bounce carrier, server
+    /// side). This tick's PUSH carry-home redirects decided by the deposit-bounce
+    /// react in `post_core`; stashed for the per-client
+    /// `DroneSegmentOutputs.bounced_redeposits` wire carrier and drained by
+    /// [`Self::take_bounced_redeposits`] after `tick()`. Same non-projected
+    /// lifecycle as `last_capacity_updates` (never crosses a tick boundary,
+    /// excluded from snapshot/hash/save/wire by construction). Only populated on
+    /// the server (`!is_client_mirror`); empty on a mirror (which applies the
+    /// wire op instead of reacting to its own `deposit_bounces` log).
+    last_bounced_redeposits: Vec<BouncedRedeposit>,
+    /// **Non-projected transient scratch** (#200 cargo-drop carrier, server
+    /// side). This tick's observational cargo-drop notifications (a PULL deposit
+    /// bounce or a PUSH redirect re-bounce) decided by the deposit-bounce react in
+    /// `post_core`; stashed for the per-client `SpatialTick.cargo_dropped` wire
+    /// carrier and drained by [`Self::take_cargo_dropped`] after `tick()`. Same
+    /// non-projected lifecycle as `last_capacity_updates`. Only populated on the
+    /// server; empty on a mirror.
+    last_cargo_dropped: Vec<CargoDropped>,
     /// Cross-segment construction-request (ghost) state (GH #189): the
     /// per-world build queue + construction-drone pool. Per-ghost rows
     /// live per-segment on [`SegmentSpatialState`]'s `GhostArrays`.
@@ -723,6 +741,8 @@ impl SpatialSim {
             pending_ghost_placements: Vec::new(),
             last_construction_outputs: ConstructionOutputs::default(),
             pending_add_cancels: Vec::new(),
+            last_bounced_redeposits: Vec::new(),
+            last_cargo_dropped: Vec::new(),
         }
     }
 
@@ -828,6 +848,25 @@ impl SpatialSim {
     /// twice. See the field doc.
     pub fn take_supplier_evictions(&mut self) -> Vec<StationRef> {
         std::mem::take(&mut self.last_supplier_evictions)
+    }
+
+    /// Takes this tick's PUSH carry-home redirects (#200 cargo-bounce carrier).
+    /// The server calls this after `tick()` to build the per-client
+    /// `DroneSegmentOutputs.bounced_redeposits` wire payload (bucketed by
+    /// `origin_seg`'s world). `mem::take` of the non-projected
+    /// `last_bounced_redeposits` scratch — empty on a mirror and if called twice.
+    /// See the field doc.
+    pub fn take_bounced_redeposits(&mut self) -> Vec<BouncedRedeposit> {
+        std::mem::take(&mut self.last_bounced_redeposits)
+    }
+
+    /// Takes this tick's observational cargo-drop notifications (#200 cargo-drop
+    /// carrier). The server calls this after `tick()` to build the per-client
+    /// `SpatialTick.cargo_dropped` wire payload (bucketed by the owner station's
+    /// world). `mem::take` of the non-projected `last_cargo_dropped` scratch —
+    /// empty on a mirror and if called twice. See the field doc.
+    pub fn take_cargo_dropped(&mut self) -> Vec<CargoDropped> {
+        std::mem::take(&mut self.last_cargo_dropped)
     }
 
     /// Stashes wire-carried supplier evictions (GH #180 eviction carrier) for
@@ -2419,6 +2458,176 @@ impl SpatialSim {
              guard."
         );
         self.segment_spatial.get(&id)
+    }
+
+    /// Applies a [`BouncedRedeposit`] (#200): enqueues the carry-home
+    /// redirect `PortDeposit` onto `origin_seg`'s `effect_apply_queue` at
+    /// `op.at_tick`, **iff this peer holds `origin_seg`**. The single
+    /// enqueue path shared by the server (its local enqueue during the
+    /// `post_core` deposit-bounce react) and every client mirror (its wire
+    /// ingest), so both enqueue a **byte-identical** `EnqueuedEffect`
+    /// (`correlation` + `station_generation` carried in the op) and their
+    /// `state_hash` stays in lockstep.
+    ///
+    /// `&self`: it mutates only the target core segment through its
+    /// interior `Arc<Mutex<Segment>>`, never `SpatialSim` state — so a
+    /// shared borrow suffices (the client ingest holds `&mut SpatialSim`
+    /// elsewhere). A partial mirror that does not hold `origin_seg` skips
+    /// silently (the redirect is enqueued wherever the owner world is
+    /// materialized; per-world delivery guarantees an owner-world
+    /// subscriber receives the op). `op.at_tick` is future-stamped by the
+    /// server (`>= decide_tick + 1`), so the enqueue is never a stale key.
+    pub fn apply_bounced_redeposit(&self, core: &Universe, op: &BouncedRedeposit) {
+        let Some(seg_arc) = core.segment_arc(op.origin_seg) else {
+            return; // origin segment not held on this peer — partial mirror
+        };
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
+        seg.port_state_mut().enqueue_effect(
+            op.at_tick,
+            EnqueuedEffect {
+                correlation: op.correlation,
+                effect: CoreEffect::PortDeposit {
+                    port: CorePort {
+                        segment: op.origin_seg,
+                        port: PortId {
+                            station: op.station,
+                            slot: op.slot,
+                        },
+                    },
+                    station_generation: op.station_generation,
+                    item: op.item,
+                    qty: op.qty,
+                },
+            },
+        );
+    }
+
+    /// Server-authoritative reaction to this tick's core deposit bounces
+    /// (#200), run from `post_core` after the scheduler barrier (the
+    /// server holds every segment + the `active_flights` registry). For
+    /// each [`DepositBounce`] drained from the demander segment's
+    /// transient log:
+    ///
+    /// * **PUSH original deposit** (the bounce landed at the non-owner
+    ///   demander) → **carry-home redirect**: enqueue a `PortDeposit` back
+    ///   into the flight's owner slot (the supplier the cargo came from)
+    ///   and broadcast a [`BouncedRedeposit`] so owner-world peers enqueue
+    ///   the identical effect. The cargo rides home on the return leg the
+    ///   drone was already flying.
+    /// * **PULL original deposit** (the bounce landed at the owner/home),
+    ///   **PUSH re-bounce** (the redirect's owner slot was also retyped —
+    ///   the bounce port equals the owner port), a **missing flight**, or
+    ///   a **dead owner slot** → **drop**: emit an observational
+    ///   [`CargoDropped`] (no hashed effect — the drop is deterministic by
+    ///   omission on every peer). The notification is keyed on the bounce's
+    ///   own `(segment, station)` — the owner/home for a PULL bounce or a PUSH
+    ///   re-bounce, or the demander where the bounce was detected for a PUSH
+    ///   original whose redirect could not complete (dead owner / missing
+    ///   flight) — so it needs no flight row.
+    ///
+    /// The owner-port comparison (`FlightInfo.src` is always the owner,
+    /// `src_slot` its slot) is the discriminator: a deposit fires at the
+    /// non-owner `dst` only for PUSH, so a bounce away from the owner port
+    /// uniquely identifies a redirectable PUSH original; everything else
+    /// drops, which also bounds the recursion to one hop.
+    fn react_to_deposit_bounces(
+        &mut self,
+        core: &Universe,
+        current_tick: Ticks,
+        mut bounces: Vec<(SegmentId, DepositBounce)>,
+    ) {
+        // Determinism: `bounce_sink` was filled in non-deterministic
+        // worker-grab order by the parallel post-gen visit. Sort by the
+        // per-flight `correlation` (a `RequestId`, unique per flight ⇒ a total
+        // order over this tick's bounces) so the redirect enqueue order — and
+        // hence the hashed `effect_apply_queue` Vec order when two redirects
+        // share one `(origin_seg, at_tick)` bucket — is reproducible across
+        // runs and the sequential-vs-parallel parity oracle. The same sort
+        // pins the (observational) `cargo_dropped`/`bounced_redeposits` wire
+        // order. (Mirrors the post-gen visit's "sort before hashing" rule.)
+        bounces.sort_by_key(|(_, b)| b.correlation);
+        let mut redeposits: Vec<BouncedRedeposit> = Vec::new();
+        let mut drops: Vec<CargoDropped> = Vec::new();
+        for (bounce_seg, bounce) in bounces {
+            // Resolve the bounced flight (copy `FlightInfo` out — it is `Copy`
+            // — so the `active_flights` shared borrow ends before the `&mut
+            // self` field writes after the loop). The server holds every
+            // flight; the registry entry survives until `return_tick` (+
+            // margin). Lookup by the unique `request_id` is order-independent.
+            let redirect = self
+                .active_flights
+                .values()
+                .find(|af| af.flight.request_id == bounce.correlation)
+                .map(|af| af.flight)
+                .filter(|flight| {
+                    // Redirect only a PUSH original deposit (bounce at the
+                    // non-owner demander). PULL (bounce at owner) and a PUSH
+                    // re-bounce (bounce port == owner port) drop.
+                    flight.direction == FlightDirection::Push
+                        && (bounce_seg, bounce.station, bounce.slot)
+                            != (flight.src.segment, flight.src.local, flight.src_slot)
+                });
+            if let Some(flight) = redirect {
+                let origin_seg = flight.src.segment; // owner segment
+                // Read the owner station's current generation (the ABA stamp
+                // the redirect carries) — but ONLY if the owner slot is still
+                // LIVE. `generation(idx)` returns `Some` even for a
+                // tombstoned-but-in-bounds slot, so gate on `is_valid` first:
+                // redirecting to a dead owner would silently ABA-skip at apply
+                // (lost cargo, no notification). A dead owner falls through to
+                // a drop instead, conserving the invariant.
+                let owner_gen = core.segment_arc(origin_seg).and_then(|arc| {
+                    let seg = arc.lock().expect("segment lock poisoned");
+                    let arrays = seg.port_state().station_arrays();
+                    if arrays.is_valid(flight.src.local) {
+                        arrays.generation(flight.src.local.idx())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(station_generation) = owner_gen {
+                    // Future-stamp ONCE (`later(return arrival, now + 1)`,
+                    // serial-tick-safe); a 0-tick return leg would otherwise
+                    // make the redirect same-tick and diverge (server enqueue
+                    // stale, client ingest fires). Local enqueue + the op share
+                    // this value.
+                    let at_tick = tick_later(flight.return_tick, current_tick.wrapping_add(1));
+                    let op = BouncedRedeposit {
+                        correlation: bounce.correlation,
+                        origin_seg,
+                        station: flight.src.local,
+                        slot: flight.src_slot,
+                        item: bounce.item,
+                        qty: bounce.qty,
+                        station_generation,
+                        at_tick,
+                    };
+                    // Enqueue locally through the SAME path the client wire
+                    // ingest uses, then broadcast the op.
+                    self.apply_bounced_redeposit(core, &op);
+                    redeposits.push(op);
+                    continue;
+                }
+                // Owner slot dead/OOB (removal since dispatch) — fall through
+                // to drop.
+            }
+            // Drop: emit the observational notification keyed on the bounce
+            // site. That is the owner station for a PULL bounce and a PUSH
+            // re-bounce; for a PUSH original whose redirect could not complete
+            // (owner dead/OOB, or the flight is gone) it is the demander where
+            // the bounce was detected — the only live reference left.
+            if let Some(world) = core.world_for_segment(bounce_seg) {
+                drops.push(CargoDropped {
+                    correlation: bounce.correlation,
+                    world,
+                    station: StationRef::new(bounce_seg, bounce.station),
+                    item: bounce.item,
+                    qty: bounce.qty,
+                });
+            }
+        }
+        self.last_bounced_redeposits = redeposits;
+        self.last_cargo_dropped = drops;
     }
 
     /// Schedules a self-contained [`CancelOp`] for
@@ -6260,6 +6469,16 @@ impl crate::composition::Addon for SpatialSim {
                  (len={applied_port_withdraws_len}) — last tick's post_core didn't drain it, \
                  OR a new pusher leaked",
             );
+            // The #200 deposit-bounce log shares that lifecycle (filled by
+            // the wave-head apply on a cross-item bounce, drained by this
+            // addon's `post_core`) and the same tick-boundary invariant.
+            let deposit_bounces_len = seg.deposit_bounces_len_for_sanity_check();
+            debug_assert!(
+                deposit_bounces_len == 0,
+                "Segment.deposit_bounces non-empty at tick start for segment {seg_id:?} \
+                 (len={deposit_bounces_len}) — last tick's post_core didn't drain it, \
+                 OR a new pusher leaked",
+            );
         }
 
         // (Wake-trace ambient tick: owned by `CompositionDriver::run`,
@@ -6563,8 +6782,23 @@ impl crate::composition::Addon for SpatialSim {
         // contract; this visit touches only segment + segment-spatial
         // state. Mirrors run the same visit (a 1-worker pool
         // degenerates to today's sequential order).
+        //
+        // #200 deposit-bounce drain: every segment's transient
+        // `deposit_bounces` log MUST be drained exactly once per tick
+        // (the channel-ownership + empty-at-boundary contracts), on the
+        // server AND on mirrors. The SERVER collects them into
+        // `bounce_sink` for the post-barrier react below (it needs the
+        // `active_flights` registry + every segment, which it only has
+        // after the scheduler barrier); a mirror drains-and-discards
+        // (`collect_bounces == false`) — it reacts to the wire
+        // `BouncedRedeposit` op instead. Bounces are rare (only on a
+        // mid-flight retype), so the `Mutex` is near-uncontended and only
+        // locked when a segment actually bounced.
+        let collect_bounces = !self.is_client_mirror;
+        let bounce_sink: Mutex<Vec<(SegmentId, DepositBounce)>> = Mutex::new(Vec::new());
         {
             let _span = info_span!("segment_post_gen").entered();
+            let bounce_sink = &bounce_sink;
             let segment_spatial = &self.segment_spatial;
             let transport_cost_registry = &self.transport_cost_registry;
             let network_config_ids = &self.network_config_ids;
@@ -6582,6 +6816,17 @@ impl crate::composition::Addon for SpatialSim {
                 // live (no captured values in the log), so it needs the
                 // port + power borrows.
                 let applied_port_withdraws = segment.take_applied_port_withdraws();
+                // Drain this segment's #200 deposit-bounce log (always —
+                // the channel contract requires exactly one drain per tick
+                // on every peer). The server stashes any bounces for the
+                // post-barrier react; a mirror discards them.
+                let deposit_bounces = segment.take_deposit_bounces();
+                if collect_bounces && !deposit_bounces.is_empty() {
+                    bounce_sink
+                        .lock()
+                        .expect("bounce sink poisoned")
+                        .extend(deposit_bounces.into_iter().map(|b| (seg_id, b)));
+                }
                 // Drain the `Segment.port_observables` **tick-time**
                 // wake channel. The commit-time half is
                 // separate and drains synchronously inside
@@ -6674,6 +6919,25 @@ impl crate::composition::Addon for SpatialSim {
         // has an in-flight job to serialize. No-op on client mirrors
         // (no hand-off happened).
         self.recv_scheduler_outputs();
+
+        // ---- #200 deposit-bounce react (server only). Run AFTER the
+        // scheduler barrier so the server has exclusive access to its
+        // `active_flights` registry and every segment (the worker is
+        // parked). For each cross-item deposit bounce drained above:
+        // PUSH original → carry-home redirect (local enqueue + a
+        // `BouncedRedeposit` op for owner-world peers); PULL / re-bounce /
+        // missing-flight → an observational `CargoDropped`. `current_tick`
+        // is the decide tick N; the redirect future-stamps `>= N + 1`.
+        // A mirror never reaches here (`collect_bounces == false` left the
+        // sink empty); it applies the wire op in its drone-outputs ingest.
+        if collect_bounces {
+            // Always call (it ASSIGNS the per-tick scratch buffers, like
+            // `last_construction_outputs`), so they hold only this tick's
+            // decisions — empty on a no-bounce tick — and never cross a
+            // tick boundary even if the server skipped a drain.
+            let bounces = bounce_sink.into_inner().expect("bounce sink poisoned");
+            self.react_to_deposit_bounces(core, current_tick, bounces);
+        }
     }
 }
 

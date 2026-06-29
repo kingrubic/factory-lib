@@ -1098,6 +1098,11 @@ impl<'a> ServerAddons<'a> {
         // per-client complement filter below (the removal dual of
         // `capacity_updates`).
         let evicted_suppliers = self.spatial.take_supplier_evictions();
+        // #200 cargo-bounce carriers: this tick's PUSH carry-home redirects
+        // (ride the per-world drone-outputs lane) and observational
+        // cargo-drop notifications (ride `SpatialTick.cargo_dropped`).
+        let bounced_redeposits = self.spatial.take_bounced_redeposits();
+        let cargo_dropped = self.spatial.take_cargo_dropped();
         let world_member_networks = if capacity_updates.is_empty() {
             BTreeMap::new()
         } else {
@@ -1161,7 +1166,22 @@ impl<'a> ServerAddons<'a> {
         // Pre-bucket drone outputs by owning world once per tick. Per-client
         // fan-out below just flattens the buckets for each client's
         // `assigned_worlds`.
-        let drone_buckets = bucket_drone_outputs_by_world(universe, &network_outputs);
+        let drone_buckets =
+            bucket_drone_outputs_by_world(universe, &network_outputs, &bounced_redeposits);
+
+        // #200 cargo-drop carrier: bucket the observational notifications by
+        // the owner station's world (carried on each `CargoDropped`), same
+        // per-world Arc-bucket shape as `construction_buckets`.
+        let cargo_dropped_buckets: BTreeMap<WorldId, Arc<[factory_drone::CargoDropped]>> = {
+            let mut by_world: BTreeMap<WorldId, Vec<factory_drone::CargoDropped>> = BTreeMap::new();
+            for cd in &cargo_dropped {
+                by_world.entry(cd.world).or_default().push(*cd);
+            }
+            by_world
+                .into_iter()
+                .map(|(w, v)| (w, Arc::<[_]>::from(v)))
+                .collect()
+        };
 
         let mut frames: BTreeMap<ClientHandle, Vec<(AddonTag, AlignedVec)>> = BTreeMap::new();
         for (&client, state) in &server.clients {
@@ -1211,6 +1231,11 @@ impl<'a> ServerAddons<'a> {
             let ghost_for_client: Arc<[factory_drone::mutation::AppliedGhostMutation]> =
                 arc_for_assigned_worlds(&ghost_buckets, &state.assigned_worlds);
 
+            // Per-client cargo-drop notifications (#200), same per-world
+            // bucket/filter shape as the construction events.
+            let cargo_dropped_for_client: Arc<[factory_drone::CargoDropped]> =
+                arc_for_assigned_worlds(&cargo_dropped_buckets, &state.assigned_worlds);
+
             let spatial_tick = SpatialTick {
                 tick: current,
                 drone_outputs,
@@ -1220,6 +1245,7 @@ impl<'a> ServerAddons<'a> {
                 evicted_suppliers: evictions_for_client,
                 construction_events: construction_for_client,
                 ghost_mutations_applied: ghost_for_client,
+                cargo_dropped: cargo_dropped_for_client,
             };
             frames.insert(
                 client,
@@ -6047,6 +6073,11 @@ struct BucketedDroneOutputs {
     demand_expirations: BTreeMap<WorldId, Vec<factory_drone::CancelOp>>,
     /// Broadcast-per-flight `FlightInfo` payloads.
     flights: BTreeMap<WorldId, Vec<factory_drone::FlightInfo>>,
+    /// #200 carry-home redirects, bucketed by `origin_seg`'s owning world
+    /// (the single world where the redirect deposit lands). Unlike flights
+    /// / cancels (which fan to both endpoint worlds), a redirect targets
+    /// exactly one segment, so each op lands in exactly one bucket.
+    bounced_redeposits: BTreeMap<WorldId, Vec<factory_drone::BouncedRedeposit>>,
 }
 
 /// Pre-buckets [`NetworkOutputs`] by owning
@@ -6055,6 +6086,7 @@ struct BucketedDroneOutputs {
 fn bucket_drone_outputs_by_world(
     universe: &Universe,
     network_outputs: &NetworkOutputs,
+    bounced_redeposits: &[factory_drone::BouncedRedeposit],
 ) -> BucketedDroneOutputs {
     let mut flights: BTreeMap<WorldId, Vec<factory_drone::FlightInfo>> = BTreeMap::new();
     for flight in &network_outputs.flights {
@@ -6100,9 +6132,21 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
+    // #200 carry-home redirects: bucket by `origin_seg`'s world (the single
+    // world where the redirect deposit lands). A redirect whose origin
+    // segment has no owning world (removed) is dropped — fail-closed, the
+    // cargo's effect was already enqueued server-locally regardless.
+    let mut bounced: BTreeMap<WorldId, Vec<factory_drone::BouncedRedeposit>> = BTreeMap::new();
+    for op in bounced_redeposits {
+        if let Some(w) = universe.world_for_segment(op.origin_seg) {
+            bounced.entry(w).or_default().push(*op);
+        }
+    }
+
     BucketedDroneOutputs {
         demand_expirations,
         flights,
+        bounced_redeposits: bounced,
     }
 }
 
@@ -6269,9 +6313,19 @@ fn filter_drone_outputs_for_client(
             }
         }
     }
+    // #200 carry-home redirects. Each op is bucketed under exactly one
+    // world (`origin_seg`'s), so flattening over the client's distinct
+    // `assigned_worlds` yields each op at most once — no dedup needed.
+    let mut bounced_redeposits: Vec<factory_drone::BouncedRedeposit> = Vec::new();
+    for w in assigned_worlds {
+        if let Some(b) = buckets.bounced_redeposits.get(w) {
+            bounced_redeposits.extend_from_slice(b);
+        }
+    }
     DroneSegmentOutputs {
         flights,
         demand_expirations,
+        bounced_redeposits,
     }
 }
 
@@ -9820,7 +9874,7 @@ mod tests {
             ..Default::default()
         };
 
-        let buckets = bucket_drone_outputs_by_world(&universe, &outputs);
+        let buckets = bucket_drone_outputs_by_world(&universe, &outputs, &[]);
         let both = filter_drone_outputs_for_client(&buckets, &[world_a, world_b]);
         assert_eq!(
             both.demand_expirations.len(),
@@ -9833,6 +9887,62 @@ mod tests {
             2,
             "a single-world client receives exactly its worlds' cancels"
         );
+    }
+
+    /// #200: a `BouncedRedeposit` is bucketed under `origin_seg`'s world and
+    /// delivered to exactly the clients subscribed to that world — the
+    /// partial-mirror carry-home guarantee. A supplier-only mirror holding
+    /// `origin_seg`'s world receives the redirect op (and enqueues the
+    /// byte-identical deposit); a mirror of only the OTHER world does not.
+    #[test]
+    fn bounced_redeposit_routes_to_origin_world_only() {
+        use factory_drone::BouncedRedeposit;
+        use factory_types::{RequestId, StationGeneration, StationId, StationSlotId};
+
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(factory_spatial::WorldCoords::default());
+        let world_b = universe.add_world(factory_spatial::WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = universe
+            .add_segment(
+                world_a,
+                SegmentBuilder::new()
+                    .storage(10, cfg)
+                    .build_for_world(&universe, world_a),
+            )
+            .unwrap();
+        let _seg_b = universe
+            .add_segment(
+                world_b,
+                SegmentBuilder::new()
+                    .storage(10, cfg)
+                    .build_for_world(&universe, world_b),
+            )
+            .unwrap();
+
+        // Redirect home to seg_a (world_a).
+        let redirect = BouncedRedeposit {
+            correlation: RequestId::from_segment(seg_a, 1),
+            origin_seg: seg_a,
+            station: StationId::new(0),
+            slot: StationSlotId(0),
+            item: 7,
+            qty: 5,
+            station_generation: StationGeneration::ZERO,
+            at_tick: 42,
+        };
+        let outputs = NetworkOutputs::default();
+        let buckets = bucket_drone_outputs_by_world(&universe, &outputs, &[redirect]);
+
+        // A client in world_a (the supplier/origin world) receives the op...
+        let in_origin = filter_drone_outputs_for_client(&buckets, &[world_a]);
+        assert_eq!(in_origin.bounced_redeposits.len(), 1);
+        assert_eq!(in_origin.bounced_redeposits[0], redirect);
+        // ...even when it is a SUPPLIER-ONLY mirror that does not hold world_b
+        // (the demander world where the bounce actually occurred).
+        // A client of only the other world receives nothing.
+        let other_only = filter_drone_outputs_for_client(&buckets, &[world_b]);
+        assert!(other_only.bounced_redeposits.is_empty());
     }
 
     // =========================================================================

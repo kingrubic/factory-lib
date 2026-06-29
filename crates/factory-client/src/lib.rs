@@ -181,7 +181,7 @@ use std::sync::Arc;
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame};
 use factory_core::world::{Universe, UniverseContext};
 use factory_dimensional_storage::{DimensionalPoolMirror, DimensionalWireError};
-use factory_drone::{ConstructionEvent, GhostId, SPATIAL_ADDON_TAG, SpatialSim};
+use factory_drone::{CargoDropped, ConstructionEvent, GhostId, SPATIAL_ADDON_TAG, SpatialSim};
 use factory_drone_protocol::{
     CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
@@ -487,6 +487,22 @@ pub enum ClientOutput {
         ghost_id: factory_drone::GhostId,
         reason: factory_drone::GhostBuildFailureReason,
     },
+    /// In-flight drone cargo left the simulation deterministically (#200) —
+    /// **observational**. A PULL delivery bounced (the demander/home slot was
+    /// retyped mid-flight) or a PUSH carry-home redirect re-bounced (the owner
+    /// slot was also retyped); P1 drops the cargo rather than scheduling a new
+    /// return flight. The drop itself is on the deterministic path (omission of
+    /// re-issue on every peer); this only notifies the embedder, which decides
+    /// drop-vs-disappear (e.g. spawn a ground pickup). Never a hashed effect.
+    CargoDropped {
+        correlation: factory_types::RequestId,
+        /// The station the drop is attributed to: the flight's owner/home for
+        /// a PULL bounce or a PUSH re-bounce; the demander where the original
+        /// deposit bounced when a PUSH carry-home redirect could not complete.
+        station: factory_types::StationRef,
+        item: factory_types::ItemType,
+        qty: u16,
+    },
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
     /// Local per-world hash diverged from an authoritative checksum
@@ -746,6 +762,15 @@ pub struct SimState {
     /// [`Self::ghost_add_handles`]. Cleared at every site that clears
     /// `pending_drone_ingest` (full resync / context-install / disconnect).
     pub(crate) pending_construction_ingest: Option<(Ticks, Arc<[ConstructionEvent]>)>,
+    /// Wire-carried cargo-drop notifications (#200), stashed under the SAME
+    /// replay gate + at the SAME `ReceiveAddonTick` as
+    /// [`Self::pending_construction_ingest`] and drained at the SAME
+    /// post-mutation point in `tick_sim_inner`, surfaced as
+    /// [`ClientOutput::CargoDropped`]. Purely observational (no hashed effect),
+    /// so its only job is to reach the embedder. Cleared at every site that
+    /// clears `pending_drone_ingest` (full resync / context-install /
+    /// disconnect).
+    pub(crate) pending_cargo_dropped: Option<(Ticks, Arc<[CargoDropped]>)>,
     /// **Client mirror of the construction-bridge linkage** (GH #189):
     /// born-config `Add` handle → the ghost it builds, learned from the
     /// broadcast `GhostCommitting`. Used for handle-match teardown: when the
@@ -889,6 +914,7 @@ impl NetworkedClient {
                 pending_capacity_updates: None,
                 pending_supplier_evictions: None,
                 pending_construction_ingest: None,
+                pending_cargo_dropped: None,
                 ghost_add_handles: std::collections::HashMap::new(),
                 pending_ghost_mapping_crosscheck: Vec::new(),
             },
@@ -935,6 +961,7 @@ impl NetworkedClient {
                 pending_capacity_updates: None,
                 pending_supplier_evictions: None,
                 pending_construction_ingest: None,
+                pending_cargo_dropped: None,
                 ghost_add_handles: std::collections::HashMap::new(),
                 pending_ghost_mapping_crosscheck: Vec::new(),
             },
@@ -1536,6 +1563,7 @@ impl NetworkedClient {
                 // session-scoped `add_handle → ghost` link map (the mirror's
                 // ghost rows + build queue are rebuilt from the resync carriers).
                 self.sim_state.pending_construction_ingest = None;
+                self.sim_state.pending_cargo_dropped = None;
                 self.sim_state.ghost_add_handles.clear();
                 self.sim_state.pending_ghost_mapping_crosscheck.clear();
             }
@@ -1923,6 +1951,7 @@ impl NetworkedClient {
             spatial.capacity_updates,
             spatial.evicted_suppliers,
             spatial.construction_events,
+            spatial.cargo_dropped,
         );
         // Stash the per-world SPATIAL checksums
         // for the post-sync desync-detection loop to fold in alongside
@@ -2395,6 +2424,21 @@ pub fn tick_sim_inner(
         }
     }
 
+    // #200 cargo-drop carrier: surface this tick's observational drop
+    // notifications (PULL bounce / PUSH re-bounce) to the embedder. Purely
+    // observational — the drop itself is deterministic by omission (the
+    // redirect simply wasn't enqueued on any peer), so this only notifies.
+    if let Some((_server_tick, drops)) = sim_state.pending_cargo_dropped.take() {
+        for drop in drops.iter() {
+            build_failures.push(ClientOutput::CargoDropped {
+                correlation: drop.correlation,
+                station: drop.station,
+                item: drop.item,
+                qty: drop.qty,
+            });
+        }
+    }
+
     let tick = host.universe().current_tick();
     build_failures.push(ClientOutput::TickCompleted { tick });
     build_failures
@@ -2451,6 +2495,7 @@ fn apply_drone_outputs(
     capacity_updates: Arc<[CapacityUpdate]>,
     evicted_suppliers: Arc<[StationRef]>,
     construction_events: Arc<[ConstructionEvent]>,
+    cargo_dropped: Arc<[CargoDropped]>,
 ) {
     if server_tick <= sim_state.last_drone_apply_tick {
         warn!(
@@ -2503,6 +2548,15 @@ fn apply_drone_outputs(
         server_tick
     );
     sim_state.pending_construction_ingest = Some((server_tick, construction_events));
+    // #200 cargo-drop carrier: stash this tick's observational drop
+    // notifications under the SAME accept decision (same overwrite tripwire as
+    // the other carriers).
+    debug_assert!(
+        sim_state.pending_cargo_dropped.is_none(),
+        "pending_cargo_dropped overwritten at tick {} (paired-protocol invariant)",
+        server_tick
+    );
+    sim_state.pending_cargo_dropped = Some((server_tick, cargo_dropped));
 }
 
 /// Routes a stashed drone/spatial bundle into the per-segment apply
@@ -2554,6 +2608,17 @@ fn ingest_drone_outputs(
     // cancellations at every `drone_pipeline_delay`.
     for cancel in outputs.demand_expirations {
         spatial.queue_cancel(cancel);
+    }
+
+    // #200 carry-home redirects: enqueue the redirect `PortDeposit` on
+    // `origin_seg` (if this peer holds it) via the SAME path the server's
+    // bounce-react used locally — the op carries the ABA stamp + future
+    // `at_tick`, so server and client enqueue a byte-identical effect and
+    // their `state_hash` stays in lockstep. A partial mirror that doesn't
+    // hold `origin_seg` skips silently (per-world delivery guarantees an
+    // owner-world subscriber applies it).
+    for redeposit in &outputs.bounced_redeposits {
+        spatial.apply_bounced_redeposit(core, redeposit);
     }
 }
 
@@ -3120,6 +3185,8 @@ pub fn handle_welcome_inner(
     // session-scoped `add_handle → ghost` link map (the mirror's ghost
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
+    // #200: drop the stale per-tick cargo-drop notification stash too.
+    sim_state.pending_cargo_dropped = None;
     sim_state.ghost_add_handles.clear();
     sim_state.pending_ghost_mapping_crosscheck.clear();
 
@@ -3824,6 +3891,8 @@ pub fn handle_universe_context_inner(
     // session-scoped `add_handle → ghost` link map (the mirror's ghost
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
+    // #200: drop the stale per-tick cargo-drop notification stash too.
+    sim_state.pending_cargo_dropped = None;
     sim_state.ghost_add_handles.clear();
     sim_state.pending_ghost_mapping_crosscheck.clear();
     // Wholesale-clear overlay + pending constructions on a
@@ -3895,6 +3964,8 @@ pub fn handle_spatial_universe_context_inner(
     // session-scoped `add_handle → ghost` link map (the mirror's ghost
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
+    // #200: drop the stale per-tick cargo-drop notification stash too.
+    sim_state.pending_cargo_dropped = None;
     sim_state.ghost_add_handles.clear();
     sim_state.pending_ghost_mapping_crosscheck.clear();
     vec![]
@@ -4925,6 +4996,8 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     // session-scoped `add_handle → ghost` link map (the mirror's ghost
     // rows + build queue are rebuilt from the resync carriers).
     sim_state.pending_construction_ingest = None;
+    // #200: drop the stale per-tick cargo-drop notification stash too.
+    sim_state.pending_cargo_dropped = None;
     sim_state.ghost_add_handles.clear();
     sim_state.pending_ghost_mapping_crosscheck.clear();
     vec![]
