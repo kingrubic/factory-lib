@@ -16,14 +16,25 @@ use crate::messages::{CancelFlightRef, FlightDirection};
 
 /// Parameters for initiating a drone flight.
 ///
-/// `direction` selects the owner endpoint: `Push` → owner == `from_station`
-/// (supplier dispatches); `Pull` → owner == `to_station` (demander
-/// dispatches). The owner station is derived rather than stored — see
+/// **Every flight is a round-trip** — the drone departs the owner (drone
+/// home), travels to the far endpoint, and returns to the owner. There are
+/// no one-way bookings; `travel_ticks` is the one-way leg and the return is
+/// scheduled on arrival.
+///
+/// **Cargo-flow naming:** `from_station` is always the supplier (cargo
+/// pickup) and `to_station` always the demander (cargo delivery),
+/// regardless of direction. The owner endpoint is *derived* from
+/// `direction`, not stored: `Push` → owner == `from_station` (supplier
+/// dispatches); `Pull` → owner == `to_station` (demander dispatches). See
 /// [`FlightArrays`] field documentation.
 pub struct FlightRequest {
     pub request_id: RequestId,
     pub direction: FlightDirection,
+    /// Supplier station — where cargo is picked up (always, regardless of
+    /// direction). May or may not be the owner; see the type doc.
     pub from_station: StationRef,
+    /// Demander station — where cargo is delivered (always, regardless of
+    /// direction). May or may not be the owner; see the type doc.
     pub to_station: StationRef,
     pub item_type: ItemType,
     pub quantity: u16,
@@ -197,13 +208,16 @@ pub struct CompletedFlight {
     /// demand identifier for wire-ingest pending-request
     /// revalidation (`docs/claude/drone-subsystem.md` §6).
     pub request_id: RequestId,
-    /// Source station of the trip (the supplier, regardless of direction).
+    /// Where cargo is picked up — always the supplier, regardless of
+    /// direction. NOT the trip origin: the drone's round-trip departs from
+    /// and returns to the *owner*, which is `from_station` for `Push` and
+    /// `to_station` for `Pull` (see `direction`).
     pub from_station: StationRef,
-    /// Destination station of the trip (the demander, regardless of
-    /// direction).
+    /// Where cargo is delivered — always the demander, regardless of
+    /// direction.
     pub to_station: StationRef,
-    /// Cargo direction. Owner station is derived: `Push` → `from_station`,
-    /// `Pull` → `to_station`.
+    /// Cargo direction. The owner (drone home) is derived: `Push` →
+    /// `from_station`, `Pull` → `to_station`.
     pub direction: FlightDirection,
     /// Item type delivered.
     pub item_type: ItemType,
