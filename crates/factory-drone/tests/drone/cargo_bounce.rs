@@ -177,6 +177,74 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
     );
 }
 
+/// Save-in-window (design §12 / §6): the PUSH carry-home redirect rides the
+/// **core** `effect_apply_queue` save, so a save/restore taken AFTER the
+/// bounce+react (redirect enqueued) but BEFORE the return must still land the
+/// cargo home — verifying §6's "save is free" claim for the redirect.
+#[test]
+fn push_redirect_survives_save_restore_in_window() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+        setup_two_segment_pair(2000, 8);
+    station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(supplier_seg, StationId::new(0)),
+        StationSlotId(0),
+        50,
+    );
+
+    let dispatch_tick = universe.current_tick() + 3;
+    let delivery_tick = dispatch_tick + 5;
+    let return_tick = delivery_tick + 2;
+    let flight = FlightInfo {
+        flight_id: FlightId(1),
+        request_id: RequestId::from_segment(supplier_seg, 1),
+        network_id: DroneNetworkId(0),
+        src: StationRef::new(supplier_seg, StationId::new(0)),
+        dst: StationRef::new(demander_seg, StationId::new(0)),
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
+        item_type: ITEM_A,
+        quantity: 7,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: GlobalPosition::at_origin(0, 0),
+        dst_pos: GlobalPosition::at_origin(100, 0),
+        energy_cost: 200,
+        dispatch_tick,
+        dst_arrival_tick: delivery_tick,
+        return_tick,
+    };
+    spatial.enqueue_flight_events(&universe, &flight);
+    retype_slot0(&mut universe, &mut spatial, demander_seg, ITEM_B);
+
+    // Tick through delivery: the deposit bounces; the react enqueues the
+    // redirect at `return_tick` on the supplier (in the core effect queue).
+    tick_through(&mut universe, &mut spatial, delivery_tick);
+    assert_eq!(
+        slot_count(&universe, supplier_seg, StationId::new(0)),
+        43,
+        "fixture: supplier debited, redirect pending (not yet applied)",
+    );
+
+    // SAVE at the in-window tick boundary, then RESTORE into a fresh paired sim
+    // (the redirect rides the core `effect_apply_queue` half of the save).
+    let bytes = spatial.to_save_bytes(&universe).expect("save");
+    let (mut universe, mut spatial) = SpatialSim::from_save_bytes(&bytes).expect("restore");
+
+    // Tick the RESTORED sim through the return: the saved redirect still fires.
+    tick_through(&mut universe, &mut spatial, return_tick);
+    assert_eq!(
+        slot_count(&universe, supplier_seg, StationId::new(0)),
+        50,
+        "the redirect survived the save and landed home (conserved across restore)",
+    );
+    assert_eq!(
+        slot_count(&universe, demander_seg, StationId::new(0)),
+        0,
+        "demander (still retyped) never received the cargo",
+    );
+}
+
 /// PULL demander-retype → drop. For PULL the demander IS the owner/home;
 /// the deposit fires (and bounces) at the owner on the return leg, so P1
 /// drops the cargo and emits an observational `CargoDropped`. The pickup

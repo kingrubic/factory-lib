@@ -584,22 +584,28 @@ pub struct SpatialSim {
     /// boundary — the worker is always joined before `tick()` returns
     /// (so saves never have an in-flight job). Runtime-only.
     scheduler_job_in_flight: bool,
-    /// (#172 P2) Server-only supplier-endpoint reconfiguration locks the drone
-    /// scheduler honors, keyed
+    /// (#174) Server-only supplier-endpoint reconfiguration locks, keyed
     /// `(StationRef, StationSlotId, ScheduledMutationHandle)`. Installed at
-    /// schedule-accept ([`Self::install_reconfig_lock`]); flattened per job at
-    /// the `pre_core` hand-off (which also lazy-prunes the now-closed ones,
-    /// [`Self::snapshot_active_locks`]); removed by handle on cancel
-    /// ([`Self::remove_reconfig_locks_for_handle`]) and per station on station
-    /// removal ([`Self::consume_structural`]). Apply (success OR failure) needs
+    /// schedule-accept ([`Self::install_reconfig_lock`]); lazy-pruned at the
+    /// `pre_core` hand-off ([`Self::prune_closed_reconfig_locks`]); removed by
+    /// handle on cancel ([`Self::remove_reconfig_locks_for_handle`]) and per
+    /// station on station removal ([`Self::consume_structural`]). Read by the
+    /// #174 player-mutation accept-gate
+    /// ([`Self::station_slot_reconfig_pending`] /
+    /// [`Self::station_reconfig_pending`]); the #172 P2-b drone-scheduler gate
+    /// that also read this store was removed in #200 P2b (a mid-flight supplier
+    /// retype is now caught by the withdraw-bounce backstop, not suppressed
+    /// ahead of time). Apply (success OR failure) needs
     /// no explicit hook: by the reconfig's apply tick the lazy-prune has
     /// already dropped the lock (its window has passed).
     ///
     /// **Runtime-only, never serialized** (excluded from `spatial_snapshot` /
     /// `state_hash` / `to_save_bytes` / resync by construction, like
-    /// `last_outputs` / `scheduler_worker`): the lock's effect replicates via
-    /// the suppressed wire flights, so it needs no client/hash plumbing.
-    /// Always empty on a client mirror (no scheduler, no installs).
+    /// `last_outputs` / `scheduler_worker`): the #174 accept-gate is a
+    /// server-only decision whose result rides the wire as the batch's
+    /// `reconfig_rejected` skip-set, so the lock store itself needs no
+    /// client/hash plumbing. Always empty on a client mirror (no scheduler, no
+    /// installs).
     reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>,
     /// **Non-projected transient scratch** (GH #164 carrier, server side).
     /// This tick's gathered capacity batch (`all_capacity_updates` from
@@ -1960,17 +1966,16 @@ impl SpatialSim {
     ///
     /// **Event-tick contract.**
     ///
-    /// * **Pickup** always fires on the supplier side at
-    ///   `dispatch_tick`. This is the supply commitment: the moment
-    ///   the network's scheduler picks this supplier for this
-    ///   demand, the slot decrements so subsequent capacity
-    ///   broadcasts (and the network's supplier cache) reflect the
-    ///   reduced inventory and the scheduler can't over-match
-    ///   against the same items. For PUSH the drone physically
-    ///   leaves the supplier loaded at this tick; for PULL the
-    ///   drone hasn't reached the supplier yet — `dispatch_tick`
-    ///   here functions as a reservation tick rather than a
-    ///   physical pickup tick.
+    /// * **Pickup** fires on the supplier side when the drone is physically
+    ///   at the supplier (#200 P2c distance-based pickup). The supplier
+    ///   `reserved_outgoing` is taken at commit and held until that physical
+    ///   pickup, so the supplier cache / capacity broadcasts reflect the
+    ///   committed inventory across the whole flight-to-supplier window and
+    ///   the scheduler can't over-match against the same items:
+    ///   * `Push`: owner *is* the supplier, so pickup is at `dispatch_tick`
+    ///     — the drone leaves home loaded.
+    ///   * `Pull`: the supplier is the far endpoint, so pickup is at
+    ///     `dst_arrival_tick` — the drone flies there first, then withdraws.
     ///
     /// * **Delivery** fires on the demander side at the tick the
     ///   drone *physically arrives at the demander with cargo*:
@@ -2649,21 +2654,42 @@ impl SpatialSim {
     /// effect at the same tick `T` — keeping `state_hash` in lockstep.
     ///
     /// `&self`: mutates only the target core segment through its interior
-    /// `Arc<Mutex<Segment>>`. The swept entries are dropped: the mask is
-    /// `[Deposit]` only (no `PortEnergyWithdraw`, so no `reserved_energy` to
-    /// release — the `#[must_use]` contract concerns that case), and the
-    /// demander's `reserved_incoming` is released independently by the flight's
-    /// per-delivery `DeliveryCleanup` (untouched by this core sweep). A partial
-    /// mirror that doesn't hold `demander_seg` never enqueued the deposit, so the
-    /// sweep is a no-op there.
+    /// `Arc<Mutex<Segment>>`. The mask is `[Deposit]` only (no
+    /// `PortEnergyWithdraw`, so no `reserved_energy` to release — the
+    /// `#[must_use]` contract concerns that case), and the demander's
+    /// `reserved_incoming` is released independently by the flight's per-delivery
+    /// `DeliveryCleanup` (untouched by this core sweep). A partial mirror that
+    /// doesn't hold `demander_seg` never enqueued the deposit, so the sweep is a
+    /// no-op there.
+    ///
+    /// **Demander re-wake.** Sweeping the deposit removes the wake the demander
+    /// relied on (`PortDeposit` → `wake_station`). If a deposit was actually
+    /// swept, schedule the demander to wake at `op.deliver_tick` (the
+    /// per-delivery cleanup tick, when its `reserved_incoming` is released) so it
+    /// re-requests — else a still-hungry PUSH demander silently stalls. `min`-wins
+    /// `schedule_wake` so it's a harmless no-op for PULL (already re-woken by
+    /// `Return`) or when an earlier wake is pending. The wake state is hashed, so
+    /// scheduling it here — the shared server-react / client-ingest path — keeps
+    /// both peers in lockstep. Lock order: core segment then spatial (sequential,
+    /// the core lock is released first).
     pub fn apply_withdraw_bounce_sweep(&self, core: &Universe, op: &WithdrawBounceSweep) {
         let Some(seg_arc) = core.segment_arc(op.demander_seg) else {
             return; // demander segment not held on this peer — partial mirror
         };
-        let mut seg = seg_arc.lock().expect("segment lock poisoned");
-        let _swept = seg
-            .port_state_mut()
-            .sweep_effects(op.correlation, &[EffectKind::Deposit]);
+        let swept = {
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            seg.port_state_mut()
+                .sweep_effects(op.correlation, &[EffectKind::Deposit])
+        };
+        if !swept.is_empty()
+            && let Some(spatial_arc) = self.segment_spatial.get(&op.demander_seg)
+        {
+            spatial_arc
+                .lock()
+                .expect("spatial lock poisoned")
+                .station_index_mut()
+                .schedule_wake(op.demander_station, op.deliver_tick);
+        }
     }
 
     /// Server-authoritative reaction to this tick's core withdraw bounces
@@ -2676,21 +2702,28 @@ impl SpatialSim {
     /// Bounces arrive in non-deterministic worker-grab order; sort by
     /// `correlation` (unique per flight) so the local sweep order and the wire
     /// op order are reproducible (the P1 determinism lesson). The flight's
-    /// demander segment is recovered from `active_flights`: PUSH delivers at the
-    /// far demander (`dst`), PULL at the owner/home (`src`).
+    /// demander (segment + station) and the swept deposit's delivery tick are
+    /// recovered from `active_flights`: PUSH delivers at the far demander
+    /// (`dst`) on `dst_arrival_tick`, PULL at the owner/home (`src`) on
+    /// `return_tick`. The op carries them so both peers sweep the deposit AND
+    /// schedule the demander's re-request wake identically (see
+    /// [`Self::apply_withdraw_bounce_sweep`]).
     fn react_to_withdraw_bounces(&mut self, core: &Universe, mut bounces: Vec<CoreCorrelationId>) {
         bounces.sort_unstable();
         let mut sweeps: Vec<WithdrawBounceSweep> = Vec::new();
         for correlation in bounces {
-            let demander_seg = self
+            let demander = self
                 .active_flights
                 .values()
                 .find(|af| af.flight.request_id == correlation)
-                .map(|af| match af.flight.direction {
-                    FlightDirection::Push => af.flight.dst.segment,
-                    FlightDirection::Pull => af.flight.src.segment,
+                .map(|af| {
+                    let f = &af.flight;
+                    match f.direction {
+                        FlightDirection::Push => (f.dst.segment, f.dst.local, f.dst_arrival_tick),
+                        FlightDirection::Pull => (f.src.segment, f.src.local, f.return_tick),
+                    }
                 });
-            let Some(demander_seg) = demander_seg else {
+            let Some((demander_seg, demander_station, deliver_tick)) = demander else {
                 // A withdraw bounce fires at pickup, well before the flight's
                 // return — so the flight is always live in `active_flights`.
                 // Defensive: if it is somehow gone, the paired deposit would
@@ -2704,6 +2737,8 @@ impl SpatialSim {
             let op = WithdrawBounceSweep {
                 correlation,
                 demander_seg,
+                demander_station,
+                deliver_tick,
             };
             // Sweep locally through the SAME path the client wire ingest uses,
             // then broadcast the op.
@@ -2998,9 +3033,11 @@ impl SpatialSim {
                             }
                             // A swept (unfired) `PortWithdraw` means the
                             // drone never picked up the cargo (cancelled before
-                            // `dispatch_tick`), so the items stay in the slot and
-                            // the outgoing reservation must be released — pure
-                            // release, no item removal. Queue-presence is the
+                            // its pickup tick — `dispatch_tick` for PUSH,
+                            // `dst_arrival_tick` for PULL under #200 P2c), so
+                            // the items stay in the slot and the outgoing
+                            // reservation must be released — pure release, no
+                            // item removal. Queue-presence is the
                             // discriminator (same as energy): a FIRED Withdraw
                             // already cleared `reserved_outgoing` via
                             // `remove_items_with_reservation` and is not in the
@@ -3771,19 +3808,21 @@ impl SpatialSim {
     }
 
     // =================================================================
-    // (#172 P2) Supplier reconfiguration locks. Server-only,
-    // non-serialized. Installed at schedule-accept, honored by the drone
-    // scheduler's `fulfill_demand` supplier gate, lazy-pruned at the
+    // (#174) Supplier reconfiguration locks. Server-only, non-serialized.
+    // Installed at schedule-accept, read by the #174 player-mutation
+    // accept-gate (`station_slot_reconfig_pending`), lazy-pruned at the
     // per-tick hand-off, removed on cancel / apply-fail / station-removal.
+    // (The #172 P2-b drone-scheduler gate that also read this store was
+    // removed in #200 P2b — see `docs/claude/reconfiguration-lockout.md`.)
     // =================================================================
 
-    /// (#172 P2) Installs a supplier-endpoint reconfiguration lock for a
+    /// (#174) Installs a supplier-endpoint reconfiguration lock for a
     /// scheduled slot retype. Called at schedule-accept for each resolved
     /// (`Existing`-ref) reconfig op in a scheduled batch; the caller has
     /// already validated the station ref against core. `apply_at_tick` (`A`)
-    /// is the scheduled mutation's apply tick; the scheduler then refuses to
-    /// route a flight sourced from `(station, slot)` while
-    /// `A − drone_pipeline_delay ≤ enqueue_tick ≤ A` (the withdraw horizon).
+    /// is the scheduled mutation's apply tick; the #174 player-mutation
+    /// accept-gate then flags a conflicting client op on `(station, slot)`
+    /// while the reconfig is pending (`A > current_tick`).
     ///
     /// Handle-scoped: two overlapping reconfigs on one slot install two locks
     /// (legal without the #174 accept gate), and cancel / apply-fail cleanup
@@ -3800,13 +3839,13 @@ impl SpatialSim {
             .insert((station, slot, handle), ReconfigLock { apply_at_tick });
     }
 
-    /// (#172 P2) Removes every reconfiguration lock installed under `handle`
+    /// (#174) Removes every reconfiguration lock installed under `handle`
     /// (across all stations/slots of one scheduled mutation). The cancel
     /// cleanup path: server-only ⇒ immediate removal is safe (a cancelled
-    /// reconfig never applies, so resuming routing cannot reopen the phantom).
-    /// Apply-failure needs no call here — the failed reconfig's apply tick has
-    /// passed, so the next-tick `snapshot_active_locks` hand-off lazy-prunes
-    /// the lock.
+    /// reconfig never applies, so the accept-gate can stop flagging ops on the
+    /// slot). Apply-failure needs no call here — the failed reconfig's apply
+    /// tick has passed, so the next-tick `prune_closed_reconfig_locks` hand-off
+    /// drops the lock.
     pub fn remove_reconfig_locks_for_handle(&mut self, handle: ScheduledMutationHandle) {
         self.reconfig_locks.retain(|(_, _, h), _| *h != handle);
     }
@@ -3821,9 +3860,10 @@ impl SpatialSim {
     /// (#174) Player-mutation accept-gate reader: the latest `apply_at_tick`
     /// among open reconfiguration locks on slot `(station, slot)`, or `None`
     /// if the slot has no pending reconfiguration. "Open" means
-    /// `apply_at_tick > current_tick` (scheduled, not yet applied) — a
-    /// **different** window from the drone scheduler's `[A − D, A]` pickup
-    /// horizon (`ReconfigLockSnapshot::is_supplier_locked`).
+    /// `apply_at_tick > current_tick` (scheduled, not yet applied). (This was
+    /// once distinct from the #172 P2-b drone-scheduler gate's narrower
+    /// `[A − D, A]` pickup horizon — removed in #200 P2b; this accept-gate
+    /// reader is now the store's only consumer.)
     ///
     /// The returned tick is the `retry_after_tick` the server hands the
     /// client in `SegmentMutationErrorKind::ReconfigInProgress`: the slot is

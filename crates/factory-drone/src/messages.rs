@@ -590,6 +590,17 @@ pub struct BouncedRedeposit {
 /// otherwise returns normally; the demander's incoming reservation is
 /// released by the existing per-delivery cleanup.
 ///
+/// **Re-engaging the demander.** Sweeping the deposit removes the wake the
+/// demander relied on (`PortDeposit` → `wake_station`), so the op also
+/// carries `{demander_station, deliver_tick}` and **schedules** a demander
+/// wake at `deliver_tick` (the per-delivery cleanup tick, when its incoming
+/// reservation is released). Without it a still-hungry PUSH demander would
+/// silently stall (the `Return` event wakes the OWNER = supplier for PUSH,
+/// not the demander; a generated requester schedules no retry wake). PULL is
+/// already re-woken by `Return` (owner == demander); the scheduled wake is a
+/// harmless `min`-wins no-op there. The wake state is hashed, so it is
+/// scheduled identically on both peers from this op.
+///
 /// Delivered to every client whose `assigned_worlds` covers
 /// `demander_seg`'s world (a peer that doesn't hold `demander_seg` never
 /// enqueued the deposit, so its sweep is a no-op). One flight ⇒ one
@@ -601,6 +612,13 @@ pub struct WithdrawBounceSweep {
     pub correlation: RequestId,
     /// The demander segment whose pending `PortDeposit` is swept.
     pub demander_seg: SegmentId,
+    /// The demander station to re-wake (PUSH: `flight.dst.local`; PULL:
+    /// `flight.src.local`). Paired with `demander_seg`.
+    pub demander_station: StationId,
+    /// The tick to schedule the demander's wake at — the swept deposit's
+    /// delivery tick (PUSH: `dst_arrival_tick`; PULL: `return_tick`), which
+    /// is when the per-delivery cleanup releases its incoming reservation.
+    pub deliver_tick: Ticks,
 }
 
 /// An **observational** cargo-drop notification (#200) — the embedder

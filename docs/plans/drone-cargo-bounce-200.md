@@ -705,3 +705,53 @@ floor is retained by choice, not because other guarantees require it).
   lock now bounces → swept → re-requested; parity sequential==parallel holds.
 - Parity goldens re-recorded (timing shift + lock removal); negative-control (no
   retype) flights stay conserved.
+
+---
+
+## 15. Holistic-review follow-up (as-built additions, P1+P2 combined)
+
+The deferred `/factory-lib-review` pass (6 Claude domain agents + Codex, 2 rounds)
+on the combined `ac06720^..HEAD` diff found the design sound but surfaced one
+**confirmed critical correctness bug** (corroborated by the sleep/wake reviewer +
+Codex) plus a byte-neutral cleanup and a residual note. Landed as a follow-up
+commit.
+
+### 15.1 CRITICAL — PUSH withdraw-bounce demander re-wake (fixed)
+A withdraw bounce **sweeps** the demander's paired `PortDeposit`, which removes
+the wake the demander relied on (`PortDeposit` → `wake_station`). The
+per-delivery `DeliveryCleanup` releases the demander's `reserved_incoming` but is
+**wakeless**, and the `Return` event wakes the OWNER — which for **PUSH** is the
+supplier, not the demander; a successfully-`generated` requester schedules no
+retry wake. ⇒ a still-hungry **PUSH** demander silently **stalls** (it never
+re-requests). **PULL is unaffected** (owner == demander, so `Return` re-engages
+it). The stall is parity-**invisible** (symmetric on both peers) and was newly
+reachable once P2b removed the routing-suppression lock.
+
+**Fix:** `WithdrawBounceSweep` carries `{demander_station, deliver_tick}` and
+`apply_withdraw_bounce_sweep` — the shared server-react / client-ingest path —
+**schedules** a demander wake at `deliver_tick` (the per-delivery cleanup tick,
+when its reservation releases) *iff a deposit was actually swept*. `min`-wins
+`schedule_wake`, so it's a harmless no-op for PULL / when an earlier wake is
+pending. The wake state (`is_awake`/`wake_at_tick`) is hashed, so scheduling it
+on the shared path keeps both peers in lockstep (demand-gen runs on both).
+`SPATIAL_PROTOCOL` 33 → 34. Byte-neutral on every existing parity golden (none
+trigger a real withdraw-bounce-with-sweep); covered by a mirror-side
+wake-schedule assertion.
+
+### 15.2 Byte-neutral cleanup — PULL single-best supplier finder
+P2b removed the #178 reconfiguration-lock fallback (the only reason the PULL
+scheduler enumerated *all* suppliers sorted), so `schedule_pull_trips` reverts to
+the cheaper, allocation-free `find_supplier_any_global_position` (single-best
+min-scan). Pinned byte-identical to `find_suppliers_..._sorted()[0]` by an
+existing cache test; byte-neutral (no parity re-record).
+
+### 15.3 Residual note (deferred, not a regression)
+The PUSH carry-home **redirect** (P1 §4.2) can silently lose cargo with **no**
+`CargoDropped` if the owner station is removed in the window
+`(react_tick, at_tick]`: at react the owner is `is_valid` so the redirect
+enqueues, but a later removal makes it hit the apply-time ABA gate → silent skip
+(no re-bounce, no notification). This is the same class as the deliberately
+deferred station-removal loss (§4.1 / §9 / §10.5), newly reachable via the
+redirect; unifying it with the carry-home model (a `CargoDropped` on the ABA-skip
+of a redirect) is a follow-up, not part of #200. The pre-#200 behavior on this
+path was a *worse* cross-item phantom, so it is not a regression.

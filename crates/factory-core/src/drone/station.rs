@@ -1108,9 +1108,12 @@ impl SegmentStationArrays {
     ///
     /// `pub(crate)` (#172 P2): the only sanctioned way to retype a slot is the
     /// scheduled mutation API (`SetStationSlotItemType` through the wire /
-    /// scheduled commit path), which installs a drone reconfiguration lock +
-    /// lead time first. Bypassing it with this raw setter would reopen the
-    /// 0-lead race the op-gate closes (#170/#167).
+    /// scheduled commit path), which the core op-gate (#172 P2-a) forces to be
+    /// scheduled-only (`Direct` retypes are rejected). A mid-flight supplier
+    /// retype is made safe by the #200 withdraw-bounce backstop (the drone
+    /// reconfiguration lock that formerly drained in-flight withdraws was
+    /// removed in #200 P2b). Bypassing the op-gate with this raw setter would
+    /// reopen the 0-lead race (#170/#167).
     pub(crate) fn set_slot_item_type(
         &mut self,
         id: StationId,
@@ -1130,8 +1133,9 @@ impl SegmentStationArrays {
     /// out of range.
     ///
     /// `pub(crate)` (#172 P2): see [`Self::set_slot_item_type`] — slot retypes
-    /// must go through the scheduled mutation API so the drone reconfiguration
-    /// lock drains in-flight withdraws before the mode changes.
+    /// must go through the scheduled mutation API (the core op-gate forces
+    /// scheduled-only; mid-flight safety is the #200 withdraw-bounce backstop,
+    /// not a drone lock drain).
     pub(crate) fn set_slot_mode(
         &mut self,
         id: StationId,

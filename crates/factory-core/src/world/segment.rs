@@ -2182,20 +2182,16 @@ impl Segment {
                     // skip the withdraw — no cross-item removal, no rebroadcast
                     // against the stale identity.
                     //
-                    // This guard ALONE is incomplete: the paired far-side
-                    // `PortDeposit` still fires its `qty`, so a trigger here
-                    // would leave phantom items at the demander. In the
-                    // server-authoritative model the drone scheduler's
-                    // reconfiguration lock suppresses any flight whose withdraw
-                    // would land at/after a scheduled retype (the `[A-D, A]`
-                    // pickup horizon over the FIXED
-                    // `enqueue + drone_pipeline_delay` withdraw stamp), so the
-                    // slot still holds `item` here. Distance-based pickup travel
-                    // or a consumer emitting `PortWithdraw` without that lock
-                    // would reopen it, and need the paired deposit redirected to
-                    // the flight origin or dropped (drone-owns-cargo) — not
-                    // orphaned (the demander side of that model is the deposit
-                    // cross-item guard below).
+                    // The guard alone is incomplete: the paired far-side
+                    // `PortDeposit` is a separately-scheduled effect that would
+                    // still fire its `qty` and fabricate phantom items at the
+                    // demander. Core stays effect-local / flight-ignorant — it
+                    // cannot reach that deposit — so it instead REPORTS the
+                    // bounce (the bare `correlation`, pushed below). The
+                    // out-of-core consumer recovers the paired effect from its
+                    // own bookkeeping and sweeps or redirects it (#200 P2a).
+                    // This mirrors the demander-side deposit cross-item guard
+                    // below.
                     if qty > 0
                         && self
                             .port_state

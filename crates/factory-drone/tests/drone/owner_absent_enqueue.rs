@@ -31,8 +31,20 @@ use factory_drone::{FlightDirection, FlightInfo, SpatialSim, WithdrawBounceSweep
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, RequestId, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    StationSlotId, TransportMode,
+    StationSlotId, Ticks, TransportMode,
 };
+
+/// Reads a station's scheduled `wake_at_tick` off the spatial station index
+/// (`TICK_NEVER` = no scheduled wake).
+fn demander_wake_at_tick(spatial: &SpatialSim, seg: SegmentId, station: StationId) -> Ticks {
+    spatial
+        .segment_spatial(seg)
+        .expect("segment spatial")
+        .lock()
+        .expect("spatial lock")
+        .station_index()
+        .wake_at_tick(station)
+}
 
 /// Held item type, used consistently for the held station's slot config and
 /// the flight's `item_type`.
@@ -305,7 +317,20 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         &WithdrawBounceSweep {
             correlation: flight.request_id,
             demander_seg,
+            demander_station: StationId::new(0),
+            deliver_tick: flight.dst_arrival_tick,
         },
+    );
+
+    // The sweep also SCHEDULES the demander's re-request wake at the delivery
+    // tick — the swept deposit removed the demander's only wake, so without this
+    // a PUSH demander silently stalls. The mirror runs no demand-gen, so the
+    // scheduled wake is observable directly (and would be `TICK_NEVER` without
+    // the fix).
+    assert_eq!(
+        demander_wake_at_tick(&spatial, demander_seg, StationId::new(0)),
+        flight.dst_arrival_tick,
+        "withdraw-bounce sweep must schedule the demander's re-request wake at the delivery tick",
     );
 
     // Tick past the would-be delivery: the deposit was swept, so the demander
@@ -334,6 +359,8 @@ fn supplier_only_mirror_withdraw_bounce_sweep_noops() {
         &WithdrawBounceSweep {
             correlation: RequestId::from_segment(SegmentId::new(42, 0), 1),
             demander_seg: SegmentId::new(42, 0),
+            demander_station: StationId::new(0),
+            deliver_tick: 10,
         },
     );
     // Reaching here without a panic is the assertion (the unheld-segment branch

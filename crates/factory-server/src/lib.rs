@@ -1307,27 +1307,20 @@ impl<'a> ServerAddons<'a> {
     }
 }
 
-/// Lower bound on `min_apply_latency` for scheduled mutations, retained as a
-/// conservative generic lead.
+/// Lower bound on `min_apply_latency` for scheduled mutations — a conservative
+/// generic scheduled-op lead, kept at `drone_pipeline_delay + 2`.
 ///
-/// **Historical origin (GH #172):** the floor's `drone_pipeline_delay + 2` was
-/// the lead the #172 P2-b drone-scheduler reconfiguration lock needed to install
-/// strictly before its drain window opened (with `drain_horizon =
-/// drone_pipeline_delay + 1`, the lock's start `apply_at_tick − drain_horizon`
-/// had to exceed the schedule-accept tick, i.e. `min_apply_latency >
-/// drain_horizon`).
-///
-/// **As of #200 P2b that gate was removed** — a mid-flight supply-slot retype
-/// is now caught by the P2a withdraw-bounce backstop (the correctness path),
-/// not by suppressing the route ahead of time — so the floor no longer serves a
-/// drone-scheduler lock. It is **kept at `drone_pipeline_delay + 2` by choice**,
-/// as a conservative single scalar covering *all* `Scheduled` ops: every
-/// *current* op is correct at `1` (lockstep/cancel are satisfied at `1`; the
-/// drone reservation runs on the `drone_pipeline_delay` cadence, not this
-/// scalar), but relaxing it would expose any *future* reconfiguration op that
-/// needs genuine drain lead, and the backstop only covers the supplier
-/// withdraw/retype race. Relaxing the floor toward `1` (or splitting it per
-/// op-class) is a separable optimization, **deferred to #201**.
+/// The value was originally the install lead the #172 P2-b drone-scheduler
+/// reconfiguration lock needed; #200 P2b removed that gate (a mid-flight
+/// supply-slot retype is now caught by the withdraw-bounce backstop, not
+/// suppressed ahead of time), so the floor no longer serves a lock. It is
+/// **kept at `D + 2` by choice** as a single conservative scalar over *all*
+/// `Scheduled` ops: every *current* op is correct at `1` (lockstep/cancel are
+/// satisfied at `1`; the drone reservation runs on the `drone_pipeline_delay`
+/// cadence, not this scalar), but relaxing it would expose any *future*
+/// reconfiguration op that needs genuine drain lead, and the backstop only
+/// covers the supplier withdraw/retype race. Relaxing toward `1` (or splitting
+/// it per op-class) is a separable optimization, **deferred to #201**.
 pub const fn min_apply_latency_floor(drone_pipeline_delay: Ticks) -> Ticks {
     drone_pipeline_delay + 2
 }

@@ -588,23 +588,19 @@ impl DroneNetwork {
                 continue;
             };
 
-            // The single best supplier decides this demand. (#178 added a
-            // sorted enumeration so a reconfiguration-locked best supplier could
-            // fall back to the next-best, but #200 P2b removed the
-            // drone-scheduler reconfiguration lock — the only skip reason — so
-            // the best candidate is taken directly, exactly as pre-#178. A
+            // The single best supplier decides this demand. (#178 had enumerated
+            // all candidates sorted, solely so a reconfiguration-locked best
+            // supplier could fall back to the next-best; #200 P2b removed the
+            // drone-scheduler lock — the only skip reason — so the cheaper
+            // single-best finder is used directly, exactly as pre-#178. A
             // mid-flight supplier retype is now handled by the P2a
             // withdraw-bounce backstop, not by skipping the route here.)
-            let best_candidate = self
-                .supplier_cache
-                .find_suppliers_any_global_position_sorted(
-                    request.item_type,
-                    request.quantity.min(request.min_batch),
-                    demander_coords,
-                    &self.station_coords,
-                )
-                .into_iter()
-                .next();
+            let best_candidate = self.supplier_cache.find_supplier_any_global_position(
+                request.item_type,
+                request.quantity.min(request.min_batch),
+                demander_coords,
+                &self.station_coords,
+            );
 
             if let Some(candidate) = best_candidate {
                 let distance = TransportDistance::between(&demander_coords, &candidate.coordinates);

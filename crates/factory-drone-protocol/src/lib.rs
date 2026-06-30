@@ -611,7 +611,14 @@ impl SpatialTick {
 ///   drone-scheduler lock is removed (runtime-only, byte-neutral). Wire-only:
 ///   `factory_core::world::SAVE_VERSION` stays 31; `factory_protocol::PROTOCOL_VERSION`
 ///   stays 41.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 33;
+/// - `34`: GH #200 P2 follow-up (holistic review) — `WithdrawBounceSweep` gains
+///   `{demander_station, deliver_tick}` so the sweep also **schedules the
+///   demander's re-request wake** at the per-delivery cleanup tick (closing a
+///   PUSH silent-stall: sweeping the deposit removed the demander's only wake).
+///   Applied identically on both peers from the op (the wake state is hashed).
+///   Wire-only: `factory_core::world::SAVE_VERSION` stays 31;
+///   `factory_protocol::PROTOCOL_VERSION` stays 41.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 34;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -682,6 +689,8 @@ mod tests {
             withdraw_sweeps: vec![WithdrawBounceSweep {
                 correlation: RequestId::new(2, 5, 77),
                 demander_seg: SegmentId::new(8, 3),
+                demander_station: factory_types::StationId::new(4),
+                deliver_tick: 25,
             }],
         };
 
