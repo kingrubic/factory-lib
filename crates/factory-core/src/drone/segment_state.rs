@@ -266,7 +266,10 @@ impl SegmentPortState {
     /// `OwnerKilledOutbound` → `[EnergyWithdraw, Withdraw, Deposit]`
     /// (all three substrate kinds); `OwnerKilledReturning` → `[]`
     /// (the substrate side has no Return — Return is spatial-only);
-    /// `Converted` → `[Withdraw, Deposit]` (cargo half only);
+    /// `Converted` → **direction-keyed** (GH #202): PUSH → `[Withdraw]`
+    /// (the demander deposit ABA-skips on its own, and suppressing the
+    /// `[Deposit]` sweep preserves the same-`correlation` carry-home
+    /// redirect), PULL → `[Withdraw, Deposit]` (phantom-prevention);
     /// `AgedOut` → empty mask = no-op. The parallel spatial-side
     /// `scheduler_apply_queue` (in `factory_drone::SegmentSpatialState`)
     /// is swept by its `sweep_scheduler_events` with the matching

@@ -674,18 +674,21 @@ pub struct SpatialSim {
     /// wire op instead of reacting to its own `deposit_bounces` log).
     last_bounced_redeposits: Vec<BouncedRedeposit>,
     /// **Non-projected transient staging** (GH #202 P0 carry-home, server
-    /// side). Carry-home redirects produced at the **between-tick** removal
+    /// side). Carry-home redirects **composed** at the **between-tick** removal
     /// cleanup ([`Self::cleanup_drone_network_for_removed_station`]) — when a
-    /// `Converted` PUSH flight with cargo aboard has its far demander removed,
-    /// the cleanup enqueues the redirect deposit locally (immediately) and
-    /// pushes the broadcast op here. `react_to_deposit_bounces` (every server
-    /// tick, `post_core`) **drains** this into `last_bounced_redeposits` and
-    /// re-sorts, so the staging shares the latter's reset-each-tick invariant
-    /// (react ASSIGNS `last_bounced_redeposits`) and never leaks across a tick
-    /// boundary. Like `last_bounced_redeposits`: excluded from
+    /// `Converted` PUSH flight with cargo aboard has its far demander removed —
+    /// but NOT yet enqueued. `react_to_deposit_bounces` (every server tick,
+    /// `post_core`) drains this, merges it with the tick's #200 retype
+    /// redirects, sorts the combined set by `correlation`, and then does the
+    /// local `apply_bounced_redeposit` enqueue **and** the broadcast in that
+    /// one sorted order — so the carry-home's local enqueue matches the wire
+    /// order on both peers, and sits in the exact post-flights lockstep
+    /// position of a #200 redirect. The drain empties this buffer every server
+    /// tick, so it shares `last_bounced_redeposits`'s reset-each-tick
+    /// invariant and never leaks across a tick boundary. Excluded from
     /// snapshot/hash/save/wire by construction (the redirect's *effect* rides
-    /// the core `effect_apply_queue` save; a peer that misses the broadcast
-    /// reconverges via resync). Empty on a mirror (the carry-home is
+    /// the core `effect_apply_queue` save once enqueued; a peer that misses the
+    /// broadcast reconverges via resync). Empty on a mirror (the carry-home is
     /// server-only; the mirror enqueues the wire op at ingest).
     pending_carry_home: Vec<BouncedRedeposit>,
     /// **Non-projected transient scratch** (#200 cargo-drop carrier, server
@@ -2562,8 +2565,10 @@ impl SpatialSim {
     /// Composes the GH #202 P0 **carry-home** redirect for a `Converted`
     /// PUSH candidate, or `None` if the cargo is not aboard (the B′
     /// pre-pickup / never-enqueued no-op) or the owner slot is already
-    /// gone. `&self` (reads core segments only) — the caller does the
-    /// local enqueue + broadcast staging.
+    /// gone. `&self` (reads core segments only) — the caller only **stages**
+    /// the returned op in `pending_carry_home`; the local enqueue +
+    /// broadcast happen later, in `react_to_deposit_bounces` (post_core), in
+    /// the correlation-sorted order shared with the wire.
     ///
     /// **Cargo aboard** = a pending `PortDeposit` for the correlation (on
     /// the far `demander_segment`) with the paired `PortWithdraw` no
@@ -2732,9 +2737,13 @@ impl SpatialSim {
                         station_generation,
                         at_tick,
                     };
-                    // Enqueue locally through the SAME path the client wire
-                    // ingest uses, then broadcast the op.
-                    self.apply_bounced_redeposit(core, &op);
+                    // Collect only — the local enqueue happens AFTER the
+                    // merge-sort below (with the GH #202 carry-homes), so the
+                    // server enqueues onto its `effect_apply_queue` in the
+                    // identical correlation-sorted order the wire carries and
+                    // the client applies. Enqueuing here (pre-sort) would put a
+                    // same-bucket pair in producer order on the server but
+                    // correlation order on the client.
                     redeposits.push(op);
                     continue;
                 }
@@ -2756,22 +2765,28 @@ impl SpatialSim {
                 });
             }
         }
-        // GH #202 P0: merge any station-removal carry-home redirects staged
-        // at the (between-tick) removal cleanup into this tick's redeposits,
-        // then re-sort the combined set by `correlation`. The sort pins the
-        // hashed `effect_apply_queue` Vec order (when two redirects share an
-        // `(origin_seg, at_tick)` bucket) AND the wire vector regardless of
-        // producer/append order — the standing #200 determinism rule. react
-        // ASSIGNS (not appends) `last_bounced_redeposits`, so the buffer
-        // holds only this tick's redirects and never leaks across a tick
-        // boundary even if the embedder skipped a drain; draining
-        // `pending_carry_home` here folds it into that same reset. (A flight
-        // is retyped XOR removed in a tick, so a react redirect and a
-        // carry-home never share a `correlation` — the sort is a total
-        // order.) Empty append + re-sort of an already-sorted Vec is a
-        // byte-identical no-op for the #200 retype-only path.
+        // Merge the GH #202 P0 station-removal carry-homes (composed +
+        // staged at the between-tick removal cleanup) with this tick's
+        // retype redirects, then sort the combined set by `correlation` (a
+        // total order: a flight is retyped XOR removed in a tick, so the two
+        // producers never share a correlation).
         redeposits.append(&mut self.pending_carry_home);
         redeposits.sort_by_key(|r| r.correlation);
+        // Enqueue ALL redirects locally NOW — in this final correlation-sorted
+        // order, the SAME order the wire carries and the client applies at its
+        // (single, post-flights) `bounced_redeposits` ingest. Both peers thus
+        // build a byte-identical `effect_apply_queue` bucket `Vec` even when
+        // two redirects share one `(origin_seg, at_tick)` bucket. Doing the
+        // local enqueue HERE (post_core, after the wave + after this tick's
+        // flight-effect enqueues) — not at the between-tick cleanup — also
+        // pins the carry-home to the exact lockstep position of a #200 retype
+        // redirect (the proven-correct reference): the client never enqueues
+        // a redirect before a normal flight effect, so neither does the
+        // server. The redirect's `at_tick` is future (`>= now + 1`), so this
+        // post-wave enqueue is never a stale key.
+        for op in &redeposits {
+            self.apply_bounced_redeposit(core, op);
+        }
         self.last_bounced_redeposits = redeposits;
         self.last_cargo_dropped = drops;
     }
@@ -3379,21 +3394,25 @@ impl SpatialSim {
         };
         // GH #202 P0 carry-home (server-only): for each `Converted` PUSH
         // flight whose cargo is ABOARD, return the cargo to the
-        // owner/supplier slot it came from. Enqueued HERE (immediately,
-        // the #200 react pattern), not at the deferred cancel: the redirect
-        // must exist from `T_cleanup` so a supplier removal in the
-        // `[T_cleanup, T_cleanup + drone_pipeline_delay)` window finds it
-        // as a pending owner-targeted deposit (the P1 notify) instead of
-        // losing the cargo silently. The mirror enqueues the broadcast
-        // `BouncedRedeposit` op at wire-ingest, so the local enqueue +
-        // broadcast staging are server-gated (mirror via `!is_client_mirror`).
+        // owner/supplier slot it came from. We **compose** the redirect HERE
+        // (the cargo-aboard gate + the owner-generation ABA stamp must read
+        // live state at the removal) but only **stage** it in
+        // `pending_carry_home` — the local enqueue + broadcast happen in
+        // `react_to_deposit_bounces` (post_core), in the final
+        // correlation-sorted order, so the carry-home occupies the exact
+        // lockstep position of a #200 retype redirect (post-flights, sorted)
+        // on both peers. Server-gated (`!is_client_mirror`): the mirror
+        // enqueues the broadcast `BouncedRedeposit` op at wire-ingest.
+        //
+        // NB (deferred to P1): because the enqueue is deferred to post_core,
+        // a *supplier* removal in the same between-tick window will not yet
+        // find the redirect as a pending owner-targeted deposit in the effect
+        // queue. The P1 drop-notification must therefore also consult
+        // `pending_carry_home` (and consume the matching staged entry so it is
+        // not later broadcast as an unrecoverable redirect).
         if !self.is_client_mirror {
             for cand in carry_home {
                 if let Some(op) = self.compose_carry_home(core, current_tick, &cand) {
-                    // Enqueue locally through the SAME path the client wire
-                    // ingest uses, then stage the op for the broadcast that
-                    // `react_to_deposit_bounces` drains this tick.
-                    self.apply_bounced_redeposit(core, &op);
                     self.pending_carry_home.push(op);
                 }
             }
