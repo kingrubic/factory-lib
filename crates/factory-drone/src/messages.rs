@@ -502,6 +502,22 @@ pub struct CancelFlightRef {
     pub dst_segment: SegmentId,
     pub src_station: StationId,
     pub transport_mode: TransportMode,
+    /// Cargo direction (`src == owner` rule: `Push` → owner is the
+    /// supplier, `Pull` → owner is the demander). Completes the
+    /// flight-identity tuple so `SpatialSim::cancel` can apply a
+    /// **direction-keyed `Converted` substrate sweep** without reading
+    /// the `active_flights` registry: PUSH `Converted` sweeps
+    /// `[Withdraw]` only — the demander deposit always targets the
+    /// *removed* demander and ABA-skips on its own, so it never needs
+    /// sweeping, and suppressing the `[Deposit]` sweep lets the
+    /// same-`correlation` carry-home redirect (GH #202 P0) survive;
+    /// PULL `Converted` keeps `[Withdraw, Deposit]` because its home
+    /// deposit targets an *alive* station and would deliver a phantom if
+    /// not swept. Un-inferrable from `demander_segment` for a same-segment
+    /// flight (`src_segment == dst_segment`), hence carried. Stamped at
+    /// the cleanup / `apply_demand_expired` ingress from the live flight
+    /// row.
+    pub direction: FlightDirection,
 }
 
 // =============================================================================

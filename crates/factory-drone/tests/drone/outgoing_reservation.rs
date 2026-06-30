@@ -101,6 +101,7 @@ fn owner_cancel(flight: &FlightInfo, demander_seg: SegmentId, apply_at_tick: u32
             dst_segment: flight.dst.segment,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: flight.direction,
         }),
         target_never_enqueued: false,
     }

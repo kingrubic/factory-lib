@@ -172,6 +172,7 @@ fn cancel_before_dispatch_releases_reservation() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });
@@ -237,6 +238,7 @@ fn cancel_after_apply_no_op_on_reservation() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });
@@ -425,12 +427,15 @@ fn converted_disposition_retains_energy_reservation() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });
 
-    // Tick to cancel-apply. Withdraw+Deposit get swept; EnergyWithdraw
-    // stays queued.
+    // Tick to cancel-apply. For PUSH `Converted` the substrate sweep is
+    // `[Withdraw]` only (GH #202: the demander deposit ABA-skips on its
+    // own; the same-correlation carry-home redirect must survive);
+    // EnergyWithdraw stays queued either way — the invariant this test pins.
     while universe.current_tick() < cancel_apply_tick + 1 {
         spatial.tick(&mut universe);
     }

@@ -1347,6 +1347,7 @@ fn cancel_before_pickup_resumes_blocked_output_belt() {
             dst_segment: seg_b,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });

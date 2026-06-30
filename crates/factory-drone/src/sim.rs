@@ -43,7 +43,7 @@ use crate::construction::{
     PendingGhostPlacement,
 };
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
-use crate::network::DroneNetwork;
+use crate::network::{CarryHomeRedeposit, DroneNetwork};
 use crate::segment_spatial_state::{
     SchedulerApplyEvent, SchedulerEventKind, SchedulerEventKindTag, SegmentSpatialState,
 };
@@ -241,14 +241,22 @@ enum OutgoingReserveOutcome {
 /// * `OwnerKilledReturning` ⇒ substrate `[]` +
 ///   spatial `[Return]` (return-tick has no substrate side;
 ///   `DeliveryCleanup` already fired at delivery tick → not in mask).
-/// * `Converted { .. }` ⇒ substrate
-///   `[Withdraw, Deposit]` + spatial `[Return, DeliveryCleanup]`.
-///   Same rationale as `OwnerKilledOutbound`
-///   — cargo returns to source instead of delivering, so the paired
-///   `DeliveryCleanup` event must also sweep. `EnergyWithdraw` is
-///   intentionally OMITTED: a Converted flight still
-///   physically flies a round-trip on the re-routed return, so the
-///   energy is genuinely consumed at `dispatch_tick`. The
+/// * `Converted { .. }` ⇒ substrate is **direction-keyed** (GH #202 P0):
+///   PUSH → `[Withdraw]`, PULL → `[Withdraw, Deposit]`; spatial
+///   `[Return, DeliveryCleanup]` for both. PULL keeps the original
+///   `[Withdraw, Deposit]` rationale — cargo returns to source instead of
+///   delivering, so the paired `DeliveryCleanup` must also sweep, and the
+///   home `Deposit` targets an *alive* station (the demander/owner) and
+///   would deliver a phantom if not swept. PUSH sweeps `[Withdraw]` only:
+///   the demander `Deposit` always targets the *removed* demander (PUSH
+///   `Converted` = the far demander was removed), so it ABA-skips at apply
+///   on its own and never needs sweeping. Suppressing the `[Deposit]`
+///   sweep is *load-bearing* for the carry-home — the P0 redirect deposit
+///   (back to the supplier) shares the flight's `correlation`, so a
+///   `[Deposit]` sweep would delete it and lose the cargo.
+///   `EnergyWithdraw` is intentionally OMITTED for both: a Converted
+///   flight still physically flies a round-trip on the re-routed return,
+///   so the energy is genuinely consumed at `dispatch_tick`. The
 ///   `PortEnergyWithdraw` stays queued and the reservation taken at
 ///   commit fires normally. Adding `EnergyWithdraw` to this mask would
 ///   silently double-refund (release the reservation AND skip the
@@ -266,7 +274,16 @@ impl CancelMasks {
     };
 }
 
-fn cancel_sweep_kinds(disposition: FlightDisposition) -> CancelMasks {
+/// `direction` is the cancelled flight's `FlightDirection` (from
+/// `op.flight`), needed only to key the `Converted` substrate mask
+/// (PUSH `[Withdraw]` vs PULL `[Withdraw, Deposit]`); `None` (only
+/// reachable for `AgedOut`, whose `op.flight` is `None` and which
+/// returns the empty mask anyway) falls back to the conservative
+/// both-leg sweep.
+fn cancel_sweep_kinds(
+    disposition: FlightDisposition,
+    direction: Option<FlightDirection>,
+) -> CancelMasks {
     match disposition {
         FlightDisposition::OwnerKilledOutbound => CancelMasks {
             substrate: &[
@@ -285,7 +302,15 @@ fn cancel_sweep_kinds(disposition: FlightDisposition) -> CancelMasks {
             spatial: &[SchedulerEventKindTag::Return],
         },
         FlightDisposition::Converted { .. } => CancelMasks {
-            substrate: &[EffectKind::Withdraw, EffectKind::Deposit],
+            // PUSH: `[Withdraw]` only — the demander deposit ABA-skips on
+            // its own and the same-`correlation` carry-home redirect must
+            // survive (GH #202 P0). PULL (and the unreachable `None`):
+            // `[Withdraw, Deposit]` — the home deposit targets an alive
+            // station and would deliver a phantom if not swept.
+            substrate: match direction {
+                Some(FlightDirection::Push) => &[EffectKind::Withdraw],
+                _ => &[EffectKind::Withdraw, EffectKind::Deposit],
+            },
             spatial: &[
                 SchedulerEventKindTag::Return,
                 SchedulerEventKindTag::DeliveryCleanup,
@@ -648,6 +673,21 @@ pub struct SpatialSim {
     /// the server (`!is_client_mirror`); empty on a mirror (which applies the
     /// wire op instead of reacting to its own `deposit_bounces` log).
     last_bounced_redeposits: Vec<BouncedRedeposit>,
+    /// **Non-projected transient staging** (GH #202 P0 carry-home, server
+    /// side). Carry-home redirects produced at the **between-tick** removal
+    /// cleanup ([`Self::cleanup_drone_network_for_removed_station`]) — when a
+    /// `Converted` PUSH flight with cargo aboard has its far demander removed,
+    /// the cleanup enqueues the redirect deposit locally (immediately) and
+    /// pushes the broadcast op here. `react_to_deposit_bounces` (every server
+    /// tick, `post_core`) **drains** this into `last_bounced_redeposits` and
+    /// re-sorts, so the staging shares the latter's reset-each-tick invariant
+    /// (react ASSIGNS `last_bounced_redeposits`) and never leaks across a tick
+    /// boundary. Like `last_bounced_redeposits`: excluded from
+    /// snapshot/hash/save/wire by construction (the redirect's *effect* rides
+    /// the core `effect_apply_queue` save; a peer that misses the broadcast
+    /// reconverges via resync). Empty on a mirror (the carry-home is
+    /// server-only; the mirror enqueues the wire op at ingest).
+    pending_carry_home: Vec<BouncedRedeposit>,
     /// **Non-projected transient scratch** (#200 cargo-drop carrier, server
     /// side). This tick's observational cargo-drop notifications (a PULL deposit
     /// bounce or a PUSH redirect re-bounce) decided by the deposit-bounce react in
@@ -732,6 +772,7 @@ impl SpatialSim {
             last_construction_outputs: ConstructionOutputs::default(),
             pending_add_cancels: Vec::new(),
             last_bounced_redeposits: Vec::new(),
+            pending_carry_home: Vec::new(),
             last_cargo_dropped: Vec::new(),
             last_withdraw_sweeps: Vec::new(),
         }
@@ -2518,6 +2559,79 @@ impl SpatialSim {
         );
     }
 
+    /// Composes the GH #202 P0 **carry-home** redirect for a `Converted`
+    /// PUSH candidate, or `None` if the cargo is not aboard (the B′
+    /// pre-pickup / never-enqueued no-op) or the owner slot is already
+    /// gone. `&self` (reads core segments only) — the caller does the
+    /// local enqueue + broadcast staging.
+    ///
+    /// **Cargo aboard** = a pending `PortDeposit` for the correlation (on
+    /// the far `demander_segment`) with the paired `PortWithdraw` no
+    /// longer pending (on the owner/supplier segment, `== origin_seg` for
+    /// PUSH). The withdraw fires only at `dispatch_tick`, so a `Converted`
+    /// PUSH flight is aboard *only after pickup* — the disposition alone
+    /// is insufficient (carrying a pre-pickup flight home would deposit
+    /// `qty` the supplier never withdrew = duplication, the round-1
+    /// BLOCKING).
+    ///
+    /// Reuses #200's `BouncedRedeposit`: future-stamps `at_tick =
+    /// max(new_return_tick, now + 1)` (serial-tick-safe; the min-1-tick
+    /// leg already guarantees `new_return_tick > now`) and reads the owner
+    /// generation as the ABA stamp, gated on `is_valid` (a removed owner →
+    /// `None`; the drop is then caught by P1 should the supplier be
+    /// removed inside the redirect window).
+    fn compose_carry_home(
+        &self,
+        core: &Universe,
+        current_tick: Ticks,
+        cand: &CarryHomeRedeposit,
+    ) -> Option<BouncedRedeposit> {
+        // Cargo aboard? A pending deposit (far demander, not yet delivered)
+        // AND the paired withdraw already fired (no longer pending).
+        let deposit_pending = core.segment_arc(cand.demander_segment).is_some_and(|arc| {
+            arc.lock()
+                .expect("segment lock poisoned")
+                .port_state()
+                .has_pending_effect(cand.correlation, &[EffectKind::Deposit])
+        });
+        if !deposit_pending {
+            return None; // never-enqueued / already delivered — nothing aboard
+        }
+        let withdraw_pending = core.segment_arc(cand.origin_seg).is_some_and(|arc| {
+            arc.lock()
+                .expect("segment lock poisoned")
+                .port_state()
+                .has_pending_effect(cand.correlation, &[EffectKind::Withdraw])
+        });
+        if withdraw_pending {
+            return None; // B′ pre-pickup — the withdraw has not fired yet
+        }
+        // Owner (supplier) is alive by `Converted`'s definition; read its
+        // current generation as the redirect's ABA stamp — but only if the
+        // owner slot is still LIVE (`generation` returns `Some` for a
+        // tombstoned-but-in-bounds slot, so gate on `is_valid` first, as
+        // `react_to_deposit_bounces` does).
+        let station_generation = core.segment_arc(cand.origin_seg).and_then(|arc| {
+            let seg = arc.lock().expect("segment lock poisoned");
+            let arrays = seg.port_state().station_arrays();
+            if arrays.is_valid(cand.station) {
+                arrays.generation(cand.station.idx())
+            } else {
+                None
+            }
+        })?;
+        Some(BouncedRedeposit {
+            correlation: cand.correlation,
+            origin_seg: cand.origin_seg,
+            station: cand.station,
+            slot: cand.slot,
+            item: cand.item,
+            qty: cand.qty,
+            station_generation,
+            at_tick: tick_later(cand.new_return_tick, current_tick.wrapping_add(1)),
+        })
+    }
+
     /// Server-authoritative reaction to this tick's core deposit bounces
     /// (#200), run from `post_core` after the scheduler barrier (the
     /// server holds every segment + the `active_flights` registry). For
@@ -2642,6 +2756,22 @@ impl SpatialSim {
                 });
             }
         }
+        // GH #202 P0: merge any station-removal carry-home redirects staged
+        // at the (between-tick) removal cleanup into this tick's redeposits,
+        // then re-sort the combined set by `correlation`. The sort pins the
+        // hashed `effect_apply_queue` Vec order (when two redirects share an
+        // `(origin_seg, at_tick)` bucket) AND the wire vector regardless of
+        // producer/append order — the standing #200 determinism rule. react
+        // ASSIGNS (not appends) `last_bounced_redeposits`, so the buffer
+        // holds only this tick's redirects and never leaks across a tick
+        // boundary even if the embedder skipped a drain; draining
+        // `pending_carry_home` here folds it into that same reset. (A flight
+        // is retyped XOR removed in a tick, so a react redirect and a
+        // carry-home never share a `correlation` — the sort is a total
+        // order.) Empty append + re-sort of an already-sorted Vec is a
+        // byte-identical no-op for the #200 retype-only path.
+        redeposits.append(&mut self.pending_carry_home);
+        redeposits.sort_by_key(|r| r.correlation);
         self.last_bounced_redeposits = redeposits;
         self.last_cargo_dropped = drops;
     }
@@ -2823,6 +2953,7 @@ impl SpatialSim {
                 dst_segment: af.flight.dst.segment,
                 src_station: af.flight.src.local,
                 transport_mode: af.flight.transport_mode,
+                direction: af.flight.direction,
             });
         self.cancel(
             core,
@@ -2958,7 +3089,7 @@ impl SpatialSim {
         //    spatial-only). Correlation-keyed sweeping is equivalent
         //    to a `(network_id, flight_id)` + kind filter (one flight
         //    ⇒ one correlation; see `CoreCorrelationId`).
-        let masks = cancel_sweep_kinds(op.disposition);
+        let masks = cancel_sweep_kinds(op.disposition, op.flight.map(|f| f.direction));
         // Capture the swept Return event (if any)
         // from `op.flight.src_segment`'s spatial sweep so step 5's
         // Converted re-queue can preserve the original
@@ -3242,10 +3373,31 @@ impl SpatialSim {
         };
         let drone_pipeline_delay = self.drone_pipeline_delay;
         let current_tick = core.current_tick();
-        let demand_expirations = {
+        let (demand_expirations, carry_home) = {
             let mut net = arc.lock().expect("drone network lock poisoned");
             net.cleanup_for_removed_station(removed, current_tick, drone_pipeline_delay)
         };
+        // GH #202 P0 carry-home (server-only): for each `Converted` PUSH
+        // flight whose cargo is ABOARD, return the cargo to the
+        // owner/supplier slot it came from. Enqueued HERE (immediately,
+        // the #200 react pattern), not at the deferred cancel: the redirect
+        // must exist from `T_cleanup` so a supplier removal in the
+        // `[T_cleanup, T_cleanup + drone_pipeline_delay)` window finds it
+        // as a pending owner-targeted deposit (the P1 notify) instead of
+        // losing the cargo silently. The mirror enqueues the broadcast
+        // `BouncedRedeposit` op at wire-ingest, so the local enqueue +
+        // broadcast staging are server-gated (mirror via `!is_client_mirror`).
+        if !self.is_client_mirror {
+            for cand in carry_home {
+                if let Some(op) = self.compose_carry_home(core, current_tick, &cand) {
+                    // Enqueue locally through the SAME path the client wire
+                    // ingest uses, then stage the op for the broadcast that
+                    // `react_to_deposit_bounces` drains this tick.
+                    self.apply_bounced_redeposit(core, &op);
+                    self.pending_carry_home.push(op);
+                }
+            }
+        }
         // Stamp `target_never_enqueued` here —
         // the single funnel every production cleanup path buffers
         // through (per-commit `consume_structural`, the `RemoveWorld`

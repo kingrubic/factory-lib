@@ -618,7 +618,20 @@ impl SpatialTick {
 ///   Applied identically on both peers from the op (the wake state is hashed).
 ///   Wire-only: `factory_core::world::SAVE_VERSION` stays 31;
 ///   `factory_protocol::PROTOCOL_VERSION` stays 41.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 34;
+/// - `35`: GH #202 P0 — station-removal carry-home. `CancelFlightRef` gains a
+///   `direction: FlightDirection` field, completing its flight-identity tuple
+///   so `SpatialSim::cancel` can apply a **direction-keyed `Converted` sweep**
+///   (PUSH → `[Withdraw]`, preserving the same-`correlation` carry-home
+///   redirect; PULL → `[Withdraw, Deposit]`, preventing a phantom home
+///   delivery). `CancelOp` is broadcast, so this is a wire change; it is also a
+///   saved-state shape change (`CancelOp` rides
+///   `SpatialSnapshot.pending_demand_expired_applies`, gated by the single core
+///   `SAVE_VERSION`), so `factory_core::world::SAVE_VERSION 31 → 32` bumps in
+///   parallel. The carry-home redirect itself reuses the existing
+///   `BouncedRedeposit` carrier (no new wire shape); the unrecoverable-case
+///   `CargoDropped` notifications (P1/P2) reuse `SpatialTick.cargo_dropped`.
+///   `factory_protocol::PROTOCOL_VERSION` stays 41 (no core wire change).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 35;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

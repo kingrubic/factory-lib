@@ -277,6 +277,7 @@ fn t1_energy_cancel_release_skipped_on_aba() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });
@@ -1263,6 +1264,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });

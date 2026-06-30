@@ -160,6 +160,17 @@ pub struct FlightCleanupEntry {
     /// transport_mode}` — and `SpatialSim::cancel` need not read that
     /// registry. Every cleanup entry *is* a flight ⇒ unconditional.
     pub flight: CancelFlightRef,
+    /// Supplier slot the cargo was withdrawn from (`FlightInfo.src_slot`),
+    /// read off the live flight row. The GH #202 carry-home redirect
+    /// returns the cargo to `(flight.src_station, source_slot)`; the
+    /// `DroneNetwork` deliberately exposes no flight-row accessor, so this
+    /// (with `item_type`/`quantity`) is captured here for the
+    /// `SpatialSim` carry-home composer.
+    pub source_slot: StationSlotId,
+    /// Item type carried (`FlightInfo.item_type`) — carry-home / drop data.
+    pub item_type: ItemType,
+    /// Quantity carried (`FlightInfo.quantity`) — carry-home / drop data.
+    pub quantity: u16,
 }
 
 /// How [`FlightArrays::cleanup_for_removed_station`] resolved a
@@ -422,6 +433,7 @@ impl FlightArrays {
             dst_segment: other.segment,
             src_station: owner.local,
             transport_mode: self.transport_modes[idx],
+            direction: self.directions[idx],
         }
     }
 
@@ -602,6 +614,9 @@ impl FlightArrays {
                     new_return_tick: 0,
                     disposition,
                     flight,
+                    source_slot: self.source_slots[i],
+                    item_type: self.item_types[i],
+                    quantity: self.quantities[i],
                 });
                 self.is_active[i] = false;
                 self.free_slots.push(id);
@@ -620,6 +635,9 @@ impl FlightArrays {
                     new_return_tick: new_arrival,
                     disposition: FlightCleanupDisposition::Converted,
                     flight,
+                    source_slot: self.source_slots[i],
+                    item_type: self.item_types[i],
+                    quantity: self.quantities[i],
                 });
                 self.states[i] = DroneFlightState::Returning;
                 self.arrival_ticks[i] = new_arrival;

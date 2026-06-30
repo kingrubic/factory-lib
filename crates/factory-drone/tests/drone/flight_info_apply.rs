@@ -84,6 +84,7 @@ fn cancel_for(
             dst_segment: flight.dst.segment,
             src_station: flight.src.local,
             transport_mode: flight.transport_mode,
+            direction: flight.direction,
         }),
         target_never_enqueued: false,
     }
@@ -492,7 +493,14 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
 
     // Now remove the owner. Since the flight is in Returning state,
     // FlightCleanupDisposition::OwnerKilledReturning should fire.
-    let demand_expirations = network.cleanup_for_removed_station(demander, arrival_tick + 1, 1);
+    // (GH #202: cleanup now returns `(cancels, carry_home)`; an
+    // OwnerKilledReturning PULL flight carries no carry-home candidate.)
+    let (demand_expirations, carry_home) =
+        network.cleanup_for_removed_station(demander, arrival_tick + 1, 1);
+    assert!(
+        carry_home.is_empty(),
+        "OwnerKilledReturning emits no carry-home candidate (only Converted PUSH does)",
+    );
 
     assert_eq!(
         demand_expirations.len(),

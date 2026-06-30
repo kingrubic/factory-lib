@@ -302,6 +302,23 @@ impl SegmentPortState {
         swept
     }
 
+    /// Read-only sibling of [`Self::sweep_effects`]: is any queued effect
+    /// for `correlation` of a kind in `kinds`? **Non-destructive** (no
+    /// drain-counter touch, no removal).
+    ///
+    /// The drone addon's station-removal **cargo-aboard** gate (GH #202):
+    /// cargo is aboard a flight iff a `PortDeposit` for its correlation is
+    /// still pending *and* the paired `PortWithdraw` has already fired (is
+    /// no longer pending). A `Converted` PUSH flight is `Outbound` from
+    /// creation but only picks up at `dispatch_tick`, so the disposition
+    /// alone cannot decide aboard-ness — this queue peek does.
+    pub fn has_pending_effect(&self, correlation: CoreCorrelationId, kinds: &[EffectKind]) -> bool {
+        self.effect_apply_queue
+            .values()
+            .flatten()
+            .any(|ee| ee.correlation == correlation && kinds.contains(&ee.kind()))
+    }
+
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
     /// Returns `false` iff the slot/station vanished (the in-place
     /// demand-gen caller uses this to `break`). In-place ONLY —

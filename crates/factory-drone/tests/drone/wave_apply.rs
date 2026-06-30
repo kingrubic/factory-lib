@@ -35,7 +35,7 @@ use factory_core::world::mutation::{
 };
 use factory_drone::FlightDisposition;
 use factory_drone::SpatialSim;
-use factory_drone::{CancelFlightRef, CancelOp};
+use factory_drone::{CancelFlightRef, CancelOp, FlightDirection};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotLimitConfigId, StationGeneration,
@@ -387,6 +387,7 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });
@@ -497,6 +498,7 @@ fn same_tick_converted_requeue_applies_this_tick() {
             dst_segment: demander_seg,
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
+            direction: FlightDirection::Push,
         }),
         target_never_enqueued: false,
     });

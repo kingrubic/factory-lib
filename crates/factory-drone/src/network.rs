@@ -23,10 +23,50 @@ use factory_core::power::node_graph::bump_generation_on_allocate;
 use factory_core::utils::DenseMap;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
-    Ticks, TransportCostConfigId, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef,
+    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+/// A GH #202 P0 **carry-home** candidate: a `Converted` PUSH flight's
+/// cargo-bearing identity, captured at the network-level station-removal
+/// cleanup where the (deliberately un-exposed) `FlightArrays` row is live.
+///
+/// `DroneNetwork::cleanup_for_removed_station` returns one per `Converted`
+/// PUSH flight; the `SpatialSim` carry-home composer
+/// (`cleanup_drone_network_for_removed_station`) then gates each on the
+/// **cargo-aboard** test (a pending `PortDeposit` for the correlation with
+/// the paired `PortWithdraw` no longer pending) and, only when aboard,
+/// enqueues + broadcasts a `BouncedRedeposit` returning the cargo to
+/// `(station, slot)`. A pre-pickup flight (B′) fails the gate and carries
+/// nothing — the candidate is *necessary but not sufficient*.
+///
+/// Server-internal handoff only — never serialized or sent on the wire
+/// (the carry-home rides the existing `BouncedRedeposit` carrier). `pub`
+/// only because the `pub` [`DroneNetwork::cleanup_for_removed_station`]
+/// returns it (and integration tests drive that method); not a
+/// replicated / saved type.
+#[derive(Debug, Clone, Copy)]
+pub struct CarryHomeRedeposit {
+    /// The flight's correlation (`= RequestId`).
+    pub correlation: RequestId,
+    /// Owner/supplier segment — where the redirect deposit lands.
+    pub origin_seg: SegmentId,
+    /// Owner/supplier station.
+    pub station: StationId,
+    /// Supplier slot the cargo returns to (`FlightInfo.src_slot`).
+    pub slot: StationSlotId,
+    /// Item type carried home.
+    pub item: ItemType,
+    /// Quantity carried home.
+    pub qty: u16,
+    /// The far demander segment — where the pending `PortDeposit` lives
+    /// (the cargo-aboard "deposit present" probe site).
+    pub demander_segment: SegmentId,
+    /// `Converted.new_return_tick` — the redirect's `at_tick` base
+    /// (future-stamped `max(_, now + 1)` by the composer).
+    pub new_return_tick: Ticks,
+}
 
 /// Slot-reusing allocator backing `DroneNetworkId` with `DenseMap::allocate`.
 ///
@@ -298,13 +338,25 @@ impl DroneNetwork {
     /// converted flights (one full one-way travel back to the owner —
     /// same calculation `advance_flights` uses for normal return-leg
     /// transitions).
+    ///
+    /// Returns `(cancels, carry_home)`: the `CancelOp`s above plus one
+    /// [`CarryHomeRedeposit`] per `Converted` **PUSH** flight (GH #202 P0
+    /// — the only disposition whose owner survives *and* carries cargo).
+    /// The flight-private `(source_slot, item, qty)` are captured here
+    /// (where `flight_arrays` is live) for the `SpatialSim` composer,
+    /// which gates each on the cargo-aboard test before enqueuing.
     pub fn cleanup_for_removed_station(
         &mut self,
         removed: StationRef,
         current_tick: Ticks,
         drone_pipeline_delay: Ticks,
-    ) -> Vec<CancelOp> {
+    ) -> (Vec<CancelOp>, Vec<CarryHomeRedeposit>) {
         let mut demand_expirations: Vec<CancelOp> = Vec::new();
+        // GH #202 P0: carry-home candidates for `Converted` PUSH flights
+        // (the only disposition+direction whose owner survives and whose
+        // cargo can ride home). The `SpatialSim` composer gates each on
+        // the cargo-aboard test before enqueuing the redirect.
+        let mut carry_home: Vec<CarryHomeRedeposit> = Vec::new();
 
         // 1. Drop pending demands the removed station originated. No
         //    CancelOp emission — the segment-mutation pipeline
@@ -343,6 +395,25 @@ impl DroneNetwork {
                     new_return_tick: entry.new_return_tick,
                 },
             };
+            // GH #202 P0: a `Converted` PUSH flight's owner (the supplier)
+            // survives — capture its cargo identity so the composer can
+            // carry it home. PULL `Converted` (far supplier removed,
+            // pre-pickup) carries nothing; the other dispositions remove
+            // the owner (drop + notify, P1/P2).
+            if matches!(entry.disposition, FlightCleanupDisposition::Converted)
+                && entry.flight.direction == FlightDirection::Push
+            {
+                carry_home.push(CarryHomeRedeposit {
+                    correlation: entry.request_id,
+                    origin_seg: entry.flight.src_segment,
+                    station: entry.flight.src_station,
+                    slot: entry.source_slot,
+                    item: entry.item_type,
+                    qty: entry.quantity,
+                    demander_segment: entry.demander_segment,
+                    new_return_tick: entry.new_return_tick,
+                });
+            }
             demand_expirations.push(CancelOp {
                 correlation: entry.request_id,
                 network_id: entry.network_id,
@@ -389,7 +460,7 @@ impl DroneNetwork {
         //    reused slot can't be matched on the dead occupant's coords.
         self.drop_station_coords(removed);
 
-        demand_expirations
+        (demand_expirations, carry_home)
     }
 
     /// Drops the `(station, slot)` supplier-cache row (all item types)

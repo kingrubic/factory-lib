@@ -663,7 +663,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   40 → 41` bumps in parallel (the same `Storage` archive rides the resync
 //   `WorldSnapshotBundle`); `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
 //   unchanged (no spatial payload).
-pub const SAVE_VERSION: u32 = 31;
+// - `32`: GH #202 P0 — station-removal carry-home. `CancelFlightRef` gains a
+//   `direction: FlightDirection` field (for the direction-keyed `Converted`
+//   sweep), and `CancelOp`/`CancelFlightRef` are serialized in the spatial
+//   addon's `SpatialSnapshot.pending_demand_expired_applies`. The
+//   `factory-composition` `SaveBlob` gates **every** section (core +
+//   each addon) under this single core `SAVE_VERSION` (no independent spatial
+//   save version), so the saved-`CancelOp` shape change rides this bump.
+//   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 34 → 35` bumps in
+//   parallel (`CancelOp` is broadcast); `factory_protocol::PROTOCOL_VERSION`
+//   unchanged (no core wire change — carry-home reuses `BouncedRedeposit`).
+pub const SAVE_VERSION: u32 = 32;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
