@@ -25,8 +25,9 @@ substrate `correlation`.
 
 **Invariant.** Every unit of cargo is owned by exactly one of `{supplier slot,
 in-flight, demander slot, origin slot, an explicit drop-event}` — never
-duplicated, never silently vanished (modulo the deferred station-*removal* loss
-below, GH #202).
+duplicated, never silently vanished. Mid-flight **re-type** (below) and
+mid-flight station **removal** ([Station removal](#station-removal-gh-202)) both
+uphold this.
 
 ## PUSH / PULL geometry
 
@@ -121,23 +122,67 @@ or the re-issued redirect — never a torn in-between.
   (bucketed by `origin_seg`'s world) and `withdraw_sweeps: Vec<WithdrawBounceSweep>`
   (bucketed by `demander_seg`'s world) — each op targets one segment, so one
   bucket, no dedup. `SpatialTick` carries the observational `cargo_dropped`.
-- `SPATIAL_PROTOCOL_VERSION` = 34. **No** core `SAVE_VERSION` / `PROTOCOL_VERSION`
-  bump (the bounce logs are transient; `PortDeposit` only newly binds its existing
-  `item` field).
+- `SPATIAL_PROTOCOL_VERSION` = 35 + core `SAVE_VERSION` = 32 (GH #202: the
+  `direction: FlightDirection` field on `CancelFlightRef`, which is both
+  broadcast on `CancelOp` and saved in `SpatialSnapshot.pending_demand_expired_applies`
+  under the single core `SAVE_VERSION`). Core `factory_protocol::PROTOCOL_VERSION`
+  unchanged (no core wire change; the carry-home reuses `BouncedRedeposit`, the
+  drop reuses `SpatialTick.cargo_dropped`).
 
-## Known limitation (deferred → GH #202)
-Mid-flight station **removal** (not re-type) still silently loses in-flight cargo
-with no `CargoDropped`: the `FlightDisposition::{OwnerKilled, Converted}` paths,
-and the redirect's apply-time ABA-skip if the owner is removed in
-`(react_tick, at_tick]`. #200 handles re-type, not removal; **#202** tracks
-unifying these into the `CargoDropped` notification model.
+## Station removal (GH #202)
+Mid-flight station **removal** (not re-type) is resolved by the same
+"drone owns its cargo in transit" rule, split by the matrix invariant —
+**pickup + owner-alive → recover; pickup + owner-gone → notify; no pickup →
+no-op**:
+
+- **Recover** — a `Converted` PUSH flight (the far demander removed, the
+  owner/supplier alive) **carries the cargo home** and re-deposits it at the
+  supplier slot, reusing the #200 `BouncedRedeposit`. The "will be aboard"
+  decision is a **prediction at the cleanup**: the withdraw fires at its
+  enqueued `dispatch_tick`; the `Converted` cancel sweeps `[Withdraw]` at
+  `apply_at_tick = now + drone_pipeline_delay`. Aboard iff the withdraw has
+  already fired (**B**) or fires strictly before the sweep (**B″**, the
+  pickup-boundary); swept-first is **B′** (no pickup). The redirect is
+  **composed at the removal cleanup** (`compose_carry_home` — the gate +
+  owner-generation ABA stamp read live state there) but **enqueued + broadcast
+  in `react_to_deposit_bounces` (post_core)**, in the final correlation-sorted
+  order shared with the wire — so its local enqueue matches the wire and it
+  sits in the exact post-flights lockstep position of a #200 retype redirect
+  (staged meanwhile in `pending_carry_home`).
+- **Notify** — an `OwnerKilled*` flight (the home itself removed) cannot carry
+  home, so the deterministic drop (the deposit ABA-skips at the removed owner,
+  or the delivery deposit is cancel-swept) rides an observational `CargoDropped`
+  (no hashed effect; embedder-visible). **A** = OwnerKilledOutbound PUSH — a
+  cancel-swept deposit with **no** swept withdraw (pickup happened) in `cancel`;
+  **C** = OwnerKilledReturning PULL and **G** = a PUSH carry-home/retype
+  redirect whose owner is removed — the removal-cleanup reads the
+  owner-targeted deposit (from the effect queue via
+  `SegmentPortState::peek_deposit_to_station`, or from a same-window staged
+  `pending_carry_home` entry, which it then consumes). Empty returns (D/E/F)
+  emit nothing.
+
+The two server-only staging buffers — `pending_carry_home` (carry-homes) and
+`pending_cargo_dropped` (A/C/G drops) — are written OUTSIDE `post_core` (the
+between-tick cleanup, the pre_core cancel apply) and **drained + merged +
+sorted-by-`correlation`** by `react_to_deposit_bounces` each server tick into
+`last_bounced_redeposits` / `last_cargo_dropped`, so all producers accumulate
+deterministically into one sorted wire vector and share react's assign-resets-
+each-tick invariant. The direction-keyed `Converted` sweep (PUSH `[Withdraw]`,
+PULL `[Withdraw, Deposit]`) is the load-bearing enabler: PUSH omits `[Deposit]`
+so the same-`correlation` carry-home redirect survives the cancel (the demander
+deposit ABA-skips on its own); PULL keeps it (its home deposit targets an alive
+station — phantom prevention).
 
 ## Maintenance clause
-This doc is the enduring architecture for the drone bounce-and-react cargo model.
-Keep it current with `Segment::apply_due_port_effects` (the two cross-item
-guards), `SpatialSim::{react_to_deposit_bounces, react_to_withdraw_bounces,
-apply_bounced_redeposit, apply_withdraw_bounce_sweep, enqueue_flight_events,
-collect_flight_events}`, and the `BouncedRedeposit` / `WithdrawBounceSweep` /
-`CargoDropped` wire shapes. Cross-check [reconfiguration-lockout.md](reconfiguration-lockout.md)
+This doc is the enduring architecture for the drone bounce-and-react cargo model
+(re-type, #200) and station-removal recover/notify (#202). Keep it current with
+`Segment::apply_due_port_effects` (the two cross-item guards),
+`SpatialSim::{react_to_deposit_bounces, react_to_withdraw_bounces,
+apply_bounced_redeposit, apply_withdraw_bounce_sweep, compose_carry_home,
+cleanup_drone_network_for_removed_station, cancel, cancel_sweep_kinds,
+enqueue_flight_events, collect_flight_events}`, the `SegmentPortState::{has_pending_effect,
+pending_effect_tick, peek_deposit_to_station}` read peeks, and the
+`BouncedRedeposit` / `WithdrawBounceSweep` / `CargoDropped` / `CancelFlightRef`
+wire shapes. Cross-check [reconfiguration-lockout.md](reconfiguration-lockout.md)
 on any change to the lock layers and [out-of-band-consumers.md](out-of-band-consumers.md)
 on the apply-latency lanes.

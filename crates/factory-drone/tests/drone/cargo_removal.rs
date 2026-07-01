@@ -1,25 +1,28 @@
-//! Integration tests for GH #202 P0: drone cargo resilience to a mid-flight
+//! Integration tests for GH #202: drone cargo resilience to a mid-flight
 //! station **removal** (the deferred half of #200, which handled re-type).
-//! Split by whether the drone's home survives:
+//! The matrix invariant — **pickup + owner-alive → recover; pickup +
+//! owner-gone → notify; no pickup → no-op**:
 //!
-//! * **`Converted` PUSH + cargo aboard → CARRY HOME**: the far demander was
-//!   removed but the owner/supplier survives, so the drone carries the cargo
-//!   back and re-deposits it at the supplier slot it came from (reusing #200's
-//!   `BouncedRedeposit`). Conserved; no `CargoDropped`. [P0, this file]
-//! * **`OwnerKilled*` (home gone) → drop + observational `CargoDropped`** is
-//!   the notify half [P1/P2].
+//! * **`Converted` PUSH + cargo (will be) aboard → CARRY HOME** (B/B″): the
+//!   far demander was removed but the owner/supplier survives, so the drone
+//!   carries the cargo back to the supplier slot (reusing #200's
+//!   `BouncedRedeposit`). Conserved; no `CargoDropped`.
+//! * **`OwnerKilled*` (home gone) + cargo aboard → drop + observational
+//!   `CargoDropped`**: A (OwnerKilledOutbound PUSH, via the cancel-sweep),
+//!   C (OwnerKilledReturning PULL) and G (PUSH carry-home/redirect owner
+//!   removed, via the removal-cleanup).
+//! * **No pickup → no-op**: B′ (withdraw swept before firing), D/E/F.
 //!
 //! Unlike `cargo_bounce.rs` (which injects flights via `enqueue_flight_events`
 //! for the demander-RETYPE path), these drive the FULL dispatch + real
 //! station-removal pipeline, so `cleanup_drone_network_for_removed_station`
 //! walks the network's live `FlightArrays` and emits real cleanup ops.
 //!
-//! The **cargo-aboard gate** is the load-bearing distinction: a PUSH flight is
-//! `Outbound` from creation but only picks up at `dispatch_tick`, so a removal
-//! that hits a `Converted` PUSH flight **before** pickup (B′) must NOT carry
-//! anything home (that would deposit `qty` the supplier never withdrew =
-//! duplication — the round-1 BLOCKING). `converted_push_pre_pickup_does_not_duplicate`
-//! is that regression guard.
+//! The load-bearing distinction is the **pickup**: a PUSH flight is `Outbound`
+//! from creation but only withdraws at `dispatch_tick`, so the carry-home gate
+//! *predicts* whether the withdraw fires before the `Converted` cancel sweeps
+//! it. `converted_push_pickup_boundary_recovers` (B″) pins the predictive
+//! recovery, with strict conservation-at-seed as the anti-duplication guard.
 
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::{SegmentMutationBatch, Universe};
@@ -477,6 +480,67 @@ fn push_owner_removed_returning_no_redirect_no_drop() {
         assert!(
             spatial.take_bounced_redeposits().is_empty(),
             "E: no carry-home"
+        );
+    }
+}
+
+/// **A — PUSH `OwnerKilledOutbound` drops + notifies (P2).** The supplier
+/// (owner) is removed while the drone is Outbound with cargo aboard. The cancel
+/// sweeps the pending delivery deposit (before it fires) with the withdraw
+/// already gone (fired) ⇒ the aboard cargo is lost ⇒ observational
+/// `CargoDropped`, keyed on the demander it was headed to.
+#[test]
+fn push_owner_removed_outbound_drops_aboard_cargo() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    // Aboard + Outbound: past dispatch (withdraw fired), well before delivery
+    // (so the cancel sweeps the deposit before it fires).
+    while universe.current_tick() <= flight.dispatch_tick {
+        spatial.tick(&mut universe);
+    }
+    assert!(
+        universe.current_tick() + 2 < flight.dst_arrival_tick,
+        "fixture: the cancel applies well before delivery",
+    );
+
+    remove_station0(&mut universe, &mut spatial, supplier_seg);
+    // Drive past the cancel apply (removal + pipeline delay) + its react.
+    let mut drops = Vec::new();
+    for _ in 0..(flight.dst_arrival_tick - universe.current_tick() + 3) {
+        spatial.tick(&mut universe);
+        drops.extend(spatial.take_cargo_dropped());
+    }
+    assert_eq!(
+        drops.len(),
+        1,
+        "A: the lost aboard delivery is notified once"
+    );
+    assert_eq!(drops[0].correlation, flight.request_id);
+    assert_eq!(
+        drops[0].station,
+        StationRef::new(demander_seg, StationId::new(0))
+    );
+    assert_eq!(drops[0].qty, flight.quantity);
+}
+
+/// **D (negative)** — a PULL `OwnerKilledOutbound` removed BEFORE its far
+/// pickup carries nothing (empty outbound). Both the (pending) withdraw and the
+/// (pending) home deposit are swept ⇒ `withdraw_swept` is set ⇒ the A gate
+/// (swept deposit AND no swept withdraw) does not fire ⇒ no `CargoDropped`.
+#[test]
+fn pull_owner_removed_outbound_pre_pickup_no_drop() {
+    let (mut universe, mut spatial, _supplier_seg, demander_seg) = build_pull_pair();
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    assert_eq!(flight.direction, FlightDirection::Pull);
+    // Still Outbound (before the far pickup at dst_arrival_tick): no cargo.
+    assert!(universe.current_tick() < flight.dst_arrival_tick);
+
+    remove_station0(&mut universe, &mut spatial, demander_seg);
+    for _ in 0..(flight.return_tick - universe.current_tick() + 3) {
+        spatial.tick(&mut universe);
+        assert!(
+            spatial.take_cargo_dropped().is_empty(),
+            "D: empty outbound (pickup swept) → nothing aboard → no notify",
         );
     }
 }

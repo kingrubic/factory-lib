@@ -3157,6 +3157,14 @@ impl SpatialSim {
         // already been removed-and-readded by then, defeating the
         // ABA gate.
         let mut original_return: Option<SchedulerApplyEvent> = None;
+        // GH #202 P2: track whether this cancel swept a `PortWithdraw` and/or a
+        // `PortDeposit` (the deposit's `(segment, station, item, qty)`), across
+        // all swept segments. For `OwnerKilledOutbound` (A) a swept deposit
+        // with NO swept withdraw means the flight PICKED UP (its withdraw had
+        // already fired, so it was not in the queue to sweep) but its delivery
+        // is cancelled ⇒ the aboard cargo is lost ⇒ notify after the loop.
+        let mut withdraw_swept = false;
+        let mut deposit_swept: Option<(SegmentId, StationId, factory_types::ItemType, u16)> = None;
         for seg_id in &sweep_segments {
             // No-poison: a release-side underflow
             // is collected here and asserted AFTER the segment lock drops —
@@ -3244,6 +3252,11 @@ impl SpatialSim {
                                 qty,
                                 ..
                             } => {
+                                // A swept (still-queued) withdraw ⇒ pickup had
+                                // NOT fired (GH #202 P2 A-notify discriminator),
+                                // set before the ABA `continue` — the sweep
+                                // happened regardless of the release gate.
+                                withdraw_swept = true;
                                 let st = cp.port.station;
                                 if !port_state
                                     .station_arrays()
@@ -3276,7 +3289,18 @@ impl SpatialSim {
                                     belt_wake_slots.push((st, slot));
                                 }
                             }
-                            _ => {}
+                            CoreEffect::PortDeposit {
+                                port: cp,
+                                item,
+                                qty,
+                                ..
+                            } => {
+                                // GH #202 P2: a swept deposit is the demander
+                                // delivery that will not happen. Recorded for
+                                // the OwnerKilledOutbound (A) drop notification
+                                // (keyed on the demander it targeted).
+                                deposit_swept = Some((cp.segment, cp.port.station, item, qty));
+                            }
                         }
                     }
                     ctick
@@ -3338,6 +3362,31 @@ impl SpatialSim {
                         .find(|e| matches!(e.kind, SchedulerEventKind::Return { .. }));
                 }
             }
+        }
+
+        // GH #202 P2 — cancel-sweep drop notification (server-only). For
+        // `OwnerKilledOutbound` (A) — the owner/supplier removed while Outbound
+        // — a swept `PortDeposit` with NO swept `PortWithdraw` means the drone
+        // had already picked up (its withdraw fired, so it was not in the queue
+        // to sweep) but the delivery is now cancelled: the aboard cargo is lost
+        // (a deterministic drop on both peers) ⇒ emit the observational
+        // `CargoDropped`, keyed on the demander the deposit targeted. A swept
+        // withdraw (pre-pickup, D-class) or an un-swept deposit (already
+        // delivered) does not emit. PULL `Converted` (F) also sweeps a deposit
+        // but is not `OwnerKilledOutbound`, so the disposition gate excludes it.
+        if !self.is_client_mirror
+            && op.disposition == FlightDisposition::OwnerKilledOutbound
+            && !withdraw_swept
+            && let Some((seg, station, item, qty)) = deposit_swept
+            && let Some(world) = core.world_for_segment(seg)
+        {
+            self.pending_cargo_dropped.push(CargoDropped {
+                correlation: op.correlation,
+                world,
+                station: StationRef::new(seg, station),
+                item,
+                qty,
+            });
         }
 
         // 5. Re-queue Return event for Converted at the new tick, from

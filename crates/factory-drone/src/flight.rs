@@ -192,9 +192,16 @@ pub struct FlightCleanupEntry {
 ///   live and the network layer must emit `DemandExpired` to release
 ///   it.
 /// * `OwnerKilledReturning` — the removed station was the flight's
-///   owner, flight was already Returning: cargo was already delivered
-///   (the demand already cleared on the previous tick), slot freed;
-///   no further action needed.
+///   owner, flight was already Returning: slot freed. Whether cargo is
+///   still aboard is **direction-dependent** — for **PUSH** the delivery
+///   deposit already fired (delivered) on the outbound leg, so the return
+///   is empty; for **PULL** the loaded leg *is* the return (picked up at
+///   the far supplier, flying the cargo home), and a PUSH return can also
+///   carry a #202 carry-home / #200 retype redirect. When such a
+///   cargo-bearing deposit targets the removed owner it ABA-skips and the
+///   cargo is lost — the driver emits an observational `CargoDropped`
+///   (GH #202 P1, cases C/G); a genuinely-empty PUSH return (case E)
+///   needs no action.
 /// * `Converted` — the non-owner endpoint (`to` for Push, `from` for
 ///   Pull) matched the removed station while the flight was Outbound:
 ///   the flight is converted to Returning so the drone goes home
