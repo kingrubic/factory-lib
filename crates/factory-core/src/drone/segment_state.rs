@@ -309,17 +309,38 @@ impl SegmentPortState {
     /// for `correlation` of a kind in `kinds`? **Non-destructive** (no
     /// drain-counter touch, no removal).
     ///
-    /// The drone addon's station-removal **cargo-aboard** gate (GH #202):
-    /// cargo is aboard a flight iff a `PortDeposit` for its correlation is
-    /// still pending *and* the paired `PortWithdraw` has already fired (is
-    /// no longer pending). A `Converted` PUSH flight is `Outbound` from
-    /// creation but only picks up at `dispatch_tick`, so the disposition
-    /// alone cannot decide aboard-ness — this queue peek does.
+    /// The drone addon's station-removal **cargo-aboard** gate (GH #202)
+    /// uses this to require an enqueued (not-yet-delivered) `PortDeposit` —
+    /// which excludes a never-enqueued flight from the carry-home.
     pub fn has_pending_effect(&self, correlation: CoreCorrelationId, kinds: &[EffectKind]) -> bool {
         self.effect_apply_queue
             .values()
             .flatten()
             .any(|ee| ee.correlation == correlation && kinds.contains(&ee.kind()))
+    }
+
+    /// Read-only: the tick the **first** (earliest-keyed) queued effect for
+    /// `correlation` of a kind in `kinds` is scheduled at (its
+    /// `effect_apply_queue` key), or `None` if none is pending.
+    /// **Non-destructive.** Iterates the `BTreeMap` in ascending tick order.
+    ///
+    /// The drone addon's carry-home **pickup prediction** (GH #202): a
+    /// `Converted` PUSH flight's `PortWithdraw` fires at its enqueued tick
+    /// (`dispatch_tick`). Comparing that to the tick the `Converted` cancel
+    /// would sweep it (`apply_at_tick`) predicts, at the removal cleanup,
+    /// whether the pickup beats the sweep — i.e. whether the cargo will be
+    /// aboard. A withdraw that has already fired returns `None` (aboard).
+    pub fn pending_effect_tick(
+        &self,
+        correlation: CoreCorrelationId,
+        kinds: &[EffectKind],
+    ) -> Option<Ticks> {
+        self.effect_apply_queue.iter().find_map(|(tick, effects)| {
+            effects
+                .iter()
+                .any(|ee| ee.correlation == correlation && kinds.contains(&ee.kind()))
+                .then_some(*tick)
+        })
     }
 
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**

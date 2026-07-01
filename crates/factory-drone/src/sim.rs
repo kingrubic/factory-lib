@@ -2562,22 +2562,26 @@ impl SpatialSim {
         );
     }
 
-    /// Composes the GH #202 P0 **carry-home** redirect for a `Converted`
-    /// PUSH candidate, or `None` if the cargo is not aboard (the B′
-    /// pre-pickup / never-enqueued no-op) or the owner slot is already
-    /// gone. `&self` (reads core segments only) — the caller only **stages**
-    /// the returned op in `pending_carry_home`; the local enqueue +
-    /// broadcast happen later, in `react_to_deposit_bounces` (post_core), in
-    /// the correlation-sorted order shared with the wire.
+    /// Composes the GH #202 **carry-home** redirect for a `Converted` PUSH
+    /// candidate, or `None` if the cargo will not be aboard (never-enqueued
+    /// / the B′ withdraw-swept-before-pickup no-op) or the owner slot is
+    /// already gone. `&self` (reads core segments only) — the caller only
+    /// **stages** the returned op in `pending_carry_home`; the local enqueue
+    /// and broadcast happen later, in `react_to_deposit_bounces` (post_core),
+    /// in the correlation-sorted order shared with the wire.
     ///
-    /// **Cargo aboard** = a pending `PortDeposit` for the correlation (on
-    /// the far `demander_segment`) with the paired `PortWithdraw` no
-    /// longer pending (on the owner/supplier segment, `== origin_seg` for
-    /// PUSH). The withdraw fires only at `dispatch_tick`, so a `Converted`
-    /// PUSH flight is aboard *only after pickup* — the disposition alone
-    /// is insufficient (carrying a pre-pickup flight home would deposit
-    /// `qty` the supplier never withdrew = duplication, the round-1
-    /// BLOCKING).
+    /// **Cargo (will be) aboard** needs both an enqueued, not-yet-delivered
+    /// `PortDeposit` — which excludes a never-enqueued flight, since carrying
+    /// that home would deposit `qty` the supplier never withdrew = duplication
+    /// (the round-1 BLOCKING) — AND that the paired `PortWithdraw` fires
+    /// **before** the `Converted` cancel sweeps it. The withdraw fires at its
+    /// enqueued `dispatch_tick`; the cancel sweeps `[Withdraw]` at
+    /// `apply_at_tick = now + drone_pipeline_delay`. So it's aboard iff the
+    /// withdraw has already fired (**B**) or is still pending at a tick `<
+    /// apply_at_tick` (**B″**, the pickup-boundary — recovered because the
+    /// owner survives, GH #202 review); pending at/after the sweep is **B′**
+    /// (swept before pickup, nothing to carry). Predicting the pickup (not
+    /// merely observing "already fired") is what recovers B″.
     ///
     /// Reuses #200's `BouncedRedeposit`: future-stamps `at_tick =
     /// max(new_return_tick, now + 1)` (serial-tick-safe; the min-1-tick
@@ -2591,8 +2595,10 @@ impl SpatialSim {
         current_tick: Ticks,
         cand: &CarryHomeRedeposit,
     ) -> Option<BouncedRedeposit> {
-        // Cargo aboard? A pending deposit (far demander, not yet delivered)
-        // AND the paired withdraw already fired (no longer pending).
+        // Cargo aboard (or WILL be aboard)? Two conditions:
+        // 1. An enqueued, not-yet-delivered `PortDeposit` — excludes a
+        //    never-enqueued flight (whose withdraw also never fires, so
+        //    carrying it home would duplicate `qty`).
         let deposit_pending = core.segment_arc(cand.demander_segment).is_some_and(|arc| {
             arc.lock()
                 .expect("segment lock poisoned")
@@ -2602,14 +2608,29 @@ impl SpatialSim {
         if !deposit_pending {
             return None; // never-enqueued / already delivered — nothing aboard
         }
-        let withdraw_pending = core.segment_arc(cand.origin_seg).is_some_and(|arc| {
+        // 2. The pickup happens before the `Converted` cancel sweeps its
+        //    withdraw. The withdraw fires at its enqueued tick
+        //    (`dispatch_tick`); the cancel sweeps `[Withdraw]` at
+        //    `apply_at_tick = current + drone_pipeline_delay`. So it's aboard
+        //    iff the withdraw has ALREADY fired (`None`) — the "B" case — OR it
+        //    is still pending at a tick strictly before the sweep — the "B″"
+        //    pickup-boundary case. Pending at/after the sweep ⇒ it is swept
+        //    before firing (the "B′" no-pickup case) ⇒ nothing to carry.
+        //    Predicting (rather than only observing "already fired") recovers
+        //    B″ instead of losing recoverable cargo (GH #202 review — the
+        //    owner survives by `Converted`'s definition, so a drop would be
+        //    strictly worse than a carry-home).
+        let apply_at_tick = current_tick.wrapping_add(self.drone_pipeline_delay);
+        let withdraw_tick = core.segment_arc(cand.origin_seg).and_then(|arc| {
             arc.lock()
                 .expect("segment lock poisoned")
                 .port_state()
-                .has_pending_effect(cand.correlation, &[EffectKind::Withdraw])
+                .pending_effect_tick(cand.correlation, &[EffectKind::Withdraw])
         });
-        if withdraw_pending {
-            return None; // B′ pre-pickup — the withdraw has not fired yet
+        let will_be_aboard =
+            withdraw_tick.is_none_or(|w| factory_types::tick_is_after(apply_at_tick, w));
+        if !will_be_aboard {
+            return None; // B′ — the withdraw is swept before it fires
         }
         // Owner (supplier) is alive by `Converted`'s definition; read its
         // current generation as the redirect's ABA stamp — but only if the

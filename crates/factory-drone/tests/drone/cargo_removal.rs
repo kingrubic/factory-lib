@@ -185,63 +185,70 @@ fn converted_push_carries_cargo_home_to_supplier() {
     );
 }
 
-/// **B′ — pre-pickup `Converted` PUSH must NOT carry home (the round-1
-/// BLOCKING regression guard).** The far demander is removed at the withdraw's
-/// own tick, so at the cleanup the withdraw is still **pending** — the cargo is
-/// not aboard yet. The cargo-aboard gate (`pending deposit ∧ ¬pending
-/// withdraw`) must decline: carrying home off the *disposition alone* would let
-/// the (subsequently-firing) withdraw + a phantom redeposit duplicate `qty`.
+/// **B″ — pickup-boundary `Converted` PUSH RECOVERS (predictive gate).** The
+/// far demander is removed at the withdraw's own tick, so at the cleanup the
+/// withdraw is still **pending** — but it fires (`dispatch_tick`) *before* the
+/// `Converted` cancel would sweep it (`apply_at_tick = cleanup + delay`). The
+/// predictive gate (`dispatch_tick < apply_at_tick`) therefore recognizes the
+/// pickup WILL happen and carries the cargo home — the owner (supplier) is
+/// alive, so recovering beats the pre-#202-review silent loss. Conserved: the
+/// withdraw debits `qty` (pickup) and the redirect credits it back; the
+/// original deposit ABA-skips at the removed demander. No `CargoDropped`.
 ///
-/// The honest outcome under `drone_pipeline_delay = 1`: the gate declines (no
-/// `BouncedRedeposit`); the withdraw then fires one tick later (pickup), and
-/// the cargo follows the **pre-existing deferred-loss** path (the deposit
-/// ABA-skips at the removed demander) — it is NOT recovered, but critically NOT
-/// duplicated. A disposition-keyed *buggy* gate would instead emit a redirect
-/// and the supplier would read its full seed (50) again; the correct gate
-/// leaves it at `50 − qty`. That divergence (no redirect, `50 − qty`) is the
-/// guard.
+/// The anti-duplication guard (the round-1 BLOCKING) rides the CONSERVATION
+/// assertion: a gate that carried home cargo the supplier never withdrew (a
+/// never-enqueued flight — excluded here by the `deposit_pending` half of the
+/// gate) would leave the supplier ABOVE its seed. It ends exactly AT its seed.
 #[test]
-fn converted_push_pre_pickup_does_not_duplicate() {
+fn converted_push_pickup_boundary_recovers() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
     let supplier_station = StationId::new(0);
 
     let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
     assert_eq!(flight.direction, FlightDirection::Push);
     let qty = flight.quantity;
-    // Pre-pickup at the cleanup: the withdraw fires at dispatch_tick, which the
-    // removal (committed before this tick's wave) precedes.
+    let src_slot = flight.src_slot;
+    // Pickup-boundary: the withdraw has NOT fired at the cleanup (it fires at
+    // dispatch_tick, this tick's wave, after the between-tick removal), but it
+    // WILL fire before the cancel sweeps it.
     assert!(
         universe.current_tick() <= flight.dispatch_tick,
-        "fixture: removal must reach cleanup before the withdraw fires",
+        "fixture: removal reaches cleanup before the withdraw fires (B″ window)",
     );
     assert_eq!(
-        slot_count(&universe, supplier_seg, supplier_station, flight.src_slot),
+        slot_count(&universe, supplier_seg, supplier_station, src_slot),
         50,
-        "fixture: supplier not yet debited (no pickup)",
+        "fixture: supplier not yet debited (pickup is imminent, not done)",
     );
 
-    // Remove the far demander → Converted PUSH, but cargo NOT aboard at cleanup.
+    // Remove the far demander → Converted PUSH; the predictive gate recovers it.
     remove_station0(&mut universe, &mut spatial, demander_seg);
-
-    // No carry-home redirect EVER appears (the gate declined on the pending
-    // withdraw — a disposition-keyed gate would wrongly emit one here).
-    for _ in 0..(flight.return_tick - universe.current_tick() + 5) {
-        spatial.tick(&mut universe);
-        assert!(
-            spatial.take_bounced_redeposits().is_empty(),
-            "B′: pre-pickup Converted PUSH carries NOTHING home (cargo not aboard)",
-        );
-        assert!(
-            spatial.take_cargo_dropped().is_empty(),
-            "B′: P0 is recovery-only — no drop notification here",
-        );
-    }
-    // The withdraw fired (pickup) but no phantom redeposit returned it: the
-    // supplier reads `50 − qty`, NOT its full seed. No duplication.
+    spatial.tick(&mut universe);
+    let redirects = spatial.take_bounced_redeposits();
     assert_eq!(
-        slot_count(&universe, supplier_seg, supplier_station, flight.src_slot),
-        50 - qty,
-        "B′: no carry-home → supplier reads 50−qty (cargo lost, NOT duplicated to 50)",
+        redirects.len(),
+        1,
+        "B″ recovers: the predictive gate emitted the carry-home redirect",
+    );
+    let op = redirects[0];
+    assert_eq!(op.origin_seg, supplier_seg);
+    assert_eq!(op.qty, qty);
+    assert_eq!(op.correlation, flight.request_id);
+    assert!(
+        spatial.take_cargo_dropped().is_empty(),
+        "B″ is recovered, not dropped — no CargoDropped",
+    );
+
+    // Drive past the redirect: the supplier ends EXACTLY at its seed — the
+    // withdraw's debit and the redirect's credit cancel (conserved, no loss,
+    // and critically no duplication above 50).
+    while universe.current_tick() <= op.at_tick {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        slot_count(&universe, supplier_seg, supplier_station, src_slot),
+        50,
+        "B″: cargo recovered home — supplier conserved at its seed (no loss, no dup)",
     );
 }
 
