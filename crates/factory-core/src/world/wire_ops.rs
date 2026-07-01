@@ -338,9 +338,9 @@ pub enum SegmentOp {
     },
 }
 
-/// The connect-time apply-latency lane a scheduled segment mutation rides
-/// (#186 phase 2). The single `min_apply_latency` floor bundles four
-/// guarantees (lockstep delivery, a cancel window, the #172 reconfiguration
+/// The connect-time apply-latency lane a scheduled segment mutation rides.
+/// The single `min_apply_latency` floor bundles four
+/// guarantees (lockstep delivery, a cancel window, the reconfiguration
 /// drain horizon, and reservation settling); an op pays only for the ones it
 /// needs. See `docs/claude/out-of-band-consumers.md` §3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,7 +357,7 @@ pub enum LatencyClass {
 }
 
 impl SegmentOp {
-    /// Classify this op into its apply-latency lane (#186 phase 2).
+    /// Classify this op into its apply-latency lane.
     ///
     /// An op is [`LatencyClass::Immediate`] iff it satisfies **all** of the
     /// §3.1 checklist (`docs/claude/out-of-band-consumers.md`): not
@@ -372,12 +372,12 @@ impl SegmentOp {
     /// items in a storage container: neither targets a station slot's item
     /// **type**, so neither can race a slot retype (the only thing the
     /// `Immediate`-lane latency reduction would otherwise expose), both are
-    /// absent from the #174 reconfiguration conflict matrix, and both share the
+    /// absent from the reconfiguration conflict matrix, and both share the
     /// exact apply-time gate (`resolve` → `is_valid` → silent-skip on a
     /// removed/reused storage slot):
     ///
-    /// - [`SegmentOp::StoragePull`] — the combat consumer's ammo pull (#186).
-    /// - [`SegmentOp::StoragePushStacks`] — the #198 dimensional-storage
+    /// - [`SegmentOp::StoragePull`] — the combat consumer's ammo pull.
+    /// - [`SegmentOp::StoragePushStacks`] — the dimensional-storage
     ///   reconcile's puller writeback. A best-effort push that returns the
     ///   leftover stacks via `OpResult::StoragePushStacks`; reserves nothing,
     ///   restructures nothing.

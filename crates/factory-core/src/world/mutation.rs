@@ -1191,11 +1191,11 @@ pub enum MutationError {
         station: StationId,
         source: DroneError,
     },
-    /// (#172 P2) A station-slot retype (item-type or mode change) was
+    /// A station-slot retype (item-type or mode change) was
     /// submitted on the `Direct` (0-lead) commit path. Slot retypes MUST be
-    /// scheduled so the drone scheduler gets a reconfiguration lock plus
+    /// scheduled so they get a reconfiguration lock plus
     /// lead time before the slot's config changes — a 0-lead retype races
-    /// in-flight withdraws and orphans the paired deposit (#170/#167).
+    /// in-flight withdraws and orphans the paired deposit.
     /// Resubmit the op through the scheduled-mutation path.
     ReconfigRequiresScheduling {
         station: StationId,
@@ -1320,17 +1320,17 @@ impl std::fmt::Display for MutationError {
 impl std::error::Error for MutationError {}
 
 // =============================================================================
-// Apply Context (the #172 P2 0-lead op-gate)
+// Apply Context (the 0-lead op-gate)
 // =============================================================================
 
 /// In-process commit-path classifier the universal commit choke point
 /// ([`SegmentMutationBatch::commit_inner`]) consults to gate slot-retype ops.
 ///
 /// Station-slot retypes (item-type / mode) MUST be applied through the
-/// scheduled-mutation pipeline so the drone scheduler installs a
-/// reconfiguration lock and gets lead time before the slot's config changes;
+/// scheduled-mutation pipeline so they get a
+/// reconfiguration lock and lead time before the slot's config changes;
 /// a 0-lead `Direct` retype races in-flight withdraws and orphans the paired
-/// deposit (#170/#167). The gate rejects retype ops under [`Self::Direct`] and
+/// deposit. The gate rejects retype ops under [`Self::Direct`] and
 /// accepts them under [`Self::Scheduled`].
 ///
 /// This is **not** wire/save state — it is an in-process parameter threaded
@@ -2715,7 +2715,7 @@ impl<'a> SegmentMutation<'a> {
         self.commit(&registry)
     }
 
-    /// (#172 P2) Scheduled-apply counterpart of [`Self::commit_default`] —
+    /// Scheduled-apply counterpart of [`Self::commit_default`] —
     /// applies under [`ApplyContext::Scheduled`] so station-slot retypes
     /// (item-type / mode) are accepted rather than rejected by the op-gate.
     ///
@@ -2725,7 +2725,7 @@ impl<'a> SegmentMutation<'a> {
     /// convenience exists only for `factory-core` inline tests that exercise
     /// retype-apply mechanics directly. `#[cfg(test)]` so it is compiled out of
     /// every production build — no caller (in- or cross-crate) can select
-    /// `Scheduled` (a 0-lead retype, bypassing the #172 server lock) through it.
+    /// `Scheduled` (a 0-lead retype, bypassing the server lock) through it.
     #[cfg(test)]
     #[allow(clippy::result_large_err)]
     pub(crate) fn commit_default_scheduled(self) -> Result<CommitResult, CommitFailures> {
@@ -2774,7 +2774,7 @@ impl<'a> SegmentMutation<'a> {
         self.commit_with_context(registry, ApplyContext::Direct)
     }
 
-    /// `commit` worker carrying the [`ApplyContext`] the #172 P2 op-gate
+    /// `commit` worker carrying the [`ApplyContext`] the op-gate
     /// consults. [`Self::commit`] passes [`ApplyContext::Direct`]; the
     /// scheduled-apply entry points (`commit_default_scheduled` for tests,
     /// `Universe::commit_segment_batch_paired_internal_scheduled` for the
@@ -2844,7 +2844,7 @@ impl<'a> SegmentMutation<'a> {
         self.commit_no_assert_with_context(registry, ApplyContext::Direct)
     }
 
-    /// `commit_no_assert` worker carrying the [`ApplyContext`] the #172 P2
+    /// `commit_no_assert` worker carrying the [`ApplyContext`] the
     /// op-gate consults. [`Self::commit_no_assert`] passes
     /// [`ApplyContext::Direct`]; the paired scheduled-apply path
     /// (`Universe::commit_segment_batch_paired_internal_scheduled`, reached
@@ -2964,11 +2964,11 @@ impl SegmentMutationBatch {
     /// ownership of the queue), applies ops to `segment`, and returns the
     /// `CommitResult` plus per-op failures (empty on full success).
     ///
-    /// `context` is the #172 P2 op-gate: under [`ApplyContext::Direct`] a
+    /// `context` is the op-gate: under [`ApplyContext::Direct`] a
     /// station-slot retype op (item-type / mode) is rejected with
     /// [`MutationError::ReconfigRequiresScheduling`] rather than applied —
-    /// retypes must go through the scheduled pipeline so the drone scheduler
-    /// installs a reconfiguration lock + lead time first (#170/#167). Every
+    /// retypes must go through the scheduled pipeline so they
+    /// get a reconfiguration lock + lead time first. Every
     /// other op kind ignores `context`. This is the universal choke point
     /// every commit path funnels through, so the gate closes them all.
     ///
@@ -3304,12 +3304,12 @@ impl SegmentMutationBatch {
             if !segment.port_state().station_arrays().is_valid(sid) {
                 continue;
             }
-            // (#172 P2) 0-lead op-gate. A slot retype (item-type / mode) on the
+            // 0-lead op-gate. A slot retype (item-type / mode) on the
             // `Direct` commit path is rejected: retypes must go through the
-            // scheduled pipeline so the drone scheduler installs a
+            // scheduled pipeline so they get a
             // reconfiguration lock + lead time before the slot's config
             // changes — a 0-lead retype races in-flight withdraws and orphans
-            // the paired deposit (#170/#167). `SetSlotLimitConfigId` is not a
+            // the paired deposit. `SetSlotLimitConfigId` is not a
             // retype (`retype_slot()` is `None`) and applies under either
             // context. The wire / scheduled-apply path passes
             // `ApplyContext::Scheduled` (via the `*_scheduled` commit entries),
@@ -8666,9 +8666,9 @@ impl StationSlotOp {
     }
 
     /// The slot a *retype* op targets — `Some` for item-type / mode changes
-    /// (the ops the #172 P2 0-lead op-gate rejects under
+    /// (the ops the 0-lead op-gate rejects under
     /// [`ApplyContext::Direct`]: a mid-flight retype races in-flight
-    /// withdraws and orphans the paired deposit, #170/#167), `None` for
+    /// withdraws and orphans the paired deposit), `None` for
     /// `SetSlotLimitConfigId` (never changes which item a slot
     /// supplies/demands, so it applies freely under either context).
     fn retype_slot(&self) -> Option<StationSlotId> {
@@ -10082,7 +10082,7 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-            // (#172 P2) slot retypes are scheduled-only; use the scheduled
+            // Slot retypes are scheduled-only; use the scheduled
             // commit entry so the op-gate accepts the item-type change.
             mutation.commit_default_scheduled().unwrap()
         };
@@ -10125,7 +10125,7 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
-            // (#172 P2) slot retypes are scheduled-only.
+            // Slot retypes are scheduled-only.
             mutation.commit_default_scheduled().unwrap()
         };
 
@@ -10162,7 +10162,7 @@ mod tests {
                 StationSlotId(0),
                 SlotMode::Supply { push_enabled: true },
             );
-            // (#172 P2) slot retypes are scheduled-only.
+            // Slot retypes are scheduled-only.
             mutation.commit_default_scheduled().unwrap()
         };
 
@@ -10170,12 +10170,12 @@ mod tests {
         assert_eq!(segment.connection_buffers.buffered_item_count(buf_id), 4);
     }
 
-    /// (#172 P2) The 0-lead op-gate at the universal commit choke point: a
+    /// The 0-lead op-gate at the universal commit choke point: a
     /// station-slot retype (item-type / mode) is REJECTED under the `Direct`
     /// context with [`MutationError::ReconfigRequiresScheduling`] and does not
     /// mutate the slot, but is ACCEPTED under `Scheduled`. Retypes must be
-    /// scheduled so the drone scheduler installs a reconfiguration lock + lead
-    /// time first (#170/#167). `SetSlotLimitConfigId` is not a retype and
+    /// scheduled so they get a reconfiguration lock + lead
+    /// time first. `SetSlotLimitConfigId` is not a retype and
     /// applies under `Direct` — see
     /// `test_set_station_slot_limit_config_id_propagates_to_connected_buffers`,
     /// which commits one directly.

@@ -40,8 +40,8 @@
 //! invariant remains `len() == port_state.station_arrays().len()`.
 //! A station removal leaves the slot's coord / reservoir columns stale
 //! (no consumer reads a tombstoned slot) and clears only its network
-//! membership (`clear_network_membership` → `DroneNetworkId::NONE`, GH
-//! #166) so the per-network coord-registry backfill skips the dead slot.
+//! membership (`clear_network_membership` → `DroneNetworkId::NONE`) so
+//! the per-network coord-registry backfill skips the dead slot.
 //! `factory-core`'s `SegmentStationArrays::is_valid`-equivalent gate is the
 //! authoritative liveness check; for the wake state specifically,
 //! `factory_drone::segment_spatial_state::generate_demand_requests`
@@ -131,9 +131,9 @@ impl SegmentStationSpatialIndex {
     }
 
     /// The set of drone networks with a **live member station** on this
-    /// segment (GH #164): every distinct non-`NONE` `network_ids` entry.
+    /// segment: every distinct non-`NONE` `network_ids` entry.
     ///
-    /// Removed stations are NONE'd (`clear_network_membership`, GH #166) and
+    /// Removed stations are NONE'd (`clear_network_membership`) and
     /// non-drone stations carry `NONE`, so the non-NONE entries are exactly
     /// the live drone-network members — no core `is_valid` join needed. Used
     /// by the capacity scatter to scope each segment's per-network sub-caches
@@ -284,7 +284,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Clears a station's network membership on removal: sets
-    /// `network_ids[idx] = DroneNetworkId::NONE` (GH #166). The coords /
+    /// `network_ids[idx] = DroneNetworkId::NONE`. The coords /
     /// reservoir columns stay (a removed station is gated out of live
     /// reads by core's `is_valid`), but resetting membership lets the
     /// per-network coord-registry backfill — which filters by

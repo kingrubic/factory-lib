@@ -1,4 +1,4 @@
-//! Integration tests for #200 drone cargo resilience to a mid-flight
+//! Integration tests for drone cargo resilience to a mid-flight
 //! demander **retype** — the deposit-bounce → server-authoritative react.
 //!
 //! The "drone owns its cargo in transit" model: a `PortDeposit` is
@@ -10,14 +10,14 @@
 //!   cargo is redirected home to the owner/supplier slot on the return leg
 //!   (`BouncedRedeposit`), conserving the total.
 //! * **PULL** demander-retype (the demander IS the owner/home) → the
-//!   bounce lands at the owner; P1 **drops** the cargo (an observational
+//!   bounce lands at the owner; the addon **drops** the cargo (an observational
 //!   `CargoDropped`, a deliberate conservation exit).
 //! * **PUSH re-bounce** (the redirect's owner slot was ALSO retyped) →
 //!   bounded one-hop recursion terminating in a drop.
 //!
 //! Mirrors the cross-item **withdraw** guard tests in `station_slot_aba.rs`
 //! (`x1`/`x2`); this is the symmetric demander-side coverage. Retypes use
-//! the #172 scheduled paired commit (slot-retypes are scheduled-only).
+//! the scheduled paired commit (slot-retypes are scheduled-only).
 
 use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
@@ -52,7 +52,7 @@ fn slot_type(universe: &Universe, seg: SegmentId, station: StationId) -> Option<
         .slot_item_type(station, StationSlotId(0))
 }
 
-/// Re-type station-0 slot-0 on `seg` to `item` via the #172 scheduled
+/// Re-type station-0 slot-0 on `seg` to `item` via the scheduled
 /// paired commit (slot-retypes are scheduled-only; the Scheduled
 /// apply-context lets the op through and applies it synchronously).
 fn retype_slot0(universe: &mut Universe, spatial: &mut SpatialSim, seg: SegmentId, item: ItemType) {
@@ -246,8 +246,8 @@ fn push_redirect_survives_save_restore_in_window() {
 }
 
 /// PULL demander-retype → drop. For PULL the demander IS the owner/home;
-/// the deposit fires (and bounces) at the owner on the return leg, so P1
-/// drops the cargo and emits an observational `CargoDropped`. The pickup
+/// the deposit fires (and bounces) at the owner on the return leg, so the
+/// addon drops the cargo and emits an observational `CargoDropped`. The pickup
 /// already debited the far supplier, so the total is `pre − dropped`.
 #[test]
 fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {

@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
-/// Construction-request (ghost) subsystem types + storage (GH #189). A
+/// Construction-request (ghost) subsystem types + storage. A
 /// server-authoritative layer on top of the closed core owning ghost
 /// entities (`Intent | Construction`), the per-world build queue, and the
 /// construction-drone pool. Kept a self-contained module with a narrow
@@ -32,7 +32,7 @@ pub mod flight;
 /// the closed core never names them; they live here on the driver side
 /// and ride the `factory-drone-protocol` carriers (which re-export
 /// them from this crate). Split out of the spatial substrate leaf (now
-/// `factory-spatial`) in #187 Phase 2.
+/// `factory-spatial`).
 pub mod messages;
 pub mod mutation;
 pub mod network;

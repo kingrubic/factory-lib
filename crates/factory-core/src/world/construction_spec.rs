@@ -6,11 +6,11 @@
 //! It wraps the core entity specs, so it lives in `factory-core` — the
 //! one type is shared by:
 //!
-//! * the client-side #176 render overlay
+//! * the client-side render overlay
 //!   (`factory_client::pending_constructions`), which captures the spec
 //!   at submit time to draw the placeholder; and
 //! * the server-authoritative construction-request subsystem
-//!   (`factory-drone`, GH #189), which stores the born-configured target
+//!   (`factory-drone`), which stores the born-configured target
 //!   spec on its ghost entities.
 //!
 //! `rkyv` derives so the subsystem can serialize the spec into the
@@ -85,7 +85,7 @@ impl ConstructionSpec {
 
     /// Rebuild the born-configured `SegmentOp::Add*` this spec captures —
     /// the inverse of [`Self::from_op`]. The construction-request
-    /// subsystem (`factory-drone`, GH #189) holds the spec on a ghost and
+    /// subsystem (`factory-drone`) holds the spec on a ghost and
     /// replays this op through the normal server mutation pipeline when the
     /// build completes.
     pub fn to_add_op(&self) -> SegmentOp {

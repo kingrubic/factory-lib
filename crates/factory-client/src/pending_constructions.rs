@@ -106,7 +106,7 @@ use crate::overlay::RequestKey;
 
 /// Owned spec data for an in-flight `SegmentOp::Add*`, defined in
 /// `factory-core` so the client overlay and the server-authoritative
-/// construction subsystem (GH #189) share the one type; see
+/// construction subsystem share the one type; see
 /// [`factory_core::world::ConstructionSpec`].
 pub use factory_core::world::ConstructionSpec;
 

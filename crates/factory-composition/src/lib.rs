@@ -290,12 +290,12 @@ pub trait Addon {
 /// The caller-supplied inbound-apply hook the **shared scheduled-apply
 /// executor** (`factory_protocol::mutation::apply_wire_segment_batch` /
 /// `apply_universe_op`) drives at the three points where it must reach the
-/// paired addon (#182 P2, surface 2). Object-safe and **named in terms of
+/// paired addon. Object-safe and **named in terms of
 /// `factory-core` types only**, so `factory-protocol` can depend on
 /// `factory-composition` (core-only) instead of on a concrete addon crate —
-/// dropping the historical `factory-protocol → factory-drone` edge (and
-/// landing the #177 seal: `commit_segment_batch_paired_scheduled` stops being
-/// a `#[doc(hidden)] pub` forgeable surface).
+/// dropping the `factory-protocol → factory-drone` edge, so
+/// `commit_segment_batch_paired_scheduled` is not a `#[doc(hidden)] pub`
+/// forgeable surface.
 ///
 /// At N=1 the only implementor is `factory_drone::SpatialSim`; its method
 /// bodies are the *existing* `commit_segment_batch_paired_scheduled` /

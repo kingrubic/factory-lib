@@ -98,7 +98,7 @@ pub struct SpatialSnapshot {
     /// `SpatialWorldBundle` resync.
     pub pending_scheduler_outputs: Option<NetworkOutputs>,
 
-    /// Cross-segment construction-request (ghost) state (GH #189): the
+    /// Cross-segment construction-request (ghost) state: the
     /// per-world build queue + construction-drone pool. The whole
     /// (universe-scoped) subsystem rides the save; per-ghost rows ride
     /// the per-segment `segment_spatial`. Empty for a snapshot with no
@@ -183,7 +183,7 @@ pub struct SpatialUniverseContext {
     /// per-recipient filter key for the projection.
     pub assigned_worlds: Vec<WorldId>,
 
-    /// Cross-segment construction-request (ghost) state (GH #189),
+    /// Cross-segment construction-request (ghost) state,
     /// carried in full (universe-scoped, no per-recipient filter) so a
     /// resyncing / late-joining client rehydrates the complete build
     /// queue + construction-drone pool — the disconnect-safety
@@ -249,31 +249,31 @@ pub struct SpatialWorldBundle {
     /// Client rehydrates its `scheduled_spatial` queue from this list
     /// on resync (full or subscribe-driven).
     pub pending_spatial_segment_mutations: Vec<crate::mutation::SpatialSegmentMutationScheduled>,
-    /// This world's construction build queue (GH #189): the Intent
+    /// This world's construction build queue: the Intent
     /// ghosts awaiting a drone, in canonical ascending [`GhostId`]
     /// order. The per-world bucket of `ConstructionSubsystem`, shipped
     /// so a subscribe-driven resync (which skips `SpatialUniverseContext`)
     /// rehydrates this world's queue. Empty for a world with no queued
     /// ghosts.
     pub construction_build_queue: Vec<GhostId>,
-    /// This world's construction-drone pool (GH #189), or `None` when
+    /// This world's construction-drone pool, or `None` when
     /// the world has none. The per-world bucket of
     /// `ConstructionSubsystem`. `None` for a world with no pool configured.
     pub construction_drone_pool: Option<ConstructionDronePool>,
-    /// This world's in-flight construction flights (GH #189 G4). The
+    /// This world's in-flight construction flights. The
     /// per-world bucket of `ConstructionSubsystem.construction_flights`,
     /// shipped so a subscribe-driven resync rehydrates the world's
     /// authoritative construction-flight state. Empty for a world with no
     /// in-flight construction.
     pub construction_flights: ConstructionFlightArrays,
-    /// This world's construction build time in ticks (GH #189 G5), or `0`
+    /// This world's construction build time in ticks, or `0`
     /// when unset. The per-world bucket of
     /// `ConstructionSubsystem.construction_build_times`, shipped so a
     /// subscribe-driven resync rehydrates the world's build time (which sizes
     /// the cancel-of-committed-`Add` window). `0` ≡ today's behavior.
     pub construction_build_time: Ticks,
     /// Client-originated ghost mutations scheduled for this world but not yet
-    /// applied (GH #189 G2). The ghost-family sibling of
+    /// applied. The ghost-family sibling of
     /// `pending_spatial_segment_mutations`; the client rehydrates its
     /// `scheduled_ghost` queue from this list on resync (full or
     /// subscribe-driven), so a placement scheduled-but-not-applied at resync
@@ -282,13 +282,13 @@ pub struct SpatialWorldBundle {
     pub pending_ghost_mutations: Vec<crate::mutation::GhostMutationScheduled>,
     /// Applied-handle ghost mappings a resyncing/late-joining client needs to
     /// resolve the `PendingInScheduled` cross-batch refs in its reshipped
-    /// `pending_ghost_mutations` (GH #189 G3b). The spatial-tier sibling of the
+    /// `pending_ghost_mutations`. The spatial-tier sibling of the
     /// segment family's `WorldSnapshotBundle.handle_id_mappings` — collected from
     /// the reshipped mutations' referenced handles (see
     /// `crate::mutation::collect_ghost_referenced_handles`). Carries
     /// `factory_drone::mutation::GhostIdMappings`, NOT the wire-visible
     /// `factory_protocol::AppliedMappings`, so `factory_protocol::PROTOCOL_VERSION`
-    /// stays 40. Empty unless a reshipped configure carries a pending ref.
+    /// needs no bump. Empty unless a reshipped configure carries a pending ref.
     pub ghost_handle_mappings: Vec<(ScheduledMutationHandle, crate::mutation::GhostIdMappings)>,
 }
 

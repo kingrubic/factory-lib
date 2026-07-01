@@ -332,7 +332,7 @@ fn out_of_band_turret_consumes_deterministically() {
 /// Test 2 — the two latency lanes end-to-end, across both tiers. The combat
 /// consumer's two ops both ride the `Immediate` lane: the segment ammo pull
 /// applies at `current + IMMEDIATE_APPLY_LATENCY`, and so does the world
-/// battery drain (the #186 world-tier lane). A structural world op
+/// battery drain (the world-tier lane). A structural world op
 /// (`AddActivePowerBuffer`) keeps the reconfiguration floor. The fast and slow
 /// floors must differ — that's the whole point of the split.
 #[test]
@@ -465,7 +465,7 @@ fn world_scheduled_apply_at(outputs: &[ServerOutput]) -> Ticks {
 fn out_of_band_consumer_deterministic_sequential_vs_parallel() {
     const AMMO: u16 = 16;
     // Make ENERGY the limiter here (so both ammo and energy paths are
-    // exercised across the #186 tests): enough for 10 shots, fewer than 16 ammo.
+    // exercised across the tests): enough for 10 shots, fewer than 16 ammo.
     const SHOTS_BUDGET: u32 = 10;
     const ENERGY: CompactEnergy = SHOT_ENERGY * SHOTS_BUDGET;
     const TICKS: usize = 30;

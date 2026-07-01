@@ -266,7 +266,7 @@ impl SegmentPortState {
     /// `OwnerKilledOutbound` → `[EnergyWithdraw, Withdraw, Deposit]`
     /// (all three substrate kinds); `OwnerKilledReturning` → `[]`
     /// (the substrate side has no Return — Return is spatial-only);
-    /// `Converted` → **direction-keyed** (GH #202): PUSH → `[Withdraw]`
+    /// `Converted` → **direction-keyed**: PUSH → `[Withdraw]`
     /// (the demander deposit ABA-skips on its own, and suppressing the
     /// `[Deposit]` sweep preserves the same-`correlation` carry-home
     /// redirect), PULL → `[Withdraw, Deposit]` (phantom-prevention);
@@ -309,7 +309,7 @@ impl SegmentPortState {
     /// for `correlation` of a kind in `kinds`? **Non-destructive** (no
     /// drain-counter touch, no removal).
     ///
-    /// The drone addon's station-removal **cargo-aboard** gate (GH #202)
+    /// The drone addon's station-removal **cargo-aboard** gate
     /// uses this to require an enqueued (not-yet-delivered) `PortDeposit` —
     /// which excludes a never-enqueued flight from the carry-home.
     pub fn has_pending_effect(&self, correlation: CoreCorrelationId, kinds: &[EffectKind]) -> bool {
@@ -324,7 +324,7 @@ impl SegmentPortState {
     /// `effect_apply_queue` key), or `None` if none is pending.
     /// **Non-destructive.** Iterates the `BTreeMap` in ascending tick order.
     ///
-    /// The drone addon's carry-home **pickup prediction** (GH #202): a
+    /// The drone addon's carry-home **pickup prediction**: a
     /// `Converted` PUSH flight's `PortWithdraw` fires at its enqueued tick
     /// (`dispatch_tick`). Comparing that to the tick the `Converted` cancel
     /// would sweep it (`apply_at_tick`) predicts, at the removal cleanup,
@@ -348,7 +348,7 @@ impl SegmentPortState {
     /// `effect_apply_queue` order (BTreeMap tick key, then enqueue order).
     /// **Non-destructive.**
     ///
-    /// The drone addon's station-removal **drop notification** (GH #202 P1)
+    /// The drone addon's station-removal **drop notification**
     /// reads the about-to-be-lost cargo off the deposit that targets the
     /// removed owner (it will ABA-skip at its apply tick) without removing
     /// it. Filtering by `station` is load-bearing: a carry-home flight can
@@ -377,7 +377,7 @@ impl SegmentPortState {
     /// `correlation`, **any** target station, in deterministic
     /// `effect_apply_queue` order. **Non-destructive.**
     ///
-    /// The drone addon's station-removal drop notification (GH #202 P1) uses
+    /// The drone addon's station-removal drop notification uses
     /// this on the far demander segment for case A (OwnerKilledOutbound PUSH),
     /// where the doomed delivery deposit targets the *alive* demander (whose
     /// station id the cancel-lane does not carry) — so it cannot filter by

@@ -245,7 +245,7 @@ fn cancel_release_pokes_early_capacity_broadcast() {
             .lock()
             .unwrap()
             .drone_queues()
-            // GH #164: per-network sub-caches — "empty" = no supplier cached
+            // Per-network sub-caches — "empty" = no supplier cached
             // in any network's sub-cache.
             .supplier_caches()
             .values()
@@ -460,10 +460,10 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
     }
 }
 
-/// GH #166 round-1 regression: a station committed BEFORE its drone
+/// A station committed BEFORE its drone
 /// network exists (deferred `network_id`) still gets its construction-
 /// static coords into the per-network registry — via the network-create
-/// backfill — so the segment-decoupled scheduler (which post-#166 reads
+/// backfill — so the segment-decoupled scheduler (which reads
 /// coords only from the registry) can match it. Without the backfill the
 /// registry would stay empty for these stations forever and scheduling
 /// would silently never match them. (The existing network-first tests

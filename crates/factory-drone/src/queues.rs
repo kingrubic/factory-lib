@@ -75,7 +75,7 @@ pub struct DroneQueues {
     /// Dispatch failures for network to process.
     pending_dispatch_failures: Vec<DispatchFailure>,
 
-    /// Local supplier caches, **partitioned by drone network** (GH #164).
+    /// Local supplier caches, **partitioned by drone network**.
     ///
     /// One [`SupplierCache`] per network with a live member station on this
     /// segment. The capacity scatter routes each `CapacityUpdate` into its
@@ -84,7 +84,7 @@ pub struct DroneQueues {
     /// sub-cache — so an A-network demander on a segment that also hosts a
     /// B-network station never matches B's suppliers (the cross-network
     /// false-positive the single-cache shape allowed). Partitioning is also
-    /// what makes the #164 wire capacity carrier cheap: the per-client filter
+    /// what makes the wire capacity carrier cheap: the per-client filter
     /// ships only the networks that reach a held segment. A sub-cache is
     /// pruned when its last live member station leaves (the scatter drops
     /// non-member sub-caches each tick — byte-exact with the end-of-tick hash).
@@ -220,7 +220,7 @@ impl DroneQueues {
         );
     }
 
-    // === Supplier caches (per-network, GH #164) ===
+    // === Supplier caches (per-network) ===
 
     /// Returns this segment's sub-cache for `network_id`, or `None` if the
     /// network has no sub-cache here (no live member station, or none
@@ -238,7 +238,7 @@ impl DroneQueues {
     }
 
     /// Returns the whole per-network sub-cache map (scrub iteration + the
-    /// #164 carrier merge + tests).
+    /// carrier merge + tests).
     pub fn supplier_caches(&self) -> &BTreeMap<DroneNetworkId, SupplierCache> {
         &self.supplier_caches
     }
@@ -288,7 +288,7 @@ impl DroneQueues {
     }
 
     /// Scrubs every parked demand request (outgoing + pending) whose
-    /// `demander` is the removed station (GH #166 §2f), returning the
+    /// `demander` is the removed station, returning the
     /// dropped count. Sibling of [`Self::scrub_capacity_carriers_for_station`].
     ///
     /// Used by the station-removal funnel: a demand produced before the
@@ -619,7 +619,7 @@ mod tests {
         );
     }
 
-    /// GH #166 §2f: the parked-demand scrub drops only the removed
+    /// The parked-demand scrub drops only the removed
     /// demander's requests, from BOTH the outgoing and pending buffers,
     /// leaving an unrelated demander's requests intact.
     #[test]

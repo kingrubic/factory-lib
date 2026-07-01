@@ -1,6 +1,6 @@
-//! (#172 P2-b-ii) Server-wiring tests for the supplier reconfiguration lock.
+//! Server-wiring tests for the supplier reconfiguration lock.
 //!
-//! P2-b-i proved the spatial mechanism (the scheduler honors an installed
+//! Separate tests cover the spatial mechanism (the scheduler honors an installed
 //! lock); these prove the SERVER actually installs/removes a lock on the real
 //! scheduled-mutation lifecycle: scheduling a station-slot retype installs one,
 //! cancel and apply remove it, and a cross-batch retype reference is rejected.
@@ -27,9 +27,9 @@ const ITEM_B: ItemType = 2;
 
 /// A `DedicatedServer` whose segment 0 holds one supply station (`StationId` 0,
 /// slots 0 and 1, both `supply(ITEM_A)`) seeded into BOTH core and spatial,
-/// ready for a scheduled retype. Slot 1 exists so the #174 accept-gate's
+/// ready for a scheduled retype. Slot 1 exists so the accept-gate's
 /// slot-granularity (a lock on slot 0 leaves slot 1 free) is testable; the
-/// #172 tests use slot 0 only and are unaffected.
+/// lock tests use slot 0 only and are unaffected.
 fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
     let mut universe = Universe::new();
     let world = universe.add_world(WorldCoords::default());
@@ -259,7 +259,7 @@ fn client_disconnect_removes_reconfig_lock() {
 }
 
 // =====================================================================
-// (#174) Player-mutation reconfiguration accept-gate (per-op, best-effort).
+// Player-mutation reconfiguration accept-gate (per-op, best-effort).
 // While a slot has a pending reconfiguration (a scheduled retype accepted but
 // not yet applied), a conflicting CLIENT op on it is NOT whole-batch-rejected —
 // it is flagged on the scheduled wire (`reconfig_rejected`), skipped at apply,

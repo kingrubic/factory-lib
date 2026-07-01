@@ -1,4 +1,4 @@
-//! The thin client-side mirror of the advisory dimensional pool (GH #198 D3b).
+//! The thin client-side mirror of the advisory dimensional pool.
 
 use std::collections::BTreeMap;
 

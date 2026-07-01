@@ -295,7 +295,7 @@ pub struct Segment {
     /// [`Self::apply_due_port_effects`] could not land because the
     /// demander slot was **re-typed** since the flight was scheduled
     /// (live slot, wrong item type). The deposit-side analog of
-    /// [`Self::applied_port_withdraws`] (#200): on a bounce the deposit
+    /// [`Self::applied_port_withdraws`]: on a bounce the deposit
     /// applies no `add_items` and skips the wake, reporting here instead
     /// of committing a cross-item phantom. Filled during
     /// `run_closed_tick_core_wave` (the wave-head apply), drained once
@@ -323,7 +323,7 @@ pub struct Segment {
     /// [`Self::apply_due_port_effects`] could not apply because the
     /// supplier slot was **re-typed** since the flight was scheduled (the
     /// cross-item withdraw guard). The supplier-side analog of
-    /// [`Self::deposit_bounces`] (#200 P2): on a bounce the withdraw
+    /// [`Self::deposit_bounces`]: on a bounce the withdraw
     /// removes nothing and releases the stale outgoing reservation,
     /// reporting the bare `correlation` here so the spatial addon can
     /// sweep the paired (still-pending, future-keyed) `PortDeposit` before
@@ -728,12 +728,12 @@ impl Segment {
             applied_port_withdraws: Vec::new(),
             #[cfg(debug_assertions)]
             applied_port_withdraws_drain_count: 0,
-            // Per-tick deposit-bounce log (#200), sibling of
+            // Per-tick deposit-bounce log, sibling of
             // `applied_port_withdraws`, same lifecycle.
             deposit_bounces: Vec::new(),
             #[cfg(debug_assertions)]
             deposit_bounces_drain_count: 0,
-            // Per-tick withdraw-bounce log (#200 P2), sibling of
+            // Per-tick withdraw-bounce log, sibling of
             // `deposit_bounces`, same lifecycle.
             withdraw_bounces: Vec::new(),
             #[cfg(debug_assertions)]
@@ -2189,7 +2189,7 @@ impl Segment {
                     // cannot reach that deposit — so it instead REPORTS the
                     // bounce (the bare `correlation`, pushed below). The
                     // out-of-core consumer recovers the paired effect from its
-                    // own bookkeeping and sweeps or redirects it (#200 P2a).
+                    // own bookkeeping and sweeps or redirects it.
                     // This mirrors the demander-side deposit cross-item guard
                     // below.
                     if qty > 0
@@ -2205,7 +2205,7 @@ impl Segment {
                             qty,
                         );
                         self.mark_station_dirty(st);
-                        // Report the bounce (#200 P2) so the spatial addon
+                        // Report the bounce so the spatial addon
                         // sweeps the paired (future-keyed) `PortDeposit`
                         // before it fabricates phantom cargo at the demander.
                         // Only the correlation is needed — the addon recovers
@@ -2256,7 +2256,7 @@ impl Segment {
                     {
                         continue;
                     }
-                    // Cross-item-deposit guard (deposit-apply half, #200) —
+                    // Cross-item-deposit guard (deposit-apply half) —
                     // the demander-side mirror of the `PortWithdraw` arm's
                     // cross-item guard. `add_items` is type-blind, so if the
                     // demander slot were re-typed between this flight being
@@ -2428,8 +2428,8 @@ impl Segment {
 
     /// Cross-crate drain of the per-segment per-tick deposit-bounce log
     /// ([`DepositBounce`] records) filled by the wave-head
-    /// [`Self::apply_due_port_effects`] on a cross-item deposit bounce
-    /// (#200). Called by `factory_drone::SpatialSim::post_core`: the
+    /// [`Self::apply_due_port_effects`] on a cross-item deposit bounce.
+    /// Called by `factory_drone::SpatialSim::post_core`: the
     /// **server** reacts (PUSH carry-home redirect / PULL drop); a
     /// client mirror drains-and-discards (it reacts to the wire
     /// `BouncedRedeposit`, not this log).
@@ -2468,8 +2468,8 @@ impl Segment {
 
     /// Cross-crate drain of the per-segment per-tick withdraw-bounce log
     /// ([`CoreCorrelationId`]s) filled by the wave-head
-    /// [`Self::apply_due_port_effects`] on a cross-item withdraw bounce
-    /// (#200 P2). Called by `factory_drone::SpatialSim::post_core`: the
+    /// [`Self::apply_due_port_effects`] on a cross-item withdraw bounce.
+    /// Called by `factory_drone::SpatialSim::post_core`: the
     /// **server** reacts (sweep the paired pending `PortDeposit` + emit the
     /// `WithdrawBounceSweep` op); a client mirror drains-and-discards (it
     /// reacts to the wire op, not this log). Same channel-ownership

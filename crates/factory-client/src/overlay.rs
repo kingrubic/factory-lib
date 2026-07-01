@@ -70,7 +70,7 @@ use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 /// Submitting a request that would push the queue past this cap returns
 /// [`crate::WorldMutationError::OverlayQueueFull`] without hitting the
 /// wire. Tuned high enough that legitimate UI flows (1-2 in-flight per
-/// click at 32 TPS, ~3 tick apply latency — the GH #172 lead-time
+/// click at 32 TPS, ~3 tick apply latency — the lead-time
 /// floor) never hit it; low enough
 /// that a runaway loop doesn't unbounded-grow memory before the cap
 /// surfaces. Override via [`OverlayService::with_capacity`] for tests.

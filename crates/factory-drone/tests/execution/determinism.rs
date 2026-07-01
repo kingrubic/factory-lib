@@ -516,7 +516,7 @@ fn world_state_hash_detects_mutation() {
     );
 }
 
-/// GH #190 Defect 2: the per-world `SpatialSim::world_state_hash` must
+/// The per-world `SpatialSim::world_state_hash` must
 /// **seed** a missing per-segment `segment_spatial` entry, not skip it —
 /// matching the snapshot/resync extractors (`spatial_snapshot`,
 /// `segment_spatial_touching_world`), which seed via

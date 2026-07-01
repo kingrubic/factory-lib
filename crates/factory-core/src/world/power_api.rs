@@ -2535,7 +2535,7 @@ impl World {
 
     /// Generation-gated best-effort drain — the apply-time defense for the
     /// out-of-band combat drain, the world-tier analog of the segment tier's
-    /// #119 station-generation gate.
+    /// station-generation gate.
     ///
     /// If `claimed_generation` does not match the live slot generation (the
     /// buffer was removed and the slot reused by a *new* active power buffer

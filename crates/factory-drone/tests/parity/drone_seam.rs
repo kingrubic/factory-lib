@@ -191,25 +191,23 @@ fn station_removal_mid_flight() {
     assert_or_record("station_removal_mid_flight", &traj);
 }
 
-/// A supplier-slot retype scheduled mid-flight, exercising the #200 P2
-/// withdraw-bounce backstop with the #172 drone-scheduler lock REMOVED (P2b).
-/// At `apply_at` (`A`) the supplier slot is re-typed ITEM→OTHER_ITEM through the
-/// scheduled commit path, while drone flights are in transit. Pre-#200 this
-/// scenario relied on the #172 P2-b lock SUPPRESSING routing across the withdraw
-/// horizon `[A − D, A]` so no flight's withdraw could race the retype. #200 P2b
-/// removed that gate: flights now route freely through the window, and a flight
-/// whose withdraw lands on the re-typed slot BOUNCES — the P2a backstop releases
-/// the reservation, skips the type-blind removal, and sweeps the paired deposit,
-/// conserving cargo without a phantom. This golden pins that lock-free
-/// trajectory. Both execution modes record identical state (the determinism the
-/// sort-before-react in `react_to_withdraw_bounces` preserves).
+/// A supplier-slot retype scheduled mid-flight, exercising the withdraw-bounce
+/// backstop with no drone-scheduler lock across the withdraw horizon
+/// `[A − D, A]`. At `apply_at` (`A`) the supplier slot is re-typed
+/// ITEM→OTHER_ITEM through the scheduled commit path, while drone flights are in
+/// transit. Flights route freely through the window, and a flight whose withdraw
+/// lands on the re-typed slot BOUNCES — the backstop releases the reservation,
+/// skips the type-blind removal, and sweeps the paired deposit, conserving cargo
+/// without a phantom. This golden pins that lock-free trajectory. Both execution
+/// modes record identical state (the determinism the sort-before-react in
+/// `react_to_withdraw_bounces` preserves).
 fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
     // A different item so the post-retype supplier no longer matches the
     // ITEM demanders — routing stops cleanly after the retype.
     const OTHER_ITEM: ItemType = ITEM + 1;
     const RECONFIG_AT: Ticks = 60;
-    // The retype lands a few ticks after RECONFIG_AT (the original #172
-    // schedule-accept→apply lead; kept so the retype tick is unchanged).
+    // The retype lands a few ticks after RECONFIG_AT (the schedule-accept→apply
+    // lead).
     const DELAY: Ticks = 4;
     let apply_at = RECONFIG_AT + DELAY;
     let supplier_seg = SegmentId::new(0, 0);
@@ -220,8 +218,8 @@ fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
         let ct = u.current_tick();
         if ct == apply_at && !applied {
             // The scheduled mutation applies at A. Retype A→B through the
-            // scheduled commit path (the #172 P2-a core op-gate accepts a
-            // scheduled retype; only the drone-scheduler gate was removed).
+            // scheduled commit path (the core op-gate accepts a scheduled
+            // retype; there is no drone-scheduler gate).
             let mut batch = SegmentMutationBatch::new();
             batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(OTHER_ITEM));
             s.commit_segment_batch_paired_scheduled(u, supplier_seg, batch)
@@ -480,7 +478,7 @@ const SATURATED_TICK_COUNT: u32 = 400;
 /// (segment 1), one drone network, one world. With a single drone and one
 /// demand slot the demander reaches 0 free drones the instant its drone
 /// dispatches, so the sustained refill/drain drive below pushes it into the
-/// `skip_for_pull_recovery` regime (GH #169) — the regime the seed-once
+/// `skip_for_pull_recovery` regime — the regime the seed-once
 /// goldens above never reach.
 fn build_pull_recovery_universe(thread_count: usize) -> (Universe, SpatialSim) {
     let mut universe = if thread_count == 1 {
@@ -566,7 +564,7 @@ fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Construction-ghost placement parity (GH #189 G1/G4). Places a server-origin
+/// Construction-ghost placement parity. Places a server-origin
 /// ghost in the supplier segment at tick 5 (on top of the live 1s2d drone
 /// topology) with **no construction capacity**, so the ghost stays `Intent` in
 /// the build queue (the dispatch loop has no free drone). The construction
@@ -595,7 +593,7 @@ fn run_ghost_place_build(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Capacity-limited construction-drone flight parity (GH #189 G4a-ii). Seeds a
+/// Capacity-limited construction-drone flight parity. Seeds a
 /// **1-drone** construction pool and places **two** server-origin ghosts at tick
 /// 5, so the build staggers across dispatch waves: the first ghost flies
 /// immediately (arrival = dispatch + `CONSTRUCTION_BUILD_TICKS`, return =
@@ -635,7 +633,7 @@ fn run_ghost_capacity_build(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Sequential capacity-limited construction-drone flight parity (GH #189 G4a-ii).
+/// Sequential capacity-limited construction-drone flight parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -645,7 +643,7 @@ fn ghost_capacity_build_sequential() {
     run_ghost_capacity_build(1, "ghost_capacity_build_seq");
 }
 
-/// Parallel-4 capacity-limited construction-drone flight parity (GH #189 G4a-ii):
+/// Parallel-4 capacity-limited construction-drone flight parity:
 /// the dispatch + flight-advance run in `pre_core` while the core wave runs in
 /// parallel; pins that the build/flight state stays deterministic under
 /// multi-threaded execution.
@@ -658,7 +656,7 @@ fn ghost_capacity_build_parallel4() {
     run_ghost_capacity_build(4, "ghost_capacity_build_par4");
 }
 
-/// Sequential construction-ghost placement parity (GH #189 G1).
+/// Sequential construction-ghost placement parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -668,7 +666,7 @@ fn ghost_place_build_sequential() {
     run_ghost_place_build(1, "ghost_place_build_seq");
 }
 
-/// Parallel-4 construction-ghost placement parity (GH #189 G1): the
+/// Parallel-4 construction-ghost placement parity: the
 /// construction decider runs in `pre_core` while the core wave runs in
 /// parallel; this pins that the ghost state stays deterministic under
 /// multi-threaded execution.
@@ -681,8 +679,8 @@ fn ghost_place_build_parallel4() {
     run_ghost_place_build(4, "ghost_place_build_par4");
 }
 
-/// Client-origin construction-ghost placement + fixed-timer parity (GH #189
-/// G2c). Unlike [`run_ghost_place_build`] (which drives the server-origin
+/// Client-origin construction-ghost placement + fixed-timer parity. Unlike
+/// [`run_ghost_place_build`] (which drives the server-origin
 /// decider via `request_ghost_placement`), this applies the ghost through the
 /// **shared wire apply** `apply_wire_ghost_batch` in the pre-tick slot — the
 /// path both server and every client run at a scheduled placement's
@@ -721,7 +719,7 @@ fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Sequential client-origin construction-ghost placement parity (GH #189 G2c).
+/// Sequential client-origin construction-ghost placement parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -731,7 +729,7 @@ fn ghost_client_place_build_sequential() {
     run_ghost_client_place_build(1, "ghost_client_place_build_seq");
 }
 
-/// Parallel-4 client-origin construction-ghost placement parity (GH #189 G2c):
+/// Parallel-4 client-origin construction-ghost placement parity:
 /// the shared wire apply runs in the pre-tick slot while the core wave runs in
 /// parallel; pins that the client-origin placement path stays deterministic
 /// under multi-threaded execution.
@@ -744,7 +742,7 @@ fn ghost_client_place_build_parallel4() {
     run_ghost_client_place_build(4, "ghost_client_place_build_par4");
 }
 
-/// Client-origin `ConfigureGhost` parity (GH #189 G3a): place a ghost, then
+/// Client-origin `ConfigureGhost` parity: place a ghost, then
 /// whole-spec-replace it through the **shared wire apply** `apply_wire_ghost_batch`
 /// — both ops run in the pre-tick slot that precedes the parallel core wave, so
 /// the seq and par4 trajectories must match byte-for-byte. Pins that the
@@ -800,7 +798,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Sequential client-origin `ConfigureGhost` parity (GH #189 G3a).
+/// Sequential client-origin `ConfigureGhost` parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -810,7 +808,7 @@ fn ghost_configure_sequential() {
     run_ghost_configure(1, "ghost_configure_seq");
 }
 
-/// Parallel-4 client-origin `ConfigureGhost` parity (GH #189 G3a): the shared
+/// Parallel-4 client-origin `ConfigureGhost` parity: the shared
 /// wire apply runs in the pre-tick slot while the core wave runs in parallel;
 /// pins that the configure path stays deterministic under multi-threaded
 /// execution.
@@ -823,7 +821,7 @@ fn ghost_configure_parallel4() {
     run_ghost_configure(4, "ghost_configure_par4");
 }
 
-/// Client-origin cross-batch `ConfigureGhost` parity (GH #189 G3b): place a
+/// Client-origin cross-batch `ConfigureGhost` parity: place a
 /// ghost, then reconfigure it via a `GhostIdRef::PendingInScheduled` ref that the
 /// spatial-tier resolver rewrites to `External` (against a hand-built mappings
 /// lookup, standing in for the server handle index / client mirror) before the
@@ -890,7 +888,7 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Sequential client-origin cross-batch `ConfigureGhost` parity (GH #189 G3b).
+/// Sequential client-origin cross-batch `ConfigureGhost` parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -900,7 +898,7 @@ fn ghost_cross_batch_configure_sequential() {
     run_ghost_cross_batch_configure(1, "ghost_cross_batch_configure_seq");
 }
 
-/// Parallel-4 client-origin cross-batch `ConfigureGhost` parity (GH #189 G3b).
+/// Parallel-4 client-origin cross-batch `ConfigureGhost` parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -910,7 +908,7 @@ fn ghost_cross_batch_configure_parallel4() {
     run_ghost_cross_batch_configure(4, "ghost_cross_batch_configure_par4");
 }
 
-/// Client-origin `CancelGhost` parity (GH #189 G3c): place a ghost, then drop it
+/// Client-origin `CancelGhost` parity: place a ghost, then drop it
 /// via the shared wire apply `apply_wire_ghost_batch` (External ref, while
 /// `Intent`). Both ops run in the pre-tick slot that precedes the parallel core
 /// wave, so seq and par4 must match byte-for-byte. Pins the clean Intent
@@ -962,7 +960,7 @@ fn run_ghost_cancel(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Sequential client-origin `CancelGhost` parity (GH #189 G3c).
+/// Sequential client-origin `CancelGhost` parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -972,7 +970,7 @@ fn ghost_cancel_sequential() {
     run_ghost_cancel(1, "ghost_cancel_seq");
 }
 
-/// Parallel-4 client-origin `CancelGhost` parity (GH #189 G3c).
+/// Parallel-4 client-origin `CancelGhost` parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -982,14 +980,14 @@ fn ghost_cancel_parallel4() {
     run_ghost_cancel(4, "ghost_cancel_par4");
 }
 
-/// Client-origin cancel-while-Outbound = recall parity (GH #189 G4b). Seeds a
+/// Client-origin cancel-while-Outbound = recall parity. Seeds a
 /// 1-drone construction pool and places a ghost via the shared wire apply at tick
 /// 5, so the decider dispatches it the same tick (its flight is `Outbound`,
 /// arrival = 5 + `CONSTRUCTION_BUILD_TICKS`). At tick 7 — while the flight is
 /// still en route — a `CancelGhost` recalls the drone: the pool frees, the flight
 /// drops, and the ghost row + build-queue entry are torn down (no entity built).
 /// All of it is sequential `pre_core` / pre-tick work inert to the parallel core
-/// wave, so seq and par4 must match byte-for-byte; this pins that the G4b recall
+/// wave, so seq and par4 must match byte-for-byte; this pins that the recall
 /// (the relaxed Outbound predicate + the flight/pool/row teardown) is
 /// parallel-deterministic.
 fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
@@ -1047,7 +1045,7 @@ fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Sequential client-origin cancel-while-Outbound recall parity (GH #189 G4b).
+/// Sequential client-origin cancel-while-Outbound recall parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -1057,7 +1055,7 @@ fn ghost_cancel_outbound_sequential() {
     run_ghost_cancel_outbound(1, "ghost_cancel_outbound_seq");
 }
 
-/// Parallel-4 client-origin cancel-while-Outbound recall parity (GH #189 G4b):
+/// Parallel-4 client-origin cancel-while-Outbound recall parity:
 /// the dispatch, flight-advance, and recall run in `pre_core` / the pre-tick slot
 /// while the core wave runs in parallel; pins that the recall stays deterministic
 /// under multi-threaded execution.
@@ -1070,7 +1068,7 @@ fn ghost_cancel_outbound_parallel4() {
     run_ghost_cancel_outbound(4, "ghost_cancel_outbound_par4");
 }
 
-/// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
+/// Sequential saturated `skip_for_pull_recovery` parity.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -1080,7 +1078,7 @@ fn saturated_pull_recovery_sequential() {
     run_saturated_pull_recovery(1, "saturated_pull_recovery_seq");
 }
 
-/// Parallel-4 saturated `skip_for_pull_recovery` parity (GH #169): the
+/// Parallel-4 saturated `skip_for_pull_recovery` parity: the
 /// demand-gen skip runs in the parallel per-segment pass, so this pins its
 /// determinism under multi-threaded execution too.
 #[cfg_attr(

@@ -510,7 +510,7 @@ pub struct CancelFlightRef {
     /// `[Withdraw]` only — the demander deposit always targets the
     /// *removed* demander and ABA-skips on its own, so it never needs
     /// sweeping, and suppressing the `[Deposit]` sweep lets the
-    /// same-`correlation` carry-home redirect (GH #202 P0) survive;
+    /// same-`correlation` carry-home redirect survive;
     /// PULL `Converted` keeps `[Withdraw, Deposit]` because its home
     /// deposit targets an *alive* station and would deliver a phantom if
     /// not swept. Un-inferrable from `demander_segment` for a same-segment
@@ -521,12 +521,12 @@ pub struct CancelFlightRef {
 }
 
 // =============================================================================
-// Cargo-bounce wire carriers (#200) — the server-authoritative reaction to a
+// Cargo-bounce wire carriers — the server-authoritative reaction to a
 // core deposit bounce. Ride the same DroneSegmentOutputs / SpatialTick carriers
 // next to their cancel-lane sibling CancelOp.
 // =============================================================================
 
-/// A **carry-home redirect** op (#200) — the server-authoritative
+/// A **carry-home redirect** op — the server-authoritative
 /// reaction to a PUSH `DepositBounce` (a mid-flight demander **retype**).
 /// When the deposit bounces at the far demander, the cargo rides home on
 /// the return leg the drone was flying anyway: the server enqueues a
@@ -585,7 +585,7 @@ pub struct BouncedRedeposit {
     pub at_tick: Ticks,
 }
 
-/// A **withdraw-bounce sweep** op (#200 P2) — the server-authoritative
+/// A **withdraw-bounce sweep** op — the server-authoritative
 /// reaction to a supplier-side withdraw bounce (a mid-flight supplier
 /// **retype** caught at pickup under distance-based pickup). When the
 /// withdraw bounces, nothing is picked up, but the paired `PortDeposit`
@@ -640,10 +640,10 @@ pub struct WithdrawBounceSweep {
 /// An **observational** cargo-drop notification — the embedder signal that
 /// in-flight cargo left the simulation deterministically (no recovery was
 /// possible). Producers:
-/// * **#200 re-type** — a PULL `DepositBounce` (the demander/home retyped,
+/// * **re-type** — a PULL `DepositBounce` (the demander/home retyped,
 ///   dropped rather than re-routed) and a PUSH **re-bounce** (the redirect's
 ///   owner slot was also retyped — bounded one-hop recursion).
-/// * **#202 station removal** — the owner-gone cases where the drone's home is
+/// * **station removal** — the owner-gone cases where the drone's home is
 ///   removed with cargo aboard: **A** (OwnerKilledOutbound PUSH — the delivery
 ///   deposit is cancel-swept), **C** (PULL home delivery ABA-skips at the
 ///   removed demander) and **G** (a PUSH carry-home / retype redirect ABA-skips
@@ -656,7 +656,7 @@ pub struct WithdrawBounceSweep {
 /// the wire (the observational, non-hashed channel — the
 /// `ConstructionEvent::GhostBuildFailed` precedent), so the embedder can
 /// decide drop-vs-disappear (e.g. spawn a ground pickup) without
-/// perturbing determinism. **Best-effort** (#202): the aboard determination
+/// perturbing determinism. **Best-effort**: the aboard determination
 /// assumes the flight's *other* endpoint is not concurrently reconfigured. A
 /// second same-window reconfiguration of that endpoint — a supplier re-type
 /// that bounces the pickup, or a double-removal of both a PULL flight's
@@ -672,10 +672,10 @@ pub struct CargoDropped {
     /// The world the drop is attributed to (the drop station's world) — the
     /// per-world bucket key for wire delivery.
     pub world: WorldId,
-    /// The station the drop is attributed to. #200: the flight's owner/home
+    /// The station the drop is attributed to. For a re-type, the flight's owner/home
     /// (where the deposit bounced) for a PULL bounce or a PUSH re-bounce, or the
     /// demander where the original deposit bounced for a dead-owner PUSH
-    /// original. #202: the **removed owner/home** station for all of A/C/G.
+    /// original. For a station removal, the **removed owner/home** station for all of A/C/G.
     pub station: StationRef,
     /// Item type dropped.
     pub item: ItemType,

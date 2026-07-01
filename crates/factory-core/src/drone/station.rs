@@ -1106,14 +1106,14 @@ impl SegmentStationArrays {
     /// touched here — the segment-level mutation that wraps this call is
     /// responsible for rebuilding filters via the connection-buffer pool.
     ///
-    /// `pub(crate)` (#172 P2): the only sanctioned way to retype a slot is the
+    /// `pub(crate)`: the only sanctioned way to retype a slot is the
     /// scheduled mutation API (`SetStationSlotItemType` through the wire /
-    /// scheduled commit path), which the core op-gate (#172 P2-a) forces to be
+    /// scheduled commit path), which the core op-gate forces to be
     /// scheduled-only (`Direct` retypes are rejected). A mid-flight supplier
-    /// retype is made safe by the #200 withdraw-bounce backstop (the drone
+    /// retype is made safe by the withdraw-bounce backstop (the drone
     /// reconfiguration lock that formerly drained in-flight withdraws was
-    /// removed in #200 P2b). Bypassing the op-gate with this raw setter would
-    /// reopen the 0-lead race (#170/#167).
+    /// removed). Bypassing the op-gate with this raw setter would
+    /// reopen the 0-lead race.
     pub(crate) fn set_slot_item_type(
         &mut self,
         id: StationId,
@@ -1132,9 +1132,9 @@ impl SegmentStationArrays {
     /// Returns the previous mode, or `None` if the station or slot id is
     /// out of range.
     ///
-    /// `pub(crate)` (#172 P2): see [`Self::set_slot_item_type`] — slot retypes
+    /// `pub(crate)`: see [`Self::set_slot_item_type`] — slot retypes
     /// must go through the scheduled mutation API (the core op-gate forces
-    /// scheduled-only; mid-flight safety is the #200 withdraw-bounce backstop,
+    /// scheduled-only; mid-flight safety is the withdraw-bounce backstop,
     /// not a drone lock drain).
     pub(crate) fn set_slot_mode(
         &mut self,

@@ -1,12 +1,12 @@
-//! Integration tests for #200 P2 distance-based PULL pickup (P2c) and the
-//! supplier-side **withdraw-bounce backstop** (P2a) — the supplier-side analog
+//! Integration tests for distance-based PULL pickup and the
+//! supplier-side **withdraw-bounce backstop** — the supplier-side analog
 //! of the demander-side deposit-bounce in `cargo_bounce.rs`.
 //!
-//! * **P2c (timing).** For PULL the supplier is the FAR endpoint, so the
+//! * **Timing.** For PULL the supplier is the FAR endpoint, so the
 //!   `PortWithdraw` fires when the drone physically reaches it
 //!   (`dst_arrival_tick`), NOT at `dispatch_tick`. (PUSH is unchanged — the
 //!   drone picks up at home.)
-//! * **P2a (backstop).** A cross-item supplier withdraw (the supplier slot was
+//! * **Backstop.** A cross-item supplier withdraw (the supplier slot was
 //!   re-typed since the flight was scheduled) bounces at apply: it removes
 //!   nothing, releases the stale reservation, and reports the bounce so the
 //!   addon's `post_core` react sweeps the paired (still-pending, future-keyed)
@@ -16,7 +16,7 @@
 //!
 //! The PUSH withdraw-bounce + sweep is covered by `station_slot_aba.rs::x2`;
 //! this file covers the PULL direction (where the react recovers the demander
-//! segment from `flight.src`, the owner/home) and the P2c pickup-tick move.
+//! segment from `flight.src`, the owner/home) and the pickup-tick move.
 
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::Universe;
@@ -140,9 +140,9 @@ fn synthetic_pull_flight(
     }
 }
 
-/// P2c: the PULL supplier `PortWithdraw` fires at `dst_arrival_tick` (the drone
-/// reaches the far supplier), NOT at `dispatch_tick`. Pre-P2c it fired early at
-/// `dispatch_tick`, decrementing the supplier before the drone had flown there.
+/// The PULL supplier `PortWithdraw` fires at `dst_arrival_tick` (the drone
+/// reaches the far supplier), NOT at `dispatch_tick` — firing at `dispatch_tick`
+/// would decrement the supplier before the drone had flown there.
 #[test]
 fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
@@ -157,8 +157,8 @@ fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
     spatial.enqueue_flight_events(&universe, &flight);
 
     // At `dispatch_tick` the drone has only just left home — it has NOT reached
-    // the far supplier, so the supplier stock is still intact (pre-P2c this
-    // would already be debited).
+    // the far supplier, so the supplier stock is still intact (a `dispatch_tick`
+    // withdraw would already have debited it).
     while universe.current_tick() < dispatch_tick + 1 {
         spatial.tick(&mut universe);
     }
@@ -185,7 +185,7 @@ fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
     );
 }
 
-/// P2a (PULL): a PULL flight reserves a still-ITEM_A supplier, the supplier is
+/// PULL withdraw-bounce: a PULL flight reserves a still-ITEM_A supplier, the supplier is
 /// re-typed ITEM_A→ITEM_B before the drone arrives, so the withdraw bounces at
 /// `dst_arrival_tick`. The react recovers the demander (= owner/home = `src`)
 /// and sweeps the paired pending home `PortDeposit` (at `return_tick`), so no

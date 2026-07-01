@@ -447,9 +447,9 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
         local: StationId::new(0),
     };
 
-    // GH #166: construction-static coords live in the per-network registry,
-    // not on the CapacityUpdate/DemandRequest. Register both stations at the
-    // coords they previously carried so the scheduler can resolve them.
+    // Construction-static coords live in the per-network registry, not on the
+    // CapacityUpdate/DemandRequest. Register both stations at their coords so
+    // the scheduler can resolve them.
     network.register_station_coords(supplier, GlobalPosition::at_origin(10, 0));
     network.register_station_coords(demander, GlobalPosition::at_origin(0, 0));
 
@@ -493,8 +493,8 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
 
     // Now remove the owner. Since the flight is in Returning state,
     // FlightCleanupDisposition::OwnerKilledReturning should fire.
-    // (GH #202: cleanup now returns `(cancels, carry_home)`; an
-    // OwnerKilledReturning PULL flight carries no carry-home candidate.)
+    // Cleanup returns `(cancels, carry_home)`; an OwnerKilledReturning PULL
+    // flight carries no carry-home candidate.
     let (demand_expirations, carry_home) =
         network.cleanup_for_removed_station(demander, arrival_tick + 1, 1);
     assert!(
@@ -543,7 +543,7 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
     };
     let item_type: ItemType = 42;
 
-    // GH #166: register construction-static coords on the network registry.
+    // Register construction-static coords on the network registry.
     network.register_station_coords(supplier, GlobalPosition::at_origin(10, 0));
     network.register_station_coords(demander1, GlobalPosition::at_origin(0, 0));
     network.register_station_coords(demander2, GlobalPosition::at_origin(5, 0));
@@ -623,7 +623,7 @@ fn demander_reservation_blocks_pull_over_scheduling() {
     };
     let item: ItemType = 42;
 
-    // GH #166: register construction-static coords on the network registry.
+    // Register construction-static coords on the network registry.
     network.register_station_coords(supplier_a, GlobalPosition::at_origin(10, 0));
     network.register_station_coords(supplier_b, GlobalPosition::at_origin(20, 0));
     network.register_station_coords(demander, GlobalPosition::at_origin(0, 0));

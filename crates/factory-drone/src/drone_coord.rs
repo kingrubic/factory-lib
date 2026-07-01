@@ -44,7 +44,7 @@ impl CollectedPending {
     /// Bins each of the three message vectors by `network_id` in one
     /// stable pass, so the per-network scheduler loop reads its own bin
     /// in O(log networks) instead of rescanning all three vectors per
-    /// network (the old O(networks × messages) filter — GH #161).
+    /// network (the old O(networks × messages) filter).
     /// Consumes `self`: the messages are MOVED into the bins, not
     /// cloned. See [`BinnedPending`] for the load-bearing
     /// order-preservation contract.

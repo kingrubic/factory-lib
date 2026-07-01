@@ -1,5 +1,5 @@
 //! Integration tests for the server-side schedule/apply path of the
-//! client-originated **ghost placement** wire op (GH #189 G2b).
+//! client-originated **ghost placement** wire op.
 //!
 //! Structural sibling of `spatial_mutation_wire.rs` (the
 //! `SpatialSegmentOp::SetStationDroneCount` suite): same `Setup`/`setup(n)`
@@ -22,7 +22,7 @@
 //! The `NetworkedClient` stubs of the spatial template are dropped here — these
 //! tests assert against `server.spatial()` + the wire outputs only, never a
 //! driven client, so the harness keeps just the `ClientHandle` for broadcast
-//! routing (GH #190).
+//! routing.
 
 use factory_addon_types::{AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::logistics::SlotLimitConfig;
@@ -42,7 +42,7 @@ use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{SegmentId, WorldId};
 
 // ---------------------------------------------------------------------------
-// Tag-0 ghost addon-frame wrap/unwrap helpers (GH #189 G2)
+// Tag-0 ghost addon-frame wrap/unwrap helpers
 // ---------------------------------------------------------------------------
 // Mirror the spatial `seg_*` helpers: the tag-0 payload carries the
 // `SpatialAddon*` enum-discriminant prefix, so a ghost request/response must be
@@ -262,7 +262,7 @@ fn ghost_apply_places_at_apply_tick() {
 
     // The per-segment GhostArrays row exists and starts Intent (awaiting a
     // construction drone; the build-completion tick lives on the flight, set at
-    // dispatch — GH #189 G4).
+    // dispatch).
     let arc = s
         .server
         .spatial()

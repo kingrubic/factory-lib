@@ -1,5 +1,5 @@
 //! Shared, addon-agnostic leaf primitives for the factory-lib addon
-//! framework (#182).
+//! framework.
 //!
 //! This crate is the bottom of the addon layering: it names no addon
 //! and no orchestrator type, depends only on `rkyv`, and is in turn
@@ -8,12 +8,12 @@
 //! each can tag its own save/wire sections without depending on the
 //! composition crate's heavier surface).
 //!
-//! P0 (#183) populates it with the two types the composite save path
-//! needs: [`AddonTag`] (the per-addon section tag) and [`AddonError`]
+//! It contains the two types the composite save path needs:
+//! [`AddonTag`] (the per-addon section tag) and [`AddonError`]
 //! (the addon-side save/load failure); the wire-framing helpers
-//! ([`encode_addon_frame`] / [`decode_addon_frame`]) arrive with P2.
-//! P3 (#185) adds the connect-time [`BuildCompat`] handshake descriptor
-//! and its [`BuildCompatMismatch`] diagnostic. See
+//! ([`encode_addon_frame`] / [`decode_addon_frame`]); and the
+//! connect-time [`BuildCompat`] handshake descriptor and its
+//! [`BuildCompatMismatch`] diagnostic. See
 //! `docs/plans/addon-decouple-182.md` §5/§8.
 
 #![forbid(unsafe_code)]
@@ -50,7 +50,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 )]
 pub struct AddonTag(pub u16);
 
-/// The connect-time **build-compatibility descriptor** (#182 P3 / #185).
+/// The connect-time **build-compatibility descriptor**.
 ///
 /// A version-skewed addon set silently desyncs lockstep, so connect must
 /// gate on build agreement. In Regime 1 (matched server+client builds
@@ -181,7 +181,7 @@ impl fmt::Display for AddonError {
 impl std::error::Error for AddonError {}
 
 // ============================================================================
-// Generic addon wire framing (#182 P2)
+// Generic addon wire framing
 // ============================================================================
 //
 // The addon wire envelope (`factory-server`'s `ServerOutput::SendAddon*` /

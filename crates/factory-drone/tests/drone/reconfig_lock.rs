@@ -3,13 +3,11 @@
 //! removal (cancel / apply-failure), and the station-removal scrub (the ABA
 //! defense).
 //!
-//! The #172 P2 drone-*scheduler* gate that also read this store — it suppressed
-//! routing from a supplier slot across the withdraw horizon `[A − D, A]` of a
-//! scheduled retype — was removed in #200 P2b (a mid-flight supplier retype is
-//! now handled by the P2a withdraw-bounce backstop, not by gating the route).
-//! The store itself stays: the #174 player-mutation accept-gate reads it via
+//! The store is read by the player-mutation accept-gate via
 //! `SpatialSim::station_slot_reconfig_pending` / `station_reconfig_pending`
-//! (see `docs/claude/reconfiguration-lockout.md`). These tests pin the store's
+//! (see `docs/claude/reconfiguration-lockout.md`). No drone-scheduler routing
+//! reads it — a mid-flight supplier retype is handled by the withdraw-bounce
+//! backstop, not by gating the route. These tests pin the store's
 //! lifecycle (install → prune / remove / station-removal) in isolation.
 
 use factory_core::logistics::SlotLimitConfig;
@@ -88,7 +86,7 @@ fn build_pull_pair(
 
 /// Cleanup row — **normal apply**: the lock is lazy-pruned at the first
 /// scheduler hand-off whose `enqueue_tick` passes `apply_at` (`A`). This is the
-/// store-hygiene prune the #174 accept-gate relies on (so its
+/// store-hygiene prune the accept-gate relies on (so its
 /// `apply_at_tick > now` query never sees a stale lock).
 #[test]
 fn reconfig_lock_lazy_pruned_after_apply_window() {

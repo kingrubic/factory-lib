@@ -433,7 +433,7 @@ fn converted_disposition_retains_energy_reservation() {
     });
 
     // Tick to cancel-apply. For PUSH `Converted` the substrate sweep is
-    // `[Withdraw]` only (GH #202: the demander deposit ABA-skips on its
+    // `[Withdraw]` only (the demander deposit ABA-skips on its
     // own; the same-correlation carry-home redirect must survive);
     // EnergyWithdraw stays queued either way — the invariant this test pins.
     while universe.current_tick() < cancel_apply_tick + 1 {

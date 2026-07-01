@@ -241,7 +241,7 @@ enum OutgoingReserveOutcome {
 /// * `OwnerKilledReturning` ⇒ substrate `[]` +
 ///   spatial `[Return]` (return-tick has no substrate side;
 ///   `DeliveryCleanup` already fired at delivery tick → not in mask).
-/// * `Converted { .. }` ⇒ substrate is **direction-keyed** (GH #202 P0):
+/// * `Converted { .. }` ⇒ substrate is **direction-keyed**:
 ///   PUSH → `[Withdraw]`, PULL → `[Withdraw, Deposit]`; spatial
 ///   `[Return, DeliveryCleanup]` for both. PULL keeps the original
 ///   `[Withdraw, Deposit]` rationale — cargo returns to source instead of
@@ -304,7 +304,7 @@ fn cancel_sweep_kinds(
         FlightDisposition::Converted { .. } => CancelMasks {
             // PUSH: `[Withdraw]` only — the demander deposit ABA-skips on
             // its own and the same-`correlation` carry-home redirect must
-            // survive (GH #202 P0). PULL (and the unreachable `None`):
+            // survive. PULL (and the unreachable `None`):
             // `[Withdraw, Deposit]` — the home deposit targets an alive
             // station and would deliver a phantom if not swept.
             substrate: match direction {
@@ -438,15 +438,14 @@ pub enum FlightStatus {
     DeliveryComplete,
 }
 
-/// (#172 P2) A server-only supplier-endpoint reconfiguration lock the drone
-/// scheduler honors. Stored on [`SpatialSim`] keyed
+/// A server-only supplier-endpoint reconfiguration lock the player-mutation
+/// accept-gate honors. Stored on [`SpatialSim`] keyed
 /// `(StationRef, StationSlotId, ScheduledMutationHandle)`: the `(station,
 /// slot)` prefix scopes the gate (the lookup is by supplier endpoint), the
 /// handle suffix lets two reconfigs coexist on one slot and lets
-/// cancel / apply-fail cleanup remove exactly one. The gate derives its window
-/// from `apply_at_tick` (`A`) and the captured `drone_pipeline_delay` (`D`) —
-/// there is no stored `lock_start`/`lock_end`, which avoids a decide-frame /
-/// enqueue-frame mix-up.
+/// cancel / apply-fail cleanup remove exactly one. The gate treats the lock
+/// as open while `apply_at_tick` (`A`) `> current_tick`; the struct stores
+/// only `A` — there is no stored `lock_start`/`lock_end`.
 ///
 /// NOT hashed / serialized / resynced (excluded from `spatial_snapshot` /
 /// `state_hash` by construction, like `last_outputs` / `scheduler_worker`, NOT
@@ -609,30 +608,30 @@ pub struct SpatialSim {
     /// boundary — the worker is always joined before `tick()` returns
     /// (so saves never have an in-flight job). Runtime-only.
     scheduler_job_in_flight: bool,
-    /// (#174) Server-only supplier-endpoint reconfiguration locks, keyed
+    /// Server-only supplier-endpoint reconfiguration locks, keyed
     /// `(StationRef, StationSlotId, ScheduledMutationHandle)`. Installed at
     /// schedule-accept ([`Self::install_reconfig_lock`]); lazy-pruned at the
     /// `pre_core` hand-off ([`Self::prune_closed_reconfig_locks`]); removed by
     /// handle on cancel ([`Self::remove_reconfig_locks_for_handle`]) and per
     /// station on station removal ([`Self::consume_structural`]). Read by the
-    /// #174 player-mutation accept-gate
+    /// player-mutation accept-gate
     /// ([`Self::station_slot_reconfig_pending`] /
-    /// [`Self::station_reconfig_pending`]); the #172 P2-b drone-scheduler gate
-    /// that also read this store was removed in #200 P2b (a mid-flight supplier
-    /// retype is now caught by the withdraw-bounce backstop, not suppressed
-    /// ahead of time). Apply (success OR failure) needs
+    /// [`Self::station_reconfig_pending`]); the drone scheduler does not read
+    /// this store (a mid-flight supplier retype is caught by the
+    /// withdraw-bounce backstop, not suppressed ahead of time). Apply
+    /// (success OR failure) needs
     /// no explicit hook: by the reconfig's apply tick the lazy-prune has
     /// already dropped the lock (its window has passed).
     ///
     /// **Runtime-only, never serialized** (excluded from `spatial_snapshot` /
     /// `state_hash` / `to_save_bytes` / resync by construction, like
-    /// `last_outputs` / `scheduler_worker`): the #174 accept-gate is a
+    /// `last_outputs` / `scheduler_worker`): the accept-gate is a
     /// server-only decision whose result rides the wire as the batch's
     /// `reconfig_rejected` skip-set, so the lock store itself needs no
     /// client/hash plumbing. Always empty on a client mirror (no scheduler, no
     /// installs).
     reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>,
-    /// **Non-projected transient scratch** (GH #164 carrier, server side).
+    /// **Non-projected transient scratch** (carrier, server side).
     /// This tick's gathered capacity batch (`all_capacity_updates` from
     /// `sync_capacity_and_swap`), stashed for the per-client wire carrier and
     /// drained by [`Self::take_capacity_updates`] after `tick()`. Like
@@ -640,14 +639,14 @@ pub struct SpatialSim {
     /// from `spatial_snapshot` / `state_hash` / `to_save_bytes` / the wire.
     /// Only populated on the server (`!is_client_mirror`); empty on a mirror.
     last_capacity_updates: Vec<CapacityUpdate>,
-    /// **Non-projected transient scratch** (GH #164 carrier, client/mirror
+    /// **Non-projected transient scratch** (carrier, client/mirror
     /// side). Wire-carried capacity updates stashed by
     /// [`Self::ingest_wire_capacity`] before a paired `tick()`, drained into
     /// the local gather inside `sync_capacity_and_swap` (`local ⧺ wire`
     /// scatter) and cleared there. Excluded from snapshot/hash/save by
     /// construction (same rationale as `last_outputs`). Empty on the server.
     pending_wire_capacity: Vec<CapacityUpdate>,
-    /// **Non-projected transient scratch** (GH #180 eviction carrier, server
+    /// **Non-projected transient scratch** (eviction carrier, server
     /// side). Suppliers removed this tick (recorded in [`Self::consume_structural`]),
     /// stashed for the per-client wire eviction channel and drained by
     /// [`Self::take_supplier_evictions`] after `tick()`. The removal dual of
@@ -657,13 +656,13 @@ pub struct SpatialSim {
     /// excluded from snapshot/hash/save/wire by construction). Only populated on
     /// the server (`!is_client_mirror`); empty on a mirror.
     last_supplier_evictions: Vec<StationRef>,
-    /// **Non-projected transient scratch** (GH #180 eviction carrier,
+    /// **Non-projected transient scratch** (eviction carrier,
     /// client/mirror side). Wire-carried supplier evictions stashed by
     /// [`Self::ingest_wire_evictions`] before a paired `tick()`, applied to the
     /// per-segment supplier caches inside `pre_core` and cleared there.
     /// Excluded from snapshot/hash/save by construction. Empty on the server.
     pending_wire_evictions: Vec<StationRef>,
-    /// **Non-projected transient scratch** (#200 cargo-bounce carrier, server
+    /// **Non-projected transient scratch** (cargo-bounce carrier, server
     /// side). This tick's PUSH carry-home redirects decided by the deposit-bounce
     /// react in `post_core`; stashed for the per-client
     /// `DroneSegmentOutputs.bounced_redeposits` wire carrier and drained by
@@ -673,17 +672,17 @@ pub struct SpatialSim {
     /// the server (`!is_client_mirror`); empty on a mirror (which applies the
     /// wire op instead of reacting to its own `deposit_bounces` log).
     last_bounced_redeposits: Vec<BouncedRedeposit>,
-    /// **Non-projected transient staging** (GH #202 P0 carry-home, server
+    /// **Non-projected transient staging** (carry-home, server
     /// side). Carry-home redirects **composed** at the **between-tick** removal
     /// cleanup ([`Self::cleanup_drone_network_for_removed_station`]) — when a
     /// `Converted` PUSH flight with cargo aboard has its far demander removed —
     /// but NOT yet enqueued. `react_to_deposit_bounces` (every server tick,
-    /// `post_core`) drains this, merges it with the tick's #200 retype
+    /// `post_core`) drains this, merges it with the tick's retype
     /// redirects, sorts the combined set by `correlation`, and then does the
     /// local `apply_bounced_redeposit` enqueue **and** the broadcast in that
     /// one sorted order — so the carry-home's local enqueue matches the wire
     /// order on both peers, and sits in the exact post-flights lockstep
-    /// position of a #200 redirect. The drain empties this buffer every server
+    /// position of a redirect. The drain empties this buffer every server
     /// tick, so it shares `last_bounced_redeposits`'s reset-each-tick
     /// invariant and never leaks across a tick boundary. Excluded from
     /// snapshot/hash/save/wire by construction (the redirect's *effect* rides
@@ -691,30 +690,30 @@ pub struct SpatialSim {
     /// broadcast reconverges via resync). Empty on a mirror (the carry-home is
     /// server-only; the mirror enqueues the wire op at ingest).
     pending_carry_home: Vec<BouncedRedeposit>,
-    /// **Non-projected transient scratch** (#200/#202 cargo-drop carrier,
+    /// **Non-projected transient scratch** (cargo-drop carrier,
     /// server side). This tick's observational cargo-drop notifications: the
-    /// #200 deposit-bounce drops (PULL bounce / PUSH re-bounce, decided by the
-    /// `post_core` react) MERGED with the #202 station-removal drops (A/C/G,
+    /// deposit-bounce drops (PULL bounce / PUSH re-bounce, decided by the
+    /// `post_core` react) MERGED with the station-removal drops (A/C/G,
     /// staged in `pending_cargo_dropped` and drained here), sorted by
     /// `correlation`. Stashed for the per-client `SpatialTick.cargo_dropped`
     /// wire carrier and drained by [`Self::take_cargo_dropped`] after `tick()`.
     /// Same non-projected lifecycle as `last_capacity_updates`. Only populated
     /// on the server; empty on a mirror.
     last_cargo_dropped: Vec<CargoDropped>,
-    /// **Non-projected transient staging** (GH #202 P1/P2 cargo-drop, server
+    /// **Non-projected transient staging** (cargo-drop, server
     /// side). Observational `CargoDropped`s decided OUTSIDE `post_core` — the
     /// between-tick removal cleanup ([`Self::cleanup_drone_network_for_removed_station`],
     /// P1: OwnerKilledReturning C/G) and the pre_core cancel apply
     /// ([`Self::cancel`], P2: OwnerKilledOutbound A). `react_to_deposit_bounces`
     /// (every server tick, `post_core`) drains this, merges it with the tick's
-    /// #200 deposit-bounce drops, sorts by `correlation`, and assigns
+    /// deposit-bounce drops, sorts by `correlation`, and assigns
     /// `last_cargo_dropped` — so the three producers accumulate deterministically
     /// into one sorted wire vector without clobbering, and the staging shares
     /// `last_cargo_dropped`'s reset-each-tick invariant (never leaks across a
     /// tick boundary). Server-only (the drop is server-authoritative,
     /// wire-delivered); empty on a mirror.
     pending_cargo_dropped: Vec<CargoDropped>,
-    /// **Non-projected transient scratch** (#200 P2 withdraw-bounce carrier,
+    /// **Non-projected transient scratch** (withdraw-bounce carrier,
     /// server side). This tick's withdraw-bounce sweeps decided by the
     /// withdraw-bounce react in `post_core`; stashed for the per-client
     /// `DroneSegmentOutputs.withdraw_sweeps` wire carrier and drained by
@@ -722,14 +721,14 @@ pub struct SpatialSim {
     /// as `last_capacity_updates`. Only populated on the server; empty on a mirror
     /// (which applies the wire op rather than reacting to its own log).
     last_withdraw_sweeps: Vec<WithdrawBounceSweep>,
-    /// Cross-segment construction-request (ghost) state (GH #189): the
+    /// Cross-segment construction-request (ghost) state: the
     /// per-world build queue + construction-drone pool. Per-ghost rows
     /// live per-segment on [`SegmentSpatialState`]'s `GhostArrays`.
     /// Canonical, replicated state — rides `spatial_snapshot` /
     /// `state_hash` / `to_save_bytes`, the resync carriers, and the
     /// per-world checksum (bucketed by owning world).
     construction: ConstructionSubsystem,
-    /// **Server-only request buffer** (GH #189 G1): server-origin ghost
+    /// **Server-only request buffer**: server-origin ghost
     /// placements enqueued by [`Self::request_ghost_placement`], drained
     /// by the construction decider at the next `pre_core`. Transient —
     /// excluded from `spatial_snapshot` / `state_hash` / the wire by
@@ -737,7 +736,7 @@ pub struct SpatialSim {
     /// client mirror (placement is server-decided; mirrors learn it via
     /// the broadcast [`ConstructionEvent::GhostPlaced`]).
     pending_ghost_placements: Vec<PendingGhostPlacement>,
-    /// **Non-projected transient scratch** (GH #189 G1): this driver
+    /// **Non-projected transient scratch**: this driver
     /// tick's construction decisions (placements + build-completions),
     /// assigned by the decider in `pre_core` and drained by
     /// [`Self::take_construction_outputs`] — the server bridge's
@@ -746,7 +745,7 @@ pub struct SpatialSim {
     /// `state_hash` / `to_save_bytes` / the wire by construction. Empty on
     /// a client mirror.
     last_construction_outputs: ConstructionOutputs,
-    /// **Server-only transient scratch** (GH #189 G5b): born-config `Add`s to
+    /// **Server-only transient scratch**: born-config `Add`s to
     /// cancel this tick — a `CancelGhost` on a `Building` ghost whose `Add` has
     /// not yet applied (`apply_at_tick < add_apply_tick`) requests the bridge to
     /// `cancel_scheduled` the `Add` (the cancel-of-committed-`Add`). The
@@ -806,8 +805,8 @@ impl SpatialSim {
     /// pipeline delay; it changes only through a snapshot /
     /// universe-context restore (which re-clamps the wire-supplied value
     /// at ingress; see [`Self::apply_spatial_snapshot`]). The lock-install
-    /// lead-time floor (`min_apply_latency ≥ drone_pipeline_delay + 2`,
-    /// GH #172) is asserted at every server/spatial pairing, including
+    /// lead-time floor (`min_apply_latency ≥ drone_pipeline_delay + 2`)
+    /// is asserted at every server/spatial pairing, including
     /// every `ServerView::new` on the server side (the tick/apply choke
     /// point), so a delay raised by such a restore is caught before the
     /// next scheduled mutation could apply with insufficient drain lead.
@@ -873,7 +872,7 @@ impl SpatialSim {
         std::mem::take(&mut self.last_outputs)
     }
 
-    /// Takes this tick's gathered supplier-capacity batch (GH #164 carrier).
+    /// Takes this tick's gathered supplier-capacity batch (carrier).
     /// The server calls this after `tick()` to build the per-client
     /// `SpatialTick.capacity_updates` complement filter. `mem::take` of the
     /// non-projected `last_capacity_updates` scratch — empty on a mirror and
@@ -882,7 +881,7 @@ impl SpatialSim {
         std::mem::take(&mut self.last_capacity_updates)
     }
 
-    /// Stashes wire-carried capacity updates (GH #164 carrier) for the NEXT
+    /// Stashes wire-carried capacity updates (carrier) for the NEXT
     /// `tick()` to merge into its local gather (`local ⧺ wire`) inside
     /// `sync_capacity_and_swap`. Client/mirror ingress only; call before the
     /// paired `tick()`. Overwrites any un-consumed stash (one carrier per
@@ -891,7 +890,7 @@ impl SpatialSim {
         self.pending_wire_capacity = updates;
     }
 
-    /// Takes this tick's removed-supplier set (GH #180 eviction carrier). The
+    /// Takes this tick's removed-supplier set (eviction carrier). The
     /// server calls this after `tick()` to build the per-client
     /// `SpatialTick.evicted_suppliers` complement filter (the removal dual of
     /// [`Self::take_capacity_updates`]). `mem::take` of the non-projected
@@ -901,7 +900,7 @@ impl SpatialSim {
         std::mem::take(&mut self.last_supplier_evictions)
     }
 
-    /// Takes this tick's PUSH carry-home redirects (#200 cargo-bounce carrier).
+    /// Takes this tick's PUSH carry-home redirects (cargo-bounce carrier).
     /// The server calls this after `tick()` to build the per-client
     /// `DroneSegmentOutputs.bounced_redeposits` wire payload (bucketed by
     /// `origin_seg`'s world). `mem::take` of the non-projected
@@ -911,8 +910,8 @@ impl SpatialSim {
         std::mem::take(&mut self.last_bounced_redeposits)
     }
 
-    /// Takes this tick's observational cargo-drop notifications (#200 re-type +
-    /// #202 station-removal, merged). The server calls this after `tick()` to
+    /// Takes this tick's observational cargo-drop notifications (re-type +
+    /// station-removal, merged). The server calls this after `tick()` to
     /// build the per-client `SpatialTick.cargo_dropped` wire payload (bucketed
     /// by the owner station's world). `mem::take` of the non-projected
     /// `last_cargo_dropped` scratch — empty on a mirror and if called twice.
@@ -921,7 +920,7 @@ impl SpatialSim {
         std::mem::take(&mut self.last_cargo_dropped)
     }
 
-    /// Takes this tick's withdraw-bounce sweeps (#200 P2 carrier). The server
+    /// Takes this tick's withdraw-bounce sweeps (carrier). The server
     /// calls this after `tick()` to build the per-client
     /// `DroneSegmentOutputs.withdraw_sweeps` wire payload (bucketed by
     /// `demander_seg`'s world). `mem::take` of the non-projected
@@ -930,7 +929,7 @@ impl SpatialSim {
         std::mem::take(&mut self.last_withdraw_sweeps)
     }
 
-    /// Stashes wire-carried supplier evictions (GH #180 eviction carrier) for
+    /// Stashes wire-carried supplier evictions (eviction carrier) for
     /// the NEXT `tick()` to apply before its run. Client/mirror ingress only;
     /// call before the paired `tick()`. Overwrites any un-consumed stash (one
     /// carrier per tick by the wire's replay gate).
@@ -939,7 +938,7 @@ impl SpatialSim {
     }
 
     /// The set of drone networks with a **live member station** on each
-    /// WORLD's segments (GH #164 carrier filter input): every segment's
+    /// WORLD's segments (carrier filter input): every segment's
     /// `station_index` member networks folded by its owning world. The server
     /// gates the per-client capacity carrier on this — an update ships to a
     /// client only if a held world of that client has a live member of the
@@ -994,7 +993,7 @@ impl SpatialSim {
         let network = DroneNetwork::new(DroneNetworkId(0), transport_cost_config_id);
         let id = alloc.allocate(network);
         self.network_config_ids.insert(id, transport_cost_config_id);
-        // GH #166: backfill the coord registry from stations already
+        // Backfill the coord registry from stations already
         // committed for this network. `StationSpec.network_id` is a
         // deferred reference — stations may be added before their network
         // exists (the network resolves by id at tick time), so register-at-
@@ -1005,7 +1004,7 @@ impl SpatialSim {
 
     /// Seeds the new network `id`'s coord registry with the construction-
     /// static coordinates of every already-committed station that names it
-    /// (GH #166 — the deferred-network ordering; see
+    /// (the deferred-network ordering; see
     /// [`Self::add_drone_network_with_config`]). Gathers under each
     /// segment's spatial lock, then writes once under the network lock — no
     /// lock-order entanglement. Stations added AFTER this point are
@@ -1143,8 +1142,8 @@ impl SpatialSim {
         self.active_flights.values()
     }
 
-    /// The cross-segment construction-request (ghost) subsystem state
-    /// (GH #189): per-world build queue + construction-drone pool. Read
+    /// The cross-segment construction-request (ghost) subsystem state:
+    /// per-world build queue + construction-drone pool. Read
     /// access for the server's per-world resync bundle producer
     /// (`build_spatial_world_bundle`).
     pub fn construction(&self) -> &ConstructionSubsystem {
@@ -1153,7 +1152,7 @@ impl SpatialSim {
 
     /// Sets `world`'s construction-drone fleet size — the apply seam for the
     /// spatial-tier [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp)
-    /// config op (GH #189 G4), called from the shared `apply_wire_ghost_batch`
+    /// config op, called from the shared `apply_wire_ghost_batch`
     /// on **both** server and every client mirror (replicated, lockstep).
     /// Sets [`ConstructionDronePool::total`], preserving `in_flight`.
     pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) {
@@ -1162,14 +1161,14 @@ impl SpatialSim {
 
     /// Sets `world`'s construction **build time** in ticks — the apply seam for
     /// the spatial-tier [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp)
-    /// config op (GH #189 G5), called from the shared `apply_wire_ghost_batch` on
+    /// config op, called from the shared `apply_wire_ghost_batch` on
     /// **both** server and every client mirror (replicated, lockstep). `0` clears
     /// the entry (absent ≡ `0`).
     pub fn set_construction_build_time(&mut self, world: WorldId, ticks: Ticks) {
         self.construction.set_construction_build_time(world, ticks);
     }
 
-    /// Enqueues a server-origin ghost placement (GH #189 G1). The
+    /// Enqueues a server-origin ghost placement. The
     /// construction decider drains it at the next `pre_core`, allocating
     /// the [`GhostId`], pushing the per-segment
     /// [`GhostArrays`](crate::construction::GhostArrays) row, adding
@@ -1180,7 +1179,7 @@ impl SpatialSim {
     /// **Server-only** (a no-op + debug-assert on a client mirror; mirrors
     /// learn placements from the broadcast). For G1 the ghost is stored in
     /// and built into `segment` (target == originating segment).
-    /// Client-origin placement with wire-ingress validation is GH #189 G2.
+    /// Client-origin placement with wire-ingress validation is a separate path.
     pub fn request_ghost_placement(
         &mut self,
         world: WorldId,
@@ -1200,7 +1199,7 @@ impl SpatialSim {
         });
     }
 
-    /// The construction decider (GH #189 G4), run once per tick from
+    /// The construction decider, run once per tick from
     /// `pre_core` on the **server only**, *after* the both-peers
     /// [`Self::advance_construction_flights`] (so a drone returning this tick is
     /// free to dispatch this tick): (1) drains buffered placement requests —
@@ -1296,7 +1295,7 @@ impl SpatialSim {
         }
     }
 
-    /// Advances every world's in-flight construction flights (GH #189 G4), run
+    /// Advances every world's in-flight construction flights, run
     /// once per tick from `pre_core` on **both** peers (ungated), *before* the
     /// server-only [`Self::run_construction_decider`] dispatch. The replicated
     /// state mutations — `Outbound → Returning` at `arrival_tick`, flight
@@ -1357,8 +1356,8 @@ impl SpatialSim {
         }
     }
 
-    /// Drops orphaned construction entries whose originating segment was removed
-    /// (GH #189 G4 §9), run once per tick from `pre_core` on **both** peers
+    /// Drops orphaned construction entries whose originating segment was removed,
+    /// run once per tick from `pre_core` on **both** peers
     /// (ungated) right after [`Self::reconcile_segment_spatial`]: dead-segment
     /// ghosts leave every build queue (else the dispatch loop could pick a
     /// vanished ghost and **stall**) and dead-segment in-flight flights are
@@ -1373,7 +1372,7 @@ impl SpatialSim {
             .reconcile_orphans(|seg| core.world_for_segment(seg).is_some());
     }
 
-    /// Takes this tick's construction decisions (GH #189 G1). The server
+    /// Takes this tick's construction decisions. The server
     /// bridge calls this after `CompositionDriver::run` to broadcast the
     /// placements and schedule each born-config `Add`. `mem::take` of the
     /// non-projected `last_construction_outputs` scratch — empty on a
@@ -1383,7 +1382,7 @@ impl SpatialSim {
     }
 
     /// Requests that the server bridge `cancel_scheduled` the born-config `Add`
-    /// under `add_handle` (GH #189 G5b cancel-of-committed-`Add`). Called from the
+    /// under `add_handle` (cancel-of-committed-`Add`). Called from the
     /// shared `apply_wire_ghost_batch` cancel arm when a `CancelGhost` lands on a
     /// `Building` ghost whose `Add` has not yet applied. **Server-only** (gated
     /// `!is_client_mirror`): the server cancels the scheduled `Add` and broadcasts
@@ -1396,7 +1395,7 @@ impl SpatialSim {
         }
     }
 
-    /// Drains this tick's born-config-`Add` cancel requests (GH #189 G5b). The
+    /// Drains this tick's born-config-`Add` cancel requests. The
     /// server bridge calls this after `CompositionDriver::run` to `cancel_scheduled`
     /// each handle (a `mem::take` of the server-only `pending_add_cancels` scratch —
     /// empty on a mirror and if called twice; not reset by `pre_core`, so a
@@ -1406,7 +1405,7 @@ impl SpatialSim {
     }
 
     /// Mirror-side application of a broadcast
-    /// [`ConstructionEvent::GhostPlaced`] (GH #189 G1): pushes the
+    /// [`ConstructionEvent::GhostPlaced`]: pushes the
     /// identical per-segment row + build-queue entry the server's decider
     /// produced. The deterministic free-list (both sides replay the same
     /// placement/teardown order) makes the resulting slot match
@@ -1438,7 +1437,7 @@ impl SpatialSim {
     }
 
     /// Mirror-side application of a broadcast
-    /// [`ConstructionEvent::GhostDispatched`] (GH #189 G4): replays the server's
+    /// [`ConstructionEvent::GhostDispatched`]: replays the server's
     /// pool-limited dispatch on a client mirror — pushes the identical
     /// `Outbound` construction flight (the deterministic free-list ⇒ the same
     /// `FlightId` slot, debug-asserted against the broadcast `flight`),
@@ -1477,7 +1476,7 @@ impl SpatialSim {
         }
     }
 
-    /// Allocates + stores a construction ghost on `segment` (GH #189 G2): the
+    /// Allocates + stores a construction ghost on `segment`: the
     /// allocating sibling of [`Self::mirror_apply_ghost_placed`], called by the
     /// shared [`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch)
     /// on **both** server and client at a client-origin placement's
@@ -1486,7 +1485,7 @@ impl SpatialSim {
     /// enqueues the ghost into `world`'s build queue, and returns the allocated
     /// `(GhostId, slot generation)`.
     ///
-    /// **Seed-missing, not skip-missing** (the GH #190 discipline): unlike the
+    /// **Seed-missing, not skip-missing**: unlike the
     /// G1 mirror/teardown seams (which no-op on an absent `segment_spatial`
     /// entry, relying on the `pre_core` reconcile having run), this seam runs in
     /// the **pre-tick apply slot** — *before* this tick's reconcile — so it
@@ -1519,7 +1518,7 @@ impl SpatialSim {
         (ghost_id, generation)
     }
 
-    /// Tears down a construction ghost (GH #189 G1): removes its
+    /// Tears down a construction ghost: removes its
     /// per-segment row and its build-queue entry. Called at the born-config
     /// `Add`'s apply tick on **both** server (the bridge, on a tracked
     /// `add_handle` applying) and client (handle-match) — the same op on
@@ -1549,8 +1548,8 @@ impl SpatialSim {
         removed
     }
 
-    /// Recalls a still-`Outbound` construction drone and drops its ghost (GH #189
-    /// G4b cancel-while-Outbound, Option A): frees the pool (`in_flight -= 1`),
+    /// Recalls a still-`Outbound` construction drone and drops its ghost
+    /// (cancel-while-Outbound, Option A): frees the pool (`in_flight -= 1`),
     /// tombstones the flight, and tears down the ghost row + build-queue entry.
     /// Called **only** from the `CancelGhost` apply arm — on both server and
     /// every client mirror at the cancel's `apply_at_tick` (the same op at the
@@ -1559,7 +1558,7 @@ impl SpatialSim {
     /// `pre_core` step 1, dispatch in step 2).
     ///
     /// **The flight-fate is isolated to this one seam** so the deferred
-    /// distance-based turn-around-on-cancel (GH #189 — the future "Option C")
+    /// distance-based turn-around-on-cancel (the future "Option C")
     /// swaps just this call for a turn-around — leaving a `Returning` flight
     /// rather than dropping it — with no change to the predicate or the wire. The
     /// recall is **wire-event-free**: every peer computes it from the replicated
@@ -1582,7 +1581,7 @@ impl SpatialSim {
     }
 
     /// Reads a placed ghost's `(slot generation, lifecycle state)` for apply-
-    /// time ref validation + the config-/cancel-lockout (GH #189 G3). Returns
+    /// time ref validation + the config-/cancel-lockout. Returns
     /// `None` if the originating segment is absent or the slot is
     /// out-of-range / tombstoned. The caller (`apply_wire_ghost_batch`)
     /// compares the generation against the `GhostIdRef::External` ABA claim and
@@ -1609,7 +1608,7 @@ impl SpatialSim {
 
     /// True iff `ghost_id` is a `Construction { flight }` ghost whose flight is
     /// still `Outbound` and builds exactly this ghost (the `ghost_ids` ABA
-    /// back-ref) — the GH #189 G4b relaxed config-/cancel-lockout predicate, read
+    /// back-ref) — the relaxed config-/cancel-lockout predicate, read
     /// at the apply seam
     /// ([`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch)).
     /// While `Outbound`, a configure rewrites the spec the arrival commit reads
@@ -1632,8 +1631,8 @@ impl SpatialSim {
             })
     }
 
-    /// Whole-spec replace of a placed ghost's born-config target (GH #189 G3
-    /// `ConfigureGhost`): replaces the `GhostArrays` `specs` column for
+    /// Whole-spec replace of a placed ghost's born-config target
+    /// (`ConfigureGhost`): replaces the `GhostArrays` `specs` column for
     /// `ghost_id`. Called by the shared
     /// [`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch) on
     /// **both** server and client at a configure's `apply_at_tick` — the same
@@ -1653,8 +1652,8 @@ impl SpatialSim {
             .unwrap_or(false)
     }
 
-    /// Transitions a ghost `Construction → Building { add_apply_tick, add_handle }`
-    /// (GH #189 G5): the drone arrived and the born-config `Add` was scheduled at
+    /// Transitions a ghost `Construction → Building { add_apply_tick, add_handle }`:
+    /// the drone arrived and the born-config `Add` was scheduled at
     /// `add_apply_tick` under `add_handle`. Called on the **server** in the
     /// construction bridge (after `CompositionDriver::run`, before the world
     /// checksum) and on the **client** in the `GhostCommitting` ingest (post-run,
@@ -1687,7 +1686,7 @@ impl SpatialSim {
     }
 
     /// Collects the `(add_handle → ghost_id)` linkage of every live `Building`
-    /// ghost across all segments (GH #189 G5). A resyncing/late-joining client
+    /// ghost across all segments. A resyncing/late-joining client
     /// calls this after installing the resync rows (and after any
     /// `ghost_add_handles.clear()`) to rebuild its handle-match teardown index
     /// from the canonical `Building` rows — the side map is learned only from
@@ -2028,7 +2027,7 @@ impl SpatialSim {
     /// **Event-tick contract.**
     ///
     /// * **Pickup** fires on the supplier side when the drone is physically
-    ///   at the supplier (#200 P2c distance-based pickup). The supplier
+    ///   at the supplier (distance-based pickup). The supplier
     ///   `reserved_outgoing` is taken at commit and held until that physical
     ///   pickup, so the supplier cache / capacity broadcasts reflect the
     ///   committed inventory across the whole flight-to-supplier window and
@@ -2153,7 +2152,7 @@ impl SpatialSim {
                     });
                 Some(owner_gen)
             } else {
-                // Owner segment absent (GH #164 fix): in production wire
+                // Owner segment absent: in production wire
                 // ingress this is the partial-mirror case where the owner
                 // endpoint's world is unsubscribed but a NON-owner endpoint
                 // world IS held (the per-flight broadcast filter delivers to
@@ -2187,7 +2186,7 @@ impl SpatialSim {
             };
 
         // Direction selects which endpoint is supplier vs demander, and the
-        // pickup + delivery ticks (#200 P2 distance-based pickup):
+        // pickup + delivery ticks (distance-based pickup):
         //  - PUSH: owner == supplier (`src`) — the drone picks up at home, so
         //    the withdraw fires at `dispatch_tick`; it delivers at the far
         //    demander on `dst_arrival_tick`.
@@ -2289,7 +2288,7 @@ impl SpatialSim {
             .push((flight.dispatch_tick, EffectKind::EnergyWithdraw));
         // Pickup-tick on supplier: substrate cargo withdraw. PUSH picks up at
         // home (`dispatch_tick`); PULL picks up at the far supplier on arrival
-        // (`dst_arrival_tick`) — #200 P2 distance-based pickup.
+        // (`dst_arrival_tick`) — distance-based pickup.
         substrate_per_segment
             .entry(supplier_seg)
             .or_default()
@@ -2356,7 +2355,7 @@ impl SpatialSim {
             // The owner segment is held (its `segment_spatial` entry exists
             // ⇔ its core segment exists, the lockstep invariant), so Pass-1
             // captured the owner generation above. `None` only arises on the
-            // owner-absent partial-mirror path (GH #164), which cannot reach
+            // owner-absent partial-mirror path, which cannot reach
             // this block.
             let owner_station_generation = owner_station_generation
                 .expect("owner segment held implies generation captured in Pass-1 reserve");
@@ -2537,7 +2536,7 @@ impl SpatialSim {
         self.segment_spatial.get(&id)
     }
 
-    /// Applies a [`BouncedRedeposit`] (#200): enqueues the carry-home
+    /// Applies a [`BouncedRedeposit`]: enqueues the carry-home
     /// redirect `PortDeposit` onto `origin_seg`'s `effect_apply_queue` at
     /// `op.at_tick`, **iff this peer holds `origin_seg`**. The single
     /// enqueue path shared by the server (its local enqueue during the
@@ -2579,7 +2578,7 @@ impl SpatialSim {
         );
     }
 
-    /// Composes the GH #202 **carry-home** redirect for a `Converted` PUSH
+    /// Composes the **carry-home** redirect for a `Converted` PUSH
     /// candidate, or `None` if the cargo will not be aboard (never-enqueued
     /// / the B′ withdraw-swept-before-pickup no-op) or the owner slot is
     /// already gone. `&self` (reads core segments only) — the caller only
@@ -2596,11 +2595,11 @@ impl SpatialSim {
     /// `apply_at_tick = now + drone_pipeline_delay`. So it's aboard iff the
     /// withdraw has already fired (**B**) or is still pending at a tick `<
     /// apply_at_tick` (**B″**, the pickup-boundary — recovered because the
-    /// owner survives, GH #202 review); pending at/after the sweep is **B′**
+    /// owner survives); pending at/after the sweep is **B′**
     /// (swept before pickup, nothing to carry). Predicting the pickup (not
     /// merely observing "already fired") is what recovers B″.
     ///
-    /// Reuses #200's `BouncedRedeposit`: future-stamps `at_tick =
+    /// Reuses the `BouncedRedeposit`: future-stamps `at_tick =
     /// max(new_return_tick, now + 1)` (serial-tick-safe; the min-1-tick
     /// leg already guarantees `new_return_tick > now`) and reads the owner
     /// generation as the ABA stamp, gated on `is_valid` (a removed owner →
@@ -2634,7 +2633,7 @@ impl SpatialSim {
         //    pickup-boundary case. Pending at/after the sweep ⇒ it is swept
         //    before firing (the "B′" no-pickup case) ⇒ nothing to carry.
         //    Predicting (rather than only observing "already fired") recovers
-        //    B″ instead of losing recoverable cargo (GH #202 review — the
+        //    B″ instead of losing recoverable cargo (the
         //    owner survives by `Converted`'s definition, so a drop would be
         //    strictly worse than a carry-home).
         let apply_at_tick = current_tick.wrapping_add(self.drone_pipeline_delay);
@@ -2675,8 +2674,8 @@ impl SpatialSim {
         })
     }
 
-    /// Server-authoritative reaction to this tick's core deposit bounces
-    /// (#200), run from `post_core` after the scheduler barrier (the
+    /// Server-authoritative reaction to this tick's core deposit bounces,
+    /// run from `post_core` after the scheduler barrier (the
     /// server holds every segment + the `active_flights` registry). For
     /// each [`DepositBounce`] drained from the demander segment's
     /// transient log:
@@ -2776,7 +2775,7 @@ impl SpatialSim {
                         at_tick,
                     };
                     // Collect only — the local enqueue happens AFTER the
-                    // merge-sort below (with the GH #202 carry-homes), so the
+                    // merge-sort below (with the carry-homes), so the
                     // server enqueues onto its `effect_apply_queue` in the
                     // identical correlation-sorted order the wire carries and
                     // the client applies. Enqueuing here (pre-sort) would put a
@@ -2803,7 +2802,7 @@ impl SpatialSim {
                 });
             }
         }
-        // Merge the GH #202 P0 station-removal carry-homes (composed +
+        // Merge the station-removal carry-homes (composed +
         // staged at the between-tick removal cleanup) with this tick's
         // retype redirects, then sort the combined set by `correlation` (a
         // total order: a flight is retyped XOR removed in a tick, so the two
@@ -2817,7 +2816,7 @@ impl SpatialSim {
         // two redirects share one `(origin_seg, at_tick)` bucket. Doing the
         // local enqueue HERE (post_core, after the wave + after this tick's
         // flight-effect enqueues) — not at the between-tick cleanup — also
-        // pins the carry-home to the exact lockstep position of a #200 retype
+        // pins the carry-home to the exact lockstep position of a retype
         // redirect (the proven-correct reference): the client never enqueues
         // a redirect before a normal flight effect, so neither does the
         // server. The redirect's `at_tick` is future (`>= now + 1`), so this
@@ -2826,9 +2825,9 @@ impl SpatialSim {
             self.apply_bounced_redeposit(core, op);
         }
         self.last_bounced_redeposits = redeposits;
-        // Merge the GH #202 P1/P2 station-removal drops (staged this tick at
+        // Merge the station-removal drops (staged this tick at
         // the between-tick removal cleanup and the pre_core cancel apply) with
-        // this tick's #200 deposit-bounce drops, then sort by `correlation` so
+        // this tick's deposit-bounce drops, then sort by `correlation` so
         // the combined `cargo_dropped` wire vector is reproducible regardless
         // of producer order (the standing determinism rule). react ASSIGNS
         // `last_cargo_dropped`, so it holds only this tick's drops and the
@@ -2838,7 +2837,7 @@ impl SpatialSim {
         self.last_cargo_dropped = drops;
     }
 
-    /// Applies a [`WithdrawBounceSweep`] (#200 P2): sweeps the paired pending
+    /// Applies a [`WithdrawBounceSweep`]: sweeps the paired pending
     /// `PortDeposit` (by `correlation`) from `demander_seg`'s effect queue,
     /// **iff this peer holds `demander_seg`**. The single sweep path shared by
     /// the server (its `post_core` withdraw-bounce react) and every client
@@ -2884,8 +2883,8 @@ impl SpatialSim {
         }
     }
 
-    /// Server-authoritative reaction to this tick's core withdraw bounces
-    /// (#200 P2), run from `post_core` after the scheduler barrier. A withdraw
+    /// Server-authoritative reaction to this tick's core withdraw bounces,
+    /// run from `post_core` after the scheduler barrier. A withdraw
     /// bounce (supplier slot retyped before the distance-based pickup) means no
     /// cargo was picked up, but the paired `PortDeposit` is still pending (a
     /// strictly-future tick, by the min 1-tick leg). Sweep that deposit on both
@@ -3227,7 +3226,7 @@ impl SpatialSim {
                             // A swept (unfired) `PortWithdraw` means the
                             // drone never picked up the cargo (cancelled before
                             // its pickup tick — `dispatch_tick` for PUSH,
-                            // `dst_arrival_tick` for PULL under #200 P2c), so
+                            // `dst_arrival_tick` for PULL), so
                             // the items stay in the slot and the outgoing
                             // reservation must be released — pure release, no
                             // item removal. Queue-presence is the
@@ -3439,7 +3438,7 @@ impl SpatialSim {
             let mut net = arc.lock().expect("drone network lock poisoned");
             net.cleanup_for_removed_station(removed, current_tick, drone_pipeline_delay)
         };
-        // GH #202 P0 carry-home (server-only): for each `Converted` PUSH
+        // Carry-home (server-only): for each `Converted` PUSH
         // flight whose cargo is ABOARD, return the cargo to the
         // owner/supplier slot it came from. We **compose** the redirect HERE
         // (the cargo-aboard gate + the owner-generation ABA stamp must read
@@ -3447,7 +3446,7 @@ impl SpatialSim {
         // `pending_carry_home` — the local enqueue + broadcast happen in
         // `react_to_deposit_bounces` (post_core), in the final
         // correlation-sorted order, so the carry-home occupies the exact
-        // lockstep position of a #200 retype redirect (post-flights, sorted)
+        // lockstep position of a retype redirect (post-flights, sorted)
         // on both peers. Server-gated (`!is_client_mirror`): the mirror
         // enqueues the broadcast `BouncedRedeposit` op at wire-ingest.
         //
@@ -3463,11 +3462,11 @@ impl SpatialSim {
                     self.pending_carry_home.push(op);
                 }
             }
-            // GH #202 P1/P2 — removal-cleanup drop notification (server-only).
+            // Removal-cleanup drop notification (server-only).
             // An owner-gone flight loses its ABOARD cargo: A (OwnerKilledOutbound
             // PUSH — the delivery deposit is cancel-swept before it fires), C
             // (PULL home delivery ABA-skips at the removed demander), G (a PUSH
-            // carry-home / #200 retype redirect ABA-skips at the removed
+            // carry-home / retype redirect ABA-skips at the removed
             // supplier). The observational `CargoDropped` is emitted iff the
             // cargo was GENUINELY aboard — i.e. the withdraw fired **and
             // debited**. That is observable HERE (but not at the later cancel
@@ -3653,7 +3652,7 @@ impl SpatialSim {
             let mut s = spatial.lock().expect("spatial lock poisoned");
             s.pending_requests_mut()
                 .retain(|_, pending| pending.station_id != station_id);
-            // GH #166 §2f: scrub parked demand requests for the removed
+            // Scrub parked demand requests for the removed
             // demander from this segment's queues. Removal clears the
             // `pending_requests` ledger + supplier advertisements but not
             // the demand buffers; a demand produced before removal would
@@ -3664,7 +3663,7 @@ impl SpatialSim {
             s.drone_queues_mut()
                 .scrub_demand_requests_for_station(station_ref);
             let nid = s.station_index().network_id(station_id);
-            // GH #166: clear the removed station's spatial network
+            // Clear the removed station's spatial network
             // membership so the network-create backfill (which filters by
             // `network_id == N`) cannot resurrect this dead `StationRef`
             // into a registry — the registry drop below only reaches it if
@@ -3686,7 +3685,7 @@ impl SpatialSim {
         // `PortRemoved`; removals are rare user ops so the per-station
         // walk is fine.
         self.scrub_supplier_station_advertisements(station_ref);
-        // (#180) Record the eviction for the per-client wire channel so a
+        // Record the eviction for the per-client wire channel so a
         // client that does NOT hold this supplier's world drops the
         // carrier-fed phantom: it never applies the structural removal, so its
         // own `consume_structural` never fires and the phantom would otherwise
@@ -3696,9 +3695,9 @@ impl SpatialSim {
         if !self.is_client_mirror {
             self.last_supplier_evictions.push(station_ref);
         }
-        // (#172 P2) Drop any supplier reconfiguration locks on the removed
-        // station (all slots, all handles). With no live-generation check in
-        // the scheduler hot path, station removal IS the ABA defense: a
+        // Drop any supplier reconfiguration locks on the removed
+        // station (all slots, all handles). With no live-generation check on
+        // the lock store, station removal IS the ABA defense: a
         // reused slot index cannot inherit a removed station's lock.
         self.reconfig_locks
             .retain(|(s, _slot, _handle), _| *s != station_ref);
@@ -3844,7 +3843,7 @@ impl SpatialSim {
                 continue;
             }
             let mut spatial = m.lock().expect("spatial lock poisoned");
-            // GH #164: the per-segment cache is partitioned by network — apply
+            // The per-segment cache is partitioned by network — apply
             // the scrub to each network's sub-cache. A removed/re-keyed
             // supplier slot lives in exactly one sub-cache (its network's), so
             // this scrubs it wherever it is; memberless sub-caches are pruned
@@ -4128,24 +4127,24 @@ impl SpatialSim {
     }
 
     // =================================================================
-    // (#174) Supplier reconfiguration locks. Server-only, non-serialized.
-    // Installed at schedule-accept, read by the #174 player-mutation
+    // Supplier reconfiguration locks. Server-only, non-serialized.
+    // Installed at schedule-accept, read by the player-mutation
     // accept-gate (`station_slot_reconfig_pending`), lazy-pruned at the
     // per-tick hand-off, removed on cancel / apply-fail / station-removal.
-    // (The #172 P2-b drone-scheduler gate that also read this store was
-    // removed in #200 P2b — see `docs/claude/reconfiguration-lockout.md`.)
+    // (The drone scheduler does not read this store — see
+    // `docs/claude/reconfiguration-lockout.md`.)
     // =================================================================
 
-    /// (#174) Installs a supplier-endpoint reconfiguration lock for a
+    /// Installs a supplier-endpoint reconfiguration lock for a
     /// scheduled slot retype. Called at schedule-accept for each resolved
     /// (`Existing`-ref) reconfig op in a scheduled batch; the caller has
     /// already validated the station ref against core. `apply_at_tick` (`A`)
-    /// is the scheduled mutation's apply tick; the #174 player-mutation
+    /// is the scheduled mutation's apply tick; the player-mutation
     /// accept-gate then flags a conflicting client op on `(station, slot)`
     /// while the reconfig is pending (`A > current_tick`).
     ///
     /// Handle-scoped: two overlapping reconfigs on one slot install two locks
-    /// (legal without the #174 accept gate), and cancel / apply-fail cleanup
+    /// (legal without the accept gate), and cancel / apply-fail cleanup
     /// removes exactly the affected one. Server-only by contract — never
     /// called on a client mirror (which runs no scheduler).
     pub fn install_reconfig_lock(
@@ -4159,7 +4158,7 @@ impl SpatialSim {
             .insert((station, slot, handle), ReconfigLock { apply_at_tick });
     }
 
-    /// (#174) Removes every reconfiguration lock installed under `handle`
+    /// Removes every reconfiguration lock installed under `handle`
     /// (across all stations/slots of one scheduled mutation). The cancel
     /// cleanup path: server-only ⇒ immediate removal is safe (a cancelled
     /// reconfig never applies, so the accept-gate can stop flagging ops on the
@@ -4170,20 +4169,18 @@ impl SpatialSim {
         self.reconfig_locks.retain(|(_, _, h), _| *h != handle);
     }
 
-    /// (#172 P2) Number of installed reconfiguration locks. Observability hook
+    /// Number of installed reconfiguration locks. Observability hook
     /// for tests + the server-side leak debug-assert; not a gameplay API.
     #[doc(hidden)]
     pub fn reconfig_lock_count(&self) -> usize {
         self.reconfig_locks.len()
     }
 
-    /// (#174) Player-mutation accept-gate reader: the latest `apply_at_tick`
+    /// Player-mutation accept-gate reader: the latest `apply_at_tick`
     /// among open reconfiguration locks on slot `(station, slot)`, or `None`
     /// if the slot has no pending reconfiguration. "Open" means
-    /// `apply_at_tick > current_tick` (scheduled, not yet applied). (This was
-    /// once distinct from the #172 P2-b drone-scheduler gate's narrower
-    /// `[A − D, A]` pickup horizon — removed in #200 P2b; this accept-gate
-    /// reader is now the store's only consumer.)
+    /// `apply_at_tick > current_tick` (scheduled, not yet applied). This
+    /// accept-gate reader is the store's only consumer.
     ///
     /// The returned tick is the `retry_after_tick` the server hands the
     /// client in `SegmentMutationErrorKind::ReconfigInProgress`: the slot is
@@ -4207,7 +4204,7 @@ impl SpatialSim {
             .max()
     }
 
-    /// (#174) Station-granularity sibling of
+    /// Station-granularity sibling of
     /// [`Self::station_slot_reconfig_pending`]: the latest open-lock
     /// `apply_at_tick` across **any** slot of `station`, or `None`. For ops
     /// that touch the whole station (`SetStationSlotLimitConfigId`) rather
@@ -4224,7 +4221,7 @@ impl SpatialSim {
             .max()
     }
 
-    /// (#174) Lazy-prunes the now-closed reconfiguration locks from the
+    /// Lazy-prunes the now-closed reconfiguration locks from the
     /// canonical store: a lock is removed iff `apply_at_tick < enqueue_tick` —
     /// its reconfiguration has already applied in core (before this hand-off),
     /// so it is no longer "in progress" for the player accept-gate. This is the
@@ -4236,11 +4233,9 @@ impl SpatialSim {
     /// accumulate expired locks. On a client mirror / lock-free server the store
     /// is empty, so it is an O(1) no-op.
     ///
-    /// Historically this also flattened the open locks into a per-job snapshot
-    /// for the #172 P2 drone-scheduler supplier gate; that gate was removed in
-    /// #200 P2b (the withdraw-bounce backstop is now the correctness path), so
-    /// only the store-hygiene prune remains — its sole consumer is the #174
-    /// accept-gate (`station_slot_reconfig_pending` / `station_reconfig_pending`).
+    /// The prune is pure store hygiene: the lock store's sole consumer is the
+    /// player-mutation accept-gate (`station_slot_reconfig_pending` /
+    /// `station_reconfig_pending`), and the drone scheduler does not read it.
     fn prune_closed_reconfig_locks(&mut self, enqueue_tick: Ticks) {
         self.reconfig_locks
             .retain(|_, lock| lock.apply_at_tick >= enqueue_tick);
@@ -4310,8 +4305,8 @@ impl SpatialSim {
         // fix on current behavior (the parity goldens are unaffected).
         // Bin the collected segment messages by `network_id` in one
         // stable pass up front, so each network reads its own bin in
-        // O(log networks) instead of rescanning all three vectors
-        // (GH #161). `collected` is consumed here and dropped at return —
+        // O(log networks) instead of rescanning all three vectors.
+        // `collected` is consumed here and dropped at return —
         // the scheduler's inputs are not echoed into `outputs`.
         let mut binned = collected.bin_by_network();
         for (network_id, network_arc) in drone_networks {
@@ -4343,10 +4338,9 @@ impl SpatialSim {
             // Look up this network's transport cost config
             let cost_config = transport_cost_registry.get(network.transport_cost_config_id());
 
-            // Ingest demand requests and run scheduling. The #172 P2
-            // drone-scheduler reconfiguration lock was removed in #200 P2b — a
-            // mid-flight supplier retype is now handled by the P2a
-            // withdraw-bounce backstop, not by gating the route here.
+            // Ingest demand requests and run scheduling. No reconfiguration
+            // lock gates the route here — a mid-flight supplier retype is
+            // handled by the withdraw-bounce backstop instead.
             network.ingest_demand_requests(&network_demand_requests);
             let new_flights = network.schedule_trips(cost_config, drone_pipeline_delay);
             outputs.flights.extend(new_flights);
@@ -5148,7 +5142,7 @@ impl SpatialSim {
         // (the client wire-ingress path) or server and mirror diverge: PUSH
         // picks up at home (`dispatch_tick`) and delivers at the far demander
         // (`dst_arrival_tick`); PULL picks up at the far supplier on arrival
-        // (`dst_arrival_tick`, #200 P2 distance-based pickup) and delivers back
+        // (`dst_arrival_tick`, distance-based pickup) and delivers back
         // home (`return_tick`).
         let (supplier_seg, demander_seg, pickup_tick, delivery_tick) = match flight.direction {
             FlightDirection::Push => (
@@ -5248,8 +5242,8 @@ impl SpatialSim {
         // The GATHER stays SEQUENTIAL in exact `all_segments_with_ids()`
         // order (same order as `collect`): the concatenated batch
         // order is scheduler input — same-key `apply_updates`
-        // duplicates resolve by position (GH #158 territory — do NOT
-        // perturb). The post-gen broadcast above has fully completed
+        // duplicates resolve by position — do NOT
+        // perturb. The post-gen broadcast above has fully completed
         // (broadcast-barrier return), so every segment's demand-gen /
         // rebroadcast output is visible here.
         let mut all_capacity_updates: Vec<crate::messages::CapacityUpdate> = Vec::new();
@@ -5265,7 +5259,7 @@ impl SpatialSim {
             );
         }
 
-        // GH #164 carrier. A client MIRROR appends the wire-carried capacity
+        // Capacity carrier: a client MIRROR appends the wire-carried capacity
         // it cannot regenerate locally (the supplier segment is unheld) to the
         // gather batch — `local ⧺ wire` — so the partitioned scatter below
         // routes those updates into the demander's network sub-cache. Wire
@@ -5302,7 +5296,7 @@ impl SpatialSim {
                 .expect("segment_spatial entry missing")
                 .lock()
                 .expect("spatial lock poisoned");
-            // GH #164: the per-segment supplier cache is partitioned by
+            // The per-segment supplier cache is partitioned by
             // network. Compute the networks with a live member station here
             // (non-NONE `station_index` rows — no core lock needed), PRUNE the
             // sub-caches whose last member left, then route each update into
@@ -5312,7 +5306,7 @@ impl SpatialSim {
             // station removed in this tick's pre_core mutation is already
             // excluded from `members`. Routing one update at a time is a
             // stable partition — each network's updates apply in batch
-            // (source-segment) order, preserving the §158/§164 per-key merge.
+            // (source-segment) order, preserving the per-key merge.
             let members = spatial.station_index().member_networks();
             let queues = spatial.drone_queues_mut();
             queues
@@ -5495,7 +5489,7 @@ impl SpatialSim {
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
 
-        // REPLACE-apply the cross-segment construction state (GH #189):
+        // REPLACE-apply the cross-segment construction state:
         // a resyncing / late-joining client rehydrates the full build
         // queue + construction-drone pool (disconnect-safety).
         self.construction = spatial.construction;
@@ -5519,7 +5513,7 @@ impl SpatialSim {
     ///
     /// `construction_build_queue` / `construction_drone_pool` /
     /// `construction_flights` are this world's bucket of the construction
-    /// subsystem (GH #189), applied as a per-world REPLACE so a
+    /// subsystem, applied as a per-world REPLACE so a
     /// subscribe-driven resync (which skips `SpatialUniverseContext`)
     /// rehydrates the world's queue + pool + in-flight construction flights.
     // The args mirror the destructured `SpatialWorldBundle` per-world
@@ -5590,8 +5584,8 @@ impl SpatialSim {
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
 
-        // Per-world REPLACE of this world's construction subsystem bucket
-        // (GH #189), in lockstep with the segment/flight installs above.
+        // Per-world REPLACE of this world's construction subsystem bucket,
+        // in lockstep with the segment/flight installs above.
         self.construction.install_world_bundle(
             world_id,
             construction_build_queue,
@@ -5642,7 +5636,7 @@ impl SpatialSim {
         }
         self.segment_spatial = segment_spatial;
 
-        // REPLACE-apply the cross-segment construction state (GH #189).
+        // REPLACE-apply the cross-segment construction state.
         self.construction = spatial.construction;
     }
 
@@ -5681,13 +5675,13 @@ impl SpatialSim {
     /// World::state_hash`]: builds one canonical per-world repr (the
     /// ascending-`SegmentId` `Vec<(SegmentId, SegmentSpatialState)>`
     /// paired with this world's cross-segment construction bucket — the
-    /// build queue + drone pool, GH #189), serializes once via rkyv,
+    /// build queue + drone pool), serializes once via rkyv,
     /// hashes with xxh3. For a world that exists but has zero owned
     /// segments / no construction state, the empty repr serializes to a
     /// stable byte pattern → stable hash (both sides agree, no false
     /// desync).
     ///
-    /// **Seed-missing (GH #190):** a segment whose per-segment
+    /// **Seed-missing:** a segment whose per-segment
     /// `segment_spatial` entry doesn't exist yet — added through a bare
     /// core-only [`Universe::add_segment`] and not yet picked up by the
     /// next tick's `reconcile_segment_spatial` — is hashed as a **seeded
@@ -5732,15 +5726,15 @@ impl SpatialSim {
         // server ships and the per-world state a fresh client reconstructs
         // from that snapshot have to agree on which segments exist, else a
         // client that joins between a bare add and the next tick's
-        // `reconcile_segment_spatial` sees a spurious desync (GH #190). The
+        // `reconcile_segment_spatial` sees a spurious desync. The
         // resulting Vec is the rkyv repr (one serialize, one hash — mirrors
         // `World::state_hash`'s `WorldHashRepr` pattern).
         let segment_repr: Vec<(SegmentId, SegmentSpatialState)> = world
             .segments()
             .map(|seg_id| (seg_id, self.segment_spatial_clone_or_seeded(seg_id)))
             .collect();
-        // Fold the cross-segment construction state for this world (GH
-        // #189): the per-world build queue + construction-drone pool +
+        // Fold the cross-segment construction state for this world:
+        // the per-world build queue + construction-drone pool +
         // in-flight construction flights. Per-ghost rows already ride
         // `segment_repr` via `GhostArrays`; these are not per-segment, so
         // they must be bucketed by owning world here for the per-world hash
@@ -5810,7 +5804,7 @@ impl SpatialSim {
 /// each hard-coding the `u16`.
 pub const SPATIAL_ADDON_TAG: factory_addon_types::AddonTag = factory_addon_types::AddonTag(0);
 
-/// The drone subsystem's composite-save section (#182 P0).
+/// The drone subsystem's composite-save section.
 ///
 /// `SpatialSim` is the reference [`AddonSave`](crate::composition::AddonSave)
 /// — its typed `SaveState` is the
@@ -5851,7 +5845,7 @@ impl crate::composition::AddonSave for SpatialSim {
     }
 }
 
-/// The shared scheduled-apply hook (#182 P2, surface 2): the three points
+/// The shared scheduled-apply hook (surface 2): the three points
 /// where `factory_protocol`'s inbound-apply executor must reach the paired
 /// drone driver, expressed in `factory-core` types so the protocol crate no
 /// longer names `SpatialSim`. Each body is the *existing* method, reached at
@@ -5929,7 +5923,7 @@ impl SpatialSim {
         self.commit_segment_batch_paired_inner(core, segment, batch, false)
     }
 
-    /// (#172 P2) Scheduled-apply counterpart of
+    /// Scheduled-apply counterpart of
     /// [`Self::commit_segment_batch_paired`] — drives core's commit under
     /// `ApplyContext::Scheduled` (via
     /// [`Universe::commit_segment_batch_paired_internal_scheduled`]) so
@@ -5941,7 +5935,7 @@ impl SpatialSim {
     /// Internal: the scheduled-mutation seam, not a casually selectable flag.
     /// Production reconfig ops ride the wire (which always schedules).
     ///
-    /// **#177 — remaining forgeable seam (accepted residual).** This is the
+    /// **Remaining forgeable seam (accepted residual).** This is the
     /// last `#[doc(hidden)] pub` entry that selects `ApplyContext::Scheduled`
     /// (the bare `Universe::commit_segment_batch_scheduled` was removed; its
     /// only callers were tests, now rerouted here). A non-forgeable capability
@@ -5952,7 +5946,7 @@ impl SpatialSim {
     /// require a `factory-protocol`-defined token (cycle). True sealing would
     /// require relocating `apply_wire_segment_batch` into `factory-drone` so
     /// the seam + token constructor could go `pub(crate)` — out of proportion
-    /// to the threat (the gameplay #170 vector is closed regardless: real
+    /// to the threat (the gameplay vector is closed regardless: real
     /// reconfigs ride the wire, which always schedules). Deliberate misuse of
     /// this internal entry is documented, not defended.
     #[doc(hidden)]
@@ -5969,7 +5963,7 @@ impl SpatialSim {
     /// Shared body of [`Self::commit_segment_batch_paired`] (Direct) and
     /// [`Self::commit_segment_batch_paired_scheduled`] (Scheduled). When
     /// `scheduled` is set, core's commit runs under `ApplyContext::Scheduled`
-    /// so slot-retype ops apply rather than being rejected by the #172 P2
+    /// so slot-retype ops apply rather than being rejected by the
     /// op-gate; otherwise `Direct`. Every other step is context-independent.
     #[allow(clippy::result_large_err)]
     fn commit_segment_batch_paired_inner(
@@ -6047,7 +6041,7 @@ impl SpatialSim {
         //    (bypasses the bare-commit station-op assertion). The
         //    `port → network_id` join happens spatial-side in
         //    `consume_structural` (step 4 below). `scheduled` selects the
-        //    op-context: the scheduled entry accepts slot-retype ops (#172 P2
+        //    op-context: the scheduled entry accepts slot-retype ops (the
         //    op-gate); the Direct entry rejects them.
         let mut result = if scheduled {
             core.commit_segment_batch_paired_internal_scheduled(segment, batch)
@@ -6095,7 +6089,7 @@ impl SpatialSim {
                             local_drones,
                             global_drones,
                         );
-                        // GH #166: register the station's construction-static
+                        // Register the station's construction-static
                         // coords in its network's registry (if the network
                         // exists now — stations added before their network are
                         // picked up by the network-create backfill). Disjoint
@@ -6807,7 +6801,7 @@ impl crate::composition::Addon for SpatialSim {
         // only the bare-embedder-add/remove path pays the slow scan.
         self.reconcile_segment_spatial(core);
 
-        // Construction subsystem (GH #189 G4). All three passes touch only
+        // Construction subsystem. All three passes touch only
         // `self.construction` / `self.segment_spatial` (the build queue, pool,
         // flight SoA, ghost rows) — never the worker-owned `DroneNetwork` — so
         // they are safe here, before the scheduler hand-off below. Order is
@@ -6836,7 +6830,7 @@ impl crate::composition::Addon for SpatialSim {
             self.run_construction_decider(core);
         }
 
-        // (#180) Apply wire-carried supplier evictions BEFORE this tick's
+        // Apply wire-carried supplier evictions BEFORE this tick's
         // demand-gen (`post_core`). The removal dual of the capacity carrier,
         // but it must land PRE-gen, not post-gen like capacity: the server
         // evicts a removed supplier at mutation-apply (before its own
@@ -6907,7 +6901,7 @@ impl crate::composition::Addon for SpatialSim {
                  (len={applied_port_withdraws_len}) — last tick's post_core didn't drain it, \
                  OR a new pusher leaked",
             );
-            // The #200 deposit-bounce log shares that lifecycle (filled by
+            // The deposit-bounce log shares that lifecycle (filled by
             // the wave-head apply on a cross-item bounce, drained by this
             // addon's `post_core`) and the same tick-boundary invariant.
             let deposit_bounces_len = seg.deposit_bounces_len_for_sanity_check();
@@ -6917,7 +6911,7 @@ impl crate::composition::Addon for SpatialSim {
                  (len={deposit_bounces_len}) — last tick's post_core didn't drain it, \
                  OR a new pusher leaked",
             );
-            // The #200 P2 withdraw-bounce log shares the same lifecycle +
+            // The withdraw-bounce log shares the same lifecycle +
             // tick-boundary invariant.
             let withdraw_bounces_len = seg.withdraw_bounces_len_for_sanity_check();
             debug_assert!(
@@ -7047,7 +7041,7 @@ impl crate::composition::Addon for SpatialSim {
         // hand-off to join), and a registry clone. The worker computes
         // during `core_pre` + the wave + post_core's demand-gen;
         // `post_core`'s tail joins.
-        // (#174) Lazy-prune the now-closed reconfiguration locks from the
+        // Lazy-prune the now-closed reconfiguration locks from the
         // canonical store. This runs EVERY tick — not only when a scheduler job
         // is handed off below — so a network-less or otherwise-idle server
         // cannot accumulate expired locks (the prune is the sole normal-apply
@@ -7055,8 +7049,7 @@ impl crate::composition::Addon for SpatialSim {
         // it is an O(1) no-op. A scheduled reconfig applies in core at tick `A`
         // (before this hand-off), and this hand-off (`enqueue_tick = A + 1 > A`)
         // prunes its lock — so the accept-gate's `apply_at_tick > now` query
-        // never sees a stale lock. (Pre-#200 this also built the drone-scheduler
-        // supplier-gate snapshot; that gate was removed in P2b.)
+        // never sees a stale lock.
         let enqueue_tick = current_tick.wrapping_add(1);
         let delay = self.drone_pipeline_delay;
         self.prune_closed_reconfig_locks(enqueue_tick);
@@ -7228,7 +7221,7 @@ impl crate::composition::Addon for SpatialSim {
         // state. Mirrors run the same visit (a 1-worker pool
         // degenerates to today's sequential order).
         //
-        // #200 deposit-bounce drain: every segment's transient
+        // Deposit-bounce drain: every segment's transient
         // `deposit_bounces` log MUST be drained exactly once per tick
         // (the channel-ownership + empty-at-boundary contracts), on the
         // server AND on mirrors. The SERVER collects them into
@@ -7241,7 +7234,7 @@ impl crate::composition::Addon for SpatialSim {
         // locked when a segment actually bounced.
         let collect_bounces = !self.is_client_mirror;
         let bounce_sink: Mutex<Vec<(SegmentId, DepositBounce)>> = Mutex::new(Vec::new());
-        // #200 P2 withdraw-bounce sink (sibling of `bounce_sink`): the supplier
+        // Withdraw-bounce sink (sibling of `bounce_sink`): the supplier
         // segments whose `PortWithdraw` bounced this tick. Only the correlation
         // is collected — the post-barrier react recovers the demander segment
         // from the flight row. Same server-collect / mirror-discard discipline.
@@ -7267,7 +7260,7 @@ impl crate::composition::Addon for SpatialSim {
                 // live (no captured values in the log), so it needs the
                 // port + power borrows.
                 let applied_port_withdraws = segment.take_applied_port_withdraws();
-                // Drain this segment's #200 deposit-bounce log (always —
+                // Drain this segment's deposit-bounce log (always —
                 // the channel contract requires exactly one drain per tick
                 // on every peer). The server stashes any bounces for the
                 // post-barrier react; a mirror discards them.
@@ -7278,7 +7271,7 @@ impl crate::composition::Addon for SpatialSim {
                         .expect("bounce sink poisoned")
                         .extend(deposit_bounces.into_iter().map(|b| (seg_id, b)));
                 }
-                // Drain this segment's #200 P2 withdraw-bounce log (same
+                // Drain this segment's withdraw-bounce log (same
                 // once-per-tick / both-peers contract). Server stashes for the
                 // post-barrier sweep react; a mirror discards (it applies the
                 // wire `WithdrawBounceSweep` op instead).
@@ -7382,7 +7375,7 @@ impl crate::composition::Addon for SpatialSim {
         // (no hand-off happened).
         self.recv_scheduler_outputs();
 
-        // ---- #200 deposit-bounce react (server only). Run AFTER the
+        // ---- deposit-bounce react (server only). Run AFTER the
         // scheduler barrier so the server has exclusive access to its
         // `active_flights` registry and every segment (the worker is
         // parked). For each cross-item deposit bounce drained above:
@@ -7399,7 +7392,7 @@ impl crate::composition::Addon for SpatialSim {
             // tick boundary even if the server skipped a drain.
             let bounces = bounce_sink.into_inner().expect("bounce sink poisoned");
             self.react_to_deposit_bounces(core, current_tick, bounces);
-            // #200 P2: sweep the paired deposit of every supplier-side withdraw
+            // Sweep the paired deposit of every supplier-side withdraw
             // bounce (assigns `last_withdraw_sweeps`, empty on a no-bounce tick).
             let withdraw_bounces = withdraw_bounce_sink
                 .into_inner()

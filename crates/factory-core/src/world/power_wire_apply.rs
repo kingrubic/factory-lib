@@ -584,7 +584,7 @@ fn apply_active_power_buffer_op(
             // ABA gate: an `External` ref carries the generation the consumer
             // observed; `drain_active_power_buffer_checked` skips the debit if
             // the slot was removed and reused by a new buffer (generation
-            // mismatch) — the world-tier analog of the #119 station-generation
+            // mismatch) — the world-tier analog of the station-generation
             // gate, applied here because `resolve_apb` resolves by index alone.
             // A `PendingInBatch` ref names a buffer added earlier in *this*
             // batch, so it has no stale-generation hazard.

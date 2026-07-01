@@ -791,7 +791,7 @@ define_simple_id!(
     /// following the pattern documented for segment-local IDs
     /// (`docs/claude/id-generation.md`) and the
     /// `drone_network_generations` precedent on `Universe`. Tracked
-    /// in #140 (`world-id-aba-sidecar`, under the #137 umbrella); see
+    /// under the #137 umbrella; see
     /// `docs/claude/server-roadmap.md` §9.
     WorldId,
     u16
@@ -1670,7 +1670,7 @@ impl ScheduledMutationHandle {
     }
 }
 
-/// Canonical total order for same-`apply_at_tick` scheduled mutations (#175).
+/// Canonical total order for same-`apply_at_tick` scheduled mutations.
 ///
 /// Every scheduled-mutation wire type carries a server-allocated
 /// [`ScheduledMutationHandle`] (monotonic, rides the wire). Draining a tick's

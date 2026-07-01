@@ -45,7 +45,7 @@ use factory_types::{
 const ITEM_A: ItemType = 1;
 
 // ---------------------------------------------------------------------------
-// Tag-0 addon-frame wrap/unwrap helpers (GH #189 G2a)
+// Tag-0 addon-frame wrap/unwrap helpers
 // ---------------------------------------------------------------------------
 // The spatial-segment family shares `SPATIAL_ADDON_TAG` (tag 0) with the ghost
 // family via the `SpatialAddon*` discriminated wrappers, so the tag-0 wire
@@ -155,7 +155,7 @@ fn setup(num_clients: usize) -> Setup {
     for i in 0..num_clients {
         let handle = ClientHandle(i as u64 + 1);
         server.register_client_for_test(handle, &[world]);
-        // INTENTIONAL stub (GH #190): the `NetworkedClient` value here is a
+        // INTENTIONAL stub: the `NetworkedClient` value here is a
         // placeholder — these tests use the entry only for its server-side
         // `ClientHandle` (broadcast-filter / scheduling / reject routing) and
         // assert against `server.spatial()` + the wire outputs, never against a
@@ -166,7 +166,7 @@ fn setup(num_clients: usize) -> Setup {
         // / `client_apply_scheduled_spatial_drains_and_applies`), or uses
         // `client_server_integration::TestHarness` (resync-built + per-tick
         // convergence-asserted). This is the "explicitly invoke a divergence"
-        // case #190 leaves on the hand-rolled path.
+        // case that remains on the hand-rolled path.
         clients.push((handle, NetworkedClient::default()));
     }
 
@@ -651,7 +651,7 @@ fn awaiting_resync_schedule_rejected() {
 // 7. Cross-family same-tick ordering (Segment → SpatialSegment)
 // =============================================================================
 //
-// R2-M1 fold: SpatialSegment slots between Segment and PowerTopology so
+// SpatialSegment slots between Segment and PowerTopology so
 // SpatialSegment ops in the same tick observe state from any
 // just-applied Segment op (apply order: Universe → Segment →
 // SpatialSegment → PowerTopology, per `execute_tick_impl` at

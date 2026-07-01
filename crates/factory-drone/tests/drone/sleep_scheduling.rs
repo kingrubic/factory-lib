@@ -586,8 +586,8 @@ fn items_never_exceed_capacity_stress() {
 
 /// Demand generates a request, then the supplier's whole segment is removed.
 /// Run past `DEMAND_REQUEST_TIMEOUT` and verify the stale reservation is
-/// cleared (the network demand-expiry path releases it) and — post-#158 —
-/// NOT replaced: with the ghost supplier scrubbed from the demander's
+/// cleared (the network demand-expiry path releases it) and NOT
+/// replaced: with the ghost supplier scrubbed from the demander's
 /// per-segment cache, `has_potential_supplier` returns false, so the
 /// demander stops re-demanding into the void (timed wakes still fire; no
 /// request is generated without a cached supplier). No leak, no 200-tick
@@ -667,7 +667,7 @@ fn stale_reservation_timeout_cleanup() {
 
     // Capture the `submitted_at` of the request outstanding when the supplier
     // is removed, so we can prove that stale request gets expired and NOT
-    // replaced — post-#158 the ghost-supplier scrub stops the demander
+    // replaced — the ghost-supplier scrub stops the demander
     // re-demanding into the void (rather than leaking forever / tripping the
     // 200-tick safety net).
     let submitted_at_removal = spatial
@@ -709,7 +709,7 @@ fn stale_reservation_timeout_cleanup() {
          (a non-zero count is a `Deposit` with no matching `Withdraw` — item creation)"
     );
 
-    // Post-#158 (§2a invalidation rule): removing the supplier's segment
+    // Removing the supplier's segment
     // scrubs the ghost from the demander's replicated per-segment cache, so
     // `has_potential_supplier` correctly returns false and the demander STOPS
     // generating doomed requests. The stale reservation outstanding at removal

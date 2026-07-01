@@ -1,4 +1,4 @@
-//! The crate's **server-only save artifact** (GH #198 D3a): a parallel,
+//! The crate's **server-only save artifact**: a parallel,
 //! self-contained, versioned blob — committed buckets + soft caps + endpoint
 //! registry + outstanding withdraw reservations.
 //!

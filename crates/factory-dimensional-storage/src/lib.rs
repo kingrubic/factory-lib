@@ -1,5 +1,5 @@
 //! `factory-dimensional-storage` — the out-of-band **dimensional-storage**
-//! subsystem (GH [#198]): a player-facing, universe-wide shared item pool that
+//! subsystem: a player-facing, universe-wide shared item pool that
 //! players and in-sim machines deposit into and withdraw from.
 //!
 //! It is the first lib-resident **out-of-band addon** (design
@@ -26,7 +26,6 @@
 //! is **settle-at-apply** (§4.1) so the committed ledger is always
 //! storage-consistent. Replication + persistence + the client mirror are D3.
 //!
-//! [#198]: https://github.com/richkcho/factory-lib/issues/198
 //! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/dimensional-storage.md
 //! [`out-of-band-consumers.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/out-of-band-consumers.md
 

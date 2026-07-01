@@ -62,7 +62,7 @@
 //!
 //! // Submit a mutation, then pump `tick()` each frame; the apply
 //! // (`SegmentMutationApplied`) arrives `min_apply_latency` ticks later
-//! // (the GH #172 lead-time floor, default 3) — this snippet handles one
+//! // (the lead-time floor, default 3) — this snippet handles one
 //! // frame's events.
 //! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 //! for event in events {
@@ -146,14 +146,14 @@ pub enum LocalClientRequest {
     /// [`LocalClientEvent::SpatialMutationApplied`]; rejection fires
     /// as [`LocalClientEvent::SpatialMutationRejected`].
     SpatialMutation(factory_drone::mutation::SpatialSegmentMutationRequest),
-    /// Request a **world-scoped** ghost placement (GH #189 G2c —
-    /// `GhostOp::PlaceGhost`). Routed through
+    /// Request a **world-scoped** ghost placement
+    /// (`GhostOp::PlaceGhost`). Routed through
     /// `ServerView::process(ServerInput::ClientAddonMutation)` wrapped as
     /// `SpatialAddonRequest::Ghost`, the same pipeline a networked client's
     /// `request_ghost_mutations` ships. Provided for loopback symmetry with
     /// the networked surface; the listen-host's local
     /// `pending_ghost_constructions` placeholder lifecycle is not driven
-    /// (no `LocalClientEvent::Ghost*` family at G2c).
+    /// (no `LocalClientEvent::Ghost*` family).
     GhostMutation(factory_drone::mutation::GhostMutationRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
@@ -287,17 +287,16 @@ pub struct ListenHost {
 impl ListenHost {
     /// Constructs a new `ListenHost` with the
     /// [`DEFAULT_MIN_APPLY_LATENCY`](factory_server::DEFAULT_MIN_APPLY_LATENCY)
-    /// floor — the GH #172 lead-time floor for the default
+    /// floor — the lead-time floor for the default
     /// `drone_pipeline_delay`, the minimum that lets a scheduled
     /// reconfiguration install its drone-drain lock before applying.
     ///
     /// The server schedules mutations at `current + effective_floor()` and
     /// applies them inside `execute_tick` when the queue key equals
     /// `current + 1`, so a mutation submitted at tick N takes effect
-    /// `min_apply_latency` ticks later (was 1 pre-#172, when the floor was
-    /// the synchronous minimum). Single-player's synchronous-mutation feel
-    /// is restored at the render layer by the deferred eager-visual-apply
-    /// overlay (GH #176), not by a sub-floor latency — the authoritative
+    /// `min_apply_latency` ticks later. Single-player's synchronous-mutation
+    /// feel is restored at the render layer by the deferred eager-visual-apply
+    /// overlay, not by a sub-floor latency — the authoritative
     /// sim keeps the safe lead time. Use
     /// [`with_min_apply_latency`](Self::with_min_apply_latency) for an
     /// explicit (floor-satisfying) latency.
@@ -311,7 +310,7 @@ impl ListenHost {
     /// ticks after submission. Construction-only — no runtime setter;
     /// rationale on
     /// [`factory_server::DedicatedServer::with_min_apply_latency`].
-    /// Panics on `0` or below the GH #172 lead-time floor for the embedded
+    /// Panics on `0` or below the lead-time floor for the embedded
     /// spatial's `drone_pipeline_delay` (see
     /// [`factory_server::assert_mutation_lead_time_floor`]).
     pub fn with_min_apply_latency(min_apply_latency: Ticks) -> Self {
@@ -417,7 +416,7 @@ impl ListenHost {
         &mut self.server
     }
 
-    /// The out-of-band dimensional-storage pool (#198) — the **authoritative**
+    /// The out-of-band dimensional-storage pool — the **authoritative**
     /// subsystem the shared-memory loop runs. A listen-host has no replicated
     /// `DimensionalPoolMirror`: server and client share one universe, so the
     /// embedder reads pool balances/caps (and registers endpoints / runs player
@@ -433,7 +432,7 @@ impl ListenHost {
         self.server.dimensional()
     }
 
-    /// Mutable view of the authoritative dimensional-storage pool (#198) — the
+    /// Mutable view of the authoritative dimensional-storage pool — the
     /// embedder registers endpoints, sets caps, and runs player deposit/withdraw
     /// intents through this. See [`Self::dimensional`].
     pub fn dimensional_mut(&mut self) -> &mut factory_dimensional_storage::DimensionalStorage {
@@ -461,7 +460,7 @@ impl ListenHost {
     ///
     /// **Restoring spatial state through this raw accessor is
     /// off-contract.** The embedded `SpatialSim` runs the scheduler
-    /// (`SpatialSim::new()`), so the GH #172 lead-time floor applies; a
+    /// (`SpatialSim::new()`), so the lead-time floor applies; a
     /// raw `apply_spatial_snapshot` / `apply_spatial_universe_context`
     /// here can drift `drone_pipeline_delay` above what this host's
     /// `min_apply_latency` was floored against without re-checking the
@@ -475,7 +474,7 @@ impl ListenHost {
 
     /// Restores the embedded spatial driver from a
     /// [`SpatialSnapshot`](factory_drone::SpatialSnapshot), re-asserting
-    /// the GH #172 lead-time floor against the snapshot's *effective*
+    /// the lead-time floor against the snapshot's *effective*
     /// (clamped) `drone_pipeline_delay` **before** swapping state. The
     /// host-level sibling of
     /// [`factory_server::DedicatedServer::restore_spatial_snapshot`]; see
@@ -494,7 +493,7 @@ impl ListenHost {
 
     /// Restores the drone/spatial universe-tier half from a
     /// [`SpatialUniverseContext`](factory_drone::SpatialUniverseContext),
-    /// re-asserting the GH #172 lead-time floor against the context's
+    /// re-asserting the lead-time floor against the context's
     /// *effective* (clamped) `drone_pipeline_delay` **before** swapping
     /// state. The universe-context sibling of
     /// [`Self::restore_spatial_snapshot`].
@@ -590,7 +589,7 @@ impl ListenHost {
         ),
         ScheduleError,
     > {
-        // (#172 P2) Disjoint (&Universe, &mut SpatialSim) split so the schedule
+        // Disjoint (&Universe, &mut SpatialSim) split so the schedule
         // path can install supplier reconfiguration locks alongside the server.
         let (universe, spatial) = self.client.universe_and_spatial_mut();
         let (handle, outputs) = self
@@ -1254,7 +1253,7 @@ pub(crate) fn tick_sim_inner(
             }
             LocalClientRequest::SpatialMutation(request) => {
                 // Encode the typed request into the generic inbound addon
-                // frame (#182 P2; tag 0 = spatial) — the same shape a
+                // frame (tag 0 = spatial) — the same shape a
                 // networked client's `SendAddonMutationRequest` ships.
                 ServerView::new(host.universe_mut(), server, spatial).process(
                     ServerInput::ClientAddonMutation {
@@ -1267,7 +1266,7 @@ pub(crate) fn tick_sim_inner(
                 )
             }
             LocalClientRequest::GhostMutation(request) => {
-                // GH #189 G2c: same tag-0 addon-frame ingress as the spatial
+                // Same tag-0 addon-frame ingress as the spatial
                 // family, wrapped in the `Ghost` discriminant.
                 ServerView::new(host.universe_mut(), server, spatial).process(
                     ServerInput::ClientAddonMutation {
@@ -1385,7 +1384,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 tag,
                 payload,
             } if tag == factory_drone::SPATIAL_ADDON_TAG => {
-                // Decode the generic addon-scheduled frame (#182 P2) to the
+                // Decode the generic addon-scheduled frame to the
                 // typed spatial scheduled-mutation to surface a local-client
                 // ack.
                 if let Ok(scheduled) = decode_addon_frame::<
@@ -1430,7 +1429,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             } if client == LISTEN_HOST_LOCAL_CLIENT
                 && tag == factory_drone::SPATIAL_ADDON_TAG =>
             {
-                // Decode the generic addon reject frame (#182 P2) to the
+                // Decode the generic addon reject frame to the
                 // typed spatial schedule-time rejection.
                 if let Ok(rejection) = decode_addon_frame::<
                     factory_drone::mutation::SpatialSegmentMutationRejected,
@@ -1480,7 +1479,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // needs to reconcile against its own
             // `LocalClientRequest::SpatialMutation` submissions (same
             // contract as `SegmentMutationApplied`). The generic
-            // `SendAddonTick` frame (#182 P2) is decoded back to the typed
+            // `SendAddonTick` frame is decoded back to the typed
             // `SpatialTick` here.
             ServerOutput::SendAddonTick {
                 client,
@@ -1547,7 +1546,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // ack is handled by the guarded arm above; no other addon is
             // registered at N=1).
             | ServerOutput::BroadcastAddonScheduled { .. }
-            // (#198 D3) The advisory dimensional-pool broadcast / snapshot are
+            // The advisory dimensional-pool broadcast / snapshot are
             // boundary-invisible: the listen-host's local client reads the
             // *authoritative* pool directly (`ListenHost::dimensional()`), so
             // there is no mirror to feed and no client-side event. (Remote
@@ -1592,9 +1591,9 @@ pub fn dispatch_overlay_events(
         overlay,
         pending_constructions,
         pending_removals,
-        // GH #189 G2c: the listen-host ghost-placeholder lifecycle is not
-        // driven here (no `LocalClientEvent::Ghost*` family at G2c). Bound
-        // ignored so the destructure stays exhaustive.
+        // The listen-host ghost-placeholder lifecycle is not driven here
+        // (no `LocalClientEvent::Ghost*` family). Bound ignored so the
+        // destructure stays exhaustive.
         pending_ghost_constructions: _,
     } = registries;
 

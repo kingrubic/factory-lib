@@ -2024,7 +2024,7 @@ impl Universe {
         })
     }
 
-    /// (#172 P2) Scheduled-apply counterpart of
+    /// Scheduled-apply counterpart of
     /// [`Self::commit_segment_batch_paired_internal`] — applies under
     /// [`super::mutation::ApplyContext::Scheduled`] so station-slot retypes
     /// (item-type / mode) are accepted by the op-gate. Driven by

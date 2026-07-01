@@ -66,7 +66,7 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     // Submit an AddFactory mutation through the loopback. Routes through
     // the authoritative server pipeline under the reserved local-client
     // handle, scheduled at `apply_at_tick = current + min_apply_latency = 3`
-    // (the GH #172 lead-time floor for the default `ListenHost::new`).
+    // (the lead-time floor for the default `ListenHost::new`).
     let request = SegmentMutationRequest {
         request_id: 1,
         segment_id,
@@ -1239,7 +1239,7 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
     );
 }
 
-/// GH #179: `ListenHost::restore_spatial_snapshot` re-asserts the GH #172
+/// `ListenHost::restore_spatial_snapshot` re-asserts the
 /// lead-time floor at restore (atomically, before the state swap), like its
 /// `DedicatedServer` sibling. The host's embedded `SpatialSim` runs the
 /// scheduler, so the floor applies — a restore that drifts

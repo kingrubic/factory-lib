@@ -20,12 +20,12 @@ use factory_types::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Slot-scoped cached capacity for one supplier `(ItemType, StationRef,
-/// StationSlotId)` row (GH #158).
+/// StationSlotId)` row.
 ///
 /// Only the per-slot cargo datum lives here; the station-scoped freshness
 /// fields (drones / energy) live once in [`StationMeta`], joined at lookup
 /// time, and the construction-static coordinates live in the per-network
-/// [`crate::DroneNetwork`] registry (GH #166), joined in by `find_*`.
+/// [`crate::DroneNetwork`] registry, joined in by `find_*`.
 /// Denormalizing them back into every row is the scope-mismatch the
 /// normalization removes — cargo is per-slot while drones/energy are
 /// per-station, and each anticipates segment truth on its own clock.
@@ -45,14 +45,14 @@ pub struct SlotCapacity {
     pub available_modified_tick: Ticks,
 }
 
-/// Station-scoped cached *freshness* sidecar for one supplier `StationRef`
-/// (GH #158). Stores each station-level datum once, on its own
+/// Station-scoped cached *freshness* sidecar for one supplier `StationRef`.
+/// Stores each station-level datum once, on its own
 /// anticipation clock, instead of denormalizing it into every slot row.
 ///
-/// Construction-static coordinates used to live here; GH #166 extracted
-/// them to the per-network [`crate::DroneNetwork`] coord registry (the
-/// scheduler joins them in at match time), leaving this struct pure
-/// freshness state (drones + energy, each with its stamp).
+/// Construction-static coordinates live in the per-network
+/// [`crate::DroneNetwork`] coord registry (the scheduler joins them in at
+/// match time), not here; this struct is pure freshness state (drones +
+/// energy, each with its stamp).
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationMeta {
     /// Number of local drones available at this station.
@@ -73,7 +73,7 @@ pub struct StationMeta {
 }
 
 /// Owned, `Copy` result of a supplier lookup — the slot row joined with
-/// its station meta (GH #158). Returned by the five `find_*` methods.
+/// its station meta. Returned by the five `find_*` methods.
 ///
 /// Composed at the join because references into the two backing maps
 /// cannot outlive the mutable decrements `fulfill_demand` performs right
@@ -99,7 +99,7 @@ pub struct SupplierCandidate {
 }
 
 /// Per-network cache of supplier capacities, normalized to its real
-/// scopes (GH #158): slot-scoped [`SlotCapacity`] rows plus a
+/// scopes: slot-scoped [`SlotCapacity`] rows plus a
 /// station-scoped [`StationMeta`] sidecar, each carrying its own
 /// per-scope anticipation stamp.
 ///
@@ -163,7 +163,7 @@ impl SupplierCache {
     /// row is a zeroed tombstone (`available == 0` — the find-path
     /// zero-guard, load-bearing once `min_qty` can be 0), its station meta
     /// is somehow absent (every row-creating update also upserts the meta),
-    /// or the station has no `coords` registry entry (GH #166 — a station
+    /// or the station has no `coords` registry entry (a station
     /// mid-removal or never-registered is skipped rather than matched on
     /// fabricated coordinates).
     fn candidate(
@@ -190,10 +190,10 @@ impl SupplierCache {
         })
     }
 
-    /// Coord-free existence check (GH #166): whether ANY supply row for
+    /// Coord-free existence check: whether ANY supply row for
     /// `item_type` has `available >= min_qty` (and `> 0`, the tombstone
-    /// gate) with a live station meta. Returns the identical boolean to the
-    /// pre-#166 `find_supplier_any_global_position(item, min_qty, _).is_some()`
+    /// gate) with a live station meta. Returns the identical boolean to
+    /// `find_supplier_any_global_position(..).is_some()`
     /// (existence is coord-independent — every candidate is same-world XOR
     /// cross-world, both phases covered), but without needing any
     /// coordinates — so the per-segment demand-gen existence filter no
@@ -324,7 +324,7 @@ impl SupplierCache {
     /// budget + `determine_transport_mode` decide feasibility per candidate.
     /// The only filters are item-type match and `available >= min_qty`.
     ///
-    /// Used by the PULL scheduler (GH #178) to fall back past a
+    /// Used by the PULL scheduler to fall back past a
     /// reconfiguration-locked best supplier to the next-best, mirroring
     /// PUSH's iterate-and-skip over `find_push_suppliers_any_global_position`.
     pub fn find_suppliers_any_global_position_sorted(
@@ -586,8 +586,8 @@ impl SupplierCache {
             // each write is gated by its own stamp so a sibling slot's
             // first snapshot cannot overwrite anticipated station state with
             // stale-positive values (the scope-mismatch fix). Coordinates
-            // are construction-static and live in the per-network registry
-            // (GH #166), not in this freshness sidecar.
+            // are construction-static and live in the per-network registry,
+            // not in this freshness sidecar.
             match self.metas.entry(update.supplier) {
                 Entry::Vacant(v) => {
                     v.insert(StationMeta {
@@ -776,12 +776,11 @@ mod tests {
     }
 
     /// Builds a `(StationRef, GlobalPosition)` coord registry for the
-    /// `find_*` calls. GH #166 moved construction-static coords out of the
-    /// `CapacityUpdate`/cache into a per-network registry the scheduler
-    /// joins in at match time; tests pass the same coords they previously
-    /// put in each supplier's `CapacityUpdate`. `candidate()` skips any
-    /// station with no entry, so every supplier a test expects to match
-    /// must be listed here.
+    /// `find_*` calls. Construction-static coords live in a per-network
+    /// registry (not the `CapacityUpdate`/cache) the scheduler joins in at
+    /// match time; tests mirror each supplier's coords here rather than in
+    /// its `CapacityUpdate`. `candidate()` skips any station with no entry,
+    /// so every supplier a test expects to match must be listed here.
     fn coord_registry(
         pairs: &[(StationRef, GlobalPosition)],
     ) -> BTreeMap<StationRef, GlobalPosition> {
@@ -789,7 +788,7 @@ mod tests {
     }
 
     /// Creates a CapacityUpdate for testing with default push-related fields.
-    /// `coordinates` is no longer stored on the update (GH #166) — callers
+    /// `coordinates` is no longer stored on the update — callers
     /// keep passing it so they can mirror it into the `find_*` coord
     /// registry.
     fn make_capacity_update(
@@ -1062,7 +1061,7 @@ mod tests {
     }
 
     /// Creates a CapacityUpdate with custom global drone settings.
-    /// `coordinates` is no longer stored (GH #166); callers keep passing it
+    /// `coordinates` is no longer stored; callers keep passing it
     /// to mirror into the `find_*` registry.
     fn make_capacity_update_with_global(
         supplier: StationRef,
@@ -1141,10 +1140,10 @@ mod tests {
         assert_eq!(candidate.station, make_station(0, 0));
     }
 
-    /// (#178) The PULL sorted enumeration's first element must equal the
+    /// The PULL sorted enumeration's first element must equal the
     /// single best `find_supplier_any_global_position` returns — the
     /// byte-identity anchor: a caller that consumed only the single best
-    /// (the pre-#178 PULL path) sees the identical pick at `[0]`. The list
+    /// sees the identical pick at `[0]`. The list
     /// must also carry every matching supplier, closest-first.
     #[test]
     fn find_suppliers_any_global_position_sorted_first_matches_single_best() {
@@ -1732,7 +1731,7 @@ mod tests {
                 .find_suppliers_sorted(42, 0, GlobalPosition::at_origin(0, 0), &registry)
                 .is_empty()
         );
-        // GH #166: `has_supplier` must agree with `find_*.is_some()` on the
+        // `has_supplier` must agree with `find_*.is_some()` on the
         // `min_qty == 0` tombstone edge (its `available > 0` gate mirrors
         // `candidate()`'s tombstone rejection).
         assert!(
@@ -1758,7 +1757,7 @@ mod tests {
         assert_eq!(c.available, 80); // row
         assert_eq!(c.available_local_drones, 3); // meta
         assert_eq!(c.available_energy, 777); // meta
-        assert_eq!(c.coordinates, cap_coords()); // registry (GH #166)
+        assert_eq!(c.coordinates, cap_coords()); // registry
     }
 
     /// The fresh/stamp comparison is wrapping-aware at the `Ticks` boundary:
@@ -1789,8 +1788,8 @@ mod tests {
         );
     }
 
-    /// GH #166: the coord-free `has_supplier` existence check returns the
-    /// identical boolean to the pre-#166
+    /// The coord-free `has_supplier` existence check returns the
+    /// identical boolean to
     /// `find_supplier_any_global_position(..).is_some()` across same-world,
     /// cross-world, no-supplier, and below-min fixtures — the property that
     /// lets per-segment demand-gen drop its (now registry-resident) coords.

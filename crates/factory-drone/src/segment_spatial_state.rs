@@ -211,7 +211,7 @@ pub struct SegmentSpatialState {
     /// rationale as `pending_requests`). rkyv'd so save/load preserves
     /// pending dispatches/returns across snapshots.
     scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>,
-    /// Per-segment construction-ghost SoA storage (GH #189). Holds the
+    /// Per-segment construction-ghost SoA storage. Holds the
     /// renderable row for each ghost this segment originated, mutated
     /// through [`Self::ghosts_mut`] by the construction decider / mirror /
     /// apply seams. Rides the existing `segment_spatial` snapshot / resync
@@ -272,7 +272,7 @@ impl SegmentSpatialState {
         }
     }
 
-    /// This segment's construction-ghost SoA storage (GH #189).
+    /// This segment's construction-ghost SoA storage.
     pub fn ghosts(&self) -> &GhostArrays {
         &self.ghosts
     }
@@ -853,7 +853,7 @@ fn process_station_demand_requests(
     // `network_id` and the drone-reservoir reads come from the
     // spatial-owned `station_index` column-mirror; `power_consumer_id`
     // stays core (substrate). The demander's coordinates are no longer
-    // read here — they ride the per-network registry (GH #166), and the
+    // read here — they ride the per-network registry, and the
     // existence filter below is coord-free.
     let network_id = spatial.station_index.network_id(station_id);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
@@ -867,7 +867,7 @@ fn process_station_demand_requests(
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
 
-    // Routing-stranding guard (GH #169). A demander that OWNS drones but
+    // Routing-stranding guard. A demander that OWNS drones but
     // has none free right now must not freeze a 0-free-drone PUSH demand:
     // the scheduler buckets on this gen-time snapshot, so against a
     // non-push supplier the demand never matches, yet its held incoming
@@ -908,7 +908,7 @@ fn process_station_demand_requests(
             continue;
         }
 
-        // GH #169: drone-owning demander with no free drones — skip this
+        // Drone-owning demander with no free drones — skip this
         // doomed 0-free-drone PUSH demand and recover via PULL on the next
         // drone return (see the station-level computation above).
         if skip_for_pull_recovery {
@@ -916,11 +916,11 @@ fn process_station_demand_requests(
         }
 
         // Use local cache as optimization to skip obviously-doomed
-        // requests. Coord-free existence check (GH #166): true iff any
+        // requests. Coord-free existence check: true iff any
         // supplier row for this item exists (same- OR cross-position) —
         // the boolean the old `find_supplier_any_global_position(..).is_some()`
         // returned, without needing the (now registry-resident) coords.
-        // GH #164: consult ONLY this station's own network's sub-cache, so a
+        // Consult ONLY this station's own network's sub-cache, so a
         // co-located other-network supplier never produces a false positive.
         // `None` (network never advertised here) ⇒ no potential supplier.
         let has_potential_supplier = spatial
@@ -1049,7 +1049,7 @@ fn process_station_demand_requests(
 ///   no-intra-tick-structural-mutation invariant makes this always pass
 ///   in production, but the `pub` segment surfaces an addon can reach are
 ///   not enforced against it, so the live re-snapshot keeps the house ABA
-///   discipline (#119/#121) rather than trusting the convention; a
+///   discipline rather than trusting the convention; a
 ///   tombstoned/reused station is skipped exactly as the apply-side gates
 ///   do.
 pub fn rebuild_pickup_broadcasts(
@@ -1134,8 +1134,8 @@ fn broadcast_station_capacity(
     }
 
     // `network_id` and the drone-reservoir reads come from the
-    // spatial-owned `station_index`. Coordinates are no longer broadcast
-    // (GH #166): they ride the per-network registry, written at
+    // spatial-owned `station_index`. Coordinates are no longer broadcast:
+    // they ride the per-network registry, written at
     // station-add, so the scheduler joins them in at match time.
     let network_id = spatial.station_index.network_id(station_id);
 
@@ -1499,7 +1499,7 @@ mod tests {
         assert_eq!(demands[0].quantity, 100);
     }
 
-    // === Problem C (#158-iii): pickup-rebuild producer unification ===
+    // === Problem C: pickup-rebuild producer unification ===
 
     /// Builds port + spatial state with one SUPPLY station (two supply
     /// slots, both seeded with items) plus its spatial-index row, for

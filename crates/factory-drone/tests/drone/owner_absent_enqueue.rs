@@ -1,16 +1,13 @@
-//! GH #164 mechanism **M2**: owner-absent partial-mirror wire ingress.
+//! Owner-absent partial-mirror wire ingress.
 //!
 //! [`SpatialSim::enqueue_flight_events`] is the client/mirror per-flight
-//! wire-ingress for drone flights. Before the #164 fix, when the flight's
-//! OWNER segment (`flight.src.segment`) was absent on a partially-subscribed
-//! mirror, the owner-`else` arm did a wholesale `return`, dropping the
-//! HELD-segment effects (the demander `Deposit` / supplier `Withdraw`) too.
-//!
-//! The M2 fix makes the owner-absent branch skip only OWNER-RESIDENT work
-//! (the energy reserve + the `Dispatch`/`Return` spatial scheduler events,
-//! both guarded by owner-segment presence) and FALL THROUGH to the
-//! per-target held-segment effects. These two tests pin that fall-through
-//! for each direction whose held endpoint is the NON-owner:
+//! wire-ingress for drone flights. When the flight's OWNER segment
+//! (`flight.src.segment`) is absent on a partially-subscribed mirror, the
+//! owner-absent branch skips only OWNER-RESIDENT work (the energy reserve +
+//! the `Dispatch`/`Return` spatial scheduler events, both guarded by
+//! owner-segment presence) and FALLS THROUGH to the per-target held-segment
+//! effects (the demander `Deposit` / supplier `Withdraw`). These two tests pin
+//! that fall-through for each direction whose held endpoint is the NON-owner:
 //!
 //! * **6a** demander-only × PUSH — owner=src=supplier ABSENT, demander=dst
 //!   HELD: the held demander `Deposit` enqueues + applies.
@@ -149,11 +146,10 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
 
 /// 6a — owner-absent × PUSH: the held demander `Deposit` survives.
 ///
-/// GH #164 / M2. A PUSH flight whose owner (= supplier = `src`) lives on an
+/// A PUSH flight whose owner (= supplier = `src`) lives on an
 /// UNSUBSCRIBED segment (`SegmentId::new(99, 0)`, absent) but whose demander
 /// (= `dst`) is HELD must still enqueue + apply the held demander `Deposit`.
-/// Pre-fix the owner-`else` wholesale `return` dropped it; post-fix the
-/// owner-side work (energy reserve + Dispatch/Return) is skipped and the
+/// The owner-side work (energy reserve + Dispatch/Return) is skipped and the
 /// demander `Deposit` + `DeliveryCleanup` fall through. Also pins the render
 /// registry upsert (`active_flights`) despite the absent owner.
 ///
@@ -214,13 +210,13 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
 
 /// 6b — owner-absent × PULL: the held supplier `Withdraw` survives.
 ///
-/// GH #164 / M2. A PULL flight whose owner (= demander = `src`) lives on an
+/// A PULL flight whose owner (= demander = `src`) lives on an
 /// UNSUBSCRIBED segment (`SegmentId::new(99, 0)`, absent) but whose supplier
 /// (= `dst`) is HELD must still enqueue + apply the held supplier `Withdraw`
 /// (and take its outgoing reserve). For PULL, `supplier_seg = dst` and the
-/// `Withdraw` fires at `dst_arrival_tick` (#200 P2c distance-based pickup — the
-/// drone reaches the far supplier before withdrawing). Pre-fix the owner-`else`
-/// wholesale `return` dropped it; post-fix it falls through. Also pins the
+/// `Withdraw` fires at `dst_arrival_tick` (distance-based pickup — the
+/// drone reaches the far supplier before withdrawing). The held `Withdraw`
+/// falls through the owner-`else` branch. Also pins the
 /// `active_flights` upsert despite the absent owner.
 ///
 /// Completing under `--features sanity-check` without panicking proves the
@@ -263,8 +259,8 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         "render registry upserted on the owner-absent PULL path",
     );
 
-    // Tick the mirror past `dst_arrival_tick` — the PULL pickup tick under #200
-    // P2c (the drone flies to the far supplier, then withdraws). The held
+    // Tick the mirror past `dst_arrival_tick` — the PULL pickup tick (the drone
+    // flies to the far supplier, then withdraws). The held
     // supplier `Withdraw` (substrate) drains at the wave head and debits the
     // supply slot.
     while universe.current_tick() <= flight.dst_arrival_tick {
@@ -278,7 +274,7 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
     );
 }
 
-/// #200 P2a partial-mirror sweep: a mirror holding the DEMANDER receives a
+/// Partial-mirror sweep: a mirror holding the DEMANDER receives a
 /// `WithdrawBounceSweep` and removes the paired pending `PortDeposit` before it
 /// fires, so no phantom cargo lands. A PUSH flight (owner = supplier ABSENT,
 /// demander HELD) enqueues the held demander deposit; the sweep (the server's
@@ -345,7 +341,7 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
     );
 }
 
-/// #200 P2a partial-mirror sweep no-op: a mirror that does NOT hold the
+/// Partial-mirror sweep no-op: a mirror that does NOT hold the
 /// demander segment never enqueued the paired deposit, so applying the
 /// `WithdrawBounceSweep` is a clean no-op (the early `segment_arc` miss), not a
 /// panic. Exercised on a supplier-only mirror against an absent demander.

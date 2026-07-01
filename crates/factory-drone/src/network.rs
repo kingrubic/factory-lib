@@ -28,7 +28,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-/// A GH #202 P0 **carry-home** candidate: a `Converted` PUSH flight's
+/// A **carry-home** candidate: a `Converted` PUSH flight's
 /// cargo-bearing identity, captured at the network-level station-removal
 /// cleanup where the (deliberately un-exposed) `FlightArrays` row is live.
 ///
@@ -162,8 +162,8 @@ pub struct DroneNetwork {
     /// Authoritative supplier cache for this network.
     /// Updated at sync barrier from segment capacity broadcasts.
     supplier_cache: SupplierCache,
-    /// Construction-static coordinates of every station in this network
-    /// (GH #166). Written at station-add (and backfilled at network
+    /// Construction-static coordinates of every station in this network.
+    /// Written at station-add (and backfilled at network
     /// creation for stations committed before this network existed),
     /// dropped on station/segment removal. The scheduler's `find_*`
     /// match resolves both the supplier candidate's and the demander's
@@ -204,9 +204,9 @@ impl DroneNetwork {
         }
     }
 
-    /// Registers (or overwrites — `StationId` reuse, #119) a station's
-    /// construction-static coordinates in this network's registry (GH
-    /// #166). Called at station-add (when this network exists) and at
+    /// Registers (or overwrites — `StationId` reuse) a station's
+    /// construction-static coordinates in this network's registry.
+    /// Called at station-add (when this network exists) and at
     /// this network's creation backfill.
     pub fn register_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
         self.station_coords.insert(station, coords);
@@ -340,8 +340,8 @@ impl DroneNetwork {
     /// transitions).
     ///
     /// Returns `(cancels, carry_home)`: the `CancelOp`s above plus one
-    /// [`CarryHomeRedeposit`] per `Converted` **PUSH** flight (GH #202 P0
-    /// — the only disposition whose owner survives *and* carries cargo).
+    /// [`CarryHomeRedeposit`] per `Converted` **PUSH** flight (the only
+    /// disposition whose owner survives *and* carries cargo).
     /// The flight-private `(source_slot, item, qty)` are captured here
     /// (where `flight_arrays` is live) for the `SpatialSim` composer,
     /// which gates each on the cargo-aboard test before enqueuing.
@@ -352,7 +352,7 @@ impl DroneNetwork {
         drone_pipeline_delay: Ticks,
     ) -> (Vec<CancelOp>, Vec<CarryHomeRedeposit>) {
         let mut demand_expirations: Vec<CancelOp> = Vec::new();
-        // GH #202 P0: carry-home candidates for `Converted` PUSH flights
+        // carry-home candidates for `Converted` PUSH flights
         // (the only disposition+direction whose owner survives and whose
         // cargo can ride home). The `SpatialSim` composer gates each on
         // the cargo-aboard test before enqueuing the redirect.
@@ -395,7 +395,7 @@ impl DroneNetwork {
                     new_return_tick: entry.new_return_tick,
                 },
             };
-            // GH #202 P0: a `Converted` PUSH flight's owner (the supplier)
+            // a `Converted` PUSH flight's owner (the supplier)
             // survives — capture its cargo identity so the composer can
             // carry it home. PULL `Converted` (far supplier removed,
             // pre-pickup) carries nothing; the other dispositions remove
@@ -456,7 +456,7 @@ impl DroneNetwork {
         //    demands to it.
         self.supplier_cache.drop_supplier_entries(removed);
 
-        // 5. Drop the station's coord-registry entry (GH #166), so a
+        // 5. Drop the station's coord-registry entry, so a
         //    reused slot can't be matched on the dead occupant's coords.
         self.drop_station_coords(removed);
 
@@ -504,7 +504,7 @@ impl DroneNetwork {
             .retain(|_, demand| !removed.contains(&demand.demander.segment));
         let maps_dropped =
             maps_before - (self.pending_demands.len() + self.pending_dispatches.len());
-        // Drop coord-registry entries on the removed segments (GH #166).
+        // Drop coord-registry entries on the removed segments.
         self.drop_station_coords_for_segments(removed);
         maps_dropped + self.supplier_cache.scrub_for_removed_segments(removed)
     }
@@ -651,7 +651,7 @@ impl DroneNetwork {
             let request = self.pending_demands[&key];
 
             // Resolve the demander's construction-static coords from the
-            // per-network registry (GH #166 — no longer carried on the
+            // per-network registry (no longer carried on the
             // request). Skip a demand whose demander has no entry (it was
             // removed; its parked request is scrubbed at removal, so this is
             // defensive).
@@ -659,13 +659,12 @@ impl DroneNetwork {
                 continue;
             };
 
-            // The single best supplier decides this demand. (#178 had enumerated
-            // all candidates sorted, solely so a reconfiguration-locked best
-            // supplier could fall back to the next-best; #200 P2b removed the
-            // drone-scheduler lock — the only skip reason — so the cheaper
-            // single-best finder is used directly, exactly as pre-#178. A
-            // mid-flight supplier retype is now handled by the P2a
-            // withdraw-bounce backstop, not by skipping the route here.)
+            // The single best supplier decides this demand: the drone
+            // scheduler holds no reconfiguration lock, so there is no skip
+            // reason and the cheap single-best finder is used directly rather
+            // than enumerating all candidates sorted for a fall-back. A
+            // mid-flight supplier retype is caught by the withdraw-bounce
+            // backstop, not by skipping the route here.
             let best_candidate = self.supplier_cache.find_supplier_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
@@ -764,8 +763,8 @@ impl DroneNetwork {
         for key in candidates {
             let request = self.pending_demands[&key];
 
-            // Resolve the demander's static coords from the registry (GH
-            // #166); skip if absent (mid-removal — request scrubbed).
+            // Resolve the demander's static coords from the registry;
+            // skip if absent (mid-removal — request scrubbed).
             let Some(demander_coords) = self.station_coords.get(&request.demander).copied() else {
                 continue;
             };
@@ -846,7 +845,7 @@ impl DroneNetwork {
     ) -> Option<RequestId> {
         let trip_cost = cost_config.cost_for_distance(distance).round_trip();
         let energy_cost = trip_cost.energy_cost;
-        // Minimum 1-tick flight leg (#200 P2). A `travel_ticks == 0` flight
+        // Minimum 1-tick flight leg. A `travel_ticks == 0` flight
         // (co-located stations — the cost config allows it) would collapse
         // `dst_arrival_tick == return_tick == dispatch_tick`, putting the
         // (distance-based) PULL withdraw and its paired deposit in the SAME
@@ -1129,10 +1128,10 @@ mod tests {
     }
 
     /// Builds a `(StationRef, GlobalPosition)` coord registry for the
-    /// `find_*` calls (GH #166 moved construction-static coords out of the
-    /// `CapacityUpdate`/cache into a per-network registry the scheduler
-    /// joins in at match time). Tests pass the same coords they previously
-    /// put in each supplier's `CapacityUpdate`.
+    /// `find_*` calls. Construction-static coords live in a per-network
+    /// registry (not the `CapacityUpdate`/cache) the scheduler joins in at
+    /// match time; tests mirror each supplier's coords here rather than in
+    /// its `CapacityUpdate`.
     fn coord_registry(
         pairs: &[(StationRef, GlobalPosition)],
     ) -> BTreeMap<StationRef, GlobalPosition> {
@@ -1229,7 +1228,7 @@ mod tests {
         // the supplier at the same coords so `candidate()` resolves it.
         let registry = coord_registry(&[(supplier, GlobalPosition::at_origin(0, 0))]);
 
-        // GH #166: the scheduler resolves both supplier and demander coords
+        // The scheduler resolves both supplier and demander coords
         // from the per-network registry, so register them (same coords the
         // capacity/demand previously carried).
         network.register_station_coords(supplier, GlobalPosition::at_origin(0, 0));
@@ -1290,7 +1289,7 @@ mod tests {
         let cost_config = TransportCostConfig::default_config();
         let supplier = station(SegmentId::new(0, 0), 0);
         let supplier_coords = GlobalPosition::at_origin(0, 0);
-        // GH #166: coords live in the per-network registry, not the update.
+        // Coords live in the per-network registry, not the update.
         let registry = coord_registry(&[(supplier, supplier_coords)]);
         let push_supplier = |tick: Ticks, drones: u16, energy: CompactEnergy| CapacityUpdate {
             supplier,
@@ -1309,7 +1308,7 @@ mod tests {
         // it routes to the PUSH phase) and sits a non-zero distance away so
         // the flight actually costs energy.
         let demander = station(SegmentId::new(1, 0), 0);
-        // GH #166: register both stations' coords (the demander a non-zero
+        // Register both stations' coords (the demander a non-zero
         // distance away, as its request previously carried).
         network.register_station_coords(supplier, supplier_coords);
         network.register_station_coords(demander, GlobalPosition::at_origin(10, 0));

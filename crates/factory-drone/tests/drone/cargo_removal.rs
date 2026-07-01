@@ -1,11 +1,11 @@
-//! Integration tests for GH #202: drone cargo resilience to a mid-flight
-//! station **removal** (the deferred half of #200, which handled re-type).
+//! Integration tests for drone cargo resilience to a mid-flight
+//! station **removal**.
 //! The matrix invariant — **pickup + owner-alive → recover; pickup +
 //! owner-gone → notify; no pickup → no-op**:
 //!
 //! * **`Converted` PUSH + cargo (will be) aboard → CARRY HOME** (B/B″): the
 //!   far demander was removed but the owner/supplier survives, so the drone
-//!   carries the cargo back to the supplier slot (reusing #200's
+//!   carries the cargo back to the supplier slot (reusing the
 //!   `BouncedRedeposit`). Conserved; no `CargoDropped`.
 //! * **`OwnerKilled*` (home gone) + cargo aboard → drop + observational
 //!   `CargoDropped`**, all decided at the removal-cleanup gated on the cargo
@@ -194,11 +194,11 @@ fn converted_push_carries_cargo_home_to_supplier() {
 /// `Converted` cancel would sweep it (`apply_at_tick = cleanup + delay`). The
 /// predictive gate (`dispatch_tick < apply_at_tick`) therefore recognizes the
 /// pickup WILL happen and carries the cargo home — the owner (supplier) is
-/// alive, so recovering beats the pre-#202-review silent loss. Conserved: the
+/// alive, so the cargo is recovered rather than lost. Conserved: the
 /// withdraw debits `qty` (pickup) and the redirect credits it back; the
 /// original deposit ABA-skips at the removed demander. No `CargoDropped`.
 ///
-/// The anti-duplication guard (the round-1 BLOCKING) rides the CONSERVATION
+/// The anti-duplication guard rides the CONSERVATION
 /// assertion: a gate that carried home cargo the supplier never withdrew (a
 /// never-enqueued flight — excluded here by the `deposit_pending` half of the
 /// gate) would leave the supplier ABOVE its seed. It ends exactly AT its seed.
@@ -380,7 +380,7 @@ fn converted_pull_no_cargo_noop() {
     );
 }
 
-/// **C — PULL `OwnerKilledReturning` drops + notifies (P1).** A PULL flight
+/// **C — PULL `OwnerKilledReturning` drops + notifies.** A PULL flight
 /// picks up at the far supplier and is flying home when its owner (the
 /// demander/home) is removed. The home `PortDeposit` targets the removed owner
 /// → ABA-skips (a deterministic drop on both peers) → the server emits an
@@ -413,7 +413,7 @@ fn pull_owner_removed_returning_drops_cargo() {
     );
 }
 
-/// **G — PUSH carry-home failure tail drops + notifies (P1).** A `Converted`
+/// **G — PUSH carry-home failure tail drops + notifies.** A `Converted`
 /// PUSH carries its cargo home (redirect to the supplier). Before the redirect
 /// lands, the supplier (owner) is removed → `OwnerKilledReturning` with the
 /// redirect deposit pending at the removed supplier → ABA-skip → `CargoDropped`.
@@ -454,7 +454,7 @@ fn push_carry_home_owner_removed_in_window_drops() {
 /// **E (negative)** — a normal PUSH return with **no** redirect emits nothing.
 /// The flight delivers to the (alive) demander, then the supplier (owner) is
 /// removed while Returning empty. No owner-targeted deposit is pending ⇒ no
-/// `CargoDropped` (the P1 gate must distinguish G from E).
+/// `CargoDropped` (the gate must distinguish G from E).
 #[test]
 fn push_owner_removed_returning_no_redirect_no_drop() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
@@ -573,7 +573,7 @@ fn pull_owner_removed_outbound_pre_pickup_no_drop() {
     }
 }
 
-/// **D-loss (the round-3 boundary)** — a PULL owner removed at its far-pickup
+/// **D-loss** — a PULL owner removed at its far-pickup
 /// tick, while still classified `OwnerKilledOutbound`. Its withdraw fires on
 /// the ALIVE far supplier (debits) BEFORE the cancel sweeps it, so the cargo IS
 /// picked up; the home delivery is then lost ⇒ `CargoDropped`. The direction-
@@ -699,7 +699,7 @@ fn build_two_demander_pair(
 /// thus `world_state_hash` — must stay byte-identical through the whole
 /// carry-home window.
 ///
-/// This is the exact class the P0 review fix addresses: composing the carry-
+/// This pins the exact class: composing the carry-
 /// home at the (cleanup) removal but enqueuing it in `react` in the final
 /// correlation-sorted order makes the server's local order match the sorted
 /// wire the mirror applies. A regression to a cleanup-order local enqueue would

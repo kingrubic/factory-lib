@@ -1,5 +1,4 @@
-//! Composite save / load / state-hash assembly over the addon set
-//! (#182 P0).
+//! Composite save / load / state-hash assembly over the addon set.
 //!
 //! This is the **thin layer** the design (`docs/plans/addon-decouple-182.md`
 //! §5/§7) confines all save-path serde to. Each [`AddonSave`] addon

@@ -148,7 +148,7 @@ pub struct SpatialSegmentMutationScheduled {
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
     /// Tick when all clients apply the mutation. At the earliest
-    /// `accepted_at_tick + min_apply_latency` (the GH #172 lead-time
+    /// `accepted_at_tick + min_apply_latency` (the lead-time
     /// floor, default 3); further in the future for a larger configured
     /// floor or per-mutation delay.
     pub apply_at_tick: Ticks,
@@ -378,7 +378,7 @@ pub fn apply_wire_spatial_segment_batch(
 }
 
 // =============================================================================
-// Ghost wire family (GH #189 G2) — client-originated ghost placement
+// Ghost wire family — client-originated ghost placement
 // =============================================================================
 //
 // Mirrors the `SpatialSegmentMutation*` family above, with two scope-forced
@@ -395,7 +395,7 @@ pub fn apply_wire_spatial_segment_batch(
 // every peer (deterministic free-list); the broadcast
 // [`AppliedGhostMutation::id_mappings`] is a cross-check, never the id source.
 
-/// Self-locating reference to a placed construction ghost (GH #189 G3). The
+/// Self-locating reference to a placed construction ghost. The
 /// `id` embeds its originating segment ([`GhostId`]), so a world-scoped
 /// `ConfigureGhost` / `CancelGhost` self-locates the segment + the per-segment
 /// [`GhostArrays`](crate::GhostArrays) slot with no cross-segment ambiguity.
@@ -413,7 +413,7 @@ pub enum GhostIdRef {
     /// generation`) — a stale ref (slot reused) fails the op.
     External { id: GhostId, generation: u16 },
     /// Cross-batch ref to a ghost placed by an earlier **still-pending**
-    /// `PlaceGhost` batch (GH #189 G3b): the `handle` of that scheduled batch +
+    /// `PlaceGhost` batch: the `handle` of that scheduled batch +
     /// the 0-based `op_index` of the `PlaceGhost` within it. The spatial-tier
     /// resolver pre-pass ([`resolve_ghost_cross_batch_refs`]) rewrites this to
     /// `External { id, generation }` by projecting the handle's
@@ -426,7 +426,7 @@ pub enum GhostIdRef {
     },
 }
 
-/// Ghost-tier player mutation wire op family (GH #189). **World-scoped** —
+/// Ghost-tier player mutation wire op family. **World-scoped** —
 /// each op carries its own target `segment`/`ghost` (a paste spans segments).
 ///
 /// G2: `PlaceGhost`. G3a adds `ConfigureGhost` (config-class whole-spec
@@ -451,7 +451,7 @@ pub enum GhostOp {
     /// Whole-spec replace of a placed ghost's born-config target
     /// (**config-class** — no `OpResult`). Applied iff the ghost is still
     /// `Intent` (the config-lockout: a build-started `Construction` ghost
-    /// fails this op — the ghost-tier analog of #172/#174). Copy-paste is a
+    /// fails this op — the ghost-tier analog of the reconfiguration lockout). Copy-paste is a
     /// batch of these. Accepts both `External` + `PendingInScheduled` refs.
     ConfigureGhost {
         ghost: GhostIdRef,
@@ -463,16 +463,16 @@ pub enum GhostOp {
     /// scheduled-mutation cancel mechanism, not a ghost-entity removal; mirrors
     /// the segment family's `Remove*` / `RemovalTargetsPending` discipline).
     /// Clean teardown while the ghost is `Intent`, or while its drone is still
-    /// `Outbound` (recall, GH #189 G4b). Once the build commits (`Building`) a
+    /// `Outbound` (recall). Once the build commits (`Building`) a
     /// cancel races the born-config `Add`'s apply: allowed iff it beats it
-    /// (`apply_tick < add_apply_tick` → cancel-of-committed-`Add`, GH #189 G5b),
+    /// (`apply_tick < add_apply_tick` → cancel-of-committed-`Add`),
     /// else a per-op `CancelLocked` failure (the build won the race). Re-queue /
-    /// occupied-tile / bounded retry were validated as non-goals (GH #189 G5: the
+    /// occupied-tile / bounded retry were validated as non-goals (the
     /// real `Add` failures are non-transient; occupied-tile is upper-layer).
     CancelGhost { ghost: GhostIdRef },
     /// Set this world's construction-drone fleet size (**config-class** — no
     /// `OpResult`; the world is the enclosing request's `world_id`). The
-    /// spatial-tier capacity config (GH #189 G4): sets
+    /// spatial-tier capacity config: sets
     /// [`ConstructionDronePool::total`](crate::ConstructionDronePool), which
     /// caps how many ghosts can be in construction at once. Carries no ghost
     /// ref (like `PlaceGhost`). Capacity stays spatial-tier (never core
@@ -480,7 +480,7 @@ pub enum GhostOp {
     SetConstructionCapacity { count: u16 },
     /// Set this world's construction **build time** in ticks (**config-class** —
     /// no `OpResult`; the world is the enclosing request's `world_id`). The
-    /// spatial-tier build-time config (GH #189 G5): the born-config `Add` is
+    /// spatial-tier build-time config: the born-config `Add` is
     /// scheduled `ticks` after the drone arrives (clamped up to the apply floor),
     /// so a larger value opens the cancel-of-committed-`Add` window (G5b). `0` ≡
     /// today's behavior (the `Add` applies at the apply floor after arrival).
@@ -621,11 +621,11 @@ pub struct AppliedGhostOutcome {
 }
 
 // =============================================================================
-// SpatialAddon* — tag-0 addon-frame discriminated wrappers (GH #189 G2)
+// SpatialAddon* — tag-0 addon-frame discriminated wrappers
 // =============================================================================
 //
 // The ghost family rides `SPATIAL_ADDON_TAG` (tag 0) alongside the
-// spatial-segment family (the locked #189 decision: no new addon/tag). The
+// spatial-segment family (the locked decision: no new addon/tag). The
 // generic addon-frame request / scheduled / rejected payloads thus carry two
 // message types under one tag ⇒ the payload must be self-describing. These thin
 // wrappers are the discriminator; the **applied** payload does not wrap (it
@@ -656,9 +656,9 @@ pub enum SpatialAddonRejected {
 }
 
 // =============================================================================
-// Ghost cross-batch ref resolver (GH #189 G3b) — the spatial-tier analog of
+// Ghost cross-batch ref resolver — the spatial-tier analog of
 // `factory_protocol::resolver`, kept ENTIRELY off the segment tier so
-// `factory_protocol::PROTOCOL_VERSION` stays 40 (the wire-visible
+// `factory_protocol::PROTOCOL_VERSION` needs no bump (the wire-visible
 // `AppliedMappings` enum gains no `Ghost` variant).
 // =============================================================================
 
@@ -705,7 +705,7 @@ impl GhostHandleMappingLookup
     }
 }
 
-/// Per-op cross-batch ref resolution failure (GH #189 G3b). Rendered into a
+/// Per-op cross-batch ref resolution failure. Rendered into a
 /// [`GhostOperationFailureInfo`] (`is_dependency_failure = true`) by
 /// `apply_wire_ghost_batch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -717,7 +717,7 @@ pub enum GhostRefResolutionError {
         handle: ScheduledMutationHandle,
         op_index: u16,
     },
-    /// A `CancelGhost` carried a `PendingInScheduled` ref (GH #189 G3c).
+    /// A `CancelGhost` carried a `PendingInScheduled` ref.
     /// Removal targets a real ghost only; cancelling a not-yet-placed ghost is
     /// the scheduled-mutation cancel mechanism. `op_index` is the referenced
     /// op within the pending batch.
@@ -725,8 +725,8 @@ pub enum GhostRefResolutionError {
 }
 
 /// Rewrites every [`GhostIdRef::PendingInScheduled`] ref on `ops` to
-/// [`GhostIdRef::External`] where the referenced handle applied successfully
-/// (GH #189 G3b). Rewrites in place; returns the per-op `(op_index, error)` for
+/// [`GhostIdRef::External`] where the referenced handle applied successfully.
+/// Rewrites in place; returns the per-op `(op_index, error)` for
 /// refs that could not be resolved — the caller skips those ops. A single
 /// shallow pass (each [`GhostOp`] carries at most one ref, checked directly), so
 /// unlike the segment resolver there is no deep nested-ref structure and no
@@ -804,7 +804,7 @@ fn resolve_one_ghost_ref<H: GhostHandleMappingLookup>(
 }
 
 /// Walks `ops` and extends `out` with every [`ScheduledMutationHandle`] named by
-/// a [`GhostIdRef::PendingInScheduled`] ref (GH #189 G3b). The server's spatial
+/// a [`GhostIdRef::PendingInScheduled`] ref. The server's spatial
 /// resync path uses this to decide which applied-handle [`GhostIdMappings`] to
 /// reship so a resyncing client resolves its pending cross-batch refs locally
 /// (the `SpatialWorldBundle.ghost_handle_mappings` analog of the segment
@@ -825,7 +825,7 @@ pub fn collect_ghost_referenced_handles(ops: &[GhostOp], out: &mut Vec<Scheduled
 // apply_wire_ghost_batch — the ghost apply pipeline
 // =============================================================================
 
-/// Conservative v1 spec well-formedness predicate (GH #189 G2, design §4.1).
+/// Conservative v1 spec well-formedness predicate.
 ///
 /// The library validates **well-formedness only** — not footprint / collision /
 /// placement-legality (those are upper-layer, `docs/claude/scope-boundaries.md`).
@@ -857,12 +857,12 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 ///      (`ghost_spec_well_formed`; reject → per-op failure), then a
 ///      deterministic allocate + store via [`SpatialSim::place_ghost`] recording
 ///      `(op_index, ghost_id, generation)` in `id_mappings`.
-///    - [`GhostOp::ConfigureGhost`] (GH #189 G3a, **config-class** — allocates
+///    - [`GhostOp::ConfigureGhost`] (**config-class** — allocates
 ///      nothing, no `id_mappings` entry): validate the `External` ref
 ///      (segment-in-world covers a cross-world/tombstoned-segment ref; live slot;
 ///      ABA `generation` match → else `StaleGhostRef`), then the **config-lockout**
 ///      (the replicated [`GhostState`] must be `Intent` → else `ConfigLocked`;
-///      §5 of the design — the build-started analog of #172/#174), then spec
+///      the build-started analog of the reconfiguration lockout), then spec
 ///      well-formedness, then a whole-spec replace via
 ///      [`SpatialSim::reconfigure_ghost`]. Each gate is a per-op failure (the
 ///      rest of the paste still applies).
@@ -872,8 +872,8 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 /// order (single-bin walk, no cross-bin merge) ⇒ byte-identical across peers.
 ///
 /// A placed ghost starts in [`GhostState::Intent`], enqueued for a construction
-/// drone; the build-completion tick is set on its **flight** at dispatch (GH #189
-/// G4), not here. The only apply-tick-sensitive step is the G5b
+/// drone; the build-completion tick is set on its **flight** at dispatch,
+/// not here. The only apply-tick-sensitive step is the G5b
 /// cancel-of-committed-`Add` window predicate, which reads the supplied
 /// `apply_at_tick`.
 ///
@@ -920,7 +920,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
     if universe.world(world_id).is_none() {
         return Err(GhostWireApplyError::WorldMissing);
     }
-    // This batch's replicated apply tick (GH #189 G5b) — the cancel-of-committed-
+    // This batch's replicated apply tick — the cancel-of-committed-
     // `Add` window predicate reads it. Supplied by the caller (the wire
     // `apply_at_tick`) rather than recomputed from the local clock, so a client
     // draining an overdue bin still matches the server's verdict.
@@ -929,7 +929,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
     // can run the resolver independently against its own mirror (lockstep) —
     // mirrors the segment family's `broadcast_operations` (lib.rs apply path).
     let broadcast_operations = operations.clone();
-    // Cross-batch resolver pre-pass (GH #189 G3b/G3c): rewrite resolvable
+    // Cross-batch resolver pre-pass: rewrite resolvable
     // `PendingInScheduled` configure refs to `External` in place; unresolved
     // refs (and any `CancelGhost { PendingInScheduled }`) become per-op
     // failures (the op stays `PendingInScheduled` and is skipped by the walk
@@ -1040,13 +1040,13 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                // (4) Config-lockout (relaxed, GH #189 G4b) — a configure is
+                // (4) Config-lockout (relaxed) — a configure is
                 // allowed while the ghost is `Intent`, OR while its construction
                 // drone is still `Outbound` (the spec the drone builds is read at
                 // arrival, so the configure rewrites the build payload for free).
                 // Once the flight arrives (flips `Returning` — the born-config
                 // `Add` is committed) the ghost locks out (the ghost-tier analog of
-                // #172/#174). The predicate reads the replicated flight + ghost
+                // the reconfiguration lockout). The predicate reads the replicated flight + ghost
                 // state, identical on every peer.
                 let configurable = match state {
                     GhostState::Intent => true,
@@ -1055,8 +1055,8 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     }
                     // Building (drone arrived, born-config `Add` scheduled): the
                     // spec was captured into the commit at arrival, so a configure
-                    // can no longer change what the `Add` builds — always locked
-                    // (GH #189 G5). Only a whole-build cancel is meaningful once
+                    // can no longer change what the `Add` builds — always locked.
+                    // Only a whole-build cancel is meaningful once
                     // committed (G5b).
                     GhostState::Building { .. } => false,
                 };
@@ -1133,13 +1133,13 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                // (4) Cancel-lockout (relaxed, GH #189 G4b/G5b) + (5) teardown — a
+                // (4) Cancel-lockout (relaxed) + (5) teardown — a
                 // cancel is allowed while the ghost is:
                 //   * `Intent` — clean teardown (drop the row + build-queue entry);
                 //   * `Construction { Outbound }` — recall the drone (free the pool,
                 //     drop the flight + the ghost — G4b Option A);
                 //   * `Building` with the born-config `Add` not yet applied
-                //     (`apply_tick < add_apply_tick`) — the GH #189 G5b
+                //     (`apply_tick < add_apply_tick`) — the
                 //     cancel-of-committed-`Add`: drop the ghost row (replicated) and
                 //     request the server bridge to `cancel_scheduled` the `Add`
                 //     (server-only; clients drop it from the broadcast `Cancelled`).
@@ -1184,7 +1184,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                 }
             }
             GhostOp::SetConstructionCapacity { count } => {
-                // Config-class spatial-tier capacity op (GH #189 G4): set this
+                // Config-class spatial-tier capacity op: set this
                 // world's construction-drone fleet size. Well-formed for any
                 // `count` (a `u16`); carries no ref + allocates no id_mapping.
                 // Replicated — server + every client apply the identical value
@@ -1194,7 +1194,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                 spatial.set_construction_capacity(world_id, *count);
             }
             GhostOp::SetConstructionBuildTime { ticks } => {
-                // Config-class spatial-tier build-time op (GH #189 G5): set this
+                // Config-class spatial-tier build-time op: set this
                 // world's construction build time. Well-formed for any `ticks`;
                 // carries no ref + allocates no id_mapping. Replicated — server +
                 // every client apply the identical value at the same

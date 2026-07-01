@@ -73,7 +73,7 @@ pub struct DroneSegmentOutputs {
     /// so server and client sweep identically at every
     /// `drone_pipeline_delay`.
     pub demand_expirations: Vec<CancelOp>,
-    /// Server-authoritative cargo carry-home redirects (#200), the
+    /// Server-authoritative cargo carry-home redirects, the
     /// reaction to a PUSH deposit bounce (mid-flight demander retype).
     /// Each entry is delivered to every client whose `assigned_worlds`
     /// covers `origin_seg`'s world; that peer enqueues the
@@ -83,7 +83,7 @@ pub struct DroneSegmentOutputs {
     /// so the peer needs no flight row — the `CancelOp` precedent on the
     /// same lane. Empty on ticks with no bounce. See [`BouncedRedeposit`].
     pub bounced_redeposits: Vec<BouncedRedeposit>,
-    /// Server-authoritative withdraw-bounce sweeps (#200 P2), the reaction
+    /// Server-authoritative withdraw-bounce sweeps, the reaction
     /// to a supplier-side withdraw bounce (mid-flight supplier retype under
     /// distance-based pickup). Each entry is delivered to every client
     /// whose `assigned_worlds` covers `demander_seg`'s world; that peer
@@ -154,7 +154,7 @@ pub struct SpatialTick {
     /// emits a single `RequestResync` if either mismatches.
     pub spatial_world_checksums: Arc<[(WorldId, u64)]>,
     /// Per-tick supplier-capacity updates the client cannot regenerate
-    /// locally (GH #164 mechanism M1). The server ships the **complement**
+    /// locally. The server ships the **complement**
     /// of what each client can reproduce: capacity whose supplier world is
     /// NOT materialized on the client AND whose `network_id` has a live
     /// member station on a held segment. The client merges these into its
@@ -167,7 +167,7 @@ pub struct SpatialTick {
     /// `drone_outputs`; gated by the same replay cursor (`tick`).
     pub capacity_updates: Arc<[CapacityUpdate]>,
     /// Suppliers removed this tick whose eviction the client cannot derive
-    /// locally (GH #180): the dual of [`Self::capacity_updates`]. When a
+    /// locally: the dual of [`Self::capacity_updates`]. When a
     /// supplier station is removed, a client that does NOT hold the supplier's
     /// world never applies the structural removal, so its `consume_structural`
     /// eviction (`drop_supplier_entries`) never fires and the carrier-fed
@@ -182,7 +182,7 @@ pub struct SpatialTick {
     /// or still materializing); empty `Arc<[_]>` otherwise. Gated by the same
     /// replay cursor (`tick`).
     pub evicted_suppliers: Arc<[StationRef]>,
-    /// Per-tick construction-ghost lifecycle events (GH #189): replicated
+    /// Per-tick construction-ghost lifecycle events: replicated
     /// [`ConstructionEvent`]s decided by the server this tick — ghost
     /// placements and build-start (`GhostCommitting`) notifications. The
     /// client applies `GhostPlaced` to its mirror `ConstructionSubsystem`
@@ -192,8 +192,8 @@ pub struct SpatialTick {
     /// as `drone_outputs`); gated by the same replay cursor (`tick`). Empty
     /// `Arc<[_]>` on ticks with no construction activity for the client.
     pub construction_events: Arc<[ConstructionEvent]>,
-    /// Per-tick client-originated ghost mutations applied this tick (GH #189
-    /// G2): the ghost-family sibling of [`Self::spatial_segment_mutations_applied`].
+    /// Per-tick client-originated ghost mutations applied this tick: the
+    /// ghost-family sibling of [`Self::spatial_segment_mutations_applied`].
     /// The server's authoritative result; clients use it to verify their local
     /// apply (lockstep determinism), to ack originating requests, to tear down
     /// the eager `PendingConstructions` placeholder by handle-match, and to
@@ -201,7 +201,7 @@ pub struct SpatialTick {
     /// the affected world (same per-world bucket as `drone_outputs`). Empty
     /// `Arc<[_]>` on ticks with no client-origin ghost apply for the client.
     pub ghost_mutations_applied: Arc<[AppliedGhostMutation]>,
-    /// Per-tick **observational** cargo-drop notifications (#200): cargo
+    /// Per-tick **observational** cargo-drop notifications: cargo
     /// that left the sim deterministically because no redirect was
     /// possible (a PULL deposit bounce, or a PUSH redirect re-bounce).
     /// **No hashed effect** — the drop itself is deterministic by
@@ -635,7 +635,7 @@ pub const SPATIAL_PROTOCOL_VERSION: u32 = 35;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
-/// [`factory_addon_types::BuildCompat`] (#182 P3 / #185).
+/// [`factory_addon_types::BuildCompat`].
 ///
 /// Pairs the addon's section tag ([`factory_drone::SPATIAL_ADDON_TAG`])
 /// with its wire version ([`SPATIAL_PROTOCOL_VERSION`]) at their single
@@ -770,8 +770,8 @@ mod tests {
                 (WorldId(0), 0xDEAD_BEEF_FEED_FACEu64),
                 (WorldId(2), 0x0123_4567_89AB_CDEFu64),
             ]),
-            // GH #164 carrier — a non-empty payload pins the new wire field's
-            // round-trip.
+            // Capacity-update carrier — a non-empty payload pins the new wire
+            // field's round-trip.
             capacity_updates: Arc::from(vec![CapacityUpdate {
                 supplier: StationRef::new(SegmentId::new(3, 0), StationId::new(1)),
                 slot_id: StationSlotId(0),
@@ -784,13 +784,13 @@ mod tests {
                 available_global_drones: 0,
                 available_energy: 1000,
             }]),
-            // GH #180 eviction carrier — a non-empty payload pins the new
+            // Eviction carrier — a non-empty payload pins the new
             // station-keyed wire field's round-trip.
             evicted_suppliers: Arc::from(vec![
                 StationRef::new(SegmentId::new(4, 1), StationId::new(2)),
                 StationRef::new(SegmentId::new(5, 0), StationId::new(9)),
             ]),
-            // GH #189 construction carrier — a non-empty payload (all three
+            // Construction carrier — a non-empty payload (all three
             // variants) pins the new wire field's round-trip.
             construction_events: Arc::from(vec![
                 ConstructionEvent::GhostPlaced {
@@ -814,7 +814,7 @@ mod tests {
                     add_apply_tick: 80,
                 },
             ]),
-            // GH #189 G2 ghost-apply carrier — a non-empty payload pins the new
+            // Ghost-apply carrier — a non-empty payload pins the new
             // wire field's round-trip (echoed op + per-op failure + id_mapping).
             ghost_mutations_applied: Arc::from(vec![AppliedGhostMutation {
                 request_id: 5,
@@ -836,7 +836,7 @@ mod tests {
                     placements: vec![(0, GhostId::new(3, 0, 0), 0)],
                 },
             }]),
-            // GH #200 cargo-drop carrier — a non-empty payload pins the new
+            // Cargo-drop carrier — a non-empty payload pins the new
             // observational wire field's round-trip.
             cargo_dropped: Arc::from(vec![CargoDropped {
                 correlation: factory_types::RequestId::new(3, 0, 17),

@@ -630,10 +630,9 @@ fn drone_count_change_on_failed_pending_station_cascades() {
 
     // Drone-count change on a tombstoned station: returns
     // `DroneError::StationNotFound` via the apply seam's internal
-    // `is_valid` guard. **D1 post-Phase-7 review**: pre-fix this
-    // silently returned `Ok(())`, which let the wire pipeline record
-    // no failure and the client overlay diverge. Returning a typed
-    // error lets the caller surface a per-op failure.
+    // `is_valid` guard. A typed error (not a silent `Ok(())`) lets the
+    // wire pipeline record the failure and keeps the client overlay from
+    // diverging — the caller surfaces a per-op failure.
     use factory_core::drone::DroneError;
     let result = spatial.apply_station_drone_count_change(
         &universe,
@@ -1004,7 +1003,7 @@ fn set_station_slot_item_type_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-        // Swap item_type from A to B. (#172 P2) retypes are scheduled-only.
+        // Swap item_type from A to B. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -1021,7 +1020,7 @@ fn set_station_slot_item_type_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), None);
-        // Clear item_type entirely. (#172 P2) retypes are scheduled-only.
+        // Clear item_type entirely. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -1064,7 +1063,7 @@ fn set_station_slot_mode_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
-        // Flip to Demand. (#172 P2) retypes are scheduled-only.
+        // Flip to Demand. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -1079,7 +1078,7 @@ fn set_station_slot_mode_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
-        // Disable the slot. (#172 P2) retypes are scheduled-only.
+        // Disable the slot. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -1092,7 +1091,7 @@ fn set_station_slot_mode_updates_config() {
     ));
 }
 
-/// (#172 P2) The op-gate fires through the spatial paired commit too: a
+/// The op-gate fires through the spatial paired commit too: a
 /// `Direct` retype routed via `commit_segment_batch_paired` is rejected
 /// (the gate lives in core's universal `commit_inner`, which the paired path
 /// funnels through), and does not mutate the slot. The scheduled paired
@@ -1223,7 +1222,7 @@ fn set_station_slot_item_type_unknown_station_silent_skip() {
     let result = {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-        // Intentionally the DIRECT path (#172 P2): the op-gate sits *after* the
+        // Intentionally the DIRECT path: the op-gate sits *after* the
         // station `is_valid` check, so a retype on a tombstoned station
         // silent-skips before the gate can fire — no rejection, `is_ok()`.
         // This guards that gate placement (a gate moved before `is_valid`

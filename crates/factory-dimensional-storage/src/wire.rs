@@ -1,4 +1,4 @@
-//! The **folded advisory wire** (GH #198 D3b): the changed-`{buckets, caps}`
+//! The **folded advisory wire**: the changed-`{buckets, caps}`
 //! broadcast + the full-`{buckets, caps}` resync snapshot.
 //!
 //! These messages are *advisory* UI data — the universe-wide pool aggregates

@@ -161,7 +161,7 @@ pub struct FlightCleanupEntry {
     /// registry. Every cleanup entry *is* a flight ⇒ unconditional.
     pub flight: CancelFlightRef,
     /// Supplier slot the cargo was withdrawn from (`FlightInfo.src_slot`),
-    /// read off the live flight row. The GH #202 carry-home redirect
+    /// read off the live flight row. The carry-home redirect
     /// returns the cargo to `(flight.src_station, source_slot)`; the
     /// `DroneNetwork` deliberately exposes no flight-row accessor, so this
     /// (with `item_type`/`quantity`) is captured here for the
@@ -197,10 +197,10 @@ pub struct FlightCleanupEntry {
 ///   deposit already fired (delivered) on the outbound leg, so the return
 ///   is empty; for **PULL** the loaded leg *is* the return (picked up at
 ///   the far supplier, flying the cargo home), and a PUSH return can also
-///   carry a #202 carry-home / #200 retype redirect. When such a
+///   carry a carry-home / retype redirect. When such a
 ///   cargo-bearing deposit targets the removed owner it ABA-skips and the
 ///   cargo is lost — the driver emits an observational `CargoDropped`
-///   (GH #202 P1, cases C/G); a genuinely-empty PUSH return (case E)
+///   (cases C/G); a genuinely-empty PUSH return (case E)
 ///   needs no action.
 /// * `Converted` — the non-owner endpoint (`to` for Push, `from` for
 ///   Pull) matched the removed station while the flight was Outbound:

@@ -88,7 +88,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// `factory_protocol` for uniform naming.
 pub use factory_core::world::UniverseContext;
 
-/// The connect-time build-compatibility handshake types (#182 P3 / #185),
+/// The connect-time build-compatibility handshake types,
 /// re-exported from `factory-addon-types` so embedders name them uniformly
 /// alongside [`ClientHello`] / [`ServerWelcome`], which carry a
 /// [`BuildCompat`]. The embedder compares the two ends' descriptors with
@@ -294,7 +294,7 @@ pub struct ServerWelcome {
     pub assigned_worlds: Vec<WorldId>,
     /// Current tick when client joins.
     pub initial_tick: Ticks,
-    /// The server build's [`BuildCompat`] descriptor (#182 P3 / #185).
+    /// The server build's [`BuildCompat`] descriptor.
     /// The client cross-checks it against its own with
     /// [`BuildCompat::check_against`] and aborts the join on a mismatch —
     /// symmetric with the server's check of [`ClientHello::build_compat`],
@@ -375,8 +375,8 @@ pub struct ClientHello {
     /// Server will assign all segments reachable via belt edges.
     pub requested_home_segment: SegmentId,
     /// The client build's [`BuildCompat`] descriptor — the core wire
-    /// version plus the compiled addon set's `(tag, wire_version)` vector
-    /// (#182 P3 / #185). The server embedder compares it against its own
+    /// version plus the compiled addon set's `(tag, wire_version)` vector.
+    /// The server embedder compares it against its own
     /// (via [`BuildCompat::check_against`]) at connect and refuses on a
     /// [`BuildCompatMismatch`], so a version-skewed build can't silently
     /// desync lockstep. The client embedder stamps it via
@@ -618,7 +618,7 @@ pub struct UnsubscribeWorld {
 pub const PROTOCOL_VERSION: u32 = 41;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
-/// connect-time handshake (#182 P3 / #185), binding `core_version` to
+/// connect-time handshake, binding `core_version` to
 /// [`PROTOCOL_VERSION`] so the embedder cannot mis-supply the core token.
 ///
 /// `addons` is the compiled addon set's `(tag, wire_version)` vector **in
@@ -870,7 +870,7 @@ mod tests {
         assert_eq!(archived.build_compat.addons[0].1, 19);
     }
 
-    /// Demonstrates the embedder's connect-time check (#182 P3 / #185): the
+    /// Demonstrates the embedder's connect-time check: the
     /// library never compares versions itself, so this stands in for the
     /// out-of-tree networking layer that routes `ClientHello` / builds
     /// `ServerWelcome` and refuses a skewed peer. `local_build_compat`

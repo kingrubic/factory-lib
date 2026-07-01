@@ -323,7 +323,7 @@ impl<'a> ClientWorldMut<'a> {
         // spatial `station_index`), matching the per-station removal seam. The
         // helper branches by sim mode: on a client mirror it runs the
         // bookkeeping-only scrub (drone-network maps + the replicated
-        // per-segment caches — #162/#158), and on an authoritative sim (the
+        // per-segment caches), and on an authoritative sim (the
         // listen-host, which funnels through here, and a standalone
         // authoritative client) it additionally runs the station cascade
         // (flight cleanup), closing the wholesale-removal leak. `core` and

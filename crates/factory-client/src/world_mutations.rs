@@ -67,7 +67,7 @@ pub struct ClientRequestBookkeeping {
     /// [`crate::mutation_pump::apply_scheduled_spatial_mutations_impl`].
     pub scheduled_spatial:
         BTreeMap<Ticks, Vec<factory_drone::mutation::SpatialSegmentMutationScheduled>>,
-    /// Client-originated **ghost mutations** (GH #189 G2c) scheduled for
+    /// Client-originated **ghost mutations** scheduled for
     /// future application, keyed by `apply_at_tick`. World-scoped sibling
     /// of [`Self::scheduled_spatial`] for the ghost wire family
     /// (`factory_drone::mutation::GhostOp`). Populated on receipt of
@@ -102,7 +102,7 @@ pub struct ClientRequestBookkeeping {
     /// alongside rather than on `SegmentIdMappings` so the wire-format type
     /// stays untouched.
     pub handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
-    /// Ghost-tier sibling of [`Self::handle_mappings`] (GH #189 G3b): mirrors the
+    /// Ghost-tier sibling of [`Self::handle_mappings`]: mirrors the
     /// server's `HandleIndexEntry::AppliedGhost { mappings }`, populated at local
     /// ghost-apply time from each batch's allocated
     /// [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings). Read by the
@@ -285,7 +285,7 @@ pub struct WorldMutator<'a> {
     pending_constructions: &'a mut PendingConstructions,
     pending_removals: &'a mut PendingRemovals,
     /// Captured-intent registry for client-origin `GhostOp::PlaceGhost`
-    /// placeholders (GH #189 G2c). Separate from `pending_constructions`.
+    /// placeholders. Separate from `pending_constructions`.
     pending_ghost_constructions: &'a mut PendingConstructions,
     cache_view: OverlayCacheView<'a>,
     /// Snapshot of `SimState.awaiting_resync` at WorldMutator
@@ -1106,7 +1106,7 @@ impl<'a> WorldMutator<'a> {
             operations,
         };
         // Encode the typed request into the generic outbound addon frame
-        // (#182 P2 thin-layer encode; tag 0 = spatial). The embedder ships
+        // (thin-layer encode; tag 0 = spatial). The embedder ships
         // it to the server's `ServerInput::ClientAddonMutation`.
         Ok(SubmissionAck {
             request_id,
@@ -1124,7 +1124,7 @@ impl<'a> WorldMutator<'a> {
     }
 
     /// Submit a **world-scoped** ghost-placement request (the wire surface
-    /// for [`factory_drone::mutation::GhostOp::PlaceGhost`], GH #189 G2c).
+    /// for [`factory_drone::mutation::GhostOp::PlaceGhost`]).
     ///
     /// Unlike [`Self::request_spatial_segment`] this is world-scoped
     /// ([`Self::world_id`]) rather than segment-scoped — each op carries
@@ -1134,14 +1134,14 @@ impl<'a> WorldMutator<'a> {
     /// (best-effort, surfaced in `AppliedGhostMutation::operation_failures`).
     ///
     /// World-scoped, heterogeneous: a `Vec<GhostOp>` may mix `PlaceGhost` and
-    /// `ConfigureGhost` (GH #189 G3 — copy-paste is a batch of `ConfigureGhost`).
+    /// `ConfigureGhost` (copy-paste is a batch of `ConfigureGhost`).
     ///
     /// Each `PlaceGhost` op pushes an eager
     /// [`PendingConstruction`] into `pending_ghost_constructions`
     /// (handle `None` until the `GhostMutationScheduled` broadcast rebinds
     /// it) so the embedder renders a placeholder instantly, ~1 RTT before
-    /// the authoritative apply. `ConfigureGhost` renders no placeholder in
-    /// G3a (its eager in-flight config fold is GH #189 G3d). No overlay
+    /// the authoritative apply. `ConfigureGhost` renders no placeholder
+    /// (its eager in-flight config fold is render-only). No overlay
     /// value-predictions (ghost ops have no predicted return value).
     pub fn request_ghost_mutations(
         &mut self,
@@ -1174,19 +1174,19 @@ impl<'a> WorldMutator<'a> {
                     });
                 }
                 // No eager placeholder for a configure — the eager in-flight
-                // config fold over the already-replicated ghost is GH #189 G3d
-                // (render-only, originator-local). The configure still applies
+                // config fold over the already-replicated ghost is render-only
+                // and originator-local. The configure still applies
                 // + replicates at `apply_at_tick`.
                 factory_drone::mutation::GhostOp::ConfigureGhost { .. } => {}
-                // No eager render for a cancel in G3c (an eager removal-prediction
+                // No eager render for a cancel (an eager removal-prediction
                 // is a future option); the cancel still applies at `apply_at_tick`,
                 // dropping the replicated ghost on every peer.
                 factory_drone::mutation::GhostOp::CancelGhost { .. } => {}
-                // No eager render for a capacity config (GH #189 G4) — it has no
+                // No eager render for a capacity config — it has no
                 // per-ghost placeholder; it applies at `apply_at_tick` and the
                 // replicated pool converges via the per-world checksum.
                 factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
-                // Likewise the build-time config (GH #189 G5) — no placeholder.
+                // Likewise the build-time config — no placeholder.
                 factory_drone::mutation::GhostOp::SetConstructionBuildTime { .. } => {}
             }
         }

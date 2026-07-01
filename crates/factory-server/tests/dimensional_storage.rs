@@ -1,4 +1,4 @@
-//! Integration test for the #198 D2 dimensional-storage reconcile bridge.
+//! Integration test for the dimensional-storage reconcile bridge.
 //!
 //! Builds a `DedicatedServer` with a registered **pusher** endpoint (a storage
 //! seeded with items) and a **puller** endpoint (an empty capacity-1 storage),
@@ -15,8 +15,8 @@
 //!
 //! The settle-at-apply leftover/release arithmetic (under-application, orphan
 //! release) is unit-tested in `factory-dimensional-storage` (`reconcile.rs`).
-//! `save_in_window_drops_pending_op_and_conserves` (below, GH #198 D3a) is the
-//! end-to-end **save-in-window** round-trip deferred from D2: a withdraw op
+//! `save_in_window_drops_pending_op_and_conserves` (below) is the
+//! end-to-end **save-in-window** round-trip: a withdraw op
 //! pending in the `T→T+1` window is dropped across a disk save, its reservation
 //! orphan-released on restore, and the total item count conserved.
 
@@ -210,7 +210,7 @@ fn reserved(dw: &DimWorld, item: ItemType) -> u64 {
 
 #[test]
 fn save_in_window_drops_pending_op_and_conserves() {
-    // GH #198 D3a — the full save-in-window orphan round-trip (§4.1 path b).
+    // The full save-in-window orphan round-trip (§4.1 path b).
     //
     // Run until a puller `StoragePushStacks` is pending in the T→T+1 window
     // (an outstanding reservation, op not yet applied). Save BOTH artifacts —
@@ -294,7 +294,7 @@ fn save_in_window_drops_pending_op_and_conserves() {
 
 #[test]
 fn endpoint_removed_mid_withdraw_releases_orphan_reservation() {
-    // GH #198 review fix — the RUNNING-server analog of the save-in-window
+    // The RUNNING-server analog of the save-in-window
     // orphan release. A puller `StoragePushStacks` pending in the T→T+1 window
     // whose endpoint segment is removed before apply fails at apply
     // (SegmentMissing) and never settles via `applied`; the bridge's orphan
@@ -381,7 +381,7 @@ fn reconcile_deterministic_sequential_vs_parallel() {
 
 #[test]
 fn stale_generation_registration_is_inert_and_pruned() {
-    // GH #198 review — the registry generation-stamp ABA defense. An endpoint
+    // The registry generation-stamp ABA defense. An endpoint
     // whose stamped generation does not match the live storage (its StorageId
     // slot was reused, or the embedder passed a stale stamp without
     // unregistering) is never operated on: the reconcile skips it and prunes the
@@ -433,7 +433,7 @@ fn stale_generation_registration_is_inert_and_pruned() {
 
 #[test]
 fn advisory_broadcast_keeps_client_mirror_in_sync() {
-    // GH #198 D3b — the periodic advisory broadcast converges a thin client
+    // The periodic advisory broadcast converges a thin client
     // `DimensionalPoolMirror`. A pusher feeds the pool via the reconcile-credit
     // path; ongoing player deposits keep the ledger changing past the pusher's
     // one-shot drain so deltas keep flowing every interval. Both credit paths
@@ -489,7 +489,7 @@ fn advisory_broadcast_keeps_client_mirror_in_sync() {
 
 #[test]
 fn welcome_snapshot_seeds_client_mirror() {
-    // GH #198 D3b — the per-client welcome snapshot seeds a late-joiner's mirror
+    // The per-client welcome snapshot seeds a late-joiner's mirror
     // with the full authoritative `{buckets, caps}` (player-deposited balances +
     // caps that ride nowhere else).
     let universe = Universe::new_sequential();

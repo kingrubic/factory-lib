@@ -1,4 +1,4 @@
-//! GH #164 164-ii-a: the per-segment demand-gen supplier cache is
+//! The per-segment demand-gen supplier cache is
 //! **partitioned by drone network** (`DroneQueues::supplier_caches:
 //! BTreeMap<DroneNetworkId, SupplierCache>`).
 //!
@@ -8,9 +8,9 @@
 //!   is a B-member, lives ONLY in that segment's network-B sub-cache. An
 //!   A-network demander co-located on the same segment consults its OWN
 //!   network's sub-cache (net A) and therefore never sees the net-B supplier.
-//!   Under the old single shared cache the existence pre-check
-//!   (`has_supplier`) would have matched it — a cross-network false positive
-//!   that burned a demand request the (already network-scoped) scheduler
+//!   Without the partition a shared cache's existence pre-check
+//!   (`has_supplier`) would match it — a cross-network false positive
+//!   that burns a demand request the (already network-scoped) scheduler
 //!   could never fulfill.
 //! * **Prune on last-member-leave** — when a segment's last live member
 //!   station of a network is removed, the next capacity scatter drops that

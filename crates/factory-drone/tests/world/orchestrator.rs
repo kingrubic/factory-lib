@@ -1032,7 +1032,7 @@ fn segment_local_capacity_broadcasting() {
         50,
     );
 
-    // GH #164: the per-segment cache is partitioned by network, so a segment
+    // The per-segment cache is partitioned by network, so a segment
     // only receives broadcasts for networks it has a LIVE MEMBER station on.
     // Give segment 1 a net-0 demander so it receives net-0 broadcasts — but
     // for a DIFFERENT item (`item_type + 1`, unsupplied) so no flight ever
@@ -1065,7 +1065,7 @@ fn segment_local_capacity_broadcasting() {
             .lock()
             .unwrap()
             .drone_queues()
-            // GH #164: per-network sub-caches — empty = no supplier in any.
+            // Per-network sub-caches — empty = no supplier in any.
             .supplier_caches()
             .values()
             .all(|c| c.is_empty()),
@@ -1081,8 +1081,8 @@ fn segment_local_capacity_broadcasting() {
         15,
     );
 
-    // Now segment 1's cache should have the supplier's capacity. GH #164:
-    // segment 1 is a net-0 demander, so the broadcast populates its net-0
+    // Now segment 1's cache should have the supplier's capacity. Segment 1
+    // is a net-0 demander, so the broadcast populates its net-0
     // sub-cache.
     let segment_1_lock = spatial.segment_spatial(segment_1_id).unwrap();
     let segment_1_guard = segment_1_lock.lock().unwrap();
@@ -1091,7 +1091,7 @@ fn segment_local_capacity_broadcasting() {
         .supplier_cache(DroneNetworkId(0))
         .expect("segment 1's net-0 sub-cache exists after the broadcast");
 
-    // Try to find the supplier in segment 1's cache. GH #166: the
+    // Try to find the supplier in segment 1's cache. The
     // construction-static coords live in a per-network registry the
     // scheduler joins in at match time; build the equivalent here from the
     // supplier's known coords (the station was added at at_origin(10, 20)).

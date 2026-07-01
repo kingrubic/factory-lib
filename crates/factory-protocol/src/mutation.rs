@@ -193,7 +193,7 @@ pub enum WireApplyError {
 ///    through `spatial.commit_segment_batch_paired_scheduled` (the
 ///    paired commit mirrors station lifecycle into the spatial-owned
 ///    `SegmentStationSpatialIndex`; the SCHEDULED context lets slot
-///    retypes through the #172 P2 op-gate — gameplay reconfigs ride the
+///    retypes through the op-gate — gameplay reconfigs ride the
 ///    wire, which always schedules).
 /// 5. Re-key: builds `SegmentIdMappings` keyed by original wire kind-position
 ///    so cross-batch refs from later batches resolve correctly.
@@ -237,7 +237,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             || unresolved_failures
                 .iter()
                 .any(|(idx, _)| *idx as usize == i)
-            // (#174) Accept-gate-rejected ops (reconfiguration conflict): the
+            // Accept-gate-rejected ops (reconfiguration conflict): the
             // server marked these at accept; skip + report as a per-op failure
             // (best-effort apply). Wire-carried, so all peers drop the same set.
             || reconfig_rejected.iter().any(|(idx, _)| *idx as usize == i)
@@ -278,11 +278,11 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     // spatial `SegmentStationSpatialIndex`) mirrors any station
     // adds/removes in lockstep with core. This is the shared
     // scheduled-apply executor (server scheduled-apply + the client
-    // mutation pump both reach here), so it drives the SCHEDULED op-context
-    // (#172 P2): station-slot retypes ride the wire, which always schedules,
+    // mutation pump both reach here), so it drives the SCHEDULED op-context:
+    // station-slot retypes ride the wire, which always schedules,
     // so they are accepted here — the direct (0-lead) commit path rejects
     // them. The hook (`ScheduledApplyHook`, core-typed) replaces the former
-    // direct `factory_drone::SpatialSim` edge (#182 P2 / #177 seal).
+    // direct `factory_drone::SpatialSim` edge.
     let result = hook.commit_segment_batch_scheduled(universe, segment_id, batch);
     let (commit_result, builder_failures) = match result {
         Some(Ok(r)) => (r, Vec::new()),
@@ -344,7 +344,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     }));
     failures.extend(cascade_failures);
 
-    // (#174) Report each accept-gate-rejected op as a per-op failure (it was
+    // Report each accept-gate-rejected op as a per-op failure (it was
     // skipped above via `is_dropped`). Skip any index already failed for
     // another reason to avoid a duplicate entry. `retry_after` is the tick the
     // conflicting reconfiguration applies — the unit is free after it.
@@ -455,7 +455,7 @@ pub struct SegmentMutationScheduled {
     pub segment_id: SegmentId,
     /// The operations being performed (same as request, possibly normalized).
     pub operations: Vec<SegmentOp>,
-    /// (#174) Operations the server's accept-gate rejected because they
+    /// Operations the server's accept-gate rejected because they
     /// targeted a unit with a pending reconfiguration: `(original op index,
     /// retry_after_tick)`. These ops are **skipped at apply** and reported as
     /// `AppliedSegmentMutation::operation_failures` (best-effort apply); the
@@ -467,7 +467,7 @@ pub struct SegmentMutationScheduled {
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
     /// Tick when all clients apply the mutation. At the earliest
-    /// `accepted_at_tick + min_apply_latency` (the GH #172 lead-time
+    /// `accepted_at_tick + min_apply_latency` (the lead-time
     /// floor, default 3); further in the future for a larger configured
     /// floor or per-mutation delay.
     pub apply_at_tick: Ticks,
@@ -1436,7 +1436,7 @@ mod tests {
         }
     }
 
-    /// (#172 P2) End-to-end guard for the SOLE production scheduled-apply
+    /// End-to-end guard for the SOLE production scheduled-apply
     /// path. `apply_wire_segment_batch` is the shared server+client wire
     /// executor; it must drive core's commit under the SCHEDULED op-context
     /// (`SpatialSim::commit_segment_batch_paired_scheduled`) so a wire
@@ -1534,7 +1534,7 @@ mod tests {
         );
     }
 
-    /// (#174) The shared wire executor skips each `reconfig_rejected` op (a unit
+    /// The shared wire executor skips each `reconfig_rejected` op (a unit
     /// mid-reconfiguration, decided by the server's accept-gate) and reports it
     /// as a per-op failure, while the rest of the batch applies (best-effort).
     /// Server + client call this same function with the wire-carried set, so the

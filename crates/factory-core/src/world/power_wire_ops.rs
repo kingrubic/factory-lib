@@ -227,7 +227,7 @@ pub enum PowerTopologyOp {
 }
 
 impl PowerTopologyOp {
-    /// Classify this world-tier op into its apply-latency lane (#186) — the
+    /// Classify this world-tier op into its apply-latency lane — the
     /// world-power-topology sibling of
     /// [`SegmentOp::latency_class`](crate::world::SegmentOp::latency_class).
     ///
@@ -246,7 +246,7 @@ impl PowerTopologyOp {
     /// `drain_active_power_buffer_checked` (used by the wire apply for an
     /// `External` ref): it compares the ref's generation against the live slot
     /// generation and **skips** the debit on a mismatch — the world-tier analog
-    /// of the segment tier's #119 station-generation gate, needed here because
+    /// of the segment tier's station-generation gate, needed here because
     /// `resolve_apb` resolves by index alone. Best-effort clamping is a second
     /// line of defense: a freshly-`Add`ed buffer starts at `charge = 0` (it is
     /// filled only later, in the core tick's `fill_active_power_buffers`, after

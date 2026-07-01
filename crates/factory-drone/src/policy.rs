@@ -59,7 +59,7 @@ pub const MAX_DRONE_PIPELINE_DELAY: Ticks = NETWORK_DEMAND_EXPIRY_TICKS;
 /// config — pick a different value at construction via
 /// [`SpatialSim::with_pipeline_delay`](crate::SpatialSim::with_pipeline_delay);
 /// there is no runtime setter. The mutation-lead-time floor
-/// (`min_apply_latency ≥ drone_pipeline_delay + 2`, GH #172) is derived
+/// (`min_apply_latency ≥ drone_pipeline_delay + 2`) is derived
 /// from this at the server/spatial pairing ctor.
 pub const DEFAULT_DRONE_PIPELINE_DELAY: Ticks = 1;
 

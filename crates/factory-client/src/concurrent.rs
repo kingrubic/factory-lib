@@ -311,7 +311,7 @@ impl ConcurrentNetworkedClient {
                         applied.clone(),
                     )));
                 }
-                // GH #189 G2c: mirror the bare-client ghost-applied drain +
+                // Mirror the bare-client ghost-applied drain +
                 // placeholder teardown. The placeholder drop needs `services`,
                 // so take the services write lock (sim-before-services order)
                 // only when there are ghost applies — keeps the hot
@@ -337,7 +337,7 @@ impl ConcurrentNetworkedClient {
                         registries
                             .pending_ghost_constructions
                             .drop_by_handle(applied.handle);
-                        // GH #189 G2c: id_mappings cross-check deferred — per-world spatial checksum is the backstop (no cross-batch ghost refs in G2)
+                        // id_mappings cross-check deferred — per-world spatial checksum is the backstop
                         outputs.push(ClientOutput::GhostMutationApplied(Box::new(
                             applied.clone(),
                         )));
@@ -429,8 +429,8 @@ impl ConcurrentNetworkedClient {
                 if tag != crate::SPATIAL_ADDON_TAG {
                     return vec![];
                 }
-                // Decode the tag-0 `SpatialAddonScheduled` wrapper (GH #189
-                // G2a) and route per family, mirroring the bare client's
+                // Decode the tag-0 `SpatialAddonScheduled` wrapper and route
+                // per family, mirroring the bare client's
                 // `apply_addon_scheduled`. The segment arm is sim-mutex only;
                 // the ghost arm also needs the services write lock for the
                 // placeholder rebind (sim-before-services order).
@@ -590,15 +590,15 @@ impl ConcurrentNetworkedClient {
                             // bundle — it references pre-resync state
                             // (mirrors `NetworkedClient::handle_resync_complete`).
                             sim_state.pending_drone_ingest = None;
-                            // GH #164 carrier: clear the paired capacity stash too.
+                            // Clear the paired capacity stash too.
                             sim_state.pending_capacity_updates = None;
-                            // GH #180 carrier: and the paired eviction stash —
+                            // And the paired eviction stash —
                             // a stale pre-resync eviction must not survive a
                             // Full resync (it would scrub a freshly-resynced
                             // same-`StationRef` row). Mirrors the bare
                             // `NetworkedClient::handle_resync_complete`.
                             sim_state.pending_supplier_evictions = None;
-                            // GH #189 / #200: drop the stashed ghost-event and
+                            // Drop the stashed ghost-event and
                             // cargo-drop notifications too — both are pre-resync
                             // and the resync carriers rebuild the relevant state
                             // (matches the bare `handle_resync_complete`).

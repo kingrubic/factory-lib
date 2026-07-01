@@ -117,7 +117,7 @@ pub enum ServerInput {
         request: WorldMutationRequest,
     },
     /// Client requests an addon-tier mutation — the generic inbound wire
-    /// surface (#182 P2). `payload` is the rkyv-encoded typed addon request
+    /// surface. `payload` is the rkyv-encoded typed addon request
     /// (at N=1 a `factory_drone::mutation::SpatialSegmentMutationRequest`
     /// for the spatial addon, `tag` 0 — the wire surface for
     /// [`factory_drone::mutation::SpatialSegmentOp::SetStationDroneCount`]).
@@ -231,7 +231,7 @@ pub enum ServerOutput {
         world_checksums: Arc<[(WorldId, u64)]>,
     },
     /// Per-tick addon envelope, paired with [`Self::SendTick`] — the
-    /// generic per-tick wire frame (#182 P2). Emitted **immediately
+    /// generic per-tick wire frame. Emitted **immediately
     /// before** the recipient's `SendTick` for the same `tick` so the
     /// client applies the addon's per-tick outputs (at N=1 the spatial
     /// `SpatialTick`'s drone outputs — enqueue flight events / queue
@@ -270,7 +270,7 @@ pub enum ServerOutput {
         scheduled: WorldMutationScheduled,
     },
     /// Broadcast a scheduled addon-tier mutation — the generic outbound
-    /// schedule broadcast (#182 P2). Parallel to
+    /// schedule broadcast. Parallel to
     /// [`Self::BroadcastSegmentMutationScheduled`] for the addon wire
     /// family. `recipients` is pre-filtered by the segment's owning world
     /// against each client's `assigned_worlds` (same filter as the
@@ -310,7 +310,7 @@ pub enum ServerOutput {
         recipients: Vec<ClientHandle>,
         cancelled: Cancelled,
     },
-    /// Broadcast an **advisory** dimensional-pool delta (#198 D3) — the changed
+    /// Broadcast an **advisory** dimensional-pool delta — the changed
     /// `{buckets, caps}` since the last flush. The pool is universe-scoped, so
     /// this is universally addressed to every connected client (no per-world
     /// filter; same recipient policy as
@@ -324,7 +324,7 @@ pub enum ServerOutput {
         recipients: Vec<ClientHandle>,
         payload: Vec<u8>,
     },
-    /// Per-client **full** dimensional-pool snapshot (#198 D3) — the advisory
+    /// Per-client **full** dimensional-pool snapshot — the advisory
     /// `{buckets, caps}` in full, emitted immediately after
     /// [`Self::SendUniverseContext`] at welcome / full-resync so a late-joiner
     /// starts from the authoritative universe-wide aggregate. The endpoint
@@ -367,7 +367,7 @@ pub enum ServerOutput {
     },
     /// Universe-tier addon boot/replace payload, paired with
     /// [`Self::SendUniverseContext`] — the generic universe-tier resync
-    /// frame (#182 P2). Emitted **immediately before** the recipient's
+    /// frame. Emitted **immediately before** the recipient's
     /// `SendUniverseContext` at welcome and full-resync (uniform
     /// addon-then-core emit order). The two appliers touch disjoint
     /// `Universe` fields so universe state is order-independent;
@@ -394,8 +394,8 @@ pub enum ServerOutput {
         bundle: Box<WorldSnapshotBundle>,
     },
     /// Per-world addon resync payload, paired with
-    /// [`Self::SendWorldSnapshot`] — the generic per-world resync frame
-    /// (#182 P2). Emitted **immediately before** the recipient's
+    /// [`Self::SendWorldSnapshot`] — the generic per-world resync frame.
+    /// Emitted **immediately before** the recipient's
     /// `SendWorldSnapshot` for the same `world` (uniform addon-then-core
     /// emit order). Addon-first is **load-bearing** here: the client
     /// stashes this frame (keyed by `(world, tag)`) on
@@ -446,7 +446,7 @@ pub enum ServerOutput {
         rejection: WorldMutationRejected,
     },
     /// Reject an addon-tier mutation request — the generic schedule-time
-    /// reject (#182 P2; sent only to the originating client). Mirrors
+    /// reject (sent only to the originating client). Mirrors
     /// [`Self::RejectMutation`] for the addon wire family. `payload` is the
     /// rkyv-encoded typed rejection (at N=1
     /// `factory_drone::mutation::SpatialSegmentMutationRejected`, tag 0).
@@ -502,7 +502,7 @@ struct ClientState {
     acked_tick: Ticks,
     /// Drift detection sync state.
     sync_state: ClientSyncState,
-    /// Worlds this client is still MATERIALIZING (GH #164 carrier): a
+    /// Worlds this client is still MATERIALIZING: a
     /// world W maps to the `at_tick` of the per-world snapshot bundle the
     /// server composed for it. Until the client's deterministic clock reaches
     /// `at_tick` it has not applied W's bundle and cannot regenerate W's
@@ -586,7 +586,7 @@ enum HandleFamily {
     /// `next_server_handle_seq`); the family discriminator is what
     /// `cancel_scheduled` dispatches on to pick the right pending map.
     SpatialSegment,
-    /// Ghost-tier (construction) mutation lifecycle (GH #189 G2). Holds
+    /// Ghost-tier (construction) mutation lifecycle. Holds
     /// the handle for entries in `pending_ghost_mutations` and the
     /// corresponding cancel / apply transitions. Shares the single handle
     /// allocator with the other families; the discriminator routes
@@ -628,11 +628,11 @@ enum HandleIndexEntry {
         applied_at_tick: Ticks,
         originator: Option<ClientHandle>,
     },
-    /// A ghost-tier mutation applied (GH #189 G2/G3b). Server-internal terminal
+    /// A ghost-tier mutation applied. Server-internal terminal
     /// marker carrying the allocated [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings)
-    /// (GH #189 G3b — a `factory-drone` type, **not** the wire-visible
-    /// `factory_protocol::AppliedMappings`, so `factory_protocol::PROTOCOL_VERSION`
-    /// stays 40). The ghost cross-batch resolver
+    /// (a `factory-drone` type, **not** the wire-visible
+    /// `factory_protocol::AppliedMappings`, so it needs no
+    /// `factory_protocol::PROTOCOL_VERSION` bump). The ghost cross-batch resolver
     /// (`factory_drone::mutation::resolve_ghost_cross_batch_refs`) projects these
     /// for a `PendingInScheduled` ref via the [`GhostHandleIndexView`] adapter;
     /// the spatial resync reships them in
@@ -729,8 +729,8 @@ struct ScheduledSpatialMutation {
     owning_world: WorldId,
 }
 
-/// A ghost-tier mutation accepted by the server and awaiting apply
-/// (GH #189 G2). Parallel to [`ScheduledSpatialMutation`] for the ghost
+/// A ghost-tier mutation accepted by the server and awaiting apply.
+/// Parallel to [`ScheduledSpatialMutation`] for the ghost
 /// wire family. The wire payload is reshipped verbatim in
 /// [`ServerOutput::BroadcastAddonScheduled`] (wrapped as
 /// `SpatialAddonScheduled::Ghost`) and re-applied at `apply_at_tick` via
@@ -739,7 +739,7 @@ struct ScheduledSpatialMutation {
 struct ScheduledGhostMutation {
     /// Wire payload reshipped on broadcast and re-applied at `apply_at_tick`.
     wire: factory_drone::mutation::GhostMutationScheduled,
-    /// Originating client (always `Some` in G2 — ghost requests are
+    /// Originating client (always `Some` — ghost requests are
     /// client-origin). Read by [`ServerSubsystem::find_handle_originator`]
     /// for the wire-cancel originator-ownership gate + disconnect cleanup.
     originator: Option<ClientHandle>,
@@ -781,11 +781,11 @@ pub enum ScheduleError {
         current_tick: Ticks,
         requested_delay: Ticks,
     },
-    /// (#172 P2) A scheduled batch retypes a station slot via a cross-batch
+    /// A scheduled batch retypes a station slot via a cross-batch
     /// (`PendingInScheduled`) reference. The referenced station may not exist
     /// yet at this batch's accept tick, so the supplier reconfiguration lock
     /// cannot be installed before the drain window opens — leaving a dispatch
-    /// window the P2 install can't cover. Rejected; schedule the station's
+    /// window the reconfiguration-lock install can't cover. Rejected; schedule the station's
     /// creation and its reconfiguration in separate batches (the creator
     /// applies first, then the reconfig references it as `External`). A future
     /// phase that installs at creator-resolve time may lift this.
@@ -886,7 +886,7 @@ pub struct ServerSubsystem {
     /// `assigned_worlds`).
     pending_spatial_segment_mutations: BTreeMap<Ticks, Vec<ScheduledSpatialMutation>>,
     /// Ghost-tier (construction) mutations queued for future application,
-    /// keyed by apply tick (GH #189 G2). Parallel to
+    /// keyed by apply tick. Parallel to
     /// [`Self::pending_spatial_segment_mutations`] for the ghost wire
     /// family (`factory_drone::mutation::GhostOp`). Drained in the same
     /// pre-tick slot via `apply_pending_ghost_mutations_impl`, slotted
@@ -916,7 +916,7 @@ pub struct ServerSubsystem {
     /// deeper redesign (multi-slot target queue, RTT-observed
     /// per-batch floors — multiplayer.md open question #2).
     ///
-    /// **The #186 phase-2 `Immediate` segment lane does NOT reopen this.**
+    /// **The `Immediate` segment lane does NOT reopen this.**
     /// `UpdateResearchBlocked` is a **universe-tier** mutation; its pipeline
     /// keeps this single fixed floor untouched, so its guard holds. The
     /// `Immediate` lane ([`IMMEDIATE_APPLY_LATENCY`], via
@@ -930,7 +930,7 @@ pub struct ServerSubsystem {
     /// handles — no tier guard depends on a global cross-family apply order, and
     /// each op's target is generation-gated at apply against slot reuse
     /// (the segment storage ops via the storage-id `is_valid`/generation gate,
-    /// the same family as the #119 station-generation defense; the drain via
+    /// the same family as the station-generation defense; the drain via
     /// `drain_active_power_buffer_checked`'s buffer-generation gate). See
     /// `docs/claude/out-of-band-consumers.md` §3.2.
     min_apply_latency: Ticks,
@@ -968,17 +968,17 @@ pub struct ServerSubsystem {
     /// stale drop). `None` whenever no op is in flight (the steady
     /// state).
     pending_research_bitmap_target: Option<factory_core::utils::PackedBitmap>,
-    /// **Construction-bridge linkage** (GH #189): the born-config `Add`
+    /// **Construction-bridge linkage**: the born-config `Add`
     /// handle the bridge scheduled for each building ghost → that ghost's
     /// [`GhostId`]. The bridge inserts an entry when it schedules the `Add`
     /// (build-completion) and removes it when that handle applies (Part B:
     /// success → tear the ghost down). **Server-only, transient** — never
     /// saved or hashed (clients don't have it; they learn the link via the
     /// broadcast `GhostCommitting` and tear down by the same handle-match).
-    /// Rebuilt from the durable ghosts on a server restart (re-drive); see
-    /// GH #189's restart-safety design.
+    /// Rebuilding it from the durable ghosts on a server restart (re-drive)
+    /// is deferred to #197.
     ghost_add_handles: HashMap<ScheduledMutationHandle, factory_drone::GhostId>,
-    /// (#198 D2) The out-of-band dimensional-storage subsystem: the pool ledger,
+    /// The out-of-band dimensional-storage subsystem: the pool ledger,
     /// the endpoint registry, and the pending-settle handles. Owned here —
     /// alongside the scheduling/correlation state it is tightly coupled to (cf.
     /// `ghost_add_handles`) — rather than on `DedicatedServer`, so `factory-host`
@@ -987,7 +987,7 @@ pub struct ServerSubsystem {
     /// without threading a new `ServerView`/addon field. Inert until the embedder
     /// registers endpoints. **Server-only, advisory** — off the lockstep wire;
     /// the endpoint-storage deltas it schedules ride the existing segment-mutation
-    /// broadcast. A client mirror is GH #198 D3.
+    /// broadcast. A client mirror is the thin `DimensionalPoolMirror`.
     dimensional: DimensionalStorage,
 }
 
@@ -1009,7 +1009,7 @@ pub struct ServerView<'a> {
     /// spatial/drone driver disjointly alongside `universe`/`server`.
     /// Threaded from `DedicatedServer::spatial` (server-mode) or the
     /// `factory-host` listen-host's owned `SpatialSim`, wrapped at
-    /// [`ServerView::new`] (#182 P2). The tick path and wire fan-out go
+    /// [`ServerView::new`]. The tick path and wire fan-out go
     /// through this collection's methods rather than naming `SpatialSim`
     /// directly — the N=1 stand-in for the eventual macro-generated
     /// addon set.
@@ -1018,7 +1018,7 @@ pub struct ServerView<'a> {
 
 /// The server-side addon collection: a **borrowing view** over the
 /// embedder's registered addon(s), quarantining the concrete addon
-/// type(s) out of the server's tick loop and wire fan-out (#182 P2).
+/// type(s) out of the server's tick loop and wire fan-out.
 ///
 /// At N=1 it borrows the single paired [`SpatialSim`]. Constructed at the
 /// [`ServerView::new`] boundary from a `&mut SpatialSim` (so the
@@ -1027,7 +1027,7 @@ pub struct ServerView<'a> {
 /// ripple). The wire-produce methods (per-tick fan-out, resync builders)
 /// live here as the thin typed layer; `execute_tick_impl` and the
 /// per-client emit loop call them via generic addon frames and never name
-/// `SpatialSim`. The eventual P4 `compose_addons!` macro generates the
+/// `SpatialSim`. The eventual `compose_addons!` macro generates the
 /// N-addon equivalent of this view.
 pub struct ServerAddons<'a> {
     spatial: &'a mut SpatialSim,
@@ -1041,7 +1041,7 @@ impl<'a> ServerAddons<'a> {
 
     /// The per-tick `&mut [&mut dyn Addon]` slice the
     /// [`factory_composition::CompositionDriver`] ticks. At N=1 a
-    /// single-element array over the paired spatial driver; the P4 macro
+    /// single-element array over the paired spatial driver; the eventual macro
     /// grows this to the full registered set (disjoint-field borrows).
     fn tick_slice(&mut self) -> [&mut dyn factory_composition::Addon; 1] {
         [self.spatial]
@@ -1073,7 +1073,7 @@ impl<'a> ServerAddons<'a> {
     /// the addon or its wire types.
     ///
     /// At N=1 each client gets exactly one frame (the spatial `SpatialTick`,
-    /// tag 0). The per-client `Vec` is written for N so the P4 multi-addon
+    /// tag 0). The per-client `Vec` is written for N so the eventual multi-addon
     /// fold is a no-op extension (one frame per registered in-band addon, in
     /// registration order).
     #[allow(clippy::too_many_arguments)] // per-tick frame encoder threads many
@@ -1089,21 +1089,21 @@ impl<'a> ServerAddons<'a> {
         world_hashes: &BTreeMap<WorldId, u64>,
         construction_buckets: &BTreeMap<WorldId, Arc<[factory_drone::ConstructionEvent]>>,
     ) -> BTreeMap<ClientHandle, Vec<(AddonTag, AlignedVec)>> {
-        // Recover this tick's drone outputs + the GH #164 capacity batch
+        // Recover this tick's drone outputs + the capacity batch
         // (the non-projected scratch) and the per-world live-member-network
         // index for the per-client complement filter below.
         let network_outputs = self.spatial.take_outputs();
         let capacity_updates = self.spatial.take_capacity_updates();
-        // GH #180 eviction carrier: this tick's removed suppliers, for the
+        // Eviction carrier: this tick's removed suppliers, for the
         // per-client complement filter below (the removal dual of
         // `capacity_updates`).
         let evicted_suppliers = self.spatial.take_supplier_evictions();
-        // #200 cargo-bounce carriers: this tick's PUSH carry-home redirects
+        // Cargo-bounce carriers: this tick's PUSH carry-home redirects
         // (ride the per-world drone-outputs lane) and observational
         // cargo-drop notifications (ride `SpatialTick.cargo_dropped`).
         let bounced_redeposits = self.spatial.take_bounced_redeposits();
         let cargo_dropped = self.spatial.take_cargo_dropped();
-        // #200 P2 withdraw-bounce sweeps: this tick's server-authoritative
+        // Withdraw-bounce sweeps: this tick's server-authoritative
         // sweeps of a paired pending `PortDeposit` when a supplier withdraw
         // bounced (ride the per-world drone-outputs lane, bucketed by
         // `demander_seg`'s world — the `bounced_redeposits` precedent).
@@ -1151,7 +1151,7 @@ impl<'a> ServerAddons<'a> {
             .map(|(w, v)| (w, Arc::<[_]>::from(v)))
             .collect();
 
-        // Per-world bucketing for the ghost-wire applied results (GH #189 G2),
+        // Per-world bucketing for the ghost-wire applied results,
         // mirroring `spatial_buckets`. The ghost request is world-scoped, so
         // the bucket key is the applied mutation's own `world_id` directly (no
         // segment→world resolution).
@@ -1178,7 +1178,7 @@ impl<'a> ServerAddons<'a> {
             &withdraw_sweeps,
         );
 
-        // #200 cargo-drop carrier: bucket the observational notifications by
+        // Cargo-drop carrier: bucket the observational notifications by
         // the owner station's world (carried on each `CargoDropped`), same
         // per-world Arc-bucket shape as `construction_buckets`.
         let cargo_dropped_buckets: BTreeMap<WorldId, Arc<[factory_drone::CargoDropped]>> = {
@@ -1235,12 +1235,12 @@ impl<'a> ServerAddons<'a> {
             let construction_for_client: Arc<[factory_drone::ConstructionEvent]> =
                 arc_for_assigned_worlds(construction_buckets, &state.assigned_worlds);
 
-            // Per-client ghost-mutation applies (GH #189 G2), same per-world
+            // Per-client ghost-mutation applies, same per-world
             // bucket/filter shape as the spatial mutations.
             let ghost_for_client: Arc<[factory_drone::mutation::AppliedGhostMutation]> =
                 arc_for_assigned_worlds(&ghost_buckets, &state.assigned_worlds);
 
-            // Per-client cargo-drop notifications (#200), same per-world
+            // Per-client cargo-drop notifications, same per-world
             // bucket/filter shape as the construction events.
             let cargo_dropped_for_client: Arc<[factory_drone::CargoDropped]> =
                 arc_for_assigned_worlds(&cargo_dropped_buckets, &state.assigned_worlds);
@@ -1266,8 +1266,8 @@ impl<'a> ServerAddons<'a> {
 
     /// Decode a generic inbound addon mutation frame and route it by `tag`
     /// to the typed validate/schedule path — the thin-layer counterpart of
-    /// `encode_per_client_tick_frames` for [`ServerInput::ClientAddonMutation`]
-    /// (#182 P2). At N=1 only the spatial addon (tag 0) is registered; its
+    /// `encode_per_client_tick_frames` for [`ServerInput::ClientAddonMutation`].
+    /// At N=1 only the spatial addon (tag 0) is registered; its
     /// payload is a `SpatialSegmentMutationRequest`. A malformed payload or
     /// an unregistered tag is dropped (logged) rather than panicking — a
     /// hostile/garbled client must not crash the authoritative server. The
@@ -1310,10 +1310,9 @@ impl<'a> ServerAddons<'a> {
 /// Lower bound on `min_apply_latency` for scheduled mutations — a conservative
 /// generic scheduled-op lead, kept at `drone_pipeline_delay + 2`.
 ///
-/// The value was originally the install lead the #172 P2-b drone-scheduler
-/// reconfiguration lock needed; #200 P2b removed that gate (a mid-flight
-/// supply-slot retype is now caught by the withdraw-bounce backstop, not
-/// suppressed ahead of time), so the floor no longer serves a lock. It is
+/// The floor serves no drone-scheduler reconfiguration lock: a mid-flight
+/// supply-slot retype is caught by the withdraw-bounce backstop, not
+/// suppressed ahead of time. It is
 /// **kept at `D + 2` by choice** as a single conservative scalar over *all*
 /// `Scheduled` ops: every *current* op is correct at `1` (lockstep/cancel are
 /// satisfied at `1`; the drone reservation runs on the `drone_pipeline_delay`
@@ -1327,26 +1326,25 @@ pub const fn min_apply_latency_floor(drone_pipeline_delay: Ticks) -> Ticks {
 
 /// Default `min_apply_latency` for a server / listen-host paired with a
 /// default-delay [`SpatialSim`]: the [`min_apply_latency_floor`] for
-/// [`factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY`]. Raised from
-/// 1 (pre-#172) so the default authoritative server satisfies the
-/// lockout floor; single-player's synchronous-mutation feel is restored
-/// by the deferred eager-visual-apply overlay (GH #176), not by a
-/// sub-floor latency.
+/// [`factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY`]. This sits above
+/// 1 so the default authoritative server satisfies the
+/// lockout floor; single-player's synchronous-mutation feel is restored at
+/// the render layer by the overlay, not by a sub-floor latency.
 pub const DEFAULT_MIN_APPLY_LATENCY: Ticks =
     min_apply_latency_floor(factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY);
 
-/// Apply latency for an [`LatencyClass::Immediate`] segment batch (#186
-/// phase 2) — the irreducible **lockstep-delivery floor**.
+/// Apply latency for an [`LatencyClass::Immediate`] segment batch — the
+/// irreducible **lockstep-delivery floor**.
 ///
-/// `1` is exactly the pre-#172 `min_apply_latency` default: a mutation
+/// `1` is the lockstep-delivery minimum: a mutation
 /// accepted at tick `T` is broadcast in `T`'s stream and applied by every
 /// peer at `T + 1`, and the apply drain already requires
 /// `apply_at_tick >= current_tick + 1` (the field invariant on
-/// `ServerSubsystem::min_apply_latency`). The #172 raise to
-/// `drone_pipeline_delay + 2` was **purely** for reconfiguration-drain safety
+/// `ServerSubsystem::min_apply_latency`). The `drone_pipeline_delay + 2`
+/// floor is **purely** for reconfiguration-drain safety
 /// (a mid-flight slot retype, [`min_apply_latency_floor`]) — a guarantee an
 /// `Immediate` best-effort consumption op needs none of (it neither retypes
-/// nor reserves, and is #119-generation-gated against a racing removal). So
+/// nor reserves, and is generation-gated against a racing removal). So
 /// it rides the original, lockstep-proven floor while `Scheduled` ops keep
 /// the drone floor. See `docs/claude/out-of-band-consumers.md` §3.
 ///
@@ -1354,7 +1352,7 @@ pub const DEFAULT_MIN_APPLY_LATENCY: Ticks =
 /// ≪ the reconfiguration floor); that RTT-observed variant is deferred.
 pub const IMMEDIATE_APPLY_LATENCY: Ticks = 1;
 
-/// The apply-latency floor for a segment batch, by its op set (#186 phase 2).
+/// The apply-latency floor for a segment batch, by its op set.
 ///
 /// Returns [`IMMEDIATE_APPLY_LATENCY`] iff the batch is **non-empty and every
 /// op is [`LatencyClass::Immediate`]** — a mixed batch (any `Scheduled` op)
@@ -1376,8 +1374,8 @@ fn segment_batch_floor(ops: &[SegmentOp], scheduled_floor: Ticks) -> Ticks {
     }
 }
 
-/// The apply-latency floor for a **world-power-topology** batch, by its op set
-/// (#186) — the world-tier sibling of [`segment_batch_floor`].
+/// The apply-latency floor for a **world-power-topology** batch, by its op
+/// set — the world-tier sibling of [`segment_batch_floor`].
 ///
 /// Returns [`IMMEDIATE_APPLY_LATENCY`] iff the batch is **non-empty and every
 /// op is [`LatencyClass::Immediate`]** ([`PowerTopologyOp::latency_class`]) —
@@ -1390,7 +1388,7 @@ fn segment_batch_floor(ops: &[SegmentOp], scheduled_floor: Ticks) -> Ticks {
 /// schedule-order = apply-order still holds. The drain is best-effort, clamped,
 /// and reserve-free; a stale-but-reused buffer slot is caught at apply by
 /// `drain_active_power_buffer_checked`'s generation gate (the world-tier analog
-/// of the #119 station-generation gate). Only **server-origin** world batches
+/// of the station-generation gate). Only **server-origin** world batches
 /// (`schedule_server_power_topology`) ride this lane; client/player-origin
 /// world mutations keep the full floor (the out-of-band combat consumer that
 /// motivates the lane is server-origin). See [`PowerTopologyOp::latency_class`].
@@ -1407,7 +1405,7 @@ fn world_batch_floor(ops: &[PowerTopologyOp], scheduled_floor: Ticks) -> Ticks {
 }
 
 /// Panics if `min_apply_latency` is below the [`min_apply_latency_floor`]
-/// for `drone_pipeline_delay` (the GH #172 lead-time contract). Called at
+/// for `drone_pipeline_delay` (the lead-time contract). Called at
 /// every server/spatial pairing ctor (fresh, restored, or custom-delay
 /// spatial) AND at every [`ServerView::new`] — the choke point for every
 /// tick/apply (the sole path to `execute_tick_impl`). So the invariant is
@@ -1444,7 +1442,7 @@ pub struct DedicatedServer {
 
 impl DedicatedServer {
     /// Creates a new dedicated server with the given universe and the
-    /// [`DEFAULT_MIN_APPLY_LATENCY`] floor (the GH #172 lead-time floor
+    /// [`DEFAULT_MIN_APPLY_LATENCY`] floor (the lead-time floor
     /// for the default `drone_pipeline_delay`; pairs with a fresh
     /// default-delay [`SpatialSim`]).
     pub fn new(universe: Universe) -> Self {
@@ -1470,7 +1468,7 @@ impl DedicatedServer {
     ///
     /// Panics if `min_apply_latency == 0` (the drain at `current_tick +
     /// 1` would never revisit `current_tick`, stranding scheduled
-    /// mutations forever), or if it is below the GH #172 lead-time floor
+    /// mutations forever), or if it is below the lead-time floor
     /// for the paired spatial's `drone_pipeline_delay` (see
     /// [`assert_mutation_lead_time_floor`]). This ctor pairs a fresh
     /// default-delay [`SpatialSim`]; use
@@ -1482,7 +1480,7 @@ impl DedicatedServer {
 
     /// Base pairing ctor: pairs `universe` + `min_apply_latency` with an
     /// explicit (possibly custom-delay or snapshot-restored)
-    /// [`SpatialSim`]. The GH #172 lead-time floor is asserted here
+    /// [`SpatialSim`]. The lead-time floor is asserted here
     /// against `spatial.drone_pipeline_delay()`, so a restored spatial
     /// whose `drone_pipeline_delay` differs from the default re-validates
     /// the invariant at the pairing — not only at first construction.
@@ -1536,8 +1534,8 @@ impl DedicatedServer {
     }
 
     /// Returns a transient `ServerView` bundling `&mut Universe` with the
-    /// sidecar. Routes through [`ServerView::new`] so the GH #172
-    /// lead-time floor is re-validated against the current
+    /// sidecar. Routes through [`ServerView::new`] so the lead-time
+    /// floor is re-validated against the current
     /// `drone_pipeline_delay` on every `ServerView` construction — i.e.
     /// before every tick/apply (catching a post-construction
     /// snapshot/restore that drifted the delay via [`Self::spatial_mut`]).
@@ -1577,7 +1575,7 @@ impl DedicatedServer {
     /// off-contract.** [`SpatialSim::apply_spatial_snapshot`] /
     /// [`SpatialSim::apply_spatial_universe_context`] REPLACE-apply
     /// `drone_pipeline_delay`, which can drift it above what this server's
-    /// `min_apply_latency` was floored against (the GH #172 lead-time
+    /// `min_apply_latency` was floored against (the lead-time
     /// contract). A raw restore here does **not** re-check the floor — the
     /// violation only surfaces at the next [`ServerView::new`] (the next
     /// tick). Use [`Self::restore_spatial_snapshot`] /
@@ -1587,8 +1585,8 @@ impl DedicatedServer {
         &mut self.spatial
     }
 
-    /// Returns a reference to the out-of-band [`DimensionalStorage`] subsystem
-    /// (GH #198 D2) — the pool ledger + endpoint registry. The embedder reads
+    /// Returns a reference to the out-of-band [`DimensionalStorage`]
+    /// subsystem — the pool ledger + endpoint registry. The embedder reads
     /// pool balances/caps through this; the per-tick reconcile is driven
     /// internally by `run_dimensional_bridge`.
     pub fn dimensional(&self) -> &DimensionalStorage {
@@ -1603,7 +1601,7 @@ impl DedicatedServer {
     }
 
     /// Restore the out-of-band [`DimensionalStorage`] subsystem from a blob
-    /// produced by [`DimensionalStorage::to_save_bytes`] (GH #198 D3) — the
+    /// produced by [`DimensionalStorage::to_save_bytes`] — the
     /// **parallel save artifact** the embedder persists alongside the core save
     /// (`spatial().to_save_bytes(universe())`). REPLACE-applies the whole
     /// subsystem; call after restoring the core universe + spatial state.
@@ -1618,7 +1616,7 @@ impl DedicatedServer {
     }
 
     /// Restores the paired spatial driver from a [`SpatialSnapshot`],
-    /// re-asserting the GH #172 lead-time floor (`min_apply_latency ≥
+    /// re-asserting the lead-time floor (`min_apply_latency ≥
     /// drone_pipeline_delay + 2`) against the snapshot's *effective*
     /// (clamped) `drone_pipeline_delay` **before** swapping state.
     ///
@@ -1646,7 +1644,7 @@ impl DedicatedServer {
     }
 
     /// Restores the drone/spatial universe-tier half from a
-    /// [`SpatialUniverseContext`], re-asserting the GH #172 lead-time floor
+    /// [`SpatialUniverseContext`], re-asserting the lead-time floor
     /// against the context's *effective* (clamped) `drone_pipeline_delay`
     /// **before** swapping state. The universe-context sibling of
     /// [`Self::restore_spatial_snapshot`]; see there for the contract.
@@ -1869,7 +1867,7 @@ impl ServerSubsystem {
     /// Constructs a bare `ServerSubsystem` sidecar (no `Universe`
     /// ownership) with the [`DEFAULT_MIN_APPLY_LATENCY`] floor. Used by
     /// `factory-host::ListenHost` which owns the shared `SimHost`
-    /// externally. The default satisfies the GH #172 lead-time floor for
+    /// externally. The default satisfies the lead-time floor for
     /// a default-delay [`SpatialSim`], so the bare subsystem pairs cleanly
     /// at [`ServerView::new`] (a latency-1 default would always panic the
     /// `ServerView::new` floor assert once paired with any
@@ -1909,7 +1907,7 @@ impl ServerSubsystem {
         }
     }
 
-    /// The out-of-band [`DimensionalStorage`] subsystem (#198) — the
+    /// The out-of-band [`DimensionalStorage`] subsystem — the
     /// authoritative pool ledger + endpoint registry. Read pool balances/caps
     /// through this. `factory-host::ListenHost` exposes it as the local
     /// client's pool view (the shared-memory local client reads the
@@ -1944,7 +1942,7 @@ impl ServerSubsystem {
     /// Returns the latency floor in ticks (the configured
     /// `min_apply_latency`). `new_bare` defaults to
     /// [`DEFAULT_MIN_APPLY_LATENCY`] (= `drone_pipeline_delay + 2` = 3);
-    /// the GH #172 lead-time floor (`>= drone_pipeline_delay + 2`) is
+    /// the lead-time floor (`>= drone_pipeline_delay + 2`) is
     /// asserted at the server/spatial pairing, and
     /// `new_bare_with_min_apply_latency` still panics on `0`.
     pub fn effective_floor(&self) -> Ticks {
@@ -2007,7 +2005,7 @@ impl ServerSubsystem {
         }
 
         let current = universe.current_tick();
-        // #186 phase 2: an all-`Immediate` server-origin batch (e.g. a combat
+        // An all-`Immediate` server-origin batch (e.g. a combat
         // turret's ammo/energy consumption) may apply at the lockstep floor;
         // the caller's `delay` is still honored if larger. A mixed/`Scheduled`
         // batch keeps the reconfiguration floor.
@@ -2029,11 +2027,11 @@ impl ServerSubsystem {
         let handle = self.allocate_handle();
         let origin = ScheduledMutationOrigin::Server;
 
-        // (#172 P2) Install supplier reconfiguration locks for any slot retype
+        // Install supplier reconfiguration locks for any slot retype
         // in this batch BEFORE it is stored/broadcast. A cross-batch
         // (`PendingInScheduled`) retype ref rejects the schedule (the reject
         // precedes any install, so nothing leaks). Server-origin mutations
-        // bypass the #174 player accept-gate (the server is authoritative), so
+        // bypass the player accept-gate (the server is authoritative), so
         // there are no reconfiguration-rejected ops here.
         if install_reconfig_locks_for_batch(
             universe,
@@ -2105,7 +2103,7 @@ impl ServerSubsystem {
         }
 
         let current = universe.current_tick();
-        // #186: an all-`Immediate` world batch (best-effort
+        // An all-`Immediate` world batch (best-effort
         // `DrainActivePowerBuffer` — a turret draining its active power buffer)
         // rides the lockstep floor; any topology op pulls it onto the
         // reconfiguration floor. The caller-requested `delay` still wins when
@@ -2339,11 +2337,11 @@ impl ServerSubsystem {
         };
     }
 
-    /// Transitions a ghost-tier entry from `Scheduled` to `AppliedGhost`
-    /// (GH #189 G2/G3b). The ghost sibling of [`Self::index_transition_applied`],
+    /// Transitions a ghost-tier entry from `Scheduled` to `AppliedGhost`.
+    /// The ghost sibling of [`Self::index_transition_applied`],
     /// storing the allocated [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings)
     /// so a same-tick / later `PendingInScheduled` ref resolves against this
-    /// handle (GH #189 G3b). Called per-mutation in the handle-sorted apply
+    /// handle. Called per-mutation in the handle-sorted apply
     /// drain, so a lower-handle place batch's mappings are recorded before a
     /// higher-handle configure batch's resolver runs that same tick.
     fn index_transition_applied_ghost(
@@ -2636,11 +2634,11 @@ impl ServerSubsystem {
                 recipients_for_world(self, entry.owning_world)
             }
             HandleFamily::Ghost => {
-                // Ghost-tier cancellation (GH #189 G2). Mirrors the
+                // Ghost-tier cancellation. Mirrors the
                 // SpatialSegment arm — recipients filtered by the request's
                 // owning world (captured at schedule time so a removed world
                 // still routes to its subscribers). The player-facing
-                // CancelGhost wire op is G3; this arm is the internal cancel
+                // CancelGhost wire op is separate; this arm is the internal cancel
                 // primitive the disconnect-cleanup pass already requires.
                 let queue = self
                     .pending_ghost_mutations
@@ -2658,7 +2656,7 @@ impl ServerSubsystem {
             }
         };
         self.handle_index.remove(&handle);
-        // (#172 P2) Drop any supplier reconfiguration locks this handle
+        // Drop any supplier reconfiguration locks this handle
         // installed: a cancelled reconfig never applies, so the scheduler can
         // safely resume routing immediately (server-only ⇒ no lockstep
         // concern). A no-op for non-segment / non-reconfig handles.
@@ -2848,7 +2846,7 @@ impl<'a> ServerView<'a> {
     /// the authoritative tick path against a universe borrowed from an external
     /// `SimHost`.
     ///
-    /// Re-validates the GH #172 lead-time floor at this server/spatial
+    /// Re-validates the lead-time floor at this server/spatial
     /// pairing boundary — the construction-time assert alone is
     /// insufficient. `drone_pipeline_delay` can be replaced
     /// post-construction by a snapshot / universe-context restore reached
@@ -3195,7 +3193,7 @@ pub fn build_spatial_world_bundle(
         .map(|m| m.wire.clone())
         .collect();
 
-    // Per-world bucket of the construction subsystem (GH #189): the
+    // Per-world bucket of the construction subsystem: the
     // Intent build queue + construction-drone pool for this world, so a
     // subscribe-driven resync (which skips `SpatialUniverseContext`)
     // rehydrates the world's construction state.
@@ -3210,7 +3208,7 @@ pub fn build_spatial_world_bundle(
     let construction_build_time = spatial_sim.construction().world_build_time(world_id);
 
     // Client-origin pending ghost mutations scheduled for this world but not yet
-    // applied (GH #189 G2). Reshipped so a resyncing/late-joining client applies
+    // applied. Reshipped so a resyncing/late-joining client applies
     // them at the same `apply_at_tick` as every other peer (the spatial-family
     // `pending_spatial_segment_mutations` sibling). The request is world-scoped,
     // so the filter is the wire's own `world_id`.
@@ -3223,8 +3221,8 @@ pub fn build_spatial_world_bundle(
         .collect();
 
     // A reshipped `ConfigureGhost { ghost: PendingInScheduled { handle } }` needs
-    // `handle`'s applied ghost mappings to resolve locally on the resync client
-    // (GH #189 G3b) — the spatial-tier analog of the segment family's
+    // `handle`'s applied ghost mappings to resolve locally on the resync
+    // client — the spatial-tier analog of the segment family's
     // `handle_id_mappings`. Collect the referenced handles, dedup, and project
     // the `AppliedGhost { mappings }` terminal for each.
     let mut ghost_referenced_handles: Vec<ScheduledMutationHandle> = Vec::new();
@@ -3326,7 +3324,7 @@ fn handle_client_connected_impl(
     // addon-first is load-bearing — the client stashes the addon
     // half and the core `ReceiveWorldSnapshot` is the trigger). The
     // typed `SpatialUniverseContext` is encoded into the generic frame
-    // here (the thin-layer encode; #182 P2).
+    // here (the thin-layer encode).
     let spatial_context =
         build_spatial_universe_context_snapshot(universe, server, spatial, client)
             .expect("client was just inserted above");
@@ -3345,7 +3343,7 @@ fn handle_client_connected_impl(
             client,
             context: Box::new(context),
         },
-        // (#198 D3) The advisory dimensional-pool full snapshot, right after the
+        // The advisory dimensional-pool full snapshot, right after the
         // universe context (the pool is universe-tier, not per-world). Seeds the
         // late-joiner's `DimensionalPoolMirror` with the authoritative
         // `{buckets, caps}`; subsequent periodic deltas keep it current. The
@@ -3554,7 +3552,7 @@ fn handle_client_unsubscribe_world_impl(
         .get_mut(&client)
         .expect("contains_key check above guarantees presence");
     state.assigned_worlds.retain(|w| *w != request.world_id);
-    // GH #164 carrier: drop any materialization deadline for the world the
+    // Drop any materialization deadline for the world the
     // client just left (no longer held ⇒ no carrier).
     state.materializing_worlds.remove(&request.world_id);
     debug!(
@@ -3667,7 +3665,7 @@ fn handle_client_request_resync_impl(
         // the core context (uniform addon-then-core emit order — see
         // the `handle_client_connected_impl` welcome rationale and the
         // `ServerOutput::SendAddon*` rustdoc). Encoded into the generic
-        // frame here (the thin-layer encode; #182 P2).
+        // frame here (the thin-layer encode).
         let spatial_context =
             build_spatial_universe_context_snapshot(universe, server, spatial_sim, client)
                 .expect("client liveness rechecked above");
@@ -3680,7 +3678,7 @@ fn handle_client_request_resync_impl(
             client,
             context: Box::new(context),
         });
-        // (#198 D3) The advisory dimensional-pool full snapshot, right after the
+        // The advisory dimensional-pool full snapshot, right after the
         // universe context (universe-tier, mirrors the welcome path). A full
         // resync replaces the client's `DimensionalPoolMirror` with the current
         // authoritative `{buckets, caps}`. Subscribe-driven resync skips this
@@ -3723,7 +3721,7 @@ fn handle_client_request_resync_impl(
     //    `apply_world_snapshot` returns — but that is internal to the
     //    paired apply, independent of wire arrival order.)
     // Worlds actually shipped a bundle this resync (excludes any skipped
-    // because they vanished from the universe mid-resync) — drives the GH #164
+    // because they vanished from the universe mid-resync) — drives the
     // `materializing_worlds` population below.
     let mut shipped_worlds: Vec<WorldId> = Vec::new();
     for world_id in &worlds_to_ship {
@@ -3752,7 +3750,7 @@ fn handle_client_request_resync_impl(
         shipped_worlds.push(*world_id);
     }
 
-    // GH #164 carrier: mark every shipped world MATERIALIZING at this resync's
+    // Mark every shipped world MATERIALIZING at this resync's
     // `at_tick` (== `current`, the bundle composition tick — both read the same
     // `universe.current_tick()`). Until the client's clock reaches it, the
     // client has not applied that world's deferred bundle and cannot regenerate
@@ -3806,11 +3804,11 @@ fn handle_client_request_resync_impl(
     outputs
 }
 
-/// (#172 P2) Install supplier reconfiguration locks for the slot-retype ops
+/// Install supplier reconfiguration locks for the slot-retype ops
 /// (`SetStationSlotItemType` / `SetStationSlotMode`) in a scheduled segment
 /// batch, so the drone scheduler stops routing from those supply slots across
 /// each retype's withdraw horizon (`[apply_at − D, apply_at]`) and no flight's
-/// withdraw can race the retype (#170/#167).
+/// withdraw can race the retype.
 ///
 /// Returns `Err(())` if any retype targets a cross-batch (`PendingInScheduled`)
 /// station — that station may not exist at this batch's accept, so the lock
@@ -3837,7 +3835,7 @@ fn install_reconfig_locks_for_batch(
     // before installing anything; collect the installable `External` targets.
     let mut targets: Vec<(StationRef, StationSlotId)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
-        // (#174) A retype the accept-gate rejected (slot already reconfiguring)
+        // A retype the accept-gate rejected (slot already reconfiguring)
         // won't apply, so it installs no lock.
         if reconfig_rejected.iter().any(|(idx, _)| *idx as usize == i) {
             continue;
@@ -3864,7 +3862,7 @@ fn install_reconfig_locks_for_batch(
     Ok(())
 }
 
-/// (#174) Player-mutation reconfiguration accept-gate. Returns the
+/// Player-mutation reconfiguration accept-gate. Returns the
 /// `(original_op_index, retry_after_tick)` pairs for every op in `ops` that
 /// targets a station/slot with a **pending reconfiguration** (a scheduled
 /// retype / mode change accepted but not yet applied). These ops are carried
@@ -3907,7 +3905,7 @@ fn reconfig_conflict_in_batch(
                 .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
             // Best-effort consumption (`StoragePull`) falls through as
             // non-conflicting — it touches no slot item *type*, so it cannot
-            // race a reconfiguration. (#186)
+            // race a reconfiguration.
             _ => None,
         };
         if let Some(retry_after_tick) = conflict {
@@ -3986,7 +3984,7 @@ fn handle_client_mutation_impl(
     // Schedule the mutation
     let current = universe.current_tick();
 
-    // #186 phase 2: an all-`Immediate` segment batch (best-effort consumption
+    // An all-`Immediate` segment batch (best-effort consumption
     // — `StoragePull`) applies at the lockstep floor; any `Scheduled` op pulls
     // the whole batch onto the reconfiguration floor.
     let delay = segment_batch_floor(&request.operations, server.effective_floor());
@@ -3995,7 +3993,7 @@ fn handle_client_mutation_impl(
     let handle = server.allocate_handle();
     let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
 
-    // (#174) Player-mutation reconfiguration accept-gate. Ops targeting a unit
+    // Player-mutation reconfiguration accept-gate. Ops targeting a unit
     // with a pending reconfiguration are NOT whole-batch-rejected — they ride
     // the wire flagged so apply skips them (best-effort) and reports them as
     // per-op `operation_failures`, while the rest of the batch applies
@@ -4006,7 +4004,7 @@ fn handle_client_mutation_impl(
     let reconfig_rejected =
         reconfig_conflict_in_batch(spatial, request.segment_id, &request.operations, current);
 
-    // (#172 P2) Install supplier reconfiguration locks for each NON-rejected
+    // Install supplier reconfiguration locks for each NON-rejected
     // slot retype in this batch BEFORE it is stored/broadcast (a rejected
     // retype won't apply, so it installs no lock). A cross-batch
     // (`PendingInScheduled`) retype ref rejects the schedule (nothing installed).
@@ -4209,8 +4207,8 @@ fn handle_client_power_topology_impl(
 /// from `apply_pending_spatial_mutations_impl`, NOT as a schedule-time
 /// rejection.
 /// Build a generic [`ServerOutput::RejectAddonMutation`] frame (tag 0 =
-/// spatial) from a schedule-time spatial rejection reason — the #182 P2
-/// thin-layer encode for the spatial addon's outbound schedule-time reject.
+/// spatial) from a schedule-time spatial rejection reason — the thin-layer
+/// encode for the spatial addon's outbound schedule-time reject.
 /// The server's mutation dispatch never names this typed rejection; it routes
 /// the resulting generic frame to the originating client.
 fn reject_spatial_mutation(
@@ -4339,7 +4337,7 @@ fn handle_client_spatial_mutation_impl(
 
 /// Build a generic [`ServerOutput::RejectAddonMutation`] frame (tag 0,
 /// wrapped `SpatialAddonRejected::Ghost`) from a schedule-time ghost
-/// rejection reason (GH #189 G2). The ghost sibling of
+/// rejection reason. The ghost sibling of
 /// [`reject_spatial_mutation`].
 fn reject_ghost_mutation(
     client: ClientHandle,
@@ -4356,7 +4354,7 @@ fn reject_ghost_mutation(
     }
 }
 
-/// Validate + schedule a client-originated ghost mutation (GH #189 G2). The
+/// Validate + schedule a client-originated ghost mutation. The
 /// ghost sibling of [`handle_client_spatial_mutation_impl`], **world-scoped**
 /// (each op carries its own segment; the request carries `world_id`). Validates
 /// **well-formedness only** at schedule time (whole-request): not awaiting
@@ -4593,7 +4591,7 @@ fn apply_pending_power_topology_impl(
             };
         }
     };
-    // (#175) Deterministic same-tick apply order: sort the tick's bucket by
+    // Deterministic same-tick apply order: sort the tick's bucket by
     // server-allocated handle, matching the client's `drain_due_scheduled`,
     // so the apply order is independent of accept/receive order (required
     // under unordered transports — the library is transport-agnostic).
@@ -4718,7 +4716,7 @@ fn apply_pending_universe_mutations_impl(
             };
         }
     };
-    // (#175) Deterministic same-tick apply order — see the segment/power-topology
+    // Deterministic same-tick apply order — see the segment/power-topology
     // siblings and the client's `drain_due_scheduled`.
     queue.sort_unstable_by_key(|e| e.wire.scheduled_handle());
 
@@ -4756,7 +4754,7 @@ fn apply_pending_universe_mutations_impl(
                     continue;
                 }
                 state.assigned_worlds.retain(|w| *w != world_id);
-                // GH #164 carrier: a destroyed world is no longer held — drop
+                // A destroyed world is no longer held — drop
                 // its materialization deadline too.
                 state.materializing_worlds.remove(&world_id);
                 side_effect_outputs.push(ServerOutput::SendWorldUnsubscribed {
@@ -4787,7 +4785,7 @@ fn apply_pending_universe_mutations_impl(
     }
 }
 
-/// The construction bridge (GH #189 G1) — the server-side half of the
+/// The construction bridge — the server-side half of the
 /// two-layer split: `SpatialSim` (which sits below `factory-server` and gets
 /// only `&Universe` in its addon hooks) decides + emits; the server schedules
 /// the born-config `Add` and routes the apply outcome.
@@ -4797,14 +4795,14 @@ fn apply_pending_universe_mutations_impl(
 /// failures) tear the ghost down via [`SpatialSim::remove_ghost`] (the same op
 /// the client runs by handle-match, at the same apply tick → the real entity
 /// and the ghost-drop coincide, no flicker); the linkage is dropped either
-/// way. On a per-op-failed `Add` the unconditional drop stands (GH #189 G5c:
-/// the only real failures are non-transient, so re-queue/retry has no consumer,
+/// way. On a per-op-failed `Add` the unconditional drop stands (the
+/// only real failures are non-transient, so re-queue/retry has no consumer,
 /// and occupied-tile is upper-layer) and the bridge broadcasts an observational
 /// `GhostBuildFailed`. Part C cancels a still-scheduled `Add` for a
-/// cancel-of-committed-`Add` ghost (GH #189 G5b).
+/// cancel-of-committed-`Add` ghost.
 ///
 /// **Part A (decision drain)** — recover this tick's construction decisions:
-/// each placement broadcasts as a `GhostPlaced`; each **dispatch** (GH #189 G4)
+/// each placement broadcasts as a `GhostPlaced`; each **dispatch**
 /// broadcasts as a `GhostDispatched` (the replicated
 /// `Intent → Construction { flight }` build-start transition, set in the decider
 /// at dispatch — the bridge no longer marks it); each build-completion (a flight
@@ -4833,11 +4831,11 @@ fn run_construction_bridge(
     // this tick. Tear the ghost down **unconditionally** when its tracked
     // `Add` applies — success OR per-op failure both end the ghost
     // lifecycle, exactly as the client does by handle-match
-    // (`handle_tick_post_sync_phase_inner`) and as the #176 overlay's
+    // (`handle_tick_post_sync_phase_inner`) and as the overlay's
     // `PendingConstructions::drop_by_handle` does. This MUST match the
     // client's unconditional teardown: a success-only server teardown would
     // strand the server ghost while the client dropped it — an immediate
-    // spatial-hash desync. (GH #189 G5c: validation showed the only real
+    // spatial-hash desync. (Validation showed the only real
     // born-config-`Add` failures — invalid slot-limit config id / stale embedded
     // ref — are NON-TRANSIENT, so a re-queue/retry has no consumer; the
     // unconditional drop is the correct disposition. A `GhostBuildFailed`
@@ -4874,7 +4872,7 @@ fn run_construction_bridge(
         }
     }
 
-    // Dispatches broadcast as-is (GH #189 G4): the client replays the
+    // Dispatches broadcast as-is: the client replays the
     // `Intent → Construction { flight }` build-start transition + mirror flight.
     // The transition is now set at **dispatch** (in the decider), not here —
     // `GhostCommitting` (below) becomes handle-link-only.
@@ -4885,13 +4883,13 @@ fn run_construction_bridge(
     }
 
     // Each build-completion (a flight that arrived this tick) schedules a
-    // born-config `Add` delayed by this world's construction build time (GH #189
-    // G5), transitions the ghost `Construction → Building { add_apply_tick,
+    // born-config `Add` delayed by this world's construction build time,
+    // transitions the ghost `Construction → Building { add_apply_tick,
     // add_handle }`, and broadcasts a matching `GhostCommitting` so the client
     // mirrors the same transition + records the `add_handle → ghost` linkage for
     // the handle-match teardown. `delay = build_time` (clamped up to the apply
     // floor by `schedule_server_mutation`) sizes the cancel-of-committed-`Add`
-    // window (G5b).
+    // window.
     for commit in outputs.commits {
         let build_time = spatial.construction().world_build_time(commit.world);
         match server.schedule_server_mutation(
@@ -4924,7 +4922,7 @@ fn run_construction_bridge(
                 );
             }
             Err(e) => {
-                // GH #189 G5c: a failed born-config `Add` *schedule* is effectively
+                // A failed born-config `Add` *schedule* is effectively
                 // unreachable for a single `Add` at a live world+segment (the target
                 // is validated at dispatch + orphan-cleaned; the only `Err` modes are
                 // missing/cross-world world+segment, delay overflow, cross-batch
@@ -4949,7 +4947,7 @@ fn run_construction_bridge(
         }
     }
 
-    // Part C: cancel-of-committed-`Add` (GH #189 G5b). A `CancelGhost` on a
+    // Part C: cancel-of-committed-`Add`. A `CancelGhost` on a
     // `Building` ghost whose `Add` had not yet applied (`apply_at_tick <
     // add_apply_tick`) dropped the ghost row this tick (replicated) and requested
     // the scheduled `Add`'s cancel via `take_add_cancel_requests`. Cancel each
@@ -4978,7 +4976,7 @@ fn run_construction_bridge(
         }
     }
 
-    // Bound the server-only linkage map (GH #189). A ghost whose originating
+    // Bound the server-only linkage map. A ghost whose originating
     // segment/world is removed while `Building` leaves its born-config `Add`
     // to fail at apply (segment-missing); that `Add` never reaches Part B, so
     // its `ghost_add_handles` entry would otherwise leak. Drop any entry whose
@@ -5002,7 +5000,7 @@ fn run_construction_bridge(
     (buckets, bridge_outputs)
 }
 
-/// (#198 D2) The out-of-band dimensional-storage reconcile bridge — the same
+/// The out-of-band dimensional-storage reconcile bridge — the same
 /// in-tick shape as [`run_construction_bridge`]. Runs after the core+addon tick:
 ///
 /// 1. **Settle** every reconcile op that applied this tick (`applied`) against
@@ -5046,13 +5044,13 @@ fn run_dimensional_bridge(
     //
     // Safe to drain *everything* still pending because dimensional ops are
     // delay=0 → due exactly next tick, so a handle outstanding after this tick's
-    // settle is necessarily an orphan. (Contrast #189's construction
+    // settle is necessarily an orphan. (Contrast the construction
     // `ghost_add_handles`: scheduled at build-completion, they stay pending for
     // the whole build, so that bridge GCs stale linkage by a segment-gone
     // `retain` instead — drain-after-settle would wrongly drop them mid-build.)
     server.dimensional.release_stale_pending();
 
-    // Advisory broadcast (#198 D3): every `DIMENSIONAL_BROADCAST_INTERVAL`
+    // Advisory broadcast: every `DIMENSIONAL_BROADCAST_INTERVAL`
     // ticks, flush the changed `{buckets, caps}` since the last flush to every
     // connected client. Universe-wide advisory UI data off the lockstep wire
     // (the pool is universe-scoped → universal recipients, no per-world filter;
@@ -5106,13 +5104,13 @@ fn execute_tick_impl(
     server: &mut ServerSubsystem,
     addons: &mut ServerAddons,
 ) -> Vec<ServerOutput> {
-    // #182 P2 (2b): the tick path drives the addon collection and the
+    // The tick path drives the addon collection and the
     // per-tick wire fan-out through `ServerAddons` methods returning
     // generic `(AddonTag, AlignedVec)` frames, so this body never names
     // the concrete addon (`SpatialSim`) or its wire types. The
     // apply-pipeline helpers still thread the paired driver via the
-    // `spatial_mut()` accessor (generalized to a `ScheduledApplyHook` in
-    // #182 P3) — an addon seam, not a textual `SpatialSim` mention.
+    // `spatial_mut()` accessor (generalized to a `ScheduledApplyHook`) — an
+    // addon seam, not a textual `SpatialSim` mention.
     // Universe-tier ops apply first so segment / world apply
     // and the tick itself observe the post-universe state — e.g.
     // `SetResearchCap` / `UpdateResearchBlocked` need to land before
@@ -5140,7 +5138,7 @@ fn execute_tick_impl(
     let spatial_apply =
         apply_pending_spatial_mutations_impl(universe, server, addons.spatial_mut());
 
-    // Apply pending client-originated ghost mutations (GH #189 G2) in the same
+    // Apply pending client-originated ghost mutations in the same
     // pre-tick slot, after SpatialSegment and before PowerTopology — the same
     // phase position the client's `tick_sim_inner` uses, so the shared
     // `apply_wire_ghost_batch` runs against byte-identical state on every peer.
@@ -5171,14 +5169,14 @@ fn execute_tick_impl(
     // (`docs/claude/drone-subsystem.md` §5). Replay rejection runs at
     // the bundle level on the client via the surrounding `ServerTick.tick`,
     // so no per-message sequence is needed.
-    // Pre-advance SOURCE tick (GH #164 carrier): the capacity batch is
+    // Pre-advance SOURCE tick: the capacity batch is
     // generated this tick at `source_tick`; `spatial.tick()` then advances the
     // core, so the wire envelope below is labelled with the post-advance
     // `current` (= source_tick + 1). The `materializing_worlds` retire uses
     // `source_tick`, NOT `current`, to avoid an off-by-one at the `at_tick`
     // boundary (each `CapacityUpdate.tick` is its generation tick == source).
     let source_tick = universe.current_tick();
-    // #182 P1/P2: drive the tick through the generic `CompositionDriver`
+    // Drive the tick through the generic `CompositionDriver`
     // (the addon-agnostic orchestrator) over the addon collection's
     // tick-slice, never naming the concrete `SpatialSim`. This is exactly
     // what `SpatialSim::tick` did internally (`run([self]); take_outputs()`),
@@ -5187,7 +5185,7 @@ fn execute_tick_impl(
     factory_composition::CompositionDriver::run(universe, &mut addons.tick_slice());
     let current = universe.current_tick();
 
-    // Construction bridge (GH #189 G1). Must run *after*
+    // Construction bridge. Must run *after*
     // `CompositionDriver::run` (so this tick's construction decisions are
     // recoverable via `take_construction_outputs`) and *before* the
     // per-world checksums + the per-client `SpatialTick` encode below — the
@@ -5201,7 +5199,7 @@ fn execute_tick_impl(
     let (construction_buckets, construction_bridge_outputs) =
         run_construction_bridge(universe, server, addons.spatial_mut(), &applied);
 
-    // (#198 D2) The out-of-band dimensional-storage reconcile. Same in-tick
+    // The out-of-band dimensional-storage reconcile. Same in-tick
     // shape as the construction bridge: settle this tick's applied results
     // (`&applied`) against the advisory ledger, then plan + schedule next tick's
     // `Immediate` item moves from the post-run snapshot. Server-only; the
@@ -5311,7 +5309,7 @@ fn execute_tick_impl(
         .map(|(w, v)| (w, Arc::<[_]>::from(v)))
         .collect();
 
-    // Per-client addon wire frames (the thin typed layer; #182 P2). One
+    // Per-client addon wire frames (the thin typed layer). One
     // `(AddonTag, AlignedVec)` per registered in-band addon per client —
     // at N=1 the spatial `SpatialTick`, tag 0. Emitted in the per-client
     // loop below immediately before each client's `SendTick`, preserving
@@ -5379,7 +5377,7 @@ fn execute_tick_impl(
         });
     }
 
-    // GH #164 carrier: retire materializing worlds whose bundle `at_tick` the
+    // Retire materializing worlds whose bundle `at_tick` the
     // SOURCE clock has now passed. Once `source_tick > at_tick` the client
     // (lockstep) has applied that world's deferred bundle and regenerates its
     // capacity locally, so the carrier stops treating it as materializing.
@@ -5404,8 +5402,8 @@ fn execute_tick_impl(
     // variant, so these stay generic — no envelope change needed.)
     outputs.extend(spatial_apply.rejections);
     // Ghost apply-time `BroadcastCancelled(ApplyFailed)` for any scheduled
-    // ghost mutation whose target world was removed between schedule and apply
-    // (GH #189 G2). Empty on the happy path.
+    // ghost mutation whose target world was removed between schedule and apply.
+    // Empty on the happy path.
     outputs.extend(ghost_apply.rejections);
     // Power-topology apply path has no "whole-batch reject" signal anymore;
     // `power_topology_rejections` is always empty on this path. Kept for
@@ -5416,12 +5414,12 @@ fn execute_tick_impl(
     // Bitmap-detection schedule output (if any).
     outputs.extend(bitmap_detection_outputs);
 
-    // Born-config `Add` schedule broadcasts from the construction bridge
-    // (GH #189), after the per-client `SendTick` fan-out — same
+    // Born-config `Add` schedule broadcasts from the construction bridge,
+    // after the per-client `SendTick` fan-out — same
     // "tick payload → scheduled-mutation broadcast" wire ordering as the
     // segment / power-topology / bitmap-detection scheduling paths.
     outputs.extend(construction_bridge_outputs);
-    // (#198 D2) Dimensional-storage reconcile schedule broadcasts — same wire
+    // Dimensional-storage reconcile schedule broadcasts — same wire
     // ordering (after the `SendTick` fan-out) as the construction born-config
     // `Add`s, so server and clients schedule the `Immediate` ops in lockstep.
     outputs.extend(dimensional_bridge_outputs);
@@ -5495,7 +5493,7 @@ fn apply_pending_mutations_impl(
             };
         }
     };
-    // (#175) Deterministic same-tick apply order — see the universe/power-topology
+    // Deterministic same-tick apply order — see the universe/power-topology
     // siblings and the client's `drain_due_scheduled`.
     mutations.sort_unstable_by_key(|m| m.wire.scheduled_handle());
 
@@ -5657,7 +5655,7 @@ fn apply_pending_spatial_mutations_impl(
             };
         }
     };
-    // (#175) Deterministic same-tick apply order — see the segment family
+    // Deterministic same-tick apply order — see the segment family
     // sibling and the client's `drain_due_scheduled`.
     mutations.sort_unstable_by_key(|m| m.wire.scheduled_handle());
 
@@ -5750,7 +5748,7 @@ fn apply_pending_spatial_mutations_impl(
     }
 }
 
-/// Outcome of [`apply_pending_ghost_mutations_impl`] (GH #189 G2). The ghost
+/// Outcome of [`apply_pending_ghost_mutations_impl`]. The ghost
 /// sibling of [`AppliedSpatialSegmentMutationsOutcome`]. `applied` carries the
 /// per-mutation outcome (request_id + handle + world_id + operations + per-op
 /// failures + the allocated-`GhostId` `id_mappings`) bundled into the per-client
@@ -5764,7 +5762,7 @@ struct AppliedGhostMutationsOutcome {
 
 /// Apply all client-originated ghost mutations scheduled for the current tick
 /// (before `spatial.tick()` runs), in the pre-tick slot after SpatialSegment and
-/// before PowerTopology (GH #189 G2). Parallel to
+/// before PowerTopology. Parallel to
 /// [`apply_pending_spatial_mutations_impl`] for the ghost wire family.
 ///
 /// Drains `server.pending_ghost_mutations` for the current apply tick; for each,
@@ -5772,8 +5770,8 @@ struct AppliedGhostMutationsOutcome {
 /// of truth the client's `apply_scheduled_ghost_mutations_impl` also calls,
 /// load-bearing for lockstep determinism. Each successful apply transitions the
 /// handle index entry to the server-internal `AppliedGhost` terminal (no
-/// `AppliedMappings` — the wire `id_mappings` carries the allocated `GhostId`s;
-/// G2 has no cross-batch ghost refs). Apply-time
+/// `AppliedMappings` — the wire `id_mappings` carries the allocated `GhostId`s).
+/// Apply-time
 /// `GhostWireApplyError::WorldMissing` (the request's world is gone) is a
 /// whole-request abort → `BroadcastCancelled(ApplyFailed)`, routed via the
 /// schedule-time-captured `owning_world` (re-resolving the now-removed world
@@ -5794,7 +5792,7 @@ fn apply_pending_ghost_mutations_impl(
             };
         }
     };
-    // (#175) Deterministic same-tick apply order — identical sort key on
+    // Deterministic same-tick apply order — identical sort key on
     // server + client (the client's `drain_due_scheduled` sorts the same).
     mutations.sort_unstable_by_key(|m| m.wire.scheduled_handle());
 
@@ -5815,7 +5813,7 @@ fn apply_pending_ghost_mutations_impl(
         // `server.handle_index` ends when the call returns, before the mutable
         // `index_transition_applied_ghost` below.
         // Pass the replicated `apply_tick` (the bin this drain removed, ==
-        // every drained mutation's wire `apply_at_tick`) so the G5b
+        // every drained mutation's wire `apply_at_tick`) so the
         // cancel-of-committed-`Add` predicate is a pure function of replicated
         // state on every peer.
         match factory_drone::mutation::apply_wire_ghost_batch_at(
@@ -5912,7 +5910,7 @@ impl factory_protocol::resolver::HandleMappingLookup for HandleIndexView<'_> {
     }
 }
 
-/// The ghost-tier sibling of [`HandleIndexView`] (GH #189 G3b): adapts the
+/// The ghost-tier sibling of [`HandleIndexView`]: adapts the
 /// server's handle index to `factory_drone::mutation::GhostHandleMappingLookup`,
 /// projecting the [`HandleIndexEntry::AppliedGhost`] terminal's
 /// [`GhostIdMappings`](factory_drone::mutation::GhostIdMappings) for the
@@ -6085,12 +6083,12 @@ struct BucketedDroneOutputs {
     demand_expirations: BTreeMap<WorldId, Vec<factory_drone::CancelOp>>,
     /// Broadcast-per-flight `FlightInfo` payloads.
     flights: BTreeMap<WorldId, Vec<factory_drone::FlightInfo>>,
-    /// #200 carry-home redirects, bucketed by `origin_seg`'s owning world
+    /// Carry-home redirects, bucketed by `origin_seg`'s owning world
     /// (the single world where the redirect deposit lands). Unlike flights
     /// / cancels (which fan to both endpoint worlds), a redirect targets
     /// exactly one segment, so each op lands in exactly one bucket.
     bounced_redeposits: BTreeMap<WorldId, Vec<factory_drone::BouncedRedeposit>>,
-    /// #200 P2 withdraw-bounce sweeps, bucketed by `demander_seg`'s owning
+    /// Withdraw-bounce sweeps, bucketed by `demander_seg`'s owning
     /// world (the single world holding the paired pending `PortDeposit` to
     /// sweep). Same single-bucket shape as `bounced_redeposits` — a sweep
     /// targets exactly one segment, so each op lands in exactly one bucket.
@@ -6150,7 +6148,7 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
-    // #200 carry-home redirects: bucket by `origin_seg`'s world (the single
+    // Carry-home redirects: bucket by `origin_seg`'s world (the single
     // world where the redirect deposit lands). A redirect whose origin
     // segment has no owning world (removed) is dropped — fail-closed, the
     // cargo's effect was already enqueued server-locally regardless.
@@ -6161,7 +6159,7 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
-    // #200 P2 withdraw-bounce sweeps: bucket by `demander_seg`'s world (the
+    // Withdraw-bounce sweeps: bucket by `demander_seg`'s world (the
     // single world holding the paired pending deposit). A sweep whose
     // demander segment has no owning world (removed) is dropped — fail-closed,
     // matching `bounced_redeposits`; the deposit was already swept
@@ -6181,7 +6179,7 @@ fn bucket_drone_outputs_by_world(
     }
 }
 
-/// Builds a per-client capacity carrier (GH #164 mechanism M1) — the COMPLEMENT
+/// Builds a per-client capacity carrier — the COMPLEMENT
 /// of what the client can regenerate locally. Ships a `CapacityUpdate` to the
 /// client iff:
 /// 1. its `network_id` has a live member station on one of the client's held
@@ -6242,7 +6240,7 @@ fn filter_capacity_updates_for_client(
     Arc::from(filtered)
 }
 
-/// Per-client filter for the GH #180 supplier-eviction carrier — the removal
+/// Per-client filter for the supplier-eviction carrier — the removal
 /// dual of [`filter_capacity_updates_for_client`]. Ships a removed supplier's
 /// `StationRef` to exactly the clients that hold a carrier-fed phantom of it:
 /// those that do NOT fully hold the supplier's world (unheld, or still
@@ -6344,7 +6342,7 @@ fn filter_drone_outputs_for_client(
             }
         }
     }
-    // #200 carry-home redirects. Each op is bucketed under exactly one
+    // Carry-home redirects. Each op is bucketed under exactly one
     // world (`origin_seg`'s), so flattening over the client's distinct
     // `assigned_worlds` yields each op at most once — no dedup needed.
     let mut bounced_redeposits: Vec<factory_drone::BouncedRedeposit> = Vec::new();
@@ -6353,7 +6351,7 @@ fn filter_drone_outputs_for_client(
             bounced_redeposits.extend_from_slice(b);
         }
     }
-    // #200 P2 withdraw-bounce sweeps. Each op is bucketed under exactly one
+    // Withdraw-bounce sweeps. Each op is bucketed under exactly one
     // world (`demander_seg`'s), so flattening over the client's distinct
     // `assigned_worlds` yields each op at most once — no dedup needed (the
     // `bounced_redeposits` precedent).
@@ -6486,7 +6484,7 @@ mod tests {
         SlotLimitConfigId, StationGeneration, StationId, StorageGeneration, StorageId,
     };
 
-    // #186: the apply-latency-lane classification + floor selection.
+    // The apply-latency-lane classification + floor selection.
     fn immediate_pull_op() -> SegmentOp {
         SegmentOp::StoragePull {
             storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
@@ -6494,7 +6492,7 @@ mod tests {
             stack_size: 1,
         }
     }
-    // The #198 dimensional-storage reconcile's puller writeback — a best-effort
+    // The dimensional-storage reconcile's puller writeback — a best-effort
     // push that returns leftover stacks, vetted onto the segment Immediate lane
     // alongside the combat ammo pull (out-of-band §3.1).
     fn immediate_push_op() -> SegmentOp {
@@ -6530,7 +6528,7 @@ mod tests {
     #[test]
     fn latency_class_vets_only_the_narrow_immediate_set() {
         // Segment tier: the vetted Immediate set is `StoragePull` (the combat
-        // ammo pull) + `StoragePushStacks` (the #198 dimensional-storage puller
+        // ammo pull) + `StoragePushStacks` (the dimensional-storage puller
         // writeback). Everything else stays Scheduled.
         assert_eq!(immediate_pull_op().latency_class(), LatencyClass::Immediate);
         assert_eq!(immediate_push_op().latency_class(), LatencyClass::Immediate);
@@ -6698,7 +6696,7 @@ mod tests {
         // SendUniverseContext (uniform
         // spatial-then-core emit — the spatial sibling is emitted
         // immediately *before* the core context) + SendDimensional
-        // (#198 D3, right after the universe context) + SendWorldSubscribed.
+        // (right after the universe context) + SendWorldSubscribed.
         assert_eq!(outputs.len(), 5);
         match &outputs[0] {
             ServerOutput::SendWelcome {
@@ -6741,7 +6739,7 @@ mod tests {
             }
             other => panic!("Expected SendUniverseContext, got {:?}", other),
         }
-        // #198 D3: the advisory dimensional-pool snapshot rides the welcome
+        // The advisory dimensional-pool snapshot rides the welcome
         // stream immediately after the universe context (universe-tier).
         match &outputs[3] {
             ServerOutput::SendDimensional { client, payload } => {
@@ -6836,7 +6834,7 @@ mod tests {
             4,
             "welcome + spatial universe context + universe context + dimensional snapshot"
         );
-        // #198 D3: the advisory dimensional-pool snapshot is the 4th welcome
+        // The advisory dimensional-pool snapshot is the 4th welcome
         // output (right after the universe context, universe-tier).
         assert!(matches!(
             &outputs[3],
@@ -6851,7 +6849,7 @@ mod tests {
                 assert_eq!(*client, ClientHandle(1));
                 assert!(assigned_worlds.is_empty());
                 // The server embedder stamps its build-compat descriptor onto
-                // the welcome it constructs from `SendWelcome` (#182 P3 / #185):
+                // the welcome it constructs from `SendWelcome`:
                 // core token = PROTOCOL_VERSION, addon set = the spatial entry.
                 ServerWelcome {
                     assigned_worlds: assigned_worlds.clone(),
@@ -8915,7 +8913,7 @@ mod tests {
         }
     }
 
-    /// GH #172: the lead-time floor is re-validated at every `ServerView`
+    /// The lead-time floor is re-validated at every `ServerView`
     /// pairing boundary (the tick/apply choke point), not only at first
     /// construction. A
     /// snapshot restore reached through the raw `spatial_mut()` accessor
@@ -8937,7 +8935,7 @@ mod tests {
         let _ = server.force_tick();
     }
 
-    /// GH #179: the blessed `DedicatedServer::restore_spatial_snapshot`
+    /// The blessed `DedicatedServer::restore_spatial_snapshot`
     /// re-asserts the lead-time floor *at restore* — atomically, before the
     /// state swap — so a floor-violating restore panics immediately, with no
     /// intervening tick (contrast
@@ -8955,7 +8953,7 @@ mod tests {
         server.restore_spatial_snapshot(snap);
     }
 
-    /// GH #179 (positive counterpart): a restore whose (clamped)
+    /// Positive counterpart: a restore whose (clamped)
     /// `drone_pipeline_delay` still satisfies the floor applies cleanly and
     /// the server ticks.
     #[test]
@@ -8971,7 +8969,7 @@ mod tests {
         let _ = server.force_tick();
     }
 
-    /// GH #179: the universe-context sibling
+    /// The universe-context sibling
     /// `DedicatedServer::restore_spatial_universe_context` enforces the same
     /// at-restore floor check.
     #[test]
@@ -8983,7 +8981,7 @@ mod tests {
         server.restore_spatial_universe_context(ctx);
     }
 
-    /// GH #172: the `pub` `ServerView::new` cannot pair a sub-floor
+    /// The `pub` `ServerView::new` cannot pair a sub-floor
     /// `ServerSubsystem` with a scheduler-running `SpatialSim`, bypassing
     /// the construction-time floor assert.
     #[test]
@@ -8995,7 +8993,7 @@ mod tests {
         let _ = ServerView::new(&mut universe, &mut sub, &mut spatial);
     }
 
-    /// GH #172 (positive counterpart): the DEFAULT public constructors
+    /// Positive counterpart: the DEFAULT public constructors
     /// compose cleanly — `ServerSubsystem::new_bare()`
     /// ([`DEFAULT_MIN_APPLY_LATENCY`] = 3) paired with a default-delay
     /// `SpatialSim` (`drone_pipeline_delay` = 1, floor 3) satisfies the
@@ -9931,7 +9929,7 @@ mod tests {
         );
     }
 
-    /// #200: a `BouncedRedeposit` is bucketed under `origin_seg`'s world and
+    /// A `BouncedRedeposit` is bucketed under `origin_seg`'s world and
     /// delivered to exactly the clients subscribed to that world — the
     /// partial-mirror carry-home guarantee. A supplier-only mirror holding
     /// `origin_seg`'s world receives the redirect op (and enqueues the

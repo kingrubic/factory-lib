@@ -792,7 +792,7 @@ impl Addon for CollidingDepositAddon {
             .expect("target station is live");
         // Deposit the item the demander slot is actually typed for — a real
         // flight's deposit item always equals the demander's configured type,
-        // so this clears the #200 cross-item deposit guard (a mistyped deposit
+        // so this clears the cross-item deposit guard (a mistyped deposit
         // would bounce instead of landing). The `pending_requests`-untouched
         // invariant this addon exercises holds regardless of the item value.
         let item = port

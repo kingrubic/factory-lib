@@ -2875,7 +2875,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 ///      `apply_wire_segment_batch` calls — the remove frees slot 0, the add's
 ///      freelist pop reuses it (a single batch applies ADDS before REMOVES and
 ///      would tail-append, NOT reuse). The remove-before-add apply order is
-///      guaranteed by the #175 per-tick handle sort (`handle 1 < handle 2`),
+///      guaranteed by the per-tick handle sort (`handle 1 < handle 2`),
 ///      not by wire-arrival order — the entries would reorder identically even
 ///      if delivered out of order.
 ///   3. `ReceiveAddonTick { SpatialTick::new_drone_only(1, bundle) }` —
@@ -3297,7 +3297,7 @@ fn receive_world_unsubscribed_is_idempotent_for_unknown_world() {
 
 #[test]
 fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
-    // GH #168: the message-driven world-unsubscribe path must run the
+    // The message-driven world-unsubscribe path must run the
     // `SpatialSim` drone-cache scrub (not just core's
     // `remove_world_cache`), so a removed world's suppliers don't
     // linger in the SURVIVING segments' replicated demand-gen caches
@@ -3390,7 +3390,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     let cache_has_a = |c: &NetworkedClient, seg: SegmentId| -> bool {
         c.spatial()
             .with_segment_spatial(seg, |s| {
-                // GH #164: per-network sub-caches; single-network fixture ⇒ net 0.
+                // Per-network sub-caches; single-network fixture ⇒ net 0.
                 s.drone_queues()
                     .supplier_cache(factory_types::DroneNetworkId(0))
                     .is_some_and(|cache| cache.has_supplier(ITEM_A, 1))
@@ -3423,7 +3423,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
         },
     ));
 
-    // The #168 fix: world A's supplier must be scrubbed from world B's
+    // The fix: world A's supplier must be scrubbed from world B's
     // SURVIVING segment cache immediately — without waiting for a full
     // resync. With the pre-fix wiring (core-only `remove_world_cache`)
     // this assert fails: the ghost supplier lingers. Use `.expect()`
@@ -3433,7 +3433,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     let observer_still_has_a = client
         .spatial()
         .with_segment_spatial(observer_seg_id, |s| {
-            // GH #164: per-network sub-caches; single-network fixture ⇒ net 0.
+            // Per-network sub-caches; single-network fixture ⇒ net 0.
             s.drone_queues()
                 .supplier_cache(factory_types::DroneNetworkId(0))
                 .is_some_and(|cache| cache.has_supplier(ITEM_A, 1))
@@ -3456,7 +3456,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
 
 #[test]
 fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
-    // GH #168 (codex follow-up): the unsubscribe path is public via
+    // The unsubscribe path is public via
     // `process`, so a self-authoritative (non-mirror) client can reach
     // it. Such a client schedules locally (server-mode `SpatialSim`), so
     // its drone-network cache holds the advertised supplier — and
@@ -3522,7 +3522,7 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
 }
 
 // =============================================================================
-// Render-side state projection (#176 Phase 1 — storage domain).
+// Render-side state projection (storage domain).
 //
 // `RenderView::projected_storage` folds the local client's in-flight overlay
 // ops (the 6 storage item ops + the 2 config ops) over the authoritative
@@ -4005,7 +4005,7 @@ fn config_op_applied_cleanly_drops_overlay_silently() {
 
 #[test]
 fn config_op_reconfig_rejected_snaps_back() {
-    // #174 reconfig-rejected: a config op that fails at apply
+    // Reconfig-rejected: a config op that fails at apply
     // (`operation_failures`) snaps back via PendingOpFailedAtApply so the
     // embedder reverts the eager display.
     use factory_client::factory_core::logistics::StorageMode;
@@ -4085,7 +4085,7 @@ fn config_op_reconfig_rejected_snaps_back() {
 }
 
 // =============================================================================
-// Render-side state projection (#176 Phase 1 — factory buffer domain).
+// Render-side state projection (factory buffer domain).
 //
 // `RenderView::projected_factory_buffer` folds the `Factory(FactoryId)`
 // domain's in-flight overlay ops over the cached `FactoryBufferInfo`: per-port
@@ -4616,7 +4616,7 @@ fn projected_factory_no_inflight_recipe_uses_base() {
 }
 
 // =============================================================================
-// Render-side state projection (#176 Phase 1 — station domain).
+// Render-side state projection (station domain).
 //
 // `RenderView::projected_station` folds the `Station(StationId)` domain's
 // in-flight overlay ops over the cached `StationInfo`: per-slot add/remove
@@ -4954,7 +4954,7 @@ fn station_config_op_reconfig_rejected_snaps_back() {
 }
 
 // =============================================================================
-// PendingRemovals registry (#176 Phase 1) — the twin of PendingConstructions
+// PendingRemovals registry — the twin of PendingConstructions
 // for `SegmentOp::Remove*`. Captured at submit; handle-matched apply-drop;
 // reject / cancel teardown.
 // =============================================================================
@@ -5223,7 +5223,7 @@ fn structural_only_batch_respects_shared_registry_cap() {
 
 #[test]
 fn networked_client_mirrors_dimensional_advisory() {
-    // GH #198 D3b — the welcome `SendDimensional` snapshot feeds the client's
+    // The welcome `SendDimensional` snapshot feeds the client's
     // thin `DimensionalPoolMirror` via `apply_dimensional_advisory`, read back
     // through `dimensional()`. Proves the `NetworkedClient` → `ClientServices`
     // delegation of the advisory pool mirror end-to-end against a real server.

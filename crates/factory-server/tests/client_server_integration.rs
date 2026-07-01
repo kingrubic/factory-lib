@@ -18,7 +18,7 @@ use factory_types::{
     StorageGeneration, StorageId, StorageRef, WorldId,
 };
 
-// #182 P2: the spatial-specific wire variants were replaced by a generic
+// The spatial-specific wire variants were replaced by a generic
 // addon-tagged envelope. Typed spatial payloads are rkyv-encoded into an
 // opaque `AlignedVec` carried by generic `*Addon*` variants, tagged with
 // `factory_drone::SPATIAL_ADDON_TAG`. These helpers re-establish the
@@ -51,7 +51,7 @@ struct TestHarness {
 impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned
     /// to it, at the [`DEFAULT_MIN_APPLY_LATENCY`](factory_server::DEFAULT_MIN_APPLY_LATENCY)
-    /// floor (the GH #172 lead-time floor; was 1 pre-#172).
+    /// floor (the lead-time floor).
     fn new(num_clients: usize) -> Self {
         Self::with_min_apply_latency(num_clients, factory_server::DEFAULT_MIN_APPLY_LATENCY)
     }
@@ -89,7 +89,7 @@ impl TestHarness {
         // (`join_client_via_snapshot`: register → resync at tick 0 → ack), so
         // it is BYTE-IDENTICAL to the server — the full core (power nodes,
         // generator, config registry, segment) plus the seeded per-segment
-        // spatial state. GH #190: a hand-rolled `new_standalone` +
+        // spatial state. A hand-rolled `new_standalone` +
         // `insert_segment` client mirrors only a subset (it misses the power/
         // generator/config state), so its `state_hash` silently diverges from
         // the server until the first `CHECKSUM_INTERVAL_TICKS` (32) checksum —
@@ -111,8 +111,8 @@ impl TestHarness {
             cfg,
             next_request_id: 0,
         };
-        // Tick-0 byte-identity guard. This is exactly where GH #190 Defect 2
-        // manifested: the server's per-world *spatial* checksum must already
+        // Tick-0 byte-identity guard: the server's per-world *spatial* checksum
+        // must already
         // cover the segment the resync seeded into the client, even though
         // the segment was added core-only (`universe.add_segment`) and the
         // server's `segment_spatial` entry is not materialized until the
@@ -126,7 +126,7 @@ impl TestHarness {
     /// determinism `state_hash` + per-world core/spatial checksums, via
     /// [`assert_server_client_converged`]). Resync-built clients (see the
     /// constructor) converge from tick 0, so this runs unconditionally as the
-    /// harness's standing invariant (GH #190): a desynced client fails here,
+    /// harness's standing invariant: a desynced client fails here,
     /// not silently at the tick-32 checksum interval.
     fn assert_clients_converged(&self, label: &str) {
         let world = factory_types::WorldId(0);
@@ -145,7 +145,7 @@ impl TestHarness {
         let server_outputs = self.server.force_tick();
         let client_outputs = self.dispatch_server_outputs(&server_outputs);
         self.forward_client_acks(&client_outputs);
-        // Byte-identity is the harness's standing invariant (GH #190): every
+        // Byte-identity is the harness's standing invariant: every
         // client tracks the server's state_hash exactly, every tick. A
         // regression that desyncs a client fails here, on the offending tick,
         // instead of silently surviving until the tick-32 checksum interval.
@@ -1513,7 +1513,7 @@ fn dispatch_to_client_no_ack(
                     scheduled.clone(),
                 ));
             }
-            // GH #189 G2: the addon-frame scheduled broadcast (spatial-segment
+            // The addon-frame scheduled broadcast (spatial-segment
             // or ghost). Route to the recipient only (the wire pre-filters by
             // world ownership; embedders honor the list).
             ServerOutput::BroadcastAddonScheduled {
@@ -1583,10 +1583,10 @@ fn dispatch_to_client_no_ack(
                     kind: *kind,
                 });
             }
-            // GH #189 G5b: route the cancel broadcast (the cancel-of-committed-Add
+            // Route the cancel broadcast (the cancel-of-committed-Add
             // path emits one) so the client drops the scheduled born-config Add at
-            // its tick-aligned `cancel_at_tick`. (Pre-G5b ghost cancels were
-            // wire-event-free, so this arm was previously unexercised by ghosts.)
+            // its tick-aligned `cancel_at_tick`. (Ghost cancels ride this arm via
+            // that wire event.)
             ServerOutput::BroadcastCancelled {
                 recipients,
                 cancelled,
@@ -1600,7 +1600,7 @@ fn dispatch_to_client_no_ack(
 
 /// Dispatch server outputs to a single client, forwarding acks back to the server.
 // Returns the client's **tick-phase** `ClientOutput`s (the `SendTick` arm — where
-// the sim runs and the GH #189 construction ingest surfaces `GhostBuildFailed`
+// the sim runs and the construction ingest surfaces `GhostBuildFailed`
 // etc.). Existing statement-position callers ignore the return.
 fn dispatch_to_client(
     server: &mut DedicatedServer,
@@ -1654,7 +1654,7 @@ fn dispatch_to_client(
                     scheduled.clone(),
                 ));
             }
-            // GH #189 G2: the addon-frame scheduled broadcast (spatial-segment
+            // The addon-frame scheduled broadcast (spatial-segment
             // or ghost). Route to the recipient only (world-scoped fan-out).
             ServerOutput::BroadcastAddonScheduled {
                 recipients,
@@ -1731,10 +1731,10 @@ fn dispatch_to_client(
                     kind: *kind,
                 });
             }
-            // GH #189 G5b: route the cancel broadcast (the cancel-of-committed-Add
+            // Route the cancel broadcast (the cancel-of-committed-Add
             // path emits one) so the client drops the scheduled born-config Add at
-            // its tick-aligned `cancel_at_tick`. (Pre-G5b ghost cancels were
-            // wire-event-free, so this arm was previously unexercised by ghosts.)
+            // its tick-aligned `cancel_at_tick`. (Ghost cancels ride this arm via
+            // that wire event.)
             ServerOutput::BroadcastCancelled {
                 recipients,
                 cancelled,
@@ -3576,7 +3576,7 @@ mod overlay_prediction {
         // the server N times and only deliver applies on the first).
         let handle_a = h.clients[0].0;
         let handle_b = h.clients[1].0;
-        // `StoragePull` is an Immediate-lane op (#186 phase 2): ops submitted at
+        // `StoragePull` is an Immediate-lane op: ops submitted at
         // tick 0 apply at tick 0 + IMMEDIATE_APPLY_LATENCY (1), so the apply (and
         // the loser's mismatch) lands on the first tick — no lead-in ticks.
         let all = tick_and_collect_all(&mut h);
@@ -6420,8 +6420,8 @@ mod world_removal_cascade_wire_routing {
     /// [`add_demander_station`]'s spec over the wire.
     pub(super) fn build_two_world_drone_server(
         // Restart-only drone pipeline delay (replaces the removed
-        // `set_drone_pipeline_delay`); the server is paired at the GH
-        // #172 lead-time floor for it.
+        // `set_drone_pipeline_delay`); the server is paired at the
+        // lead-time floor for it.
         drone_pipeline_delay: factory_types::Ticks,
     ) -> (
         DedicatedServer,
@@ -6620,7 +6620,7 @@ mod world_removal_cascade_wire_routing {
 }
 
 // =============================================================================
-// GH #156 scheduler pipeline — E2E wire-path lockstep
+// Scheduler pipeline — E2E wire-path lockstep
 // =============================================================================
 //
 // Drives the one-tick-deep drone-scheduler pipeline through the REAL
@@ -6629,17 +6629,16 @@ mod world_removal_cascade_wire_routing {
 // ingest → lockstep convergence. The `SpatialSim`-level mirror test
 // (`factory-drone/tests/drone/pipeline.rs`) hand-feeds the server's
 // outputs to a mirror and is structurally blind to wire-path timing
-// asymmetries (the class GH #122 fixed); this module pins, per tick,
+// asymmetries; this module pins, per tick,
 // that the per-world core hashes converge across a server, a
 // fully-subscribed client, and a supplier-world-only subscriber while
 // flights, a same-tick same-slot station remove+add, a
 // duplicate-delivery replay, and empty bundles all ride the wire.
 //
-// Deliberately NOT covered: a demander-world-only subscriber — that
-// subscription shape diverges today because demand-gen inputs (the
-// cross-world capacity scatter) never ride the wire and owner-absent
-// flight ingest drops held-segment deposits; tracked in GH #164 with
-// the probe evidence.
+// A demander-world-only subscriber needs more than this base pipeline:
+// the cross-world demand-gen inputs (the capacity scatter) and the
+// owner-absent flight-ingest path must also ride the wire. Those cases
+// are exercised by the demander-only lockstep tests below.
 
 #[cfg(test)]
 mod scheduler_pipeline_wire_lockstep {
@@ -6838,8 +6837,8 @@ mod scheduler_pipeline_wire_lockstep {
     /// The end-to-end pin: ~150 ticks of cross-segment PUSH drone
     /// traffic through real encode/decode with `drone_pipeline_delay = 3`
     /// (a real pipeline window), a same-tick same-slot demander
-    /// remove+add interleaved mid-flight (the GH #122 scenario: the
-    /// in-flight trip cancels over the wire, the reused slot's
+    /// remove+add interleaved mid-flight (the in-flight trip cancels
+    /// over the wire, the reused slot's
     /// generation gates stale stamped events identically on both
     /// peers), and a full duplicate redelivery of one (SpatialTick,
     /// ServerTick) pair (replay rejection via the
@@ -7066,7 +7065,7 @@ mod scheduler_pipeline_wire_lockstep {
     /// drones**) + pre-staged items: the supplier does NOT own drones and
     /// cannot push, so in a PULL fixture it is the NON-owner endpoint
     /// (`dst`). The `Withdraw` is the held effect a supplier-world-only
-    /// subscriber must apply on the owner-absent (GH #164 M2) path.
+    /// subscriber must apply on the owner-absent path.
     fn add_pull_supplier_station(
         universe: &mut Universe,
         spatial: &mut factory_drone::SpatialSim,
@@ -7145,7 +7144,7 @@ mod scheduler_pipeline_wire_lockstep {
     /// (world_a) is the NON-owner (`push_enabled=false`, 0 drones) and the
     /// demander (world_b) OWNS the drones ⇒ PULL flights with owner =
     /// demander = world_b. A client subscribed to world_a (the supplier
-    /// world) only therefore holds the NON-owner endpoint — the GH #164 M2
+    /// world) only therefore holds the NON-owner endpoint — the
     /// owner-absent ingest path. The supplier still has a factory + belt +
     /// storage feeding it and pre-staged stock, so PULL flights have cargo
     /// to fetch.
@@ -7232,18 +7231,18 @@ mod scheduler_pipeline_wire_lockstep {
         )
     }
 
-    /// GH #164 M2, wire-lockstep sibling of
+    /// Wire-lockstep sibling of
     /// [`pipeline_wire_lockstep_with_mid_stream_station_swap`] — but on a
     /// **PULL** fixture so the supplier is the NON-owner and a
     /// supplier-world-only subscriber holds the non-owner endpoint.
     ///
     /// The existing swap test runs PUSH, where supplier == owner, so the
-    /// owner-absent M2 path never bites a supplier-only subscriber. Here
+    /// owner-absent path never bites a supplier-only subscriber. Here
     /// the demander (world_b) owns the drones ⇒ PULL flights with owner =
     /// demander; the world_a (supplier) subscriber receives each PULL
     /// flight (the per-flight broadcast filter ships to clients covering
     /// EITHER endpoint world) with its owner segment absent. Without the
-    /// M2 fix `enqueue_flight_events` would wholesale-`return` on the
+    /// fix `enqueue_flight_events` would wholesale-`return` on the
     /// absent owner and drop the held supplier `Withdraw`, diverging the
     /// subscriber's world-A hash from the server's. With the fix the
     /// owner-side work is skipped and the held `Withdraw` falls through, so
@@ -7310,9 +7309,9 @@ mod scheduler_pipeline_wire_lockstep {
             assert_no_resync_request(&sub_outputs, "sub", tick);
 
             // The per-tick oracle: the supplier-only PULL subscriber's
-            // world-A hash tracks the server's. Pre-M2 the owner-absent
-            // wholesale return drops the held supplier `Withdraw` and this
-            // diverges.
+            // world-A hash tracks the server's. Without the owner-absent
+            // fall-through, the wholesale return would drop the held supplier
+            // `Withdraw` and diverge.
             assert_eq!(
                 sub.universe().world_state_hash(world_a),
                 server.universe().world_state_hash(world_a),
@@ -7338,13 +7337,13 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
-    /// GH #164 HEADLINE (M1 + M2): a client subscribed to ONLY the DEMANDER
+    /// A client subscribed to ONLY the DEMANDER
     /// world of a cross-world PUSH route converges its per-world hash.
     ///
-    /// This is the subscription shape #164 was filed against. The demander
-    /// world (world_b) holds the non-owner endpoint: M2 (164-i) delivers the
-    /// held `Deposit`/`DeliveryCleanup`, and M1 (164-ii) ships the supplier's
-    /// capacity (the supplier lives in the UNHELD world_a) over the
+    /// This is the demander-world-only subscription shape. The demander
+    /// world (world_b) holds the non-owner endpoint: the owner-absent
+    /// fall-through delivers the held `Deposit`/`DeliveryCleanup`, and the
+    /// supplier's capacity (the supplier lives in the UNHELD world_a) rides the
     /// `SpatialTick.capacity_updates` carrier so the demander's local
     /// demand-gen reproduces the server's `reserved_incoming`. Without the
     /// carrier the demander never sees a supplier, generates no demand, and
@@ -7406,7 +7405,7 @@ mod scheduler_pipeline_wire_lockstep {
             assert_no_resync_request(&sub_outputs, "sub", tick);
 
             // The per-tick oracle: the demander-only subscriber's world-B hash
-            // tracks the server's. Without the M1 carrier the demander's
+            // tracks the server's. Without the carrier the demander's
             // demand-gen never fires (no visible supplier) and this diverges.
             assert_eq!(
                 sub.universe().world_state_hash(world_b),
@@ -7431,7 +7430,7 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
-    /// GH #164 carrier EXACTNESS (§10.4 test 3): a FULLY-subscribed client
+    /// Carrier EXACTNESS (§10.4 test 3): a FULLY-subscribed client
     /// with no pending materializations receives an EMPTY `capacity_updates`
     /// every tick — it holds (regenerates) every supplier world locally, so
     /// shipping any update would double-count into its `local ⧺ wire` scatter.
@@ -7514,7 +7513,7 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
-    /// #146 drone-multi-world coverage — the SPATIAL (drone-fleet) hash
+    /// Drone-multi-world coverage — the SPATIAL (drone-fleet) hash
     /// converges client↔server over the wire under cross-world PULL traffic.
     ///
     /// Every other wire-lockstep test in this module asserts only the CORE
@@ -7523,11 +7522,11 @@ mod scheduler_pipeline_wire_lockstep {
     /// `SegmentSpatialState` — the per-station `in_flight_*_drones` counters
     /// and drone reservoir the core hash does NOT carry. A PULL fixture puts
     /// the owner (the drone-owning demander) in world_b; a FULL subscriber
-    /// holds both worlds (not the #164 demander-only shape), so its spatial
+    /// holds both worlds (not the demander-only shape), so its spatial
     /// fleet state must track the server's at every tick across a flight's
     /// dispatch → deliver → return lifecycle: the owner's `in_flight` counter
     /// rises on dispatch and decrements on the wire-routed `Return`, in
-    /// lockstep. Closes the spatial-hash gap the #146 deferred
+    /// lockstep. Closes the spatial-hash gap the deferred
     /// drone-multi-world cases left — cases 1/2/4 (no-double-deliver,
     /// per-flight partial-subscriber filter, sustained cross-world hash
     /// lockstep) already ride the existing per-tick core-hash oracle here and
@@ -7631,7 +7630,7 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
-    /// GH #180 (test #5): a DEMANDER-only partial subscriber that issues
+    /// A DEMANDER-only partial subscriber that issues
     /// a MID-STREAM resync — taken *after* cross-world capacity is already
     /// flowing over the carrier — lands byte-identical world-B caches from the
     /// resync bundle and stays converged afterward.
@@ -7743,7 +7742,7 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
-    /// GH #180 (test #8, HIGHEST risk): a client holding the DEMANDER
+    /// A client holding the DEMANDER
     /// world subscribes to the unheld SUPPLIER world MID-STREAM, while capacity
     /// is actively flowing over the carrier.
     ///
@@ -7904,20 +7903,20 @@ mod scheduler_pipeline_wire_lockstep {
         );
     }
 
-    /// GH #180 (test #7): a DEMANDER-only subscriber stays converged when
+    /// A DEMANDER-only subscriber stays converged when
     /// the UNHELD supplier is REMOVED mid-flight.
     ///
     /// PUSH fixture, so the supplier (world_a, unheld) is the flight OWNER;
     /// removing it mid-Outbound yields an `OwnerKilledOutbound` disposition.
-    /// (Issue #180 labels this "Converted × PUSH", but by the flight geometry
-    /// the PUSH supplier is the owner — its removal is `OwnerKilledOutbound`;
-    /// `Converted` is the non-owner case. The invariant is the same either way:
-    /// the unheld supplier's release must reach the held demander.)
+    /// (By the flight geometry the PUSH supplier is the owner — its removal is
+    /// `OwnerKilledOutbound`; `Converted` is the non-owner case. The invariant
+    /// is the same either way: the unheld supplier's release must reach the held
+    /// demander.)
     ///
     /// The held demander (world_b) must (a) replay the owner-absent flight
-    /// cleanup that routes to it (#164 M2) and (b) drop the removed supplier
+    /// cleanup that routes to it and (b) drop the removed supplier
     /// from its carrier-fed sub-cache so its demand-gen stops reserving against
-    /// a gone supplier. (b) is the **GH #180 fix**: a demander-only client never
+    /// a gone supplier. (b) is the eviction-carrier path: a demander-only client never
     /// applies the structural removal (world_a is unheld), so its own
     /// `consume_structural` eviction never fires; the supplier instead rides the
     /// `SpatialTick.evicted_suppliers` channel and the client runs the SAME
@@ -7973,7 +7972,7 @@ mod scheduler_pipeline_wire_lockstep {
             let carrier_len = carrier_updates_to(&outs, sub_handle);
 
             // After release, watch for the flight-cleanup disposition routed to
-            // the held demander (the owner-absent #164 M2 path).
+            // the held demander (the owner-absent path).
             if released {
                 for o in &outs {
                     if let ServerOutput::SendAddonTick {
@@ -8031,7 +8030,7 @@ mod scheduler_pipeline_wire_lockstep {
             }
 
             // Teeth: the held demander converges through AND after the unheld
-            // supplier's removal (the #180 eviction-carrier fix).
+            // supplier's removal (the eviction-carrier fix).
             assert_eq!(
                 sub.universe().world_state_hash(world_b),
                 server.universe().world_state_hash(world_b),
@@ -8373,7 +8372,7 @@ mod multi_world_state_hash_tests {
         );
     }
 
-    /// #146 research-bitmap cross-world: a research-blocked flip **driven by
+    /// Research-bitmap cross-world: a research-blocked flip **driven by
     /// production in an UNSUBSCRIBED world** rides the universe-tier
     /// `UniverseOp::UpdateResearchBlocked` lifecycle to a partial-subscription
     /// client in lockstep.
@@ -8821,8 +8820,8 @@ mod boot_migration_tests {
             } if *client == client_handle => Some(ServerWelcome {
                 assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
-                // The embedder stamps its build-compat descriptor (#182 P3 /
-                // #185); these tests exercise welcome semantics, not the check.
+                // The embedder stamps its build-compat descriptor; these tests
+                // exercise welcome semantics, not the check.
                 build_compat: factory_protocol::local_build_compat(vec![
                     factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
                 ]),
@@ -8864,8 +8863,8 @@ mod boot_migration_tests {
             } if *client == client_handle => Some(ServerWelcome {
                 assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
-                // The embedder stamps its build-compat descriptor (#182 P3 /
-                // #185); these tests exercise welcome semantics, not the check.
+                // The embedder stamps its build-compat descriptor; these tests
+                // exercise welcome semantics, not the check.
                 build_compat: factory_protocol::local_build_compat(vec![
                     factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
                 ]),
@@ -8967,7 +8966,7 @@ mod boot_migration_tests {
 }
 
 // =============================================================================
-// GH #189 G1 — construction-ghost MVP vertical slice
+// Construction-ghost MVP vertical slice
 // =============================================================================
 
 /// Asserts a single client is BYTE-IDENTICAL to the server: the combined
@@ -8976,7 +8975,7 @@ mod boot_migration_tests {
 /// ([`SpatialSim::world_state_hash`]) checksums for `world` (the per-world
 /// hashes sharpen a failure to core-vs-spatial). Shared by the
 /// [`TestHarness`] standing invariant (`assert_clients_converged`) and the
-/// #189 construction lockstep tests (`assert_two_client_converge`), so both
+/// construction lockstep tests (`assert_two_client_converge`), so both
 /// check the same thing one way. The server hashes are recomputed per call —
 /// negligible at test scale (1–2 clients).
 fn assert_server_client_converged(
@@ -9002,10 +9001,10 @@ fn assert_server_client_converged(
     );
 }
 
-/// Asserts the server and both clients converge — the G1 construction-state
+/// Asserts the server and both clients converge — the construction-state
 /// lockstep oracle. Delegates the byte-identity checks (combined `state_hash`
 /// plus per-world core/spatial `world_state_hash`) to
-/// [`assert_server_client_converged`], then adds a sharper #189-specific
+/// [`assert_server_client_converged`], then adds a sharper construction-specific
 /// message on the per-world build queue (which `SpatialSim::world_state_hash`
 /// already folds — this is a redundant but more legible check on the ghost
 /// state the test exercises). Convergence holds because the clients joined via
@@ -9028,7 +9027,7 @@ fn assert_two_client_converge(
     }
 }
 
-/// Full G1 vertical slice across a 2-client deployment (byte-identical
+/// Full vertical slice across a 2-client deployment (byte-identical
 /// clients via full resync): a server-origin `PlaceGhost` replicates to both
 /// clients via the spatial frame, the fixed build timer fires, the server
 /// bridge schedules the born-config `Add`, it applies at the identical tick
@@ -9040,7 +9039,7 @@ fn assert_two_client_converge(
 fn construction_ghost_places_builds_and_converges_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // GH #190: clients resync byte-identical from tick 0 — no warm-up ticks.
+    // Clients resync byte-identical from tick 0 — no warm-up ticks.
     // The segment was added core-only (`universe.add_segment`), so the
     // server's `segment_spatial` entry is not materialized until the first
     // tick's reconcile; but `SpatialSim::world_state_hash` now SEEDS that
@@ -9048,7 +9047,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     // so the spatial baseline converges immediately. The old `force_tick(×5)`
     // workaround for this exact asymmetry is no longer needed.
     // Seed a construction-drone pool BEFORE the clients join, so the capacity
-    // rides their resync bundle (GH #189 G4 — server seeds, clients learn via
+    // rides their resync bundle (server seeds, clients learn via
     // resync); without a free drone the ghost would never dispatch.
     server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
@@ -9140,7 +9139,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     );
 }
 
-/// GH #189 G5a (V2 — the round-1/round-2 BLOCKING regression): a client that
+/// A client that
 /// **late-joins via full resync while a ghost is `Building`** (the drone
 /// arrived, the born-config `Add` is scheduled but not yet applied, so the live
 /// `GhostCommitting` fired *before* the join) must still tear the ghost down by
@@ -9283,7 +9282,7 @@ fn construction_ghost_late_join_mid_building_tears_down_two_clients() {
     );
 }
 
-/// GH #189 G5b (V4): cancel-of-committed-`Add`. With a wide build time the ghost
+/// Cancel-of-committed-`Add`. With a wide build time the ghost
 /// sits `Building` (drone arrived, born-config `Add` scheduled) for many ticks; a
 /// `CancelGhost` submitted in that window cancels the scheduled `Add` (a
 /// tick-aligned `BroadcastCancelled`) so **no entity is ever built** and the ghost
@@ -9397,14 +9396,14 @@ fn construction_ghost_cancel_committed_add_two_clients() {
     }
 }
 
-/// GH #189 G5b (the window-CLOSED twin of
-/// [`construction_ghost_cancel_committed_add_two_clients`]): with
+/// The window-CLOSED twin of
+/// [`construction_ghost_cancel_committed_add_two_clients`]: with
 /// `build_time < floor` the born-config `Add` is clamped up to the apply floor
 /// (`add_apply_tick = arrival + 1 + max(build_time, floor) = arrival + 1 + floor`),
 /// so a `CancelGhost` submitted the moment the ghost is `Building` cannot outrun
 /// the `Add` (its own apply latency is the same floor) — the cancel **locks**, the
 /// build **wins**, and the entity is built on every peer. Exercises the
-/// `.max(floor)` clamp-up branch end-to-end (the existing G5b tests all use
+/// `.max(floor)` clamp-up branch end-to-end (the existing tests all use
 /// `build_time > floor`).
 #[test]
 fn construction_ghost_cancel_committed_add_locks_when_build_time_below_floor() {
@@ -9518,7 +9517,7 @@ fn construction_ghost_cancel_committed_add_locks_when_build_time_below_floor() {
     }
 }
 
-/// GH #189 G5d (V1 — the #189 HARD requirement): the **placing client can quit
+/// The **placing client can quit
 /// and drones keep building**. Client A places a ghost; once the build is under
 /// way A disconnects; the server keeps ticking and the born-config entity still
 /// materializes; a late-joining client C sees the real entity (no ghost).
@@ -9614,7 +9613,7 @@ fn construction_ghost_placer_disconnects_build_completes_v1() {
     );
 }
 
-/// GH #189 G5d (V3): the SimHost `SpatialSnapshot` save round-trips the full
+/// The SimHost `SpatialSnapshot` save round-trips the full
 /// mid-build construction state — a `Building { add_apply_tick, add_handle }`
 /// ghost, the per-world build time, the pool, and any in-flight flight — so a
 /// reload reflects byte-identical state (the durable-ghost-is-source-of-truth
@@ -9682,7 +9681,7 @@ fn construction_ghost_save_round_trip_mid_building_v3() {
     );
 }
 
-/// Failure-path lockstep (GH #189 G1 — locks the codex-found bug): a
+/// Failure-path lockstep: a
 /// born-config `Add` that applies with a per-op failure must tear the ghost
 /// down on the server bridge (Part B) AND the client (handle-match)
 /// *identically*. A success-only server teardown would keep the server
@@ -9700,7 +9699,7 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 
     let world = WorldId(0);
     let (mut server, segment_id, _cfg) = setup_production_server();
-    // Seed a construction drone so the placed ghost dispatches (GH #189 G4).
+    // Seed a construction drone so the placed ghost dispatches.
     server.spatial_mut().set_construction_capacity(world, 1);
     for _ in 0..5 {
         server.force_tick();
@@ -9735,7 +9734,7 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 
     // Drive past the born-config Add's apply. The ghost must be gone on all peers
     // after the (failed) Add applies; checksums converge every tick (the same-tick
-    // symmetric teardown is the point). GH #189 G5c: the failure also surfaces an
+    // symmetric teardown is the point). The failure also surfaces an
     // observational `GhostBuildFailed { AddFailed }` to the embedder.
     let mut a_saw_build_failed = false;
     for i in 0..40 {
@@ -9788,10 +9787,10 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
     }
 }
 
-/// GH #189 G2c — the client-origin lockstep bar. A **client** submits a
-/// `PlaceGhost` (the G2 wire path: request → server schedule → broadcast →
+/// The client-origin lockstep bar. A **client** submits a
+/// `PlaceGhost` (the wire path: request → server schedule → broadcast →
 /// BOTH server + every client apply the placement at `apply_at_tick` via the
-/// shared `apply_wire_ghost_batch`), the G1 fixed timer builds it, and the
+/// shared `apply_wire_ghost_batch`), the fixed timer builds it, and the
 /// born-config `Add` materializes the real entity. The per-world core + spatial
 /// checksums must converge on EVERY tick across the server and BOTH clients —
 /// including the non-originating client B, which never ran the request yet
@@ -9803,7 +9802,7 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
     // Seed a construction drone (rides the clients' resync) so the ghost
-    // dispatches once placed (GH #189 G4).
+    // dispatches once placed.
     server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
@@ -9920,7 +9919,7 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
     }
 }
 
-/// GH #189 G3a — a client places a ghost, then reconfigures it to a DIFFERENT
+/// A client places a ghost, then reconfigures it to a DIFFERENT
 /// entity type (Storage → Router) before its build starts. Both clients apply
 /// the configure at the identical tick, the reconfigured spec replicates to the
 /// non-originator, and the build commits the CONFIGURED born-config `Add` (a
@@ -9980,8 +9979,8 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
         assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
 
         // As soon as the ghost is placed (Intent, queued), submit the
-        // reconfigure. No construction capacity is seeded yet (GH #189 G4 —
-        // immediate dispatch would otherwise flip the ghost to Construction +
+        // reconfigure. No construction capacity is seeded yet (immediate
+        // dispatch would otherwise flip the ghost to Construction +
         // lock out the configure), so the ghost stays Intent (configurable).
         let placed = !server
             .spatial()
@@ -10092,9 +10091,9 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
     }
 }
 
-/// GH #189 G4b config-lockout (after arrival) — a client places a ghost, lets its
+/// Config-lockout (after arrival) — a client places a ghost, lets its
 /// construction drone **arrive** (the flight flips `Returning`, the born-config
-/// `Add` is committed), then tries to reconfigure it. Under G4b a configure is
+/// `Add` is committed), then tries to reconfigure it. A configure is
 /// allowed *while the drone is `Outbound`* (see
 /// [`client_origin_ghost_configure_while_outbound_builds_new_spec_two_clients`]),
 /// so the lockout only bites once the flight arrives; the late configure applies
@@ -10106,7 +10105,7 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
     // Seed a construction drone (rides resync) so the placed ghost dispatches —
-    // flipping it Intent → Construction, which is the lockout trigger (GH #189 G4).
+    // flipping it Intent → Construction, which is the lockout trigger.
     server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
@@ -10136,9 +10135,9 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
 
     let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
     // The flight has ARRIVED when its row is `Construction` and the flight is
-    // `Returning` (Outbound is still configurable under G4b — the lockout bites
+    // `Returning` (Outbound is still configurable — the lockout bites
     // only once the drone arrives + the born-config Add is committed).
-    // GH #189 G5: the drone's arrival now flips the ghost `Construction → Building`
+    // The drone's arrival now flips the ghost `Construction → Building`
     // (the born-config `Add` is scheduled), so detect the arrived/committed state
     // via `Building` rather than a `Returning` flight (the ghost no longer carries
     // the flight ref once building). A `Building` ghost is `ConfigLocked`.
@@ -10236,7 +10235,7 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
     }
 }
 
-/// GH #189 G3b cross-batch — a client places a ghost and, **before that place
+/// Cross-batch — a client places a ghost and, **before that place
 /// applies**, submits a `ConfigureGhost` referencing it by
 /// `GhostIdRef::PendingInScheduled { handle }`. Both batches apply at the same
 /// tick (handle-sorted: the place's lower handle records its `GhostIdMappings`
@@ -10251,7 +10250,7 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
     // Seed a construction drone (rides resync). The place + cross-batch configure
     // apply in the same pre-tick slot (configure resolves to the just-placed
     // Intent ghost), before that tick's dispatch flips it to Construction — so
-    // the configure is honored, then the configured ghost builds (GH #189 G4).
+    // the configure is honored, then the configured ghost builds.
     server.spatial_mut().set_construction_capacity(world, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
@@ -10395,7 +10394,7 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
     }
 }
 
-/// GH #189 G3c — a client places a ghost, then cancels it (External ref) before
+/// A client places a ghost, then cancels it (External ref) before
 /// the build starts. Both clients apply the cancel at the identical tick, the
 /// ghost is dropped on every peer (no entity built), and `world_state_hash`
 /// converges every tick — the lockstep bar for the clean Intent cancel.
@@ -10501,7 +10500,7 @@ fn client_origin_ghost_cancel_intent_two_clients() {
     );
 }
 
-/// GH #189 G4b §12d — a client places a ghost, lets its construction drone
+/// A client places a ghost, lets its construction drone
 /// dispatch (`Construction`, flight `Outbound`), then cancels it **mid-flight**.
 /// The cancel applies while the flight is still en route (`apply_at_tick ≤
 /// arrival_tick + 1`) and **recalls** the drone on every peer: the pool frees,
@@ -10633,7 +10632,7 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
     }
 }
 
-/// GH #189 G4b §12e — a client places a Storage ghost, lets its construction
+/// A client places a Storage ghost, lets its construction
 /// drone dispatch (`Construction`, flight `Outbound`), then reconfigures it to a
 /// Router **mid-flight**. The configure applies while the drone is still en route
 /// (`apply_at_tick ≤ arrival_tick + 1`) and rewrites the spec the arrival commit

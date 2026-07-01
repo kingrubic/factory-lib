@@ -109,7 +109,7 @@ fn gc_handle_mappings<V>(
 /// at `apply_tick`, which is the closest we can do without time-travel.
 ///
 /// Each tick's bucket is sorted by its server-allocated handle (via
-/// [`ScheduledMutation::scheduled_handle`]) before draining (#175):
+/// [`ScheduledMutation::scheduled_handle`]) before draining:
 /// same-`apply_at_tick` mutations then apply in a deterministic order that
 /// is a pure function of replicated state, independent of wire arrival
 /// order. This is a no-op under ordered transports (receive order already
@@ -202,7 +202,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
         // skipped the remap would either resolve those refs to a different
         // surviving entity or fail them as `DependencyFailed`, diverging
         // from the server's segment state.
-        // (#174) The accept-gate-rejected op set rides the wire so the client
+        // The accept-gate-rejected op set rides the wire so the client
         // skips the same ops the server did (deterministic best-effort apply).
         let reconfig_rejected = mutation.reconfig_rejected;
         let outcome = match factory_protocol::mutation::apply_wire_segment_batch(
@@ -330,7 +330,7 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
     }
 }
 
-/// Drain client-originated ghost mutations (GH #189 G2c) scheduled to
+/// Drain client-originated ghost mutations scheduled to
 /// apply at the next tick boundary. **World-scoped** sibling of
 /// [`apply_scheduled_spatial_mutations_impl`] for the ghost wire family
 /// (`factory_drone::mutation::GhostOp`).
@@ -346,7 +346,7 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
 /// Unlike the spatial sibling, this passes the scheduled entry's **wire
 /// `apply_at_tick`** through to
 /// [`apply_wire_ghost_batch_at`](factory_drone::mutation::apply_wire_ghost_batch_at)
-/// rather than the local `current_tick() + 1`, so the G5b
+/// rather than the local `current_tick() + 1`, so the
 /// cancel-of-committed-`Add` predicate stays a pure function of replicated
 /// state even if this client drains an overdue bin (`drain_due_scheduled`
 /// range-drains `tick <= apply_tick`).
@@ -399,7 +399,7 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
         // Single source of truth: same function the server's
         // `apply_pending_ghost_mutations_impl` calls — with this client's
         // `ghost_handle_mappings` mirror so the cross-batch resolver resolves
-        // `PendingInScheduled` refs locally (GH #189 G3b). Load-bearing for
+        // `PendingInScheduled` refs locally. Load-bearing for
         // lockstep determinism (the shared deterministic apply on byte-identical
         // state at the same `apply_at_tick`).
         match factory_drone::mutation::apply_wire_ghost_batch_at(
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn drain_due_sorts_within_tick_by_handle() {
-        // (#175) Each tick's bucket drains in handle order regardless of
+        // Each tick's bucket drains in handle order regardless of
         // insertion (wire-arrival) order; cross-tick order stays ascending.
         let mut map: BTreeMap<Ticks, Vec<Sched>> = BTreeMap::new();
         map.insert(10, sched(&[3, 1, 2]));

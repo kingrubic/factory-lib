@@ -1,4 +1,4 @@
-//! Construction-request (ghost) subsystem behavior tests (GH #189 G1).
+//! Construction-request (ghost) subsystem behavior tests.
 //!
 //! Covers the `SpatialSim` half of the MVP vertical slice (the server
 //! bridge + wire path live in `factory-server`; the 2-client lockstep
@@ -97,7 +97,7 @@ fn ghost_arrays_push_remove_freelist() {
     assert_eq!(live, vec![0, 1]);
 }
 
-/// The full G4 dispatch → arrive → return flight lifecycle on the server
+/// The full dispatch → arrive → return flight lifecycle on the server
 /// decider: with a 1-drone pool a placed ghost dispatches the same tick
 /// (`Intent → Construction { flight }`, `in_flight++`, `GhostDispatched`), the
 /// flight flips `Outbound → Returning` + emits its born-config commit-request
@@ -332,7 +332,7 @@ fn ghost_id_self_locates_segment() {
 }
 
 // =============================================================================
-// apply_wire_ghost_batch — the G2 shared apply pipeline (GH #189 G2a)
+// apply_wire_ghost_batch — the shared apply pipeline
 // =============================================================================
 
 fn place(spec: ConstructionSpec, segment: SegmentId, x: i32, y: i32) -> GhostOp {
@@ -478,7 +478,7 @@ fn apply_wire_ghost_batch_deterministic_across_peers() {
 }
 
 // =============================================================================
-// ConfigureGhost — config-class whole-spec replace + config-lockout (GH #189 G3a)
+// ConfigureGhost — config-class whole-spec replace + config-lockout
 // =============================================================================
 
 fn configure(ghost: GhostId, generation: u16, spec: ConstructionSpec) -> GhostOp {
@@ -808,7 +808,7 @@ fn apply_wire_ghost_batch_configure_copy_paste_deterministic_across_peers() {
 }
 
 // =============================================================================
-// Cross-batch ghost refs — the spatial-tier resolver (GH #189 G3b)
+// Cross-batch ghost refs — the spatial-tier resolver
 // =============================================================================
 
 const H1: ScheduledMutationHandle = ScheduledMutationHandle(1);
@@ -995,7 +995,7 @@ fn apply_wire_ghost_batch_configure_unresolved_pending_fails() {
 }
 
 // =============================================================================
-// CancelGhost — clean Intent teardown + Construction cancel-lockout (GH #189 G3c)
+// CancelGhost — clean Intent teardown + Construction cancel-lockout
 // =============================================================================
 
 fn cancel(ghost: GhostId, generation: u16) -> GhostOp {
@@ -1057,11 +1057,12 @@ fn apply_wire_ghost_batch_cancel_intent_clean() {
     );
 }
 
-/// The cancel-lockout (relaxed for G4b): a `CancelGhost` against a
+/// The cancel-lockout: a `CancelGhost` against a
 /// `Construction` ghost is allowed *while the flight is `Outbound`* (the recall —
 /// covered by [`apply_wire_ghost_batch_cancel_while_outbound_recalls`]) but locks
 /// out once the flight **arrives** (flips `Returning` — the born-config `Add` is
-/// committed; the in-flight-`Add` disposition is GH #189 G5). This pins the
+/// committed; the in-flight-`Add` disposition is the `Building`-state cancel
+/// path). This pins the
 /// locked half: the flight is flown past `arrival_tick` and the cancel is a
 /// per-op `CancelLocked` failure that leaves the ghost row live.
 #[test]
@@ -1230,7 +1231,7 @@ fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
     );
 }
 
-/// The slot-reuse ABA defense (GH #189 G4b §3.2/§7.1): a ghost whose drone has
+/// The slot-reuse ABA defense: a ghost whose drone has
 /// **returned** keeps a stale `Construction { flight }` (the bare oracle never
 /// tears it down), and a later dispatch reuses that freed flight slot for a
 /// *different* ghost. A cancel of the stale ghost must lock out — the
@@ -1389,7 +1390,7 @@ fn dispatch_ghost_server_and_mirror() -> (
     (server, u_server, mirror, u_mirror, world, ghost, arrival)
 }
 
-/// G4b cancel/arrival tick boundary, clean half: a cancel whose apply lands at
+/// The cancel/arrival tick boundary, clean half: a cancel whose apply lands at
 /// `apply_at_tick == arrival_tick + 1` — i.e. applied (pre-tick step 1) at
 /// `current == arrival_tick`, where the flight is *still* `Outbound` because the
 /// step-2 advance has not yet run — **recalls** the drone and thereby
@@ -1463,7 +1464,7 @@ fn cancel_at_arrival_plus_one_recalls_and_suppresses_commit_both_peers() {
     );
 }
 
-/// G4b cancel/arrival tick boundary, locked half: a cancel whose apply lands at
+/// The cancel/arrival tick boundary, locked half: a cancel whose apply lands at
 /// `apply_at_tick == arrival_tick + 2` — i.e. applied at `current == arrival_tick
 /// + 1`, one tick *after* the flight flipped `Returning` (and the born-config
 /// commit fired) — is **locked out** (`CancelLocked`) on every peer; the build
@@ -1583,7 +1584,7 @@ fn apply_wire_ghost_batch_cancel_pending_rejected() {
 }
 
 // =============================================================================
-// G4a-i — capacity-limited construction-flight storage + the capacity config op
+// Capacity-limited construction-flight storage + the capacity config op
 // =============================================================================
 
 /// `available()` is `total − in_flight`, saturating (lowering `total` below
@@ -1770,8 +1771,8 @@ fn remove_world_cache_scrubs_construction_buckets() {
     );
 }
 
-/// The dedicated construction-flight SoA's read-only surface (G4a-i — `push`/
-/// the arrival-advance land in G4a-ii): a freshly-`new()` array is empty.
+/// The dedicated construction-flight SoA's read-only surface: a freshly-`new()`
+/// array is empty.
 #[test]
 fn construction_flight_arrays_empty_surface() {
     let flights = ConstructionFlightArrays::new();
@@ -1855,7 +1856,7 @@ fn set_construction_capacity_converges_across_peers() {
     );
 }
 
-/// `ConstructionFlightArrays` allocation surface (GH #189 G4a-ii): `push`
+/// `ConstructionFlightArrays` allocation surface: `push`
 /// free-list reuse, `remove` idempotence, and the per-slot getters.
 #[test]
 fn construction_flight_arrays_push_remove_freelist() {
@@ -1890,7 +1891,7 @@ fn construction_flight_arrays_push_remove_freelist() {
 }
 
 /// Server dispatch ⇄ client-mirror `mirror_apply_ghost_dispatched` converge
-/// byte-for-byte (GH #189 G4a-ii): the server's pool-limited dispatch and the
+/// byte-for-byte: the server's pool-limited dispatch and the
 /// mirror's replay of the broadcast `GhostDispatched` lay down the identical
 /// flight slot / pool `in_flight` / ghost state, so the per-world spatial hash
 /// matches — the lockstep contract for the build-start transition.
@@ -1963,7 +1964,7 @@ fn server_dispatch_and_mirror_dispatched_converge() {
     );
 }
 
-/// Orphan cleanup (GH #189 G4a-ii §9): removing a ghost's segment mid-flight
+/// Orphan cleanup: removing a ghost's segment mid-flight
 /// drops the in-flight construction flight on the next tick and frees the pool;
 /// an un-dispatched (Intent) ghost's queue entry is likewise dropped (so the
 /// dispatch loop can't stall on a vanished ghost).
@@ -2030,7 +2031,7 @@ fn reconcile_drops_orphaned_flights_and_queue_entries() {
     }
 }
 
-/// GH #189 G5a: the spatial-tier build-time config op round-trips through
+/// The spatial-tier build-time config op round-trips through
 /// `world_build_time`, is folded into the per-world checksum, and `0` ≡ absent
 /// (hash-invariant), matching the capacity-pool empty-vs-absent discipline.
 #[test]
@@ -2057,11 +2058,11 @@ fn set_construction_build_time_roundtrips_and_hashes() {
     );
 }
 
-/// GH #189 G5a: the bridge's `Construction → Building { add_apply_tick,
+/// The bridge's `Construction → Building { add_apply_tick,
 /// add_handle }` transition (`mark_ghost_building`) records the linkage on the
 /// hashed row, and `collect_building_ghost_links` rebuilds the `add_handle →
-/// ghost` index from the installed rows — the round-2 BLOCKING fix's source of
-/// truth (a resyncing client rebuilds `ghost_add_handles` from this).
+/// ghost` index from the installed rows — the source of truth (a resyncing
+/// client rebuilds `ghost_add_handles` from this).
 #[test]
 fn mark_ghost_building_sets_state_and_collects_link() {
     let mut spatial = SpatialSim::new();
@@ -2102,7 +2103,7 @@ fn mark_ghost_building_sets_state_and_collects_link() {
     );
 }
 
-/// GH #189 G5b: a `CancelGhost` on a `Building` ghost whose born-config `Add`
+/// A `CancelGhost` on a `Building` ghost whose born-config `Add`
 /// has NOT yet applied (`apply_tick < add_apply_tick`) cancels the committed
 /// build — drops the ghost row (both peers) and requests the server bridge to
 /// `cancel_scheduled` the `Add` (server-only `pending_add_cancels`).
@@ -2154,7 +2155,7 @@ fn cancel_building_window_open_requests_add_cancel_and_removes() {
     );
 }
 
-/// GH #189 G5b: a `CancelGhost` on a `Building` ghost whose `Add` already
+/// A `CancelGhost` on a `Building` ghost whose `Add` already
 /// applies this tick (`apply_tick >= add_apply_tick`) is `CancelLocked` — the
 /// build won the race; no Add-cancel is requested and the row stays.
 #[test]

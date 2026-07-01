@@ -1,4 +1,4 @@
-//! Construction-request (ghost) subsystem — types + storage (GH #189).
+//! Construction-request (ghost) subsystem — types + storage.
 //!
 //! The canonical multiplayer build loop — place-and-drag default ghosts →
 //! configure one → copy-paste that config onto the rest → construction
@@ -38,7 +38,7 @@ use factory_spatial::GlobalPosition;
 use factory_types::{FlightId, ScheduledMutationHandle, SegmentId, Ticks, WorldId, tick_is_after};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-/// Fixed one-way construction-drone flight duration (GH #189 G4): ticks from
+/// Fixed one-way construction-drone flight duration: ticks from
 /// dispatch to arrival (the born-config commit fires at arrival) and again from
 /// arrival to return (the pool slot frees at return). The *dynamic* build time
 /// falls out of pool capacity + the queue — a ghost waits for a free drone, then
@@ -147,9 +147,9 @@ impl GhostId {
 ///
 /// * `Intent` — queued, no construction drone assigned yet.
 /// * `Construction` — a construction drone is in flight to build it,
-///   carrying the in-flight [`FlightId`] (recall while `Outbound`, GH #189 G4b).
-/// * `Building` — the drone has arrived and the born-config `Add` is scheduled
-///   (GH #189 G5). Carries the `Add`'s `add_apply_tick` (the cancel-of-committed-
+///   carrying the in-flight [`FlightId`] (recall while `Outbound`).
+/// * `Building` — the drone has arrived and the born-config `Add` is scheduled.
+///   Carries the `Add`'s `add_apply_tick` (the cancel-of-committed-
 ///   `Add` window boundary, G5b) and its `add_handle` (the handle-match teardown
 ///   linkage, on the **canonical hashed row** so a resyncing/late-joining client
 ///   rebuilds `ghost_add_handles` from the installed rows — the server-only side
@@ -161,7 +161,7 @@ pub enum GhostState {
     Intent,
     /// A construction drone is in flight to build this ghost.
     Construction { flight: FlightId },
-    /// The drone arrived; the born-config `Add` is scheduled (GH #189 G5).
+    /// The drone arrived; the born-config `Add` is scheduled.
     Building {
         /// Tick the born-config `Add` applies (the entity materializes). The
         /// cancel-of-committed-`Add` window is open while
@@ -293,8 +293,8 @@ impl GhostArrays {
         i < self.is_active.len() && self.is_active[i]
     }
 
-    /// Whole-spec replace of a live ghost's born-config target (GH #189 G3
-    /// `ConfigureGhost`). Replaces the `specs` column at `sequence`; leaves
+    /// Whole-spec replace of a live ghost's born-config target
+    /// (`ConfigureGhost`). Replaces the `specs` column at `sequence`; leaves
     /// `coords` / `target_segment` / `state` untouched (the ghost neither moves
     /// nor changes lifecycle — only its build payload changes). A
     /// pure function of prior array state, so server + every client mirror
@@ -310,7 +310,7 @@ impl GhostArrays {
         true
     }
 
-    /// Sets a live ghost's lifecycle [`GhostState`] (GH #189 G3 — the
+    /// Sets a live ghost's lifecycle [`GhostState`] (the
     /// replicated `Intent → Construction` build-start transition that backs
     /// the config-lockout). A pure function of prior state; both the server
     /// bridge and every client mirror apply the identical transition on the
@@ -365,7 +365,7 @@ impl GhostArrays {
     }
 }
 
-/// Replicated construction-ghost lifecycle event (GH #189).
+/// Replicated construction-ghost lifecycle event.
 ///
 /// Rides `factory_drone_protocol::SpatialTick.construction_events`,
 /// filtered server-side per client by the affected world (the same
@@ -393,7 +393,7 @@ pub enum ConstructionEvent {
         /// Target segment where the born-config `Add` commits.
         target_segment: SegmentId,
     },
-    /// A construction drone was dispatched to build a ghost (GH #189 G4):
+    /// A construction drone was dispatched to build a ghost:
     /// the server's pool-limited dispatch flipped the ghost
     /// `Intent → Construction { flight }`, created the in-flight
     /// [`ConstructionFlightArrays`] row, incremented the pool's `in_flight`,
@@ -418,8 +418,8 @@ pub enum ConstructionEvent {
         return_tick: Ticks,
     },
     /// A ghost's build started: the server scheduled the born-config
-    /// `Add` under `add_handle`, applying at `add_apply_tick` (GH #189 G5).
-    /// **Hashed effect** (GH #189 G5): both peers transition the ghost
+    /// `Add` under `add_handle`, applying at `add_apply_tick`.
+    /// **Hashed effect**: both peers transition the ghost
     /// `Construction → Building { add_apply_tick, add_handle }` — the server in
     /// the bridge (post-`CompositionDriver::run`, before `world_state_hash`), the
     /// client in this event's ingest (post-run, before the checksum) — the same
@@ -432,7 +432,7 @@ pub enum ConstructionEvent {
         /// Tick the born-config `Add` applies (drives `Building.add_apply_tick`).
         add_apply_tick: Ticks,
     },
-    /// A ghost's born-config build **failed** (GH #189 G5c) — an
+    /// A ghost's born-config build **failed** — an
     /// **observational** event surfaced to the embedder as
     /// `ClientOutput::GhostBuildFailed`. **No hashed effect**: an
     /// [`Self::reason`](GhostBuildFailureReason)`::AddFailed` ghost is already torn
@@ -448,7 +448,7 @@ pub enum ConstructionEvent {
     },
 }
 
-/// Why a construction ghost's born-config build failed (GH #189 G5c).
+/// Why a construction ghost's born-config build failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum GhostBuildFailureReason {
     /// The born-config `Add` applied with a per-op failure (e.g. an invalid
@@ -495,7 +495,7 @@ pub struct ConstructionOutputs {
     /// [`ConstructionEvent::GhostPlaced`] events.
     pub placements: Vec<ConstructionEvent>,
     /// Construction-drone dispatches this tick, as ready-to-broadcast
-    /// [`ConstructionEvent::GhostDispatched`] events (GH #189 G4).
+    /// [`ConstructionEvent::GhostDispatched`] events.
     pub dispatches: Vec<ConstructionEvent>,
     /// Build-completions this tick — each drives one born-config `Add`.
     pub commits: Vec<ConstructionCommitRequest>,
@@ -509,11 +509,11 @@ impl ConstructionOutputs {
 }
 
 /// A server-origin ghost-placement request buffered on `SpatialSim` until
-/// the next tick's construction decider drains it (GH #189 G1).
+/// the next tick's construction decider drains it.
 ///
 /// **Server-only transient** — never serialized/hashed; the embedder
 /// enqueues it via `SpatialSim::request_ghost_placement`. (Client-origin
-/// placement, with wire-ingress validation, is GH #189 G2.) For G1 the
+/// placement, with wire-ingress validation, is a separate wire path.) The
 /// ghost is both stored in and built into `segment`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingGhostPlacement {
@@ -532,8 +532,8 @@ pub struct PendingGhostPlacement {
 /// construction fleet — *not* the logistics drone reservoir).
 ///
 /// `total` is the configured fleet size, set by the spatial-tier
-/// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op
-/// (GH #189 G4); `in_flight` counts drones currently dispatched to a ghost.
+/// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op;
+/// `in_flight` counts drones currently dispatched to a ghost.
 /// The number free to dispatch is the derived [`Self::available`]
 /// (`total − in_flight`, saturating — lowering `total` below `in_flight`
 /// leaves `available == 0` until drones return, never underflows). Held as
@@ -555,7 +555,7 @@ impl ConstructionDronePool {
     }
 }
 
-/// Lifecycle state of an in-flight construction drone (GH #189).
+/// Lifecycle state of an in-flight construction drone.
 ///
 /// A construction flight is a round trip: `Outbound` (depot → ghost; the
 /// born-config commit-request is emitted at arrival) then `Returning`
@@ -572,7 +572,7 @@ pub enum ConstructionFlightState {
 
 /// SoA storage for a world's in-flight construction-drone flights — the
 /// dedicated, capacity-limited construction fleet's authoritative flight
-/// state (GH #189).
+/// state.
 ///
 /// Mirrors the [`FlightArrays`](crate::flight::FlightArrays) /
 /// [`GhostArrays`] SoA-with-sentinels + free-list pattern. The slot index is
@@ -593,9 +593,9 @@ pub struct ConstructionFlightArrays {
     ghost_ids: Vec<GhostId>,
     /// Tick the drone left the depot.
     //
-    // keep: write-only today (recall — GH #189 G4b — drops the flight without
+    // keep: write-only today (recall — drops the flight without
     // reading it), but it seeds the deferred distance-based turn-around-on-cancel
-    // (GH #189 — the future "Option C"), where recall becomes a turn-around
+    // (the future "Option C"), where recall becomes a turn-around
     // computing the symmetric `new_return_tick = now + (now − dispatch_tick)`. Do
     // **not** GC as write-only in a lean-SoA pass.
     dispatch_ticks: Vec<Ticks>,
@@ -755,9 +755,9 @@ pub struct ConstructionSubsystem {
     build_queue: BTreeMap<WorldId, Vec<GhostId>>,
     /// Per-world construction-drone pool / capacity.
     drone_pools: BTreeMap<WorldId, ConstructionDronePool>,
-    /// Per-world in-flight construction flights (GH #189 G4).
+    /// Per-world in-flight construction flights.
     construction_flights: BTreeMap<WorldId, ConstructionFlightArrays>,
-    /// Per-world construction **build time** (GH #189 G5): ticks the born-config
+    /// Per-world construction **build time**: ticks the born-config
     /// `Add` is delayed *after* the drone arrives, before the entity
     /// materializes. Set by the spatial-tier
     /// [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp) config op;
@@ -802,7 +802,7 @@ impl ConstructionSubsystem {
         self.drone_pools.get(&world).copied()
     }
 
-    /// A world's in-flight construction flights (GH #189 G4). A cloned
+    /// A world's in-flight construction flights. A cloned
     /// snapshot for the per-world checksum + resync bundle bucketing;
     /// empty for a world with no flights.
     pub fn world_construction_flights(&self, world: WorldId) -> ConstructionFlightArrays {
@@ -813,7 +813,7 @@ impl ConstructionSubsystem {
     }
 
     /// True iff `flight` in `world` is a live, `Outbound` flight building exactly
-    /// `ghost` — the GH #189 G4b relaxed config-/cancel-lockout predicate. The
+    /// `ghost` — the relaxed config-/cancel-lockout predicate. The
     /// `ghost_ids[flight] == ghost` back-reference is the slot-reuse ABA defense:
     /// a returned-then-reused flight slot fails the match → not `Outbound` → the
     /// op locks out (the correct answer — a returned flight means the build
@@ -830,7 +830,7 @@ impl ConstructionSubsystem {
             })
     }
 
-    /// A world's construction build time in ticks, or `0` when unset (GH #189 G5).
+    /// A world's construction build time in ticks, or `0` when unset.
     /// `0` ≡ today's behavior (the `Add` applies at `arrival + 1 + floor`); a
     /// larger value delays the `Add` and opens the cancel-of-committed-`Add`
     /// window. Used by the per-world checksum + resync bundle bucketing and read
@@ -897,8 +897,8 @@ impl ConstructionSubsystem {
 
     /// Sets `world`'s construction-drone fleet size
     /// ([`ConstructionDronePool::total`]) — the apply of the spatial-tier
-    /// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op
-    /// (GH #189 G4). Preserves `in_flight` (drones already dispatched stay out;
+    /// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op.
+    /// Preserves `in_flight` (drones already dispatched stay out;
     /// `available()` = `total − in_flight`, saturating). Creates the world's
     /// pool entry on first set. A pure function of `count`, so server + every
     /// client mirror applying the identical op at the same `apply_at_tick` keep
@@ -909,7 +909,7 @@ impl ConstructionSubsystem {
 
     /// Sets `world`'s construction **build time** in ticks — the apply of the
     /// spatial-tier [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp)
-    /// config op (GH #189 G5). `0` clears the entry (absent ≡ `0`, hash-invariant);
+    /// config op. `0` clears the entry (absent ≡ `0`, hash-invariant);
     /// a non-zero value is stored and read by the server bridge as the born-config
     /// `Add` schedule delay (sizing the cancel-of-committed-`Add` window). A pure
     /// function of `ticks`, so server + every client mirror applying the identical
@@ -964,8 +964,8 @@ impl ConstructionSubsystem {
         self.build_queue.keys().copied().collect()
     }
 
-    /// Dispatches a construction drone to `world`'s next queued ghost (GH #189
-    /// G4), **server-side**: if the world has a free drone
+    /// Dispatches a construction drone to `world`'s next queued ghost,
+    /// **server-side**: if the world has a free drone
     /// ([`ConstructionDronePool::available`] `> 0`) and a non-empty queue, pops
     /// the first (smallest-[`GhostId`]) ghost, pushes an `Outbound`
     /// [`ConstructionFlightArrays`] row, increments the pool's `in_flight`, and
@@ -1011,7 +1011,7 @@ impl ConstructionSubsystem {
         Some((ghost, flight))
     }
 
-    /// Mirror-side application of a broadcast `GhostDispatched` (GH #189 G4):
+    /// Mirror-side application of a broadcast `GhostDispatched`:
     /// the client replays the server's dispatch — drop `ghost` from `world`'s
     /// queue, push the identical `Outbound` flight (the deterministic free-list
     /// ⇒ same slot as the server's; the returned [`FlightId`] is cross-checked
@@ -1039,8 +1039,8 @@ impl ConstructionSubsystem {
         flight
     }
 
-    /// Recalls a still-`Outbound` construction drone (GH #189 G4b
-    /// cancel-while-Outbound): tombstones `flight` and frees its pool slot
+    /// Recalls a still-`Outbound` construction drone
+    /// (cancel-while-Outbound): tombstones `flight` and frees its pool slot
     /// (`in_flight -= 1`, saturating). Returns `true` if the flight was live.
     /// The ghost-row teardown is the caller's
     /// ([`SpatialSim::recall_ghost_flight`](crate::SpatialSim::recall_ghost_flight)).
@@ -1048,7 +1048,7 @@ impl ConstructionSubsystem {
     /// drone is available for the server's same-tick dispatch.
     ///
     /// Leaves the flight's `dispatch_tick` untouched (and unread): it seeds the
-    /// deferred distance-based turn-around-on-cancel (GH #189 — the future
+    /// deferred distance-based turn-around-on-cancel (the future
     /// "Option C"), where this recall becomes a turn-around that leaves a
     /// `Returning` flight rather than dropping it. Matches [`Self::advance_flights`]
     /// / orphan cleanup in leaving the world's (now all-tombstoned) flight array in
@@ -1066,8 +1066,8 @@ impl ConstructionSubsystem {
         true
     }
 
-    /// Advances every world's in-flight construction flights against `current`
-    /// (GH #189 G4), run on **both** peers (ungated): flips an `Outbound`
+    /// Advances every world's in-flight construction flights against `current`,
+    /// run on **both** peers (ungated): flips an `Outbound`
     /// flight to `Returning` once it reaches the ghost
     /// (`current >= arrival_tick`), and completes a `Returning` flight once it
     /// reaches the depot (`current >= return_tick`) — freeing the drone
@@ -1124,7 +1124,7 @@ impl ConstructionSubsystem {
     }
 
     /// Drops orphaned construction entries whose originating segment is no
-    /// longer live (GH #189 G4 §9), run on **both** peers (ungated) right after
+    /// longer live, run on **both** peers (ungated) right after
     /// segment reconcile: removes dead-segment ghosts from every build queue
     /// (else the dispatch loop's `first()` could pick a vanished ghost and
     /// **stall**) and tombstones dead-segment in-flight flights, freeing the

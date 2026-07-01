@@ -1,5 +1,5 @@
 //! Basic single-client integration coverage for the CLIENT half of the
-//! client-originated **ghost placement** wire op (GH #189 G2c).
+//! client-originated **ghost placement** wire op.
 //!
 //! Structural sibling of the spatial-segment client-driving tests in
 //! `spatial_mutation_wire.rs` (tests 12–14): a fresh `NetworkedClient` is

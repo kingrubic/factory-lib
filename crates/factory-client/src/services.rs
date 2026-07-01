@@ -119,7 +119,7 @@ pub struct ClientServices {
     /// `&mut OverlayRegistries` instead of three parallel borrows. See
     /// [`OverlayRegistries`].
     overlay_registries: OverlayRegistries,
-    /// (#198 D3) The thin client mirror of the universe-wide dimensional-storage
+    /// The thin client mirror of the universe-wide dimensional-storage
     /// pool's advisory `{buckets, caps}`. A render-readable cache like the
     /// others here — fed by the server's `SendDimensional` snapshot /
     /// `BroadcastDimensional` delta (routed via
@@ -155,7 +155,7 @@ pub struct OverlayRegistries {
     /// the "being torn down" affordance. See [`crate::pending_removals`].
     pub pending_removals: PendingRemovals,
     /// Captures client-originated **ghost placements**
-    /// (`GhostOp::PlaceGhost`, GH #189 G2c) at submit time — a SEPARATE
+    /// (`GhostOp::PlaceGhost`) at submit time — a SEPARATE
     /// instance from [`Self::pending_constructions`] because ghost-place
     /// placeholders are a distinct render category from real-`Add`
     /// placeholders. Same render-only lifecycle: pushed at submit
@@ -192,7 +192,7 @@ impl ClientServices {
         &mut self.overlay_registries.overlay
     }
 
-    // === Dimensional-storage mirror (#198 D3) ===
+    // === Dimensional-storage mirror ===
 
     /// The client mirror of the universe-wide dimensional-storage pool's
     /// advisory `{buckets, caps}`. Surfaced via `NetworkedClient::dimensional`.
@@ -250,7 +250,7 @@ impl ClientServices {
         &self.overlay_registries.pending_removals
     }
 
-    /// Returns the in-flight ghost-placement registry (GH #189 G2c).
+    /// Returns the in-flight ghost-placement registry.
     /// Embedders read this each frame to render placeholders for
     /// player-submitted `GhostOp::PlaceGhost` ops that haven't yet been
     /// authoritatively applied. Distinct from

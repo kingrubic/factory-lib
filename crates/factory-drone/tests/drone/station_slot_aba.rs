@@ -1318,7 +1318,7 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     // stays.
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-    // (#172 P2) retypes are scheduled-only — use the scheduled paired commit.
+    // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -1360,7 +1360,7 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     );
 }
 
-/// X2 (#200 P2a withdraw-bounce backstop): a PUSH flight decided for ITEM_A
+/// X2 (withdraw-bounce backstop): a PUSH flight decided for ITEM_A
 /// reserves while the supplier slot is still ITEM_A, then the slot is re-typed
 /// ITEM_A→ITEM_B before the pickup applies. The withdraw-apply guard releases
 /// the stale reservation, skips the type-blind removal, AND reports the bounce
@@ -1397,7 +1397,7 @@ fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() 
     // Re-type the slot ITEM_A→ITEM_B AFTER enqueue but BEFORE dispatch.
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-    // (#172 P2) retypes are scheduled-only — use the scheduled paired commit.
+    // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()

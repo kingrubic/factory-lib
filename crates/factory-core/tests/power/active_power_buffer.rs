@@ -924,10 +924,10 @@ fn active_power_buffer_info_query() {
 }
 
 // =========================================================================
-// ABA gate: stale-generation drain against a reused slot (#186 follow-up)
+// ABA gate: stale-generation drain against a reused slot
 // =========================================================================
 
-/// The world-tier analog of the #119 station-generation gate: a
+/// The world-tier analog of the station-generation gate: a
 /// `DrainActivePowerBuffer` carrying a STALE generation (its buffer slot was
 /// removed and reused by a NEW active power buffer) MUST be skipped at apply
 /// — `drain_active_power_buffer_checked` debits nothing rather than draining

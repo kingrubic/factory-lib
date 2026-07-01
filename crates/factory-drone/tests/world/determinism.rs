@@ -283,12 +283,12 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
             .segment_spatial(SegmentId::new(2, 0))
             .expect("second demander spatial");
         let sp = arc.lock().expect("spatial lock poisoned");
-        // GH #166: coords live in a per-network registry the scheduler joins
+        // Coords live in a per-network registry the scheduler joins
         // in at match time; build the equivalent from the staged update's
         // coords (at_origin(0, 0)) so the candidate resolves.
         let registry: std::collections::BTreeMap<StationRef, GlobalPosition> =
             std::iter::once((key_station, GlobalPosition::at_origin(0, 0))).collect();
-        // GH #164: per-network sub-caches — segment 2 is a net-0 demander, so
+        // Per-network sub-caches — segment 2 is a net-0 demander, so
         // its net-0 sub-cache holds the staged net-0 supplier.
         let found = sp
             .drone_queues()

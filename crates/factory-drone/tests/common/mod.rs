@@ -224,7 +224,7 @@ pub fn build_drone_demander_segment(
 /// Like [`build_drone_demander_segment`] but with a configurable local
 /// drone count (the base helper hardcodes 2). A single-drone demander
 /// reaches 0 free drones the moment its one drone dispatches — the
-/// saturated `skip_for_pull_recovery` regime (GH #169) — since with one
+/// saturated `skip_for_pull_recovery` regime — since with one
 /// demand slot and no batch cap a demander emits at most one PULL request
 /// per demand-gen pass.
 #[allow(clippy::too_many_arguments)]
@@ -469,8 +469,8 @@ pub fn setup_two_segment_pair(
 }
 
 /// Like [`setup_two_segment_pair`] but creates the drone network AFTER
-/// both stations are committed (the deferred-`network_id` ordering, GH
-/// #166): the stations name `DroneNetworkId(0)` before it exists, and the
+/// both stations are committed (the deferred-`network_id` ordering): the
+/// stations name `DroneNetworkId(0)` before it exists, and the
 /// network-create backfill is what seeds their coord-registry entries.
 pub fn setup_two_segment_pair_network_last(
     supplier_energy: u32,
@@ -556,7 +556,7 @@ fn setup_two_segment_pair_impl(
         .unwrap();
 
     // Network-last ordering: create the network now that both stations are
-    // committed. The GH #166 backfill seeds the coord registry from them.
+    // committed. The backfill seeds the coord registry from them.
     if !network_first {
         let created = spatial.add_drone_network();
         debug_assert_eq!(created, drone_net, "deterministic first-network id");
