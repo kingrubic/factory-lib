@@ -1,6 +1,8 @@
 # Construction depots (#192) — implementation plan
 
-> **Status: P1a LANDED (local main); P1b (materials) next.** Four Codex design-review
+> **Status: P1a LANDED (`9c1e325`, local main, 2026-07-01); P1b (materials)
+> next — see §4-P1b for the work items and §1a for the as-built seams P1b
+> builds on.** Four Codex design-review
 > rounds: R1/R2 (2026-06-29, against the pre-#200 draft) surfaced the power
 > settle-at-apply gap + the materials free-build hole and the workstream **held**
 > for the upstream logistics fix; that fix landed as **#200 bounce-and-react**
@@ -37,7 +39,12 @@ synchronous drain; materials reuse the logistics `reserved_outgoing` +
 `PortWithdraw` effect seam with the #200 bounce-react. So #192 stays spatial-tier
 (no `factory_protocol::PROTOCOL_VERSION` bump) and **all of #191 is deferred**.
 
-## 1. What exists today (grounding, verified 2026-07-01)
+## 1. What exists today (grounding, verified 2026-07-01 — PRE-P1a)
+
+> **Line numbers below predate P1a** (`9c1e325` shifted them; the structures
+> and facts still hold except where §1a supersedes them). A P1b session
+> should re-ground line refs on resume; §1a is the authoritative inventory
+> of what P1a added/changed.
 
 - **Construction subsystem**: `crates/factory-drone/src/construction/mod.rs` —
   `ConstructionSubsystem` (`:752`) with per-`WorldId` maps `build_queue` (`:755`),
@@ -122,6 +129,74 @@ synchronous drain; materials reuse the logistics `reserved_outgoing` +
   `SPATIAL_PROTOCOL_VERSION = 35` (`factory-drone-protocol/src/lib.rs:634`),
   `factory_protocol::PROTOCOL_VERSION = 41`. The spatial archive rides the single
   core `SAVE_VERSION`.
+
+## 1a. P1a as-built (`9c1e325`) — the seams P1b builds on
+
+Landed exactly per D1–D4/D7/D8 with these concrete shapes (all in
+`crates/factory-drone` unless noted):
+
+- **`construction/mod.rs`**: `ConstructionDepot` (+ `depots` map replacing
+  `drone_pools`; `construction_transport_costs`, absent ≡ default),
+  `MIN_CONSTRUCTION_TRAVEL_TICKS = 2`, `ConstructionPowerDrain`,
+  `ConstructionArrival { world, ghost, reserved_energy }`,
+  `OrphanedConstructionFlight`. `ConstructionFlightArrays` gained the
+  `reserved_energy` column + `dispatch_tick`/`reserved_energy` accessors +
+  `turn_around(flight, now)`. `dispatch_next` → `dispatch_ghost(world,
+  ghost, d, a, r, energy)` (caller names the ghost — P1b's per-line material
+  gate slots into the same decider scan); `dispatch_mirror` takes the wire
+  `reserved_energy` and debug-asserts the depot exists; `recall` →
+  `turn_around`; `advance_flights` returns `Vec<ConstructionArrival>`;
+  `reconcile_orphans(now, live) -> Vec<(WorldId, energy)>` turns dead-ghost
+  Outbound flights around; `remove_depot` drops the depot + ALL its world's
+  flights (no Returning stubs — a stub would decrement a future depot's
+  pool); `place_depot`/`world_depot`/`depot_worlds`/`world_transport_cost
+  (_stored)`; `set_construction_capacity -> bool` (false ⇒ per-op `NoDepot`).
+- **`sim.rs`**: the decider is a per-world **skip-scan** (depot gate → free
+  drones + `power_budget = charge − ledger`, in-scan running totals; an
+  unaffordable ghost is skipped, not head-of-line-blocked — a permanently
+  unaffordable ghost must not jam the queue, and the P1b materials gate
+  reuses this scan). `pending_power_drains` (both-peers transient, composed
+  in `pre_core` advance, debug-asserted empty at next `pre_core`) +
+  `construction_power_ledger` (server-only; rebuilt by
+  `rebuild_construction_power_ledger` at both snapshot installs). Pub seams:
+  `place_construction_depot`, `remove_construction_depot`,
+  `construction_depot`, `set_construction_transport_cost`,
+  `take_due_construction_power_drains`, `settle_construction_power_drains`
+  (mirror no-op — uniform embedder shape); crate-private `teardown_depot`
+  (shared by the remove op + the depot-segment-death reconcile pass, which
+  runs BEFORE the ghost-orphan pass) and `release_construction_power`.
+  `recall_ghost_flight` = Option C. `SpatialSim::tick` applies the drains
+  itself at its tail (it IS an embedder).
+- **Embedder drain sites** (the both-peer synchronous arrival drain —
+  `world_mut(d.world) → drain_active_power_buffer_checked(d.buffer,
+  d.buffer_generation, d.amount)` then `settle_…`): `factory-server`
+  `execute_tick_impl` immediately before `run_construction_bridge`;
+  `factory-client` `tick_sim_inner` right after the construction-event
+  ingest; `SpatialSim::tick`'s tail. ListenHost is single-universe — the
+  server site covers it. **P1b's material side effects should mirror these
+  positions** (per §2).
+- **`mutation.rs`**: `GhostOp::{PlaceConstructionDepot,
+  RemoveConstructionDepot, SetConstructionTransportCost}` + the
+  `SetConstructionCapacity` `NoDepot` failure. Validation via the now-`pub`
+  `Universe::validate_active_power_buffer_ref` (the sole core code touch).
+- **Wire/save**: `GhostDispatched` gained `origin` + `reserved_energy`
+  (carried, not recomputed — partial mirrors can't read ghost coords);
+  `SpatialWorldBundle.construction_drone_pool` → `construction_depot` +
+  `construction_transport_cost`. `SAVE_VERSION = 34`,
+  `SPATIAL_PROTOCOL_VERSION = 36`, `PROTOCOL_VERSION = 41`.
+- **Tests**: new `tests/depot.rs` (wire-validation arms, gates, per-ghost
+  distance + min-leg, drain/ledger arithmetic, save/restore ledger-rebuild
+  lockstep, Option C pool timing, server⇄mirror hash convergence through
+  the drain). Convention for legacy suites: `place_test_depot` /
+  `place_zero_cost_depot` helpers (zero-energy fixed-10-tick config +
+  `ActivePowerBufferId::NONE` — reproduces the legacy
+  `CONSTRUCTION_BUILD_TICKS = 10` timing; zero-cost trips pass the power
+  gate with no real buffer) in `tests/construction.rs`,
+  `factory-server/tests/client_server_integration.rs`, and
+  `tests/parity/drone_seam.rs`. Parity: **all 23 `wake_traj` byte-identical**
+  (as D8 predicted); `state_traj` re-recorded via `PARITY_RECORD=1`.
+- **Doc-gate lesson**: a newly-`pub` item must not intra-doc-link private
+  siblings (`cargo doc` denies it) — de-link with plain backticks.
 
 ## 2. The wave-position rule (the mechanism this plan adds)
 
@@ -335,7 +410,10 @@ station wakes — verify, declare if scheduling shifts) and re-recorded
 Each phase lands independently through the full gate (fmt/clippy/doc/nextest +
 parity discipline).
 
-### P1a — depot + distance + power + turn-around (materials stay abstract)
+### P1a — depot + distance + power + turn-around ✅ LANDED `9c1e325`
+
+All six items below landed as written (as-built inventory in §1a; the
+legacy-test convention + parity outcome are recorded there too).
 
 1. `Depot` struct + `depots` map (absorb `drone_pools`); checksum/snapshot/
    resync-bundle/mirror-ingest plumbing (`construction/mod.rs`, `sim.rs`,
