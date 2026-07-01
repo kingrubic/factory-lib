@@ -8,9 +8,9 @@
 //!   carries the cargo back to the supplier slot (reusing #200's
 //!   `BouncedRedeposit`). Conserved; no `CargoDropped`.
 //! * **`OwnerKilled*` (home gone) + cargo aboard → drop + observational
-//!   `CargoDropped`**: A (OwnerKilledOutbound PUSH, via the cancel-sweep),
-//!   C (OwnerKilledReturning PULL) and G (PUSH carry-home/redirect owner
-//!   removed, via the removal-cleanup).
+//!   `CargoDropped`**, all decided at the removal-cleanup gated on the cargo
+//!   being genuinely picked up: A (OwnerKilledOutbound PUSH), C
+//!   (OwnerKilledReturning PULL) and G (PUSH carry-home/redirect owner removed).
 //! * **No pickup → no-op**: B′ (withdraw swept before firing), D/E/F.
 //!
 //! Unlike `cargo_bounce.rs` (which injects flights via `enqueue_flight_events`

@@ -177,6 +177,32 @@ no-op**:
   intact (the cross-item bounce / ABA-skip prevents duplication); `CargoDropped`
   is advisory. The single-removal matrix (the reachable case) is exact.
 
+### Disposition matrix (single removal)
+
+Every mid-flight removal resolves by two facts — **is cargo aboard** (the
+withdraw fired *and* debited and isn't yet delivered) and **is the owner/home
+alive** — into exactly one of recover / drop / no-op. Letters match the
+`cargo_removal.rs` case docs.
+
+| Case | Dir | Disposition — trigger | Aboard? | Outcome |
+|---|---|---|---|---|
+| **B** | PUSH | `Converted` — far demander removed, withdraw already fired | yes | **carry home** (recover) |
+| **B″** | PUSH | `Converted` — pickup-boundary, withdraw fires before the sweep | yes | **carry home** (recover) |
+| **A** | PUSH | `OwnerKilledOutbound` — supplier (= owner) removed with cargo up | yes | **drop** |
+| **G** | PUSH | `OwnerKilledReturning` — carry-home / retype redirect owner removed | yes (on the redirect) | **drop** |
+| **C** | PULL | `OwnerKilledReturning` — home (= demander) removed while returning | yes | **drop** |
+| **D-loss** | PULL | `OwnerKilledOutbound` — pickup-boundary, far withdraw debits before the sweep | yes | **drop** |
+| **A′** | PUSH | `OwnerKilledOutbound` — removed pre-pickup; the pending withdraw ABA-skips on the removed owner | no | **no-op** |
+| **B′** | PUSH | `Converted` — the withdraw is swept before it fires | no | **no-op** |
+| **E** | PUSH | `OwnerKilledReturning` — cargo already delivered, homing empty | no | **no-op** |
+| **D** | PULL | `OwnerKilledOutbound` — removed pre-pickup, far withdraw not yet due | no | **no-op** |
+| **F** | PULL | `Converted` — pre-pickup, carries nothing | no | **no-op** |
+
+The PUSH-observed / PULL-predictive split lives entirely in the `Aboard?` column:
+a still-pending **PUSH** withdraw sits on the *removed* owner, so it ABA-skips and
+is not aboard (**A′**); a still-pending **PULL** withdraw sits on the *alive* far
+supplier, so it debits and is aboard iff it fires before the sweep (**D-loss**).
+
 The two server-only staging buffers — `pending_carry_home` (carry-homes) and
 `pending_cargo_dropped` (A/C/G drops) — are written OUTSIDE `post_core` (the
 between-tick cleanup, the pre_core cancel apply) and **drained + merged +
@@ -188,6 +214,27 @@ PULL `[Withdraw, Deposit]`) is the load-bearing enabler: PUSH omits `[Deposit]`
 so the same-`correlation` carry-home redirect survives the cancel (the demander
 deposit ABA-skips on its own); PULL keeps it (its home deposit targets an alive
 station — phantom prevention).
+
+## `CargoDropped` emission timing
+
+`CargoDropped` is observational (advisory — off the state hash / save, see
+[Wire / versions](#wire--versions)); the embedder treats it as a notification
+hook, never as accounting. It is emitted **eagerly at the reconfiguration for a
+removal, but lazily at the bounce for a re-type**, because the two carry the
+decisive information at different ticks. A successful carry-home *recover* emits
+nothing.
+
+| Trigger | Case | Emitted at | Why that tick |
+|---|---|---|---|
+| Re-type of the home | PULL deposit bounce at the demander | **delivery** (`return_tick`) | bounce-and-react — the conservation exit happens when the deposit lands |
+| Re-type of the redirect owner | PUSH re-bounce (a carry-home whose owner slot was re-typed) | **redirect delivery** (`return_tick`) | the redirect is itself a `PortDeposit` that bounces on arrival |
+| Station removal, home gone | A / C / G (`OwnerKilled*`) | **removal apply** (cleanup + same-tick `react`) | eager — at the drone's *later* arrival a fired-and-debited withdraw is indistinguishable from a fired-and-ABA-skipped one, so the aboard test is only readable at the removal |
+| Best-effort caveat (double-reconfig) | `Converted` PUSH carry-home whose supplier is *also* re-typed | **redirect apply** (≈ removal + `drone_pipeline_delay`) | the composed carry-home re-bounces a few ticks later — a spurious drop for cargo never aboard; conservation still intact |
+
+The removal case (eager) is the reason the notify lives in
+`cleanup_drone_network_for_removed_station` and not at the cancel-sweep apply:
+the aboard determination (withdraw fired **and debited**) is only observable
+while the flight's full live state is still readable at the removal.
 
 ## Maintenance clause
 This doc is the enduring architecture for the drone bounce-and-react cargo model
