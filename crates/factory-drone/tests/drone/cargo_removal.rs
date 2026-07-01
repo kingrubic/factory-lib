@@ -25,12 +25,12 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ItemType, SegmentId, StationId, StationSlotId};
+use factory_types::{ItemType, SegmentId, StationId, StationRef, StationSlotId, WorldId};
 
 use super::super::common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment_with_drones,
     build_drone_push_supplier_segment, build_drone_supplier_segment,
-    build_drone_zero_drone_demander_segment,
+    build_drone_zero_drone_demander_segment, station_slot_add_items_via_queue,
 };
 
 const ITEM: ItemType = 1;
@@ -359,5 +359,183 @@ fn converted_pull_no_cargo_noop() {
         slot_count(&universe, demander_seg, demander_station, flight.dst_slot),
         0,
         "the home deposit was swept — no phantom cargo at the demander",
+    );
+}
+
+/// Build a PUSH supplier (2 drones, seeded) + TWO **equidistant** zero-drone
+/// demanders on one world, for `mirror` ∈ {server, client-mirror}. Identical
+/// construction (same ids/coords/seed) ⇒ lockstep-comparable. Segment ids:
+/// supplier `(0,0)`, demander-A `(1,0)`, demander-B `(2,0)` — so A's flight
+/// `RequestId` (rooted at the demander) sorts BEFORE B's.
+fn build_two_demander_pair(
+    mirror: bool,
+) -> (
+    Universe,
+    SpatialSim,
+    WorldId,
+    SegmentId,
+    SegmentId,
+    SegmentId,
+) {
+    let mut universe = Universe::new_sequential();
+    let mut spatial = if mirror {
+        SpatialSim::new_client_mirror()
+    } else {
+        SpatialSim::new()
+    };
+    let world = universe.add_world(WorldCoords::default());
+    let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let (sup_node, sup_net) = add_power_network_in(&mut universe, world, 20_000);
+    let (_a_node, a_net) = add_power_network_in(&mut universe, world, 20_000);
+    let (_b_node, b_net) = add_power_network_in(&mut universe, world, 20_000);
+    let drone_net = spatial.add_drone_network();
+    let supplier = build_drone_push_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(0, 0),
+        sup_node,
+        sup_net,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(0, 0),
+        100,
+        TEST_CFG,
+    );
+    // Equidistant (distance 80 from the supplier at the origin) ⇒ identical
+    // travel ⇒ identical carry-home `at_tick` ⇒ the two redirects share one
+    // `(supplier, at_tick)` `effect_apply_queue` bucket.
+    let dem_a = build_drone_zero_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(1, 0),
+        a_net,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(80, 0),
+        TEST_CFG,
+    );
+    let dem_b = build_drone_zero_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(2, 0),
+        b_net,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(0, 80),
+        TEST_CFG,
+    );
+    // Pre-fill each demander (capacity 100) to 50 so its free space caps a
+    // push flight at 50 — the supplier's 100 stock then splits into TWO
+    // flights (50 to each demander) instead of one full-batch flight.
+    for dem in [dem_a, dem_b] {
+        station_slot_add_items_via_queue(
+            &mut universe,
+            StationRef::new(dem, StationId::new(0)),
+            StationSlotId(0),
+            50,
+        );
+    }
+    (universe, spatial, world, supplier, dem_a, dem_b)
+}
+
+/// **Cross-peer determinism guard (the review-critical class).** Two
+/// cargo-aboard PUSH flights to two equidistant demanders are removed in the
+/// SAME tick, in **reverse** of their `RequestId` order (demander-B before
+/// demander-A). Both carry-homes land in one `(supplier, at_tick)`
+/// `effect_apply_queue` bucket. The server enqueues them locally (in `react`,
+/// post-flights) and broadcasts them; a client **mirror** applies the wire
+/// `BouncedRedeposit`s. Their hashed `effect_apply_queue` bucket `Vec` — and
+/// thus `world_state_hash` — must stay byte-identical through the whole
+/// carry-home window.
+///
+/// This is the exact class the P0 review fix addresses: composing the carry-
+/// home at the (cleanup) removal but enqueuing it in `react` in the final
+/// correlation-sorted order makes the server's local order match the sorted
+/// wire the mirror applies. A regression to a cleanup-order local enqueue would
+/// diverge here (the reverse removal order ≠ the correlation order) while
+/// staying invisible to the single-peer parity oracle (the deposits commute).
+#[test]
+fn two_carry_homes_same_bucket_stay_lockstep_across_peers() {
+    let (mut su, mut ss, world, sup, dem_a, dem_b) = build_two_demander_pair(false);
+    let (mut cu, mut cs, _cw, _csup, _cda, _cdb) = build_two_demander_pair(true);
+
+    // One lockstep step: server ticks, then the mirror ingests the server's
+    // wire outputs (flights, then cancels, then carry-home redirects — the
+    // production client ingest order) before its own tick.
+    let lockstep =
+        |su: &mut Universe, ss: &mut SpatialSim, cu: &mut Universe, cs: &mut SpatialSim| {
+            let outputs = ss.tick(su);
+            let redeposits = ss.take_bounced_redeposits();
+            for flight in &outputs.flights {
+                cs.enqueue_flight_events(cu, flight);
+            }
+            for cancel in &outputs.demand_expirations {
+                cs.queue_cancel(*cancel);
+            }
+            for op in &redeposits {
+                cs.apply_bounced_redeposit(cu, op);
+            }
+            cs.tick(cu);
+        };
+    let hashes_match =
+        |su: &Universe, cu: &Universe| su.world_state_hash(world) == cu.world_state_hash(world);
+
+    assert!(hashes_match(&su, &cu), "peers start in lockstep");
+
+    // Dispatch: tick until BOTH flights are airborne and past their pickup
+    // (cargo aboard) but before either delivery.
+    let mut aboard = false;
+    for _ in 0..200 {
+        lockstep(&mut su, &mut ss, &mut cu, &mut cs);
+        assert!(hashes_match(&su, &cu), "lockstep holds during dispatch");
+        let flights: Vec<_> = ss.active_flights().map(|af| af.flight).collect();
+        if flights.len() == 2 {
+            let ct = su.current_tick();
+            if flights
+                .iter()
+                .all(|f| ct > f.dispatch_tick && ct < f.dst_arrival_tick)
+            {
+                aboard = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        aboard,
+        "fixture: both flights must be simultaneously cargo-aboard",
+    );
+
+    // Remove demander-B THEN demander-A (reverse of their RequestId order) in
+    // the SAME tick, on BOTH peers. Two Converted PUSH carry-homes, one bucket,
+    // cleanup order = reverse of correlation order.
+    for (u, s) in [(&mut su, &mut ss), (&mut cu, &mut cs)] {
+        for seg in [dem_b, dem_a] {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_station(StationId::new(0));
+            s.commit_segment_batch_paired(u, seg, batch)
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    // Drive well past the carry-home apply (return leg): the two redirects
+    // enqueue + fire; the mirror must never diverge.
+    let sup_before = slot_count(&su, sup, StationId::new(0), StationSlotId(0));
+    for _ in 0..80 {
+        lockstep(&mut su, &mut ss, &mut cu, &mut cs);
+        assert!(
+            hashes_match(&su, &cu),
+            "lockstep holds through the two same-bucket carry-homes at tick {}",
+            su.current_tick(),
+        );
+    }
+    // Both carried home (conserved): the supplier regained the two cargos.
+    let sup_after = slot_count(&su, sup, StationId::new(0), StationSlotId(0));
+    assert!(
+        sup_after > sup_before,
+        "the two carry-home redirects landed back at the supplier (conserved)",
     );
 }
