@@ -298,8 +298,10 @@ fn converted_push_carry_home_save_restore_in_window() {
 /// must be SWEPT (the direction-keyed `[Withdraw, Deposit]` mask), else it
 /// would deliver phantom cargo. Assert: no `BouncedRedeposit`, no
 /// `CargoDropped`, and the demander home slot never receives phantom items.
-#[test]
-fn converted_pull_no_cargo_noop() {
+/// Build a PULL pair: a far supplier (seeded) + a demander that OWNS one drone
+/// (the PULL owner/home), returning `(universe, spatial, supplier_seg,
+/// demander_seg)`.
+fn build_pull_pair() -> (Universe, SpatialSim, SegmentId, SegmentId) {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
     let world = universe.add_world(WorldCoords::default());
@@ -332,6 +334,12 @@ fn converted_pull_no_cargo_noop() {
         1,
         TEST_CFG,
     );
+    (universe, spatial, supplier_seg, demander_seg)
+}
+
+#[test]
+fn converted_pull_no_cargo_noop() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg) = build_pull_pair();
 
     let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
     assert_eq!(
@@ -367,6 +375,110 @@ fn converted_pull_no_cargo_noop() {
         0,
         "the home deposit was swept — no phantom cargo at the demander",
     );
+}
+
+/// **C — PULL `OwnerKilledReturning` drops + notifies (P1).** A PULL flight
+/// picks up at the far supplier and is flying home when its owner (the
+/// demander/home) is removed. The home `PortDeposit` targets the removed owner
+/// → ABA-skips (a deterministic drop on both peers) → the server emits an
+/// observational `CargoDropped`.
+#[test]
+fn pull_owner_removed_returning_drops_cargo() {
+    let (mut universe, mut spatial, _supplier_seg, demander_seg) = build_pull_pair();
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    assert_eq!(flight.direction, FlightDirection::Pull);
+    // Returning: past the far pickup (`dst_arrival_tick`) but before the home
+    // delivery (`return_tick`) — cargo aboard, flying home.
+    while universe.current_tick() <= flight.dst_arrival_tick {
+        spatial.tick(&mut universe);
+    }
+    assert!(universe.current_tick() < flight.return_tick);
+
+    remove_station0(&mut universe, &mut spatial, demander_seg);
+    spatial.tick(&mut universe); // react drains the P1 CargoDropped
+    let drops = spatial.take_cargo_dropped();
+    assert_eq!(drops.len(), 1, "C: the lost home delivery is notified");
+    assert_eq!(drops[0].correlation, flight.request_id);
+    assert_eq!(
+        drops[0].station,
+        StationRef::new(demander_seg, StationId::new(0))
+    );
+    assert_eq!(drops[0].qty, flight.quantity);
+    assert!(
+        spatial.take_bounced_redeposits().is_empty(),
+        "PULL carries nothing home",
+    );
+}
+
+/// **G — PUSH carry-home failure tail drops + notifies (P1).** A `Converted`
+/// PUSH carries its cargo home (redirect to the supplier). Before the redirect
+/// lands, the supplier (owner) is removed → `OwnerKilledReturning` with the
+/// redirect deposit pending at the removed supplier → ABA-skip → `CargoDropped`.
+#[test]
+fn push_carry_home_owner_removed_in_window_drops() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    while universe.current_tick() <= flight.dispatch_tick {
+        spatial.tick(&mut universe);
+    }
+    // Remove the demander → the carry-home redirect is composed + (next tick)
+    // enqueued at the supplier.
+    remove_station0(&mut universe, &mut spatial, demander_seg);
+    spatial.tick(&mut universe);
+    let op = spatial.take_bounced_redeposits()[0];
+    assert!(
+        universe.current_tick() < op.at_tick,
+        "fixture: the redirect is still pending at the supplier",
+    );
+
+    // Remove the supplier (owner) BEFORE the redirect lands.
+    remove_station0(&mut universe, &mut spatial, supplier_seg);
+    spatial.tick(&mut universe);
+    let drops = spatial.take_cargo_dropped();
+    assert_eq!(
+        drops.len(),
+        1,
+        "G: the doomed carry-home redirect is notified"
+    );
+    assert_eq!(drops[0].correlation, flight.request_id);
+    assert_eq!(
+        drops[0].station,
+        StationRef::new(supplier_seg, StationId::new(0))
+    );
+    assert_eq!(drops[0].qty, flight.quantity);
+}
+
+/// **E (negative)** — a normal PUSH return with **no** redirect emits nothing.
+/// The flight delivers to the (alive) demander, then the supplier (owner) is
+/// removed while Returning empty. No owner-targeted deposit is pending ⇒ no
+/// `CargoDropped` (the P1 gate must distinguish G from E).
+#[test]
+fn push_owner_removed_returning_no_redirect_no_drop() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    // Deliver (past dst_arrival_tick) to the ALIVE demander; then it returns.
+    while universe.current_tick() <= flight.dst_arrival_tick {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        slot_count(&universe, demander_seg, StationId::new(0), flight.dst_slot),
+        flight.quantity,
+        "fixture: cargo delivered to the alive demander",
+    );
+    assert!(universe.current_tick() < flight.return_tick);
+
+    remove_station0(&mut universe, &mut spatial, supplier_seg);
+    for _ in 0..5 {
+        spatial.tick(&mut universe);
+        assert!(
+            spatial.take_cargo_dropped().is_empty(),
+            "E: no redirect → nothing lost → no notify",
+        );
+        assert!(
+            spatial.take_bounced_redeposits().is_empty(),
+            "E: no carry-home"
+        );
+    }
 }
 
 /// Build a PUSH supplier (2 drones, seeded) + TWO **equidistant** zero-drone

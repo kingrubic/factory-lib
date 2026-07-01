@@ -699,6 +699,19 @@ pub struct SpatialSim {
     /// non-projected lifecycle as `last_capacity_updates`. Only populated on the
     /// server; empty on a mirror.
     last_cargo_dropped: Vec<CargoDropped>,
+    /// **Non-projected transient staging** (GH #202 P1/P2 cargo-drop, server
+    /// side). Observational `CargoDropped`s decided OUTSIDE `post_core` — the
+    /// between-tick removal cleanup ([`Self::cleanup_drone_network_for_removed_station`],
+    /// P1: OwnerKilledReturning C/G) and the pre_core cancel apply
+    /// ([`Self::cancel`], P2: OwnerKilledOutbound A). `react_to_deposit_bounces`
+    /// (every server tick, `post_core`) drains this, merges it with the tick's
+    /// #200 deposit-bounce drops, sorts by `correlation`, and assigns
+    /// `last_cargo_dropped` — so the three producers accumulate deterministically
+    /// into one sorted wire vector without clobbering, and the staging shares
+    /// `last_cargo_dropped`'s reset-each-tick invariant (never leaks across a
+    /// tick boundary). Server-only (the drop is server-authoritative,
+    /// wire-delivered); empty on a mirror.
+    pending_cargo_dropped: Vec<CargoDropped>,
     /// **Non-projected transient scratch** (#200 P2 withdraw-bounce carrier,
     /// server side). This tick's withdraw-bounce sweeps decided by the
     /// withdraw-bounce react in `post_core`; stashed for the per-client
@@ -777,6 +790,7 @@ impl SpatialSim {
             last_bounced_redeposits: Vec::new(),
             pending_carry_home: Vec::new(),
             last_cargo_dropped: Vec::new(),
+            pending_cargo_dropped: Vec::new(),
             last_withdraw_sweeps: Vec::new(),
         }
     }
@@ -2809,6 +2823,15 @@ impl SpatialSim {
             self.apply_bounced_redeposit(core, op);
         }
         self.last_bounced_redeposits = redeposits;
+        // Merge the GH #202 P1/P2 station-removal drops (staged this tick at
+        // the between-tick removal cleanup and the pre_core cancel apply) with
+        // this tick's #200 deposit-bounce drops, then sort by `correlation` so
+        // the combined `cargo_dropped` wire vector is reproducible regardless
+        // of producer order (the standing determinism rule). react ASSIGNS
+        // `last_cargo_dropped`, so it holds only this tick's drops and the
+        // `pending_cargo_dropped` drain shares that reset-each-tick invariant.
+        drops.append(&mut self.pending_cargo_dropped);
+        drops.sort_by_key(|d| d.correlation);
         self.last_cargo_dropped = drops;
     }
 
@@ -3425,16 +3448,58 @@ impl SpatialSim {
         // on both peers. Server-gated (`!is_client_mirror`): the mirror
         // enqueues the broadcast `BouncedRedeposit` op at wire-ingest.
         //
-        // NB (deferred to P1): because the enqueue is deferred to post_core,
-        // a *supplier* removal in the same between-tick window will not yet
-        // find the redirect as a pending owner-targeted deposit in the effect
-        // queue. The P1 drop-notification must therefore also consult
-        // `pending_carry_home` (and consume the matching staged entry so it is
-        // not later broadcast as an unrecoverable redirect).
+        // Because the enqueue is deferred to post_core, a *supplier* removal in
+        // the same between-tick window will not yet find the redirect as a
+        // pending owner-targeted deposit in the effect queue — so the P1 drop
+        // notify below also consults `pending_carry_home` (and consumes the
+        // matching staged entry so react does not later broadcast an
+        // unrecoverable redirect).
         if !self.is_client_mirror {
             for cand in carry_home {
                 if let Some(op) = self.compose_carry_home(core, current_tick, &cand) {
                     self.pending_carry_home.push(op);
+                }
+            }
+            // GH #202 P1 — removal-cleanup drop notification (server-only). An
+            // `OwnerKilledReturning` flight's owner (home) was removed while a
+            // cargo-bearing `PortDeposit` targeting it is still outstanding: the
+            // PULL home delivery (case C) or a PUSH carry-home/retype redirect
+            // (case G). That deposit will ABA-skip at the removed owner (a
+            // deterministic drop on both peers), so the cargo is genuinely lost
+            // and the server emits an observational `CargoDropped`. A normal
+            // PUSH return with no redirect (case E) has no such deposit ⇒ no
+            // emit. The deposit's `(item, qty)` come from the effect queue if
+            // already enqueued, or from a same-window carry-home still staged in
+            // `pending_carry_home` (which we then consume).
+            for op in &demand_expirations {
+                if op.disposition != FlightDisposition::OwnerKilledReturning {
+                    continue;
+                }
+                let from_queue = core.segment_arc(removed.segment).and_then(|arc| {
+                    arc.lock()
+                        .expect("segment lock poisoned")
+                        .port_state()
+                        .peek_deposit_to_station(op.correlation, removed.local)
+                });
+                let dropped = from_queue.or_else(|| {
+                    let idx = self.pending_carry_home.iter().position(|r| {
+                        r.correlation == op.correlation
+                            && r.origin_seg == removed.segment
+                            && r.station == removed.local
+                    })?;
+                    let r = self.pending_carry_home.remove(idx);
+                    Some((r.item, r.qty))
+                });
+                if let Some((item, qty)) = dropped
+                    && let Some(world) = core.world_for_segment(removed.segment)
+                {
+                    self.pending_cargo_dropped.push(CargoDropped {
+                        correlation: op.correlation,
+                        world,
+                        station: removed,
+                        item,
+                        qty,
+                    });
                 }
             }
         }

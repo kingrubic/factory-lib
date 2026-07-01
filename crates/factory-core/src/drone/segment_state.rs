@@ -343,6 +343,36 @@ impl SegmentPortState {
         })
     }
 
+    /// Read-only: the `(item, qty)` of the first queued `PortDeposit` for
+    /// `correlation` targeting `station`, in deterministic
+    /// `effect_apply_queue` order (BTreeMap tick key, then enqueue order).
+    /// **Non-destructive.**
+    ///
+    /// The drone addon's station-removal **drop notification** (GH #202 P1)
+    /// reads the about-to-be-lost cargo off the deposit that targets the
+    /// removed owner (it will ABA-skip at its apply tick) without removing
+    /// it. Filtering by `station` is load-bearing: a carry-home flight can
+    /// hold two same-`correlation` deposits — the original at the now-removed
+    /// demander and the redirect at the supplier — and the drop must read the
+    /// one targeting the removed station.
+    pub fn peek_deposit_to_station(
+        &self,
+        correlation: CoreCorrelationId,
+        station: StationId,
+    ) -> Option<(factory_types::ItemType, u16)> {
+        self.effect_apply_queue
+            .values()
+            .flatten()
+            .find_map(|ee| match ee.effect {
+                super::effect::CoreEffect::PortDeposit {
+                    port, item, qty, ..
+                } if ee.correlation == correlation && port.port.station == station => {
+                    Some((item, qty))
+                }
+                _ => None,
+            })
+    }
+
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
     /// Returns `false` iff the slot/station vanished (the in-place
     /// demand-gen caller uses this to `break`). In-place ONLY —
