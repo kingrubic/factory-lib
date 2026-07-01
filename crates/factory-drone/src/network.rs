@@ -407,7 +407,7 @@ impl DroneNetwork {
                     correlation: entry.request_id,
                     origin_seg: entry.flight.src_segment,
                     station: entry.flight.src_station,
-                    slot: entry.source_slot,
+                    slot: entry.owner_slot,
                     item: entry.item_type,
                     qty: entry.quantity,
                     demander_segment: entry.demander_segment,
@@ -873,25 +873,12 @@ impl DroneNetwork {
             return None;
         }
 
-        let flight_id = flight_arrays.start_flight(FlightRequest {
-            request_id: request.request_id,
-            direction,
-            from_station: candidate.station,
-            to_station: request.demander,
-            item_type: request.item_type,
-            quantity,
-            source_slot: candidate.slot,
-            // `arrival_tick` mirrors the apply-queue Pickup / Delivery
-            // schedule (`dispatch_tick + half_trip`) so the
-            // state-machine transitions stay aligned with the
-            // broadcast payload's lifecycle.
-            dest_slot: request.demander_slot,
-            arrival_tick: dst_arrival_tick,
-            travel_ticks,
-            network_id,
-            transport_mode,
-        });
-        let (src_ref, dst_ref, src_pos, dst_pos, fi_src_slot, fi_dst_slot) = match direction {
+        // The drone flies owner → far → owner. Derive the owner-relative
+        // endpoints once (Push: the owner supplies; Pull: the owner demands)
+        // and feed both the stored flight row and the wire `FlightInfo` —
+        // storage and wire must agree on which endpoint is the owner.
+        let (owner_station, far_station, owner_pos, far_pos, owner_slot, far_slot) = match direction
+        {
             FlightDirection::Push => (
                 candidate.station,
                 request.demander,
@@ -909,20 +896,37 @@ impl DroneNetwork {
                 candidate.slot,
             ),
         };
+        let flight_id = flight_arrays.start_flight(FlightRequest {
+            request_id: request.request_id,
+            direction,
+            owner_station,
+            far_station,
+            item_type: request.item_type,
+            quantity,
+            owner_slot,
+            // `arrival_tick` mirrors the apply-queue Pickup / Delivery
+            // schedule (`dispatch_tick + half_trip`) so the state-machine
+            // transitions stay aligned with the broadcast payload's
+            // lifecycle.
+            arrival_tick: dst_arrival_tick,
+            travel_ticks,
+            network_id,
+            transport_mode,
+        });
         flights.push(FlightInfo {
             flight_id,
             request_id: request.request_id,
             network_id,
-            src: src_ref,
-            dst: dst_ref,
+            src: owner_station,
+            dst: far_station,
             direction,
             transport_mode,
             item_type: request.item_type,
             quantity,
-            src_slot: fi_src_slot,
-            dst_slot: fi_dst_slot,
-            src_pos,
-            dst_pos,
+            src_slot: owner_slot,
+            dst_slot: far_slot,
+            src_pos: owner_pos,
+            dst_pos: far_pos,
             energy_cost,
             dispatch_tick,
             dst_arrival_tick,
@@ -1077,8 +1081,8 @@ impl DroneNetwork {
 
         // Process return arrivals (drones returning to owner)
         let completed = self.flight_arrays.process_return_arrivals(current_tick);
-        for flight in completed {
-            self.flight_arrays.complete_flight(flight.flight_id);
+        for flight_id in completed {
+            self.flight_arrays.complete_flight(flight_id);
         }
     }
 }

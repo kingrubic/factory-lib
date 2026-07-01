@@ -188,7 +188,7 @@ There is no separate `RequestCancelled` wire channel. The narrow-routing matrix 
 | Pre-dispatch demand (demander==removed) | (none — `apply_removal` clears demander pending_requests synchronously) |
 | Owner-removed Outbound flight | demander.segment (cargo will not arrive) |
 | Owner-removed Returning flight | (none — cargo already delivered, reservation already cleared) |
-| Outbound flight converted (from/to removed) | demander.segment (cargo will not arrive) |
+| Outbound flight converted (far endpoint removed) | demander.segment (cargo will not arrive) |
 
 For the converted case, the legitimate `DroneReturn` at the new `arrival_tick` still fires — owner accounting stays consistent because no cancellation channel suppresses it. (Earlier iterations had a `RequestCancelled` set keyed by `request_id` that incorrectly dropped this return; the bug was the motivating reason for the narrow-routing rewrite.)
 
@@ -389,15 +389,21 @@ axis and is distinct from `TransportMode` (Local / Global), which
 parameterises energy cost and range — both fields ride on
 `FlightInfo`.
 
-**Wire vs storage vocabulary.** Wire `FlightInfo` uses owner-relative
-names (`src` = owner, `dst` = far endpoint). The server-side SoA
-`FlightArrays` uses cargo-relative names (`from_stations` = supplier,
-`to_stations` = demander, always — regardless of direction) and
-stores `directions: Vec<FlightDirection>` to recover which endpoint is
-the owner. Helpers `FlightArrays::owner_station(id)` and the internal
-`owner_station_at(idx)` derive the owner: `Push` → `from`,
-`Pull` → `to`. Cleanup, return-arrival accounting, and observe-state
-rendering all route through this derivation.
+**Wire ↔ storage vocabulary (unified, #203).** The wire `FlightInfo` and
+the server-side SoA `FlightArrays` now share one owner-relative
+vocabulary: `src` / `owner_stations` = the owner (drone home) and `dst`
+/ `far_stations` = the far endpoint, regardless of direction. Storage
+keeps `directions: Vec<FlightDirection>` to recover which cargo *role*
+each endpoint plays (`Push` → owner supplies, far demands; `Pull` →
+owner demands, far supplies). The owner is stored directly — no
+derivation — so the flight row → `FlightInfo` build is a 1:1 copy
+(`src = owner_station`, `dst = far_station`), and cancel-ref composition
+and observe-state rendering just read the stored endpoints. The one
+role that must be derived is the *demander* (for routing a
+station-removal `DemandExpired`): `FlightArrays::demander_segment_at` —
+`Push` → far, `Pull` → owner. The owner-side cargo slot is stored
+(`owner_slots`, for the carry-home redirect); the far slot rides only on
+the wire (`FlightInfo.dst_slot`).
 
 ### Four event kinds + per-segment processor
 

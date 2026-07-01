@@ -494,8 +494,8 @@ pub struct CancelOp {
 /// (step 5 / `core_effect_for(Return,…)`: `src_segment`, `src_station`,
 /// `transport_mode`). Composed where the authoritative flight row is
 /// live, so it equals `FlightInfo.{src.segment, dst.segment, src.local,
-/// transport_mode}` (the `src == owner` rule —
-/// `FlightArrays::owner_station_at`).
+/// transport_mode}` (`src == owner`: the flight row stores the owner
+/// directly in `owner_stations`, the far endpoint in `far_stations`).
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CancelFlightRef {
     pub src_segment: SegmentId,

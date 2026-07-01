@@ -31,8 +31,9 @@ uphold this.
 
 ## PUSH / PULL geometry
 
-Owner = drone home (`from_station` for PUSH, `to_station` for PULL =
-`flight.src`). This sets where each leg fires and where a bounce redirects.
+Owner = drone home, stored directly as `owner_station` (= `flight.src`;
+the supplier for PUSH, the demander for PULL). This sets where each leg
+fires and where a bounce redirects.
 
 | | Home (owner) | Far endpoint | Withdraw (pickup) at | Deposit (delivery) at |
 |---|---|---|---|---|

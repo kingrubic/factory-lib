@@ -673,7 +673,19 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 34 → 35` bumps in
 //   parallel (`CancelOp` is broadcast); `factory_protocol::PROTOCOL_VERSION`
 //   unchanged (no core wire change — carry-home reuses `BouncedRedeposit`).
-pub const SAVE_VERSION: u32 = 32;
+// - `33`: GH #203 — drone flight storage unified onto the wire's
+//   owner-relative model. The spatial addon's `FlightArrays` SoA (carried
+//   byte-for-byte inside `SpatialSnapshot.drone_networks`) reshapes: the
+//   station arrays store the owner/far endpoints directly
+//   (`owner_stations` / `far_stations`) instead of cargo-relative
+//   supplier/demander (`from_stations` / `to_stations`), so a PULL row's two
+//   station values swap position; `source_slots` becomes `owner_slots`; and
+//   the write-only `dest_slots` array is dropped (the far slot rides only on
+//   the wire). Pure storage-layout/naming change — no wire type changed, so
+//   `SPATIAL_PROTOCOL_VERSION` and `factory_protocol::PROTOCOL_VERSION` both
+//   stay put; `wake_traj` goldens are byte-identical (behavior-neutral),
+//   only `state_traj` re-records.
+pub const SAVE_VERSION: u32 = 33;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
