@@ -152,14 +152,30 @@ no-op**:
 - **Notify** — an `OwnerKilled*` flight (the home itself removed) cannot carry
   home, so the deterministic drop (the deposit ABA-skips at the removed owner,
   or the delivery deposit is cancel-swept) rides an observational `CargoDropped`
-  (no hashed effect; embedder-visible). **A** = OwnerKilledOutbound PUSH — a
-  cancel-swept deposit with **no** swept withdraw (pickup happened) in `cancel`;
-  **C** = OwnerKilledReturning PULL and **G** = a PUSH carry-home/retype
-  redirect whose owner is removed — the removal-cleanup reads the
-  owner-targeted deposit (from the effect queue via
-  `SegmentPortState::peek_deposit_to_station`, or from a same-window staged
-  `pending_carry_home` entry, which it then consumes). Empty returns (D/E/F)
-  emit nothing.
+  (no hashed effect; embedder-visible). All three cases notify at the **removal
+  cleanup**, gated on the cargo being **genuinely aboard** — the withdraw
+  fired-**and-debited**, observable there as *no pending withdraw on the
+  flight's supplier segment* (PUSH `src` / PULL `dst`). This gate is
+  load-bearing: at the *later* cancel apply a fired-and-debited withdraw is
+  indistinguishable from a fired-and-**ABA-skipped** one (a withdraw pending on
+  a removed PUSH supplier fires later and ABA-skips with no debit), so a
+  cancel-sweep-based notify would false-fire on an empty flight. **A** =
+  OwnerKilledOutbound PUSH — the delivery deposit at the *alive* demander (read
+  by correlation via `SegmentPortState::peek_deposit_qty`, since its station id
+  isn't carried) is cancel-swept. **C** = OwnerKilledReturning PULL and **G** =
+  a PUSH carry-home/retype redirect whose owner is removed — the deposit
+  targeting the removed owner (`peek_deposit_to_station`) ABA-skips, or a
+  same-window staged `pending_carry_home` entry (which is consumed either way so
+  react can't broadcast a doomed redirect, but notified only when aboard). Empty
+  / pre-pickup / delivered flights (D/E/F) are not aboard ⇒ emit nothing.
+  **Best-effort:** the aboard determination assumes the flight's *other*
+  endpoint isn't concurrently reconfigured. A second same-window reconfiguration
+  of it — a supplier *re-type* that bounces the pickup (the carry-home redirect
+  then re-bounces), or a *double-removal* of both a PULL flight's endpoints that
+  makes its pending withdraw ABA-skip — can falsify it and surface a spurious
+  (or, at the PULL double-removal boundary, missed) drop. Conservation is always
+  intact (the cross-item bounce / ABA-skip prevents duplication); `CargoDropped`
+  is advisory. The single-removal matrix (the reachable case) is exact.
 
 The two server-only staging buffers — `pending_carry_home` (carry-homes) and
 `pending_cargo_dropped` (A/C/G drops) — are written OUTSIDE `post_core` (the
@@ -181,7 +197,7 @@ This doc is the enduring architecture for the drone bounce-and-react cargo model
 apply_bounced_redeposit, apply_withdraw_bounce_sweep, compose_carry_home,
 cleanup_drone_network_for_removed_station, cancel, cancel_sweep_kinds,
 enqueue_flight_events, collect_flight_events}`, the `SegmentPortState::{has_pending_effect,
-pending_effect_tick, peek_deposit_to_station}` read peeks, and the
+pending_effect_tick, peek_deposit_to_station, peek_deposit_qty}` read peeks, and the
 `BouncedRedeposit` / `WithdrawBounceSweep` / `CargoDropped` / `CancelFlightRef`
 wire shapes. Cross-check [reconfiguration-lockout.md](reconfiguration-lockout.md)
 on any change to the lock layers and [out-of-band-consumers.md](out-of-band-consumers.md)

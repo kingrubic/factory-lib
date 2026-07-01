@@ -637,12 +637,18 @@ pub struct WithdrawBounceSweep {
     pub deliver_tick: Ticks,
 }
 
-/// An **observational** cargo-drop notification (#200) — the embedder
-/// signal that in-flight cargo left the simulation deterministically (no
-/// redirect was possible). Emitted on a PULL `DepositBounce` (the
-/// demander/home retyped, P1 drops rather than scheduling a new return
-/// flight) and on a PUSH **re-bounce** (the redirect's owner slot was
-/// also retyped — bounded one-hop recursion terminating in a drop).
+/// An **observational** cargo-drop notification — the embedder signal that
+/// in-flight cargo left the simulation deterministically (no recovery was
+/// possible). Producers:
+/// * **#200 re-type** — a PULL `DepositBounce` (the demander/home retyped,
+///   dropped rather than re-routed) and a PUSH **re-bounce** (the redirect's
+///   owner slot was also retyped — bounded one-hop recursion).
+/// * **#202 station removal** — the owner-gone cases where the drone's home is
+///   removed with cargo aboard: **A** (OwnerKilledOutbound PUSH — the delivery
+///   deposit is cancel-swept), **C** (PULL home delivery ABA-skips at the
+///   removed demander) and **G** (a PUSH carry-home / retype redirect ABA-skips
+///   at the removed supplier). All emitted at the removal cleanup, gated on the
+///   cargo being GENUINELY aboard (the withdraw fired-and-debited).
 ///
 /// **No hashed effect** — "drop" is deterministic by omission (neither
 /// peer re-issues, so the cargo simply leaves the sim identically on
@@ -650,7 +656,14 @@ pub struct WithdrawBounceSweep {
 /// the wire (the observational, non-hashed channel — the
 /// `ConstructionEvent::GhostBuildFailed` precedent), so the embedder can
 /// decide drop-vs-disappear (e.g. spawn a ground pickup) without
-/// perturbing determinism.
+/// perturbing determinism. **Best-effort** (#202): the aboard determination
+/// assumes the flight's *other* endpoint is not concurrently reconfigured. A
+/// second same-window reconfiguration of that endpoint — a supplier re-type
+/// that bounces the pickup, or a double-removal of both a PULL flight's
+/// endpoints that ABA-skips it — can falsify it and surface a spurious (or, at
+/// the double-removal boundary, missed) drop. Conservation is always intact
+/// (the withdraw/redirect's own cross-item bounce / ABA-skip prevents
+/// duplication); the embedder treats `CargoDropped` as advisory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CargoDropped {
     /// The dropped flight's correlation (`= RequestId`), for embedder
@@ -659,10 +672,10 @@ pub struct CargoDropped {
     /// The world the drop is attributed to (the drop station's world) — the
     /// per-world bucket key for wire delivery.
     pub world: WorldId,
-    /// The station the drop is attributed to: the flight's owner/home (where
-    /// the deposit bounced) for a PULL bounce or a PUSH re-bounce; the
-    /// demander where the original deposit bounced for a PUSH original whose
-    /// carry-home redirect could not complete (dead owner / flight gone).
+    /// The station the drop is attributed to. #200: the flight's owner/home
+    /// (where the deposit bounced) for a PULL bounce or a PUSH re-bounce, or the
+    /// demander where the original deposit bounced for a dead-owner PUSH
+    /// original. #202: the **removed owner/home** station for all of A/C/G.
     pub station: StationRef,
     /// Item type dropped.
     pub item: ItemType,

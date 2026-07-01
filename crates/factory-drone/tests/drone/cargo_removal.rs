@@ -484,23 +484,23 @@ fn push_owner_removed_returning_no_redirect_no_drop() {
     }
 }
 
-/// **A — PUSH `OwnerKilledOutbound` drops + notifies (P2).** The supplier
-/// (owner) is removed while the drone is Outbound with cargo aboard. The cancel
-/// sweeps the pending delivery deposit (before it fires) with the withdraw
-/// already gone (fired) ⇒ the aboard cargo is lost ⇒ observational
-/// `CargoDropped`, keyed on the demander it was headed to.
+/// **A — PUSH `OwnerKilledOutbound` (cargo aboard) drops + notifies.** The
+/// supplier (owner) is removed while the drone is Outbound with cargo ALREADY
+/// picked up (the withdraw fired-and-debited before the removal). The delivery
+/// deposit at the alive demander is cancel-swept ⇒ the aboard cargo is lost ⇒
+/// observational `CargoDropped`, attributed to the removed owner/supplier.
 #[test]
 fn push_owner_removed_outbound_drops_aboard_cargo() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
+    let (mut universe, mut spatial, supplier_seg, _demander_seg) = build_push_pair(50);
     let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
-    // Aboard + Outbound: past dispatch (withdraw fired), well before delivery
-    // (so the cancel sweeps the deposit before it fires).
+    // Aboard: tick PAST dispatch so the withdraw fires-and-debits (supplier
+    // alive), then remove the supplier while the flight is still Outbound.
     while universe.current_tick() <= flight.dispatch_tick {
         spatial.tick(&mut universe);
     }
     assert!(
-        universe.current_tick() + 2 < flight.dst_arrival_tick,
-        "fixture: the cancel applies well before delivery",
+        universe.current_tick() < flight.dst_arrival_tick,
+        "fixture: cargo aboard, not yet delivered",
     );
 
     remove_station0(&mut universe, &mut spatial, supplier_seg);
@@ -518,15 +518,43 @@ fn push_owner_removed_outbound_drops_aboard_cargo() {
     assert_eq!(drops[0].correlation, flight.request_id);
     assert_eq!(
         drops[0].station,
-        StationRef::new(demander_seg, StationId::new(0))
+        StationRef::new(supplier_seg, StationId::new(0))
     );
     assert_eq!(drops[0].qty, flight.quantity);
 }
 
+/// **A′ (negative, the ABA-skip guard)** — a PUSH `OwnerKilledOutbound` where
+/// the supplier is removed BEFORE its withdraw fires. The withdraw then
+/// ABA-skips at the tombstoned supplier (no debit, no pickup), so NO cargo was
+/// ever aboard ⇒ no `CargoDropped` (the "no pickup → no-op" invariant — a
+/// cancel-sweep-based notify would have false-fired here, since by cancel time
+/// the ABA-skipped withdraw is indistinguishable from a fired-and-debited one).
+#[test]
+fn push_owner_removed_before_pickup_no_drop() {
+    let (mut universe, mut spatial, supplier_seg, _demander_seg) = build_push_pair(50);
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    // Remove the supplier at/before dispatch_tick — the withdraw has NOT fired.
+    assert!(
+        universe.current_tick() <= flight.dispatch_tick,
+        "fixture: removal precedes the withdraw fire",
+    );
+    remove_station0(&mut universe, &mut spatial, supplier_seg);
+    for _ in 0..(flight.dst_arrival_tick - universe.current_tick() + 5) {
+        spatial.tick(&mut universe);
+        assert!(
+            spatial.take_cargo_dropped().is_empty(),
+            "A′: withdraw ABA-skips (no pickup) → no false drop",
+        );
+        assert!(
+            spatial.take_bounced_redeposits().is_empty(),
+            "A′: no carry-home (owner gone)",
+        );
+    }
+}
+
 /// **D (negative)** — a PULL `OwnerKilledOutbound` removed BEFORE its far
-/// pickup carries nothing (empty outbound). Both the (pending) withdraw and the
-/// (pending) home deposit are swept ⇒ `withdraw_swept` is set ⇒ the A gate
-/// (swept deposit AND no swept withdraw) does not fire ⇒ no `CargoDropped`.
+/// pickup carries nothing (empty outbound): its withdraw is still pending on
+/// the far supplier ⇒ not aboard ⇒ no `CargoDropped`.
 #[test]
 fn pull_owner_removed_outbound_pre_pickup_no_drop() {
     let (mut universe, mut spatial, _supplier_seg, demander_seg) = build_pull_pair();
@@ -543,6 +571,43 @@ fn pull_owner_removed_outbound_pre_pickup_no_drop() {
             "D: empty outbound (pickup swept) → nothing aboard → no notify",
         );
     }
+}
+
+/// **D-loss (the round-3 boundary)** — a PULL owner removed at its far-pickup
+/// tick, while still classified `OwnerKilledOutbound`. Its withdraw fires on
+/// the ALIVE far supplier (debits) BEFORE the cancel sweeps it, so the cargo IS
+/// picked up; the home delivery is then lost ⇒ `CargoDropped`. The direction-
+/// aware aboard gate catches this (a PUSH-style observed `!pending` gate would
+/// have missed it — the far supplier is alive, not the removed owner).
+#[test]
+fn pull_owner_removed_at_pickup_boundary_drops() {
+    let (mut universe, mut spatial, _supplier_seg, demander_seg) = build_pull_pair();
+    let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
+    assert_eq!(flight.direction, FlightDirection::Pull);
+    // Tick to the far-pickup tick itself: the flight is still Outbound at the
+    // between-tick cleanup, but this tick's wave fires-and-debits the withdraw.
+    while universe.current_tick() < flight.dst_arrival_tick {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(universe.current_tick(), flight.dst_arrival_tick);
+
+    remove_station0(&mut universe, &mut spatial, demander_seg);
+    let mut drops = Vec::new();
+    for _ in 0..(flight.return_tick - universe.current_tick() + 3) {
+        spatial.tick(&mut universe);
+        drops.extend(spatial.take_cargo_dropped());
+    }
+    assert_eq!(
+        drops.len(),
+        1,
+        "D-loss: the boundary pickup + lost home delivery is notified once",
+    );
+    assert_eq!(drops[0].correlation, flight.request_id);
+    assert_eq!(
+        drops[0].station,
+        StationRef::new(demander_seg, StationId::new(0))
+    );
+    assert_eq!(drops[0].qty, flight.quantity);
 }
 
 /// Build a PUSH supplier (2 drones, seeded) + TWO **equidistant** zero-drone

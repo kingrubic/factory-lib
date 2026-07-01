@@ -691,13 +691,15 @@ pub struct SpatialSim {
     /// broadcast reconverges via resync). Empty on a mirror (the carry-home is
     /// server-only; the mirror enqueues the wire op at ingest).
     pending_carry_home: Vec<BouncedRedeposit>,
-    /// **Non-projected transient scratch** (#200 cargo-drop carrier, server
-    /// side). This tick's observational cargo-drop notifications (a PULL deposit
-    /// bounce or a PUSH redirect re-bounce) decided by the deposit-bounce react in
-    /// `post_core`; stashed for the per-client `SpatialTick.cargo_dropped` wire
-    /// carrier and drained by [`Self::take_cargo_dropped`] after `tick()`. Same
-    /// non-projected lifecycle as `last_capacity_updates`. Only populated on the
-    /// server; empty on a mirror.
+    /// **Non-projected transient scratch** (#200/#202 cargo-drop carrier,
+    /// server side). This tick's observational cargo-drop notifications: the
+    /// #200 deposit-bounce drops (PULL bounce / PUSH re-bounce, decided by the
+    /// `post_core` react) MERGED with the #202 station-removal drops (A/C/G,
+    /// staged in `pending_cargo_dropped` and drained here), sorted by
+    /// `correlation`. Stashed for the per-client `SpatialTick.cargo_dropped`
+    /// wire carrier and drained by [`Self::take_cargo_dropped`] after `tick()`.
+    /// Same non-projected lifecycle as `last_capacity_updates`. Only populated
+    /// on the server; empty on a mirror.
     last_cargo_dropped: Vec<CargoDropped>,
     /// **Non-projected transient staging** (GH #202 P1/P2 cargo-drop, server
     /// side). Observational `CargoDropped`s decided OUTSIDE `post_core` — the
@@ -909,11 +911,12 @@ impl SpatialSim {
         std::mem::take(&mut self.last_bounced_redeposits)
     }
 
-    /// Takes this tick's observational cargo-drop notifications (#200 cargo-drop
-    /// carrier). The server calls this after `tick()` to build the per-client
-    /// `SpatialTick.cargo_dropped` wire payload (bucketed by the owner station's
-    /// world). `mem::take` of the non-projected `last_cargo_dropped` scratch —
-    /// empty on a mirror and if called twice. See the field doc.
+    /// Takes this tick's observational cargo-drop notifications (#200 re-type +
+    /// #202 station-removal, merged). The server calls this after `tick()` to
+    /// build the per-client `SpatialTick.cargo_dropped` wire payload (bucketed
+    /// by the owner station's world). `mem::take` of the non-projected
+    /// `last_cargo_dropped` scratch — empty on a mirror and if called twice.
+    /// See the field doc.
     pub fn take_cargo_dropped(&mut self) -> Vec<CargoDropped> {
         std::mem::take(&mut self.last_cargo_dropped)
     }
@@ -3157,14 +3160,6 @@ impl SpatialSim {
         // already been removed-and-readded by then, defeating the
         // ABA gate.
         let mut original_return: Option<SchedulerApplyEvent> = None;
-        // GH #202 P2: track whether this cancel swept a `PortWithdraw` and/or a
-        // `PortDeposit` (the deposit's `(segment, station, item, qty)`), across
-        // all swept segments. For `OwnerKilledOutbound` (A) a swept deposit
-        // with NO swept withdraw means the flight PICKED UP (its withdraw had
-        // already fired, so it was not in the queue to sweep) but its delivery
-        // is cancelled ⇒ the aboard cargo is lost ⇒ notify after the loop.
-        let mut withdraw_swept = false;
-        let mut deposit_swept: Option<(SegmentId, StationId, factory_types::ItemType, u16)> = None;
         for seg_id in &sweep_segments {
             // No-poison: a release-side underflow
             // is collected here and asserted AFTER the segment lock drops —
@@ -3252,11 +3247,6 @@ impl SpatialSim {
                                 qty,
                                 ..
                             } => {
-                                // A swept (still-queued) withdraw ⇒ pickup had
-                                // NOT fired (GH #202 P2 A-notify discriminator),
-                                // set before the ABA `continue` — the sweep
-                                // happened regardless of the release gate.
-                                withdraw_swept = true;
                                 let st = cp.port.station;
                                 if !port_state
                                     .station_arrays()
@@ -3289,18 +3279,7 @@ impl SpatialSim {
                                     belt_wake_slots.push((st, slot));
                                 }
                             }
-                            CoreEffect::PortDeposit {
-                                port: cp,
-                                item,
-                                qty,
-                                ..
-                            } => {
-                                // GH #202 P2: a swept deposit is the demander
-                                // delivery that will not happen. Recorded for
-                                // the OwnerKilledOutbound (A) drop notification
-                                // (keyed on the demander it targeted).
-                                deposit_swept = Some((cp.segment, cp.port.station, item, qty));
-                            }
+                            _ => {}
                         }
                     }
                     ctick
@@ -3362,31 +3341,6 @@ impl SpatialSim {
                         .find(|e| matches!(e.kind, SchedulerEventKind::Return { .. }));
                 }
             }
-        }
-
-        // GH #202 P2 — cancel-sweep drop notification (server-only). For
-        // `OwnerKilledOutbound` (A) — the owner/supplier removed while Outbound
-        // — a swept `PortDeposit` with NO swept `PortWithdraw` means the drone
-        // had already picked up (its withdraw fired, so it was not in the queue
-        // to sweep) but the delivery is now cancelled: the aboard cargo is lost
-        // (a deterministic drop on both peers) ⇒ emit the observational
-        // `CargoDropped`, keyed on the demander the deposit targeted. A swept
-        // withdraw (pre-pickup, D-class) or an un-swept deposit (already
-        // delivered) does not emit. PULL `Converted` (F) also sweeps a deposit
-        // but is not `OwnerKilledOutbound`, so the disposition gate excludes it.
-        if !self.is_client_mirror
-            && op.disposition == FlightDisposition::OwnerKilledOutbound
-            && !withdraw_swept
-            && let Some((seg, station, item, qty)) = deposit_swept
-            && let Some(world) = core.world_for_segment(seg)
-        {
-            self.pending_cargo_dropped.push(CargoDropped {
-                correlation: op.correlation,
-                world,
-                station: StationRef::new(seg, station),
-                item,
-                qty,
-            });
         }
 
         // 5. Re-queue Return event for Converted at the new tick, from
@@ -3509,36 +3463,96 @@ impl SpatialSim {
                     self.pending_carry_home.push(op);
                 }
             }
-            // GH #202 P1 — removal-cleanup drop notification (server-only). An
-            // `OwnerKilledReturning` flight's owner (home) was removed while a
-            // cargo-bearing `PortDeposit` targeting it is still outstanding: the
-            // PULL home delivery (case C) or a PUSH carry-home/retype redirect
-            // (case G). That deposit will ABA-skip at the removed owner (a
-            // deterministic drop on both peers), so the cargo is genuinely lost
-            // and the server emits an observational `CargoDropped`. A normal
-            // PUSH return with no redirect (case E) has no such deposit ⇒ no
-            // emit. The deposit's `(item, qty)` come from the effect queue if
-            // already enqueued, or from a same-window carry-home still staged in
-            // `pending_carry_home` (which we then consume).
+            // GH #202 P1/P2 — removal-cleanup drop notification (server-only).
+            // An owner-gone flight loses its ABOARD cargo: A (OwnerKilledOutbound
+            // PUSH — the delivery deposit is cancel-swept before it fires), C
+            // (PULL home delivery ABA-skips at the removed demander), G (a PUSH
+            // carry-home / #200 retype redirect ABA-skips at the removed
+            // supplier). The observational `CargoDropped` is emitted iff the
+            // cargo was GENUINELY aboard — i.e. the withdraw fired **and
+            // debited**. That is observable HERE (but not at the later cancel
+            // apply, where a fired-and-ABA-skipped withdraw is indistinguishable
+            // from a fired-and-debited one) as "no pending withdraw on the
+            // SUPPLIER segment": a withdraw still pending on a REMOVED PUSH
+            // supplier fires later and ABA-skips (no debit), and a re-typed
+            // supplier's withdraw bounces (no debit) — neither is aboard, so
+            // neither is notified ("no pickup → no-op"). A same-window staged
+            // carry-home for the removed owner is CONSUMED either way (react
+            // must not broadcast a doomed redirect); it is notified only when
+            // aboard. E (a normal PUSH return, no redirect) and D (empty
+            // outbound) find no lost deposit / are not aboard ⇒ no emit.
             for op in &demand_expirations {
-                if op.disposition != FlightDisposition::OwnerKilledReturning {
-                    continue;
-                }
-                let from_queue = core.segment_arc(removed.segment).and_then(|arc| {
+                let Some(fref) = op.flight else {
+                    continue; // AgedOut — no flight, no cargo
+                };
+                // Consume any staged carry-home for this flight targeting the
+                // removed owner (a supplier removal dooms the redirect).
+                let staged_idx = self.pending_carry_home.iter().position(|r| {
+                    r.correlation == op.correlation
+                        && r.origin_seg == removed.segment
+                        && r.station == removed.local
+                });
+                let staged = staged_idx.map(|idx| self.pending_carry_home.remove(idx));
+                // Aboard = the withdraw fires-AND-debits. It lives on the flight's
+                // supplier segment (PUSH `src` = the removed owner; PULL `dst` =
+                // the alive far supplier). Direction-keyed because the two have
+                // OPPOSITE outcomes for a still-pending withdraw:
+                //  * already fired (`None`) ⇒ debited (its supplier was alive
+                //    when it fired) ⇒ aboard, either direction.
+                //  * PUSH pending ⇒ the withdraw fires later on the *removed*
+                //    owner ⇒ ABA-skips (no debit) ⇒ NOT aboard.
+                //  * PULL pending ⇒ the alive far supplier debits it, so it is
+                //    aboard iff it fires before the cancel sweeps it — the same
+                //    `< apply_at_tick` prediction as the carry-home gate (the
+                //    D-loss boundary: PULL owner removed at the far-pickup tick).
+                let supplier_seg = match fref.direction {
+                    FlightDirection::Push => fref.src_segment,
+                    FlightDirection::Pull => fref.dst_segment,
+                };
+                let withdraw_tick = core.segment_arc(supplier_seg).and_then(|arc| {
                     arc.lock()
                         .expect("segment lock poisoned")
                         .port_state()
-                        .peek_deposit_to_station(op.correlation, removed.local)
+                        .pending_effect_tick(op.correlation, &[EffectKind::Withdraw])
                 });
-                let dropped = from_queue.or_else(|| {
-                    let idx = self.pending_carry_home.iter().position(|r| {
-                        r.correlation == op.correlation
-                            && r.origin_seg == removed.segment
-                            && r.station == removed.local
-                    })?;
-                    let r = self.pending_carry_home.remove(idx);
-                    Some((r.item, r.qty))
-                });
+                let aboard = match withdraw_tick {
+                    None => true,
+                    Some(w) => {
+                        matches!(fref.direction, FlightDirection::Pull)
+                            && factory_types::tick_is_after(op.apply_at_tick, w)
+                    }
+                };
+                if !aboard {
+                    continue; // pre-pickup / ABA-skip / swept-before-fire ⇒ nothing aboard
+                }
+                // The lost deposit's `(item, qty)` (also excludes a
+                // never-enqueued flight — no deposit ⇒ no emit).
+                let dropped = match op.disposition {
+                    FlightDisposition::OwnerKilledOutbound => {
+                        // A: the delivery deposit at the (alive) demander, which
+                        // the cancel will sweep. Its station id isn't carried by
+                        // the cancel lane, so read by correlation.
+                        core.segment_arc(op.demander_segment).and_then(|arc| {
+                            arc.lock()
+                                .expect("segment lock poisoned")
+                                .port_state()
+                                .peek_deposit_qty(op.correlation)
+                        })
+                    }
+                    FlightDisposition::OwnerKilledReturning => {
+                        // C/G: the deposit targeting the removed owner (ABA-skips
+                        // there), or a same-window staged carry-home.
+                        core.segment_arc(removed.segment)
+                            .and_then(|arc| {
+                                arc.lock()
+                                    .expect("segment lock poisoned")
+                                    .port_state()
+                                    .peek_deposit_to_station(op.correlation, removed.local)
+                            })
+                            .or_else(|| staged.map(|r| (r.item, r.qty)))
+                    }
+                    _ => None, // Converted (recovered / no-op), AgedOut
+                };
                 if let Some((item, qty)) = dropped
                     && let Some(world) = core.world_for_segment(removed.segment)
                 {

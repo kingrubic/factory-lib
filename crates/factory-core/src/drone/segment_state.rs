@@ -373,6 +373,34 @@ impl SegmentPortState {
             })
     }
 
+    /// Read-only: the `(item, qty)` of the first queued `PortDeposit` for
+    /// `correlation`, **any** target station, in deterministic
+    /// `effect_apply_queue` order. **Non-destructive.**
+    ///
+    /// The drone addon's station-removal drop notification (GH #202 P1) uses
+    /// this on the far demander segment for case A (OwnerKilledOutbound PUSH),
+    /// where the doomed delivery deposit targets the *alive* demander (whose
+    /// station id the cancel-lane does not carry) — so it cannot filter by
+    /// station like [`Self::peek_deposit_to_station`]. A flight has one
+    /// delivery deposit per demander segment, so "first by correlation" is
+    /// unambiguous there.
+    pub fn peek_deposit_qty(
+        &self,
+        correlation: CoreCorrelationId,
+    ) -> Option<(factory_types::ItemType, u16)> {
+        self.effect_apply_queue
+            .values()
+            .flatten()
+            .find_map(|ee| match ee.effect {
+                super::effect::CoreEffect::PortDeposit { item, qty, .. }
+                    if ee.correlation == correlation =>
+                {
+                    Some((item, qty))
+                }
+                _ => None,
+            })
+    }
+
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
     /// Returns `false` iff the slot/station vanished (the in-place
     /// demand-gen caller uses this to `break`). In-place ONLY —
