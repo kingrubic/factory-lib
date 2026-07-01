@@ -631,7 +631,21 @@ impl SpatialTick {
 ///   `BouncedRedeposit` carrier (no new wire shape); the unrecoverable-case
 ///   `CargoDropped` notifications (P1/P2) reuse `SpatialTick.cargo_dropped`.
 ///   `factory_protocol::PROTOCOL_VERSION` stays 41 (no core wire change).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 35;
+/// - `36`: GH #192 P1a — construction depots. New spatial-tier `GhostOp`
+///   variants `PlaceConstructionDepot` / `RemoveConstructionDepot` /
+///   `SetConstructionTransportCost`; `ConstructionEvent::GhostDispatched`
+///   gains `origin: GlobalPosition` (the launching depot's coords, for the
+///   render interpolation) and `reserved_energy` (the stamped trip cost a
+///   partial mirror can't recompute); the per-world resync bundle's
+///   `construction_drone_pool` becomes `construction_depot` and gains
+///   `construction_transport_cost`. Distance-based travel replaces the fixed
+///   `CONSTRUCTION_BUILD_TICKS`, and cancel-while-Outbound becomes the
+///   Option C turn-around (a `Returning` flight; the pool frees at landing) —
+///   both wire-event-free (pure functions of replicated state).
+///   `factory_core::world::SAVE_VERSION 33 → 34` bumps in parallel (the
+///   `ConstructionSubsystem` / flight-array archive reshape);
+///   `factory_protocol::PROTOCOL_VERSION` stays 41.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 36;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -804,6 +818,8 @@ mod tests {
                     ghost_id: GhostId::new(3, 0, 7),
                     world: WorldId(0),
                     flight: FlightId(4),
+                    origin: GlobalPosition::at_origin(1, 2),
+                    reserved_energy: 250,
                     dispatch_tick: 64,
                     arrival_tick: 74,
                     return_tick: 84,
@@ -867,6 +883,8 @@ mod tests {
                 ghost_id: GhostId::new(3, 0, 7),
                 world: WorldId(0),
                 flight: FlightId(4),
+                origin: GlobalPosition::at_origin(1, 2),
+                reserved_energy: 250,
                 dispatch_tick: 64,
                 arrival_tick: 74,
                 return_tick: 84,

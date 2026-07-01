@@ -3194,18 +3194,21 @@ pub fn build_spatial_world_bundle(
         .collect();
 
     // Per-world bucket of the construction subsystem: the
-    // Intent build queue + construction-drone pool for this world, so a
-    // subscribe-driven resync (which skips `SpatialUniverseContext`)
+    // Intent build queue + depot + flights + config knobs for this world, so
+    // a subscribe-driven resync (which skips `SpatialUniverseContext`)
     // rehydrates the world's construction state.
     let construction_build_queue = spatial_sim
         .construction()
         .world_build_queue(world_id)
         .to_vec();
-    let construction_drone_pool = spatial_sim.construction().world_drone_pool(world_id);
+    let construction_depot = spatial_sim.construction().world_depot(world_id);
     let construction_flights = spatial_sim
         .construction()
         .world_construction_flights(world_id);
     let construction_build_time = spatial_sim.construction().world_build_time(world_id);
+    let construction_transport_cost = spatial_sim
+        .construction()
+        .world_transport_cost_stored(world_id);
 
     // Client-origin pending ghost mutations scheduled for this world but not yet
     // applied. Reshipped so a resyncing/late-joining client applies
@@ -3257,9 +3260,10 @@ pub fn build_spatial_world_bundle(
         segment_spatial_touching_world,
         pending_spatial_segment_mutations,
         construction_build_queue,
-        construction_drone_pool,
+        construction_depot,
         construction_flights,
         construction_build_time,
+        construction_transport_cost,
         pending_ghost_mutations,
         ghost_handle_mappings,
     })
@@ -5184,6 +5188,33 @@ fn execute_tick_impl(
     // recovered behind `addons.encode_per_client_tick_frames` below.
     factory_composition::CompositionDriver::run(universe, &mut addons.tick_slice());
     let current = universe.current_tick();
+
+    // Apply this tick's due construction power drains — the server half of
+    // the both-peer synchronous arrival drain (GH #192). The ungated
+    // `pre_core` flight advance composed them from replicated state (the
+    // flight's stamped `reserved_energy` + the depot row); applying them
+    // here — post-run, before the per-world checksums — matches the client's
+    // construction-ingest position, so the hashed buffer charge converges
+    // with **no wire op and nothing pending across a save boundary**. The
+    // `_checked` generation gate makes a removed/reused buffer slot a
+    // deterministic no-op on every peer. The settle releases the
+    // server-only ledger reservations for exactly the drained trips.
+    {
+        let spatial = addons.spatial_mut();
+        let drains = spatial.take_due_construction_power_drains();
+        if !drains.is_empty() {
+            for d in &drains {
+                if let Some(mut world) = universe.world_mut(d.world) {
+                    world.drain_active_power_buffer_checked(
+                        d.buffer,
+                        d.buffer_generation,
+                        d.amount,
+                    );
+                }
+            }
+            spatial.settle_construction_power_drains(&drains);
+        }
+    }
 
     // Construction bridge. Must run *after*
     // `CompositionDriver::run` (so this tick's construction decisions are
@@ -8187,9 +8218,10 @@ mod tests {
             spatial_bundle.active_flights_touching_world.clone(),
             spatial_bundle.segment_spatial_touching_world.clone(),
             spatial_bundle.construction_build_queue.clone(),
-            spatial_bundle.construction_drone_pool,
+            spatial_bundle.construction_depot,
             spatial_bundle.construction_flights.clone(),
             spatial_bundle.construction_build_time,
+            spatial_bundle.construction_transport_cost.clone(),
         );
 
         // Per-world state hashes match — the lockstep oracle for
@@ -8243,9 +8275,10 @@ mod tests {
             spatial_bundle.active_flights_touching_world.clone(),
             spatial_bundle.segment_spatial_touching_world.clone(),
             spatial_bundle.construction_build_queue.clone(),
-            spatial_bundle.construction_drone_pool,
+            spatial_bundle.construction_depot,
             spatial_bundle.construction_flights.clone(),
             spatial_bundle.construction_build_time,
+            spatial_bundle.construction_transport_cost.clone(),
         );
 
         // Re-apply the *same* bundle: still REPLACE — segments end up
@@ -8260,9 +8293,10 @@ mod tests {
             spatial_bundle.active_flights_touching_world.clone(),
             spatial_bundle.segment_spatial_touching_world.clone(),
             spatial_bundle.construction_build_queue.clone(),
-            spatial_bundle.construction_drone_pool,
+            spatial_bundle.construction_depot,
             spatial_bundle.construction_flights.clone(),
             spatial_bundle.construction_build_time,
+            spatial_bundle.construction_transport_cost.clone(),
         );
         assert_eq!(
             client_universe.world_state_hash(world_id),

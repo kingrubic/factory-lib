@@ -33,20 +33,23 @@
 
 use std::collections::BTreeMap;
 
+use crate::transport_cost::TransportCostConfig;
 use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
-use factory_types::{FlightId, ScheduledMutationHandle, SegmentId, Ticks, WorldId, tick_is_after};
+use factory_types::{
+    ActivePowerBufferId, CompactEnergy, FlightId, ScheduledMutationHandle, SegmentId, Ticks,
+    WorldId, tick_is_after,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-/// Fixed one-way construction-drone flight duration: ticks from
-/// dispatch to arrival (the born-config commit fires at arrival) and again from
-/// arrival to return (the pool slot frees at return). The *dynamic* build time
-/// falls out of pool capacity + the queue — a ghost waits for a free drone, then
-/// its flight's fixed travel time sets the completion tick. A distance-based
-/// travel time (depot→ghost via the spatial metric) is a clean future refinement
-/// — the arrival/return ticks are already absolute + replicated, so a variable
-/// duration needs no determinism change.
-pub const CONSTRUCTION_BUILD_TICKS: Ticks = 10;
+/// Minimum one-way construction travel time, in ticks. Clamps the
+/// distance-derived `TripCost.travel_ticks` from below: `arrival ≥ dispatch + 2`
+/// reserves the **pickup leg** — the deferred material pickup fires one tick
+/// after dispatch, and the arrival commit must land strictly after it so a
+/// bounced pickup's abort react (`post_core` of the pickup tick) always beats
+/// the arrival commit (`pre_core` of a strictly later tick). Uniform from P1a
+/// so the timing model doesn't shift when materials land.
+pub const MIN_CONSTRUCTION_TRAVEL_TICKS: Ticks = 2;
 
 /// Globally-unique construction-ghost identifier.
 ///
@@ -410,6 +413,16 @@ pub enum ConstructionEvent {
         /// The allocated construction-flight slot
         /// (carried by [`GhostState::Construction`]).
         flight: FlightId,
+        /// The launching depot's coords — the flight's origin. Carried for
+        /// the render interpolation (origin + the ghost's dest + the ticks)
+        /// and to keep the event self-contained for a future mobile origin;
+        /// the P1 depot itself is derivable (world → its one depot).
+        origin: GlobalPosition,
+        /// The trip's stamped energy cost, reserved against the depot's
+        /// buffer at dispatch and drained at arrival. **Carried on the wire**
+        /// (not recomputed) so a partial mirror that cannot read the ghost's
+        /// coords still stamps the identical hashed flight column.
+        reserved_energy: CompactEnergy,
         /// Tick the drone left the depot.
         dispatch_tick: Ticks,
         /// Tick the drone reaches the ghost (the born-config `Add` is scheduled).
@@ -555,6 +568,86 @@ impl ConstructionDronePool {
     }
 }
 
+/// A world's construction **depot** — the placed, powered building that
+/// holds and launches this world's construction drones (GH #192). **One per
+/// world** (relays are a deferred phase); stored per-world on
+/// [`ConstructionSubsystem`], so it rides the per-world `world_state_hash`,
+/// the resync bundle, and `SpatialSnapshot.construction` like the rest of
+/// the cross-segment construction state — replicated, hashed, saved.
+///
+/// The depot **links** an embedder-created core entity by generation-stamped
+/// ref — it never creates one (the closed core never names "depot"): the
+/// private [`ActivePowerBufferId`] is the depot's power foot, charged by the
+/// grid in the core power phase and drained per trip at arrival. The
+/// embedder-owned invariant: nothing else drains a depot's buffer
+/// (`DrainActivePowerBuffer` is not a player op).
+///
+/// No depot in a world ⇒ no construction dispatch (the build queue
+/// accumulates until one is placed).
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct ConstructionDepot {
+    /// Segment the depot building lives in — its spatial anchor. When this
+    /// segment dies the depot dies with it (orphan reconcile), with the same
+    /// disposition as a `RemoveConstructionDepot`.
+    pub segment: SegmentId,
+    /// The depot's position — every construction flight's origin.
+    pub coords: GlobalPosition,
+    /// The depot's construction-drone pool (absorbs the former per-world
+    /// `drone_pools` map).
+    pub pool: ConstructionDronePool,
+    /// The private core `ActivePowerBuffer` backing dispatch. Liveness +
+    /// generation are validated at place; every drain rides the
+    /// generation-gated `drain_active_power_buffer_checked`, so a
+    /// removed/reused buffer slot degrades to a deterministic no-op drain on
+    /// every peer.
+    pub power_buffer: ActivePowerBufferId,
+    /// The buffer's ABA generation stamp claimed at place time.
+    pub power_buffer_generation: u16,
+}
+
+/// A due construction power drain — one arrived flight's stamped trip energy,
+/// applied against its depot's buffer by the **embedder** at the post-wave
+/// pre-hash position (server: the construction bridge; client: the
+/// construction-event ingest) via `drain_active_power_buffer_checked`.
+///
+/// Composed on **both** peers by the ungated `pre_core` flight advance from
+/// replicated state only (the flight's stamped
+/// [`reserved_energy`](ConstructionFlightArrays) + the depot row), so the
+/// identical drains land at the identical boundary-relative position on every
+/// peer and the hashed buffer charge converges — **no wire op, and nothing is
+/// ever pending across a save boundary** (a drain either ran with its tick or
+/// is still implied by an `Outbound` flight).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstructionPowerDrain {
+    /// The depot's world (locates the buffer's owning core world).
+    pub world: WorldId,
+    /// The depot's power buffer.
+    pub buffer: ActivePowerBufferId,
+    /// The depot's claimed buffer generation (the `_checked` ABA gate).
+    pub buffer_generation: u16,
+    /// The arrived flight's stamped trip energy (reserved at dispatch).
+    pub amount: CompactEnergy,
+}
+
+/// A flight dropped by a depot removal (op or depot-segment death), reported
+/// to the sim layer so it can requeue the live `Outbound` ghosts back to
+/// `Intent` and (server-only) release the power-ledger reservations. The
+/// flights themselves are tombstoned — with the depot gone there is no home
+/// to return to, so no `Returning` stub is left behind (a stale stub would
+/// spuriously decrement a *future* depot's pool at completion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanedConstructionFlight {
+    /// The ghost the dropped flight was building.
+    pub ghost: GhostId,
+    /// The flight's state at the drop. `Outbound` ⇒ the ghost still wants
+    /// building (requeue) and its stamped energy is still reserved (release);
+    /// `Returning` ⇒ the trip already resolved (energy drained at arrival, or
+    /// released at its own turn-around) — nothing to requeue or release.
+    pub state: ConstructionFlightState,
+    /// The flight's stamped trip energy.
+    pub reserved_energy: CompactEnergy,
+}
+
 /// Lifecycle state of an in-flight construction drone.
 ///
 /// A construction flight is a round trip: `Outbound` (depot → ghost; the
@@ -591,18 +684,21 @@ pub enum ConstructionFlightState {
 pub struct ConstructionFlightArrays {
     /// The ghost this flight builds — the ABA back-reference. Parallel-indexed.
     ghost_ids: Vec<GhostId>,
-    /// Tick the drone left the depot.
-    //
-    // keep: write-only today (recall — drops the flight without
-    // reading it), but it seeds the deferred distance-based turn-around-on-cancel
-    // (the future "Option C"), where recall becomes a turn-around
-    // computing the symmetric `new_return_tick = now + (now − dispatch_tick)`. Do
-    // **not** GC as write-only in a lean-SoA pass.
+    /// Tick the drone left the depot. Read by the turn-around-on-cancel
+    /// (`new_return_tick = now + (now − dispatch_tick)`).
     dispatch_ticks: Vec<Ticks>,
     /// Tick the drone reaches the ghost (the server emits the commit-request).
     arrival_ticks: Vec<Ticks>,
     /// Tick the drone returns to the depot (the pool slot frees).
     return_ticks: Vec<Ticks>,
+    /// The trip's stamped energy cost (from the dispatch-time
+    /// `TripCost.energy_cost`), reserved against the depot's buffer at
+    /// dispatch and drained at arrival. **Stamped, not recomputed** — a
+    /// mid-flight `SetConstructionTransportCost` cannot desync
+    /// reserve/drain/release amounts, and the server's power-ledger rebuild
+    /// on restore is Σ of this column over `Outbound` flights. Hashed +
+    /// saved with the rest of the row.
+    reserved_energy: Vec<CompactEnergy>,
     /// Outbound / Returning. Parallel-indexed.
     states: Vec<ConstructionFlightState>,
     /// Slot liveness sentinel (a completed flight reads `false`).
@@ -646,6 +742,7 @@ impl ConstructionFlightArrays {
         dispatch_tick: Ticks,
         arrival_tick: Ticks,
         return_tick: Ticks,
+        reserved_energy: CompactEnergy,
         state: ConstructionFlightState,
     ) -> FlightId {
         let slot = if let Some(slot) = self.free_slots.pop() {
@@ -654,6 +751,7 @@ impl ConstructionFlightArrays {
             self.dispatch_ticks[i] = dispatch_tick;
             self.arrival_ticks[i] = arrival_tick;
             self.return_ticks[i] = return_tick;
+            self.reserved_energy[i] = reserved_energy;
             self.states[i] = state;
             self.is_active[i] = true;
             slot
@@ -663,6 +761,7 @@ impl ConstructionFlightArrays {
             self.dispatch_ticks.push(dispatch_tick);
             self.arrival_ticks.push(arrival_tick);
             self.return_ticks.push(return_tick);
+            self.reserved_energy.push(reserved_energy);
             self.states.push(state);
             self.is_active.push(true);
             slot
@@ -727,6 +826,38 @@ impl ConstructionFlightArrays {
             .then(|| self.return_ticks[flight.0 as usize])
     }
 
+    /// A live flight's dispatch tick (when it left the depot), or `None`.
+    pub fn dispatch_tick(&self, flight: FlightId) -> Option<Ticks> {
+        self.is_active_slot(flight)
+            .then(|| self.dispatch_ticks[flight.0 as usize])
+    }
+
+    /// A live flight's stamped trip energy, or `None`.
+    pub fn reserved_energy(&self, flight: FlightId) -> Option<CompactEnergy> {
+        self.is_active_slot(flight)
+            .then(|| self.reserved_energy[flight.0 as usize])
+    }
+
+    /// Turns a live `Outbound` flight around at `now` (cancel /
+    /// dead-ghost orphan): flips it `Returning` with the symmetric
+    /// `return_tick = now + (now − dispatch_tick)` — the drone retraces the
+    /// distance it has covered — and returns its stamped trip energy for the
+    /// server's ledger release (the energy was reserved but never drained: the
+    /// drain fires only at a true *arrival*). The pool slot frees at the new
+    /// return tick, not here. `None` (no mutation) unless the slot is live and
+    /// `Outbound`. A pure function of prior state + `now`, so every peer
+    /// applying the identical trigger stays byte-identical.
+    pub fn turn_around(&mut self, flight: FlightId, now: Ticks) -> Option<CompactEnergy> {
+        if self.state(flight) != Some(ConstructionFlightState::Outbound) {
+            return None;
+        }
+        let i = flight.0 as usize;
+        let elapsed = now.wrapping_sub(self.dispatch_ticks[i]);
+        self.return_ticks[i] = now.wrapping_add(elapsed);
+        self.states[i] = ConstructionFlightState::Returning;
+        Some(self.reserved_energy[i])
+    }
+
     /// Iterates the [`FlightId`] of every live flight in ascending slot order —
     /// the deterministic per-tick advance order.
     pub fn active_flight_ids(&self) -> impl Iterator<Item = FlightId> + '_ {
@@ -753,8 +884,8 @@ pub struct ConstructionSubsystem {
     /// Per-world build queue: Intent ghosts awaiting a construction
     /// drone, in canonical ascending [`GhostId`] order within each world.
     build_queue: BTreeMap<WorldId, Vec<GhostId>>,
-    /// Per-world construction-drone pool / capacity.
-    drone_pools: BTreeMap<WorldId, ConstructionDronePool>,
+    /// Per-world construction depot (one per world; the pool lives on it).
+    depots: BTreeMap<WorldId, ConstructionDepot>,
     /// Per-world in-flight construction flights.
     construction_flights: BTreeMap<WorldId, ConstructionFlightArrays>,
     /// Per-world construction **build time**: ticks the born-config
@@ -767,6 +898,14 @@ pub struct ConstructionSubsystem {
     /// the per-world hash is invariant (a world that never set a build time and one
     /// reset to `0` are byte-identical).
     construction_build_times: BTreeMap<WorldId, Ticks>,
+    /// Per-world construction [`TransportCostConfig`] — the depot→ghost
+    /// trip cost/duration knobs, set by the spatial-tier
+    /// [`GhostOp::SetConstructionTransportCost`](crate::mutation::GhostOp)
+    /// config op. **Only non-default entries are stored** — absent ≡
+    /// [`TransportCostConfig::default`], so the per-world hash is invariant
+    /// (a world that never set a config and one reset to the default are
+    /// byte-identical).
+    construction_transport_costs: BTreeMap<WorldId, TransportCostConfig>,
 }
 
 impl ConstructionSubsystem {
@@ -779,9 +918,10 @@ impl ConstructionSubsystem {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.build_queue.is_empty()
-            && self.drone_pools.is_empty()
+            && self.depots.is_empty()
             && self.construction_flights.is_empty()
             && self.construction_build_times.is_empty()
+            && self.construction_transport_costs.is_empty()
     }
 
     /// A world's build queue (Intent ghosts awaiting a drone), in
@@ -795,11 +935,86 @@ impl ConstructionSubsystem {
             .unwrap_or(&[])
     }
 
-    /// A world's construction-drone pool, or `None` when the world has
-    /// no pool yet. Used by the per-world checksum + resync bundle
-    /// bucketing.
-    pub fn world_drone_pool(&self, world: WorldId) -> Option<ConstructionDronePool> {
-        self.drone_pools.get(&world).copied()
+    /// A world's construction depot, or `None` when the world has none
+    /// placed. Used by the dispatch gate, the per-world checksum, and the
+    /// resync bundle bucketing.
+    pub fn world_depot(&self, world: WorldId) -> Option<ConstructionDepot> {
+        self.depots.get(&world).copied()
+    }
+
+    /// Every placed depot as `(world, anchor segment)`, in ascending
+    /// [`WorldId`] order — the deterministic scan for the depot-segment-death
+    /// orphan reconcile. Collected (not borrowed) so the caller can remove
+    /// depots while iterating.
+    pub fn depot_worlds(&self) -> Vec<(WorldId, SegmentId)> {
+        self.depots.iter().map(|(w, d)| (*w, d.segment)).collect()
+    }
+
+    /// A world's construction [`TransportCostConfig`], defaulting when the
+    /// world never set one (absent ≡ default — the normalized storage).
+    pub fn world_transport_cost(&self, world: WorldId) -> TransportCostConfig {
+        self.construction_transport_costs
+            .get(&world)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A world's *stored* (non-default) construction transport-cost config,
+    /// or `None` for the default. The normalized form the per-world checksum
+    /// + resync bundle fold (absent ≡ default is the hash-invariance rule).
+    pub fn world_transport_cost_stored(&self, world: WorldId) -> Option<TransportCostConfig> {
+        self.construction_transport_costs.get(&world).cloned()
+    }
+
+    /// Places `world`'s construction depot — the apply of the spatial-tier
+    /// `PlaceConstructionDepot` op, on **both** peers (replicated, lockstep).
+    /// Returns `false` (no mutation) if the world already has one — one depot
+    /// per world; the apply surfaces that as a per-op failure.
+    pub fn place_depot(&mut self, world: WorldId, depot: ConstructionDepot) -> bool {
+        match self.depots.entry(world) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(depot);
+                true
+            }
+        }
+    }
+
+    /// Removes `world`'s construction depot (the `RemoveConstructionDepot`
+    /// apply, or the depot-segment-death orphan reconcile), on **both** peers.
+    /// **Drops every in-flight construction flight of the world with it** —
+    /// with the depot gone there is no home to return to, and a `Returning`
+    /// stub would spuriously decrement a *future* depot's pool at completion.
+    /// Returns the removed depot + the dropped flights (ghost / state /
+    /// stamped energy) so the caller requeues the live `Outbound` ghosts back
+    /// to `Intent` and (server-only) releases the ledger reservations; `None`
+    /// if the world has no depot. A pure function of prior state — both peers
+    /// applying the identical trigger stay byte-identical.
+    pub fn remove_depot(
+        &mut self,
+        world: WorldId,
+    ) -> Option<(ConstructionDepot, Vec<OrphanedConstructionFlight>)> {
+        let depot = self.depots.remove(&world)?;
+        let mut orphans = Vec::new();
+        if let Some(flights) = self.construction_flights.get_mut(&world) {
+            for slot in 0..flights.capacity() as u32 {
+                let flight = FlightId(slot);
+                let (Some(ghost), Some(state), Some(reserved_energy)) = (
+                    flights.ghost_id(flight),
+                    flights.state(flight),
+                    flights.reserved_energy(flight),
+                ) else {
+                    continue;
+                };
+                flights.remove(flight);
+                orphans.push(OrphanedConstructionFlight {
+                    ghost,
+                    state,
+                    reserved_energy,
+                });
+            }
+        }
+        Some((depot, orphans))
     }
 
     /// A world's in-flight construction flights. A cloned
@@ -850,21 +1065,22 @@ impl ConstructionSubsystem {
         &mut self,
         world: WorldId,
         queue: Vec<GhostId>,
-        pool: Option<ConstructionDronePool>,
+        depot: Option<ConstructionDepot>,
         flights: ConstructionFlightArrays,
         build_time: Ticks,
+        transport_cost: Option<TransportCostConfig>,
     ) {
         if queue.is_empty() {
             self.build_queue.remove(&world);
         } else {
             self.build_queue.insert(world, queue);
         }
-        match pool {
-            Some(pool) => {
-                self.drone_pools.insert(world, pool);
+        match depot {
+            Some(depot) => {
+                self.depots.insert(world, depot);
             }
             None => {
-                self.drone_pools.remove(&world);
+                self.depots.remove(&world);
             }
         }
         if flights.is_empty() {
@@ -878,6 +1094,15 @@ impl ConstructionSubsystem {
         } else {
             self.construction_build_times.insert(world, build_time);
         }
+        // Only non-default transport costs are stored (absent ≡ default).
+        match transport_cost {
+            Some(cfg) => {
+                self.construction_transport_costs.insert(world, cfg);
+            }
+            None => {
+                self.construction_transport_costs.remove(&world);
+            }
+        }
     }
 
     /// Drops all of `world`'s construction state — build queue, drone pool,
@@ -890,21 +1115,43 @@ impl ConstructionSubsystem {
     /// no-op for a world with no construction state.
     pub fn remove_world(&mut self, world: WorldId) {
         self.build_queue.remove(&world);
-        self.drone_pools.remove(&world);
+        self.depots.remove(&world);
         self.construction_flights.remove(&world);
         self.construction_build_times.remove(&world);
+        self.construction_transport_costs.remove(&world);
     }
 
     /// Sets `world`'s construction-drone fleet size
-    /// ([`ConstructionDronePool::total`]) — the apply of the spatial-tier
-    /// [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp) config op.
-    /// Preserves `in_flight` (drones already dispatched stay out;
-    /// `available()` = `total − in_flight`, saturating). Creates the world's
-    /// pool entry on first set. A pure function of `count`, so server + every
-    /// client mirror applying the identical op at the same `apply_at_tick` keep
-    /// the hashed pool byte-identical.
-    pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) {
-        self.drone_pools.entry(world).or_default().total = count;
+    /// ([`ConstructionDronePool::total`] on the depot) — the apply of the
+    /// spatial-tier [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp)
+    /// config op. Preserves `in_flight` (drones already dispatched stay out;
+    /// `available()` = `total − in_flight`, saturating). Returns `false` (no
+    /// mutation) when the world has **no depot** — capacity is a depot
+    /// property; the apply surfaces that as a per-op failure. A pure function
+    /// of `count` over replicated state, so server + every client mirror
+    /// applying the identical op at the same `apply_at_tick` keep the hashed
+    /// pool byte-identical.
+    pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) -> bool {
+        match self.depots.get_mut(&world) {
+            Some(depot) => {
+                depot.pool.total = count;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets `world`'s construction [`TransportCostConfig`] — the apply of the
+    /// spatial-tier [`GhostOp::SetConstructionTransportCost`](crate::mutation::GhostOp)
+    /// config op. A default config clears the entry (absent ≡ default,
+    /// hash-invariant). Affects only *future* dispatches: in-flight trips
+    /// keep their stamped `reserved_energy` + absolute ticks.
+    pub fn set_construction_transport_cost(&mut self, world: WorldId, config: TransportCostConfig) {
+        if config == TransportCostConfig::default() {
+            self.construction_transport_costs.remove(&world);
+        } else {
+            self.construction_transport_costs.insert(world, config);
+        }
     }
 
     /// Sets `world`'s construction **build time** in ticks — the apply of the
@@ -964,34 +1211,39 @@ impl ConstructionSubsystem {
         self.build_queue.keys().copied().collect()
     }
 
-    /// Dispatches a construction drone to `world`'s next queued ghost,
-    /// **server-side**: if the world has a free drone
-    /// ([`ConstructionDronePool::available`] `> 0`) and a non-empty queue, pops
-    /// the first (smallest-[`GhostId`]) ghost, pushes an `Outbound`
-    /// [`ConstructionFlightArrays`] row, increments the pool's `in_flight`, and
-    /// returns `(ghost, flight)` for the caller to flip the ghost
+    /// Dispatches a construction drone to `ghost` in `world`, **server-side**
+    /// — the commit half of the decider's skip-scan (the decider walks the
+    /// queue in ascending order, skipping ghosts whose power gate fails this
+    /// tick, and calls this for each affordable one): removes `ghost` from
+    /// the build queue, pushes an `Outbound` [`ConstructionFlightArrays`] row
+    /// stamped with the trip's `reserved_energy`, increments the depot pool's
+    /// `in_flight`, and returns the flight for the caller to flip the ghost
     /// `Intent → Construction { flight }` + emit `GhostDispatched`. Returns
-    /// `None` when no drone is free or the queue is empty. A pure function of
-    /// prior state ⇒ byte-identical on a re-run (seq == par).
-    pub fn dispatch_next(
+    /// `None` (no mutation) when the world has no depot with a free drone or
+    /// `ghost` is not queued — the decider validated both, so `None` is a
+    /// caller bug (debug-asserted there). A pure function of prior state ⇒
+    /// byte-identical on a re-run (seq == par).
+    pub fn dispatch_ghost(
         &mut self,
         world: WorldId,
+        ghost: GhostId,
         dispatch_tick: Ticks,
         arrival_tick: Ticks,
         return_tick: Ticks,
-    ) -> Option<(GhostId, FlightId)> {
+        reserved_energy: CompactEnergy,
+    ) -> Option<FlightId> {
         if self
-            .drone_pools
+            .depots
             .get(&world)
-            .map(|p| p.available())
+            .map(|d| d.pool.available())
             .unwrap_or(0)
             == 0
         {
             return None;
         }
         let queue = self.build_queue.get_mut(&world)?;
-        let ghost = *queue.first()?;
-        queue.remove(0); // ascending order preserved; it's flying now, not waiting
+        let pos = queue.binary_search(&ghost).ok()?;
+        queue.remove(pos); // ascending order preserved; it's flying now, not waiting
         if queue.is_empty() {
             self.build_queue.remove(&world);
         }
@@ -1000,15 +1252,17 @@ impl ConstructionSubsystem {
             dispatch_tick,
             arrival_tick,
             return_tick,
+            reserved_energy,
             ConstructionFlightState::Outbound,
         );
-        // The pool exists + has capacity (checked above); the increment can't
+        // The depot exists + has capacity (checked above); the increment can't
         // overflow `available()`'s saturating floor.
-        self.drone_pools
+        self.depots
             .get_mut(&world)
-            .expect("pool checked present above")
+            .expect("depot checked present above")
+            .pool
             .in_flight += 1;
-        Some((ghost, flight))
+        Some(flight)
     }
 
     /// Mirror-side application of a broadcast `GhostDispatched`:
@@ -1026,6 +1280,7 @@ impl ConstructionSubsystem {
         dispatch_tick: Ticks,
         arrival_tick: Ticks,
         return_tick: Ticks,
+        reserved_energy: CompactEnergy,
     ) -> FlightId {
         self.remove_build(world, ghost);
         let flight = self.construction_flights.entry(world).or_default().push(
@@ -1033,37 +1288,44 @@ impl ConstructionSubsystem {
             dispatch_tick,
             arrival_tick,
             return_tick,
+            reserved_energy,
             ConstructionFlightState::Outbound,
         );
-        self.drone_pools.entry(world).or_default().in_flight += 1;
+        // The mirror replays a dispatch the server already gated on this
+        // world's depot; a missing depot here means the replicated depot
+        // state desynced (the entry-or-default a pool-only mirror used is
+        // gone — the pool lives on the depot).
+        if let Some(depot) = self.depots.get_mut(&world) {
+            depot.pool.in_flight += 1;
+        } else {
+            debug_assert!(
+                false,
+                "GhostDispatched mirrored into world {world:?} with no depot — \
+                 replicated depot state desynced"
+            );
+        }
         flight
     }
 
-    /// Recalls a still-`Outbound` construction drone
-    /// (cancel-while-Outbound): tombstones `flight` and frees its pool slot
-    /// (`in_flight -= 1`, saturating). Returns `true` if the flight was live.
-    /// The ghost-row teardown is the caller's
+    /// Turns a still-`Outbound` construction drone around at `now`
+    /// (cancel-while-Outbound): the flight flips `Returning` with the
+    /// symmetric `return_tick = now + (now − dispatch_tick)` — the drone
+    /// retraces the distance it covered, and its pool slot frees at
+    /// **landing** (the normal [`Self::advance_flights`] completion), not
+    /// here. Returns the flight's stamped trip energy for the server's
+    /// ledger release (`None` if the flight is not live-`Outbound`). The
+    /// ghost-row teardown is the caller's
     /// ([`SpatialSim::recall_ghost_flight`](crate::SpatialSim::recall_ghost_flight)).
-    /// A pure function of prior state ⇒ byte-identical on both peers; the freed
-    /// drone is available for the server's same-tick dispatch.
-    ///
-    /// Leaves the flight's `dispatch_tick` untouched (and unread): it seeds the
-    /// deferred distance-based turn-around-on-cancel (the future
-    /// "Option C"), where this recall becomes a turn-around that leaves a
-    /// `Returning` flight rather than dropping it. Matches [`Self::advance_flights`]
-    /// / orphan cleanup in leaving the world's (now all-tombstoned) flight array in
-    /// place — both peers leave the same residue, so equality / hash stay in lockstep.
-    pub fn recall(&mut self, world: WorldId, flight: FlightId) -> bool {
-        let Some(flights) = self.construction_flights.get_mut(&world) else {
-            return false;
-        };
-        if !flights.remove(flight) {
-            return false;
-        }
-        if let Some(pool) = self.drone_pools.get_mut(&world) {
-            pool.in_flight = pool.in_flight.saturating_sub(1);
-        }
-        true
+    /// A pure function of prior state ⇒ byte-identical on both peers.
+    pub fn turn_around(
+        &mut self,
+        world: WorldId,
+        flight: FlightId,
+        now: Ticks,
+    ) -> Option<CompactEnergy> {
+        self.construction_flights
+            .get_mut(&world)?
+            .turn_around(flight, now)
     }
 
     /// Advances every world's in-flight construction flights against `current`,
@@ -1071,15 +1333,16 @@ impl ConstructionSubsystem {
     /// flight to `Returning` once it reaches the ghost
     /// (`current >= arrival_tick`), and completes a `Returning` flight once it
     /// reaches the depot (`current >= return_tick`) — freeing the drone
-    /// (`pool.in_flight -= 1`) and the flight slot. Returns the
-    /// `(world, ghost)` of every flight that **arrived** this tick (flipped
-    /// `Outbound → Returning`), so the server can emit its born-config
-    /// commit-request reading the ghost's current spec; the client ignores the
-    /// return value (the state mutations above are the replicated effect). A
-    /// pure function of prior state + `current`, so both peers stay
+    /// (`pool.in_flight -= 1`) and the flight slot. Returns every flight that
+    /// **arrived** this tick (flipped `Outbound → Returning`) as a
+    /// [`ConstructionArrival`]: the server emits each ghost's born-config
+    /// commit-request from it, and **both** peers compose the arrival power
+    /// drain from its stamped `reserved_energy` (the client otherwise ignores
+    /// it — the state mutations above are the replicated effect). A pure
+    /// function of prior state + `current`, so both peers stay
     /// byte-identical.
-    pub fn advance_flights(&mut self, current: Ticks) -> Vec<(WorldId, GhostId)> {
-        let mut arrived: Vec<(WorldId, GhostId)> = Vec::new();
+    pub fn advance_flights(&mut self, current: Ticks) -> Vec<ConstructionArrival> {
+        let mut arrived: Vec<ConstructionArrival> = Vec::new();
         for (world, flights) in self.construction_flights.iter_mut() {
             let mut completed: u16 = 0;
             // Index walk (not `active_flight_ids().collect()`): reading
@@ -1096,10 +1359,13 @@ impl ConstructionSubsystem {
                             .expect("active flight has an arrival tick");
                         if !tick_is_after(arrival, current) {
                             flights.set_state(flight, ConstructionFlightState::Returning);
-                            arrived.push((
-                                *world,
-                                flights.ghost_id(flight).expect("active flight has a ghost"),
-                            ));
+                            arrived.push(ConstructionArrival {
+                                world: *world,
+                                ghost: flights.ghost_id(flight).expect("active flight has a ghost"),
+                                reserved_energy: flights
+                                    .reserved_energy(flight)
+                                    .expect("active flight has a stamped energy"),
+                            });
                         }
                     }
                     Some(ConstructionFlightState::Returning) => {
@@ -1115,31 +1381,47 @@ impl ConstructionSubsystem {
                 }
             }
             if completed > 0
-                && let Some(pool) = self.drone_pools.get_mut(world)
+                && let Some(depot) = self.depots.get_mut(world)
             {
-                pool.in_flight = pool.in_flight.saturating_sub(completed);
+                depot.pool.in_flight = depot.pool.in_flight.saturating_sub(completed);
             }
         }
         arrived
     }
 
-    /// Drops orphaned construction entries whose originating segment is no
-    /// longer live, run on **both** peers (ungated) right after
-    /// segment reconcile: removes dead-segment ghosts from every build queue
-    /// (else the dispatch loop's `first()` could pick a vanished ghost and
-    /// **stall**) and tombstones dead-segment in-flight flights, freeing the
-    /// pool (`in_flight -= 1`) per dropped flight. `segment_live(seg)` is `true`
-    /// iff `seg` is still a live segment in core. Both peers apply the same
-    /// replicated segment removal, so the cleanup is byte-identical.
-    pub fn reconcile_orphans(&mut self, mut segment_live: impl FnMut(SegmentId) -> bool) {
+    /// Reconciles construction state against segment removal, run on **both**
+    /// peers (ungated) right after segment reconcile. `segment_live(seg)` is
+    /// `true` iff `seg` is still a live segment in core; both peers apply the
+    /// same replicated segment removal, so the cleanup is byte-identical.
+    /// Three dispositions:
+    ///
+    /// * **Queued ghost's segment died** — drop it from the build queue (else
+    ///   the dispatch scan could pick a vanished ghost and **stall**).
+    /// * **An `Outbound` flight's ghost segment died** — the drone **turns
+    ///   around** ([`ConstructionFlightArrays::turn_around`]; the pool slot
+    ///   frees at landing), exactly like a cancel: the destination is gone,
+    ///   the trip resolves by flying home. The turned flights' stamped
+    ///   energies are returned as `(world, energy)` for the **server's**
+    ///   ledger release (mirrors ignore the return value). `Returning`
+    ///   flights with a dead ghost fly on unchanged — completion never reads
+    ///   the ghost.
+    /// * **A depot's segment died** — handled by the caller
+    ///   (`SpatialSim::reconcile_construction_orphans`) via
+    ///   [`Self::remove_depot`], which needs ghost-row access this
+    ///   subsystem-local pass doesn't have.
+    pub fn reconcile_orphans(
+        &mut self,
+        now: Ticks,
+        mut segment_live: impl FnMut(SegmentId) -> bool,
+    ) -> Vec<(WorldId, CompactEnergy)> {
         // Intent orphans: drop dead-segment ghosts from each world's queue.
         for queue in self.build_queue.values_mut() {
             queue.retain(|g| segment_live(g.originating_segment()));
         }
         self.build_queue.retain(|_, q| !q.is_empty());
-        // Construction orphans: tombstone dead-segment flights, freeing the pool.
+        // Construction orphans: turn dead-ghost Outbound flights around.
+        let mut released: Vec<(WorldId, CompactEnergy)> = Vec::new();
         for (world, flights) in self.construction_flights.iter_mut() {
-            let mut freed: u16 = 0;
             // Index walk (see `advance_flights`): zero-alloc, borrow-conflict-free;
             // `ghost_id()` is `None` for a tombstoned slot.
             for slot in 0..flights.capacity() as u32 {
@@ -1147,16 +1429,29 @@ impl ConstructionSubsystem {
                 let Some(ghost) = flights.ghost_id(flight) else {
                     continue;
                 };
-                if !segment_live(ghost.originating_segment()) {
-                    flights.remove(flight);
-                    freed += 1;
+                if flights.state(flight) == Some(ConstructionFlightState::Outbound)
+                    && !segment_live(ghost.originating_segment())
+                    && let Some(energy) = flights.turn_around(flight, now)
+                {
+                    released.push((*world, energy));
                 }
             }
-            if freed > 0
-                && let Some(pool) = self.drone_pools.get_mut(world)
-            {
-                pool.in_flight = pool.in_flight.saturating_sub(freed);
-            }
         }
+        released
     }
+}
+
+/// One construction-flight **arrival** this tick (an `Outbound → Returning`
+/// flip at the ghost), reported by [`ConstructionSubsystem::advance_flights`]
+/// on both peers: the server emits the ghost's born-config commit-request
+/// from it; both peers compose the arrival [`ConstructionPowerDrain`] from
+/// the stamped `reserved_energy` + the world's depot row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstructionArrival {
+    /// The flight's world (the depot/pool bucket key).
+    pub world: WorldId,
+    /// The ghost the flight was building (the commit target).
+    pub ghost: GhostId,
+    /// The flight's stamped trip energy (the arrival drain amount).
+    pub reserved_energy: CompactEnergy,
 }

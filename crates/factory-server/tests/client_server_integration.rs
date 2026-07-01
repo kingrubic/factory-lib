@@ -8969,6 +8969,63 @@ mod boot_migration_tests {
 // Construction-ghost MVP vertical slice
 // =============================================================================
 
+/// Zero-energy, fixed-10-tick construction transport config: preserves the
+/// legacy fixed build-travel timing (the removed `CONSTRUCTION_BUILD_TICKS
+/// = 10`) this suite's assertions were written against, for both local and
+/// global trips. Zero energy means the dispatch power gate passes with no
+/// real power buffer backing the depot.
+fn zero_energy_ten_tick_transport_cost() -> factory_drone::TransportCostConfig {
+    factory_drone::TransportCostConfig {
+        local_static_energy: 0,
+        local_energy_per_distance: 0,
+        local_static_ticks: 10,
+        local_distance_per_tick: 0,
+        global_static_energy: 0,
+        global_energy_per_distance: 0,
+        global_static_ticks: 10,
+        global_distance_per_tick: 0,
+        max_drone_capacity: 0,
+    }
+}
+
+/// Places a zero-cost construction depot in `world` (anchored to `segment`,
+/// at the origin) with `total` construction drones, plus the
+/// [`zero_energy_ten_tick_transport_cost`] config — construction dispatch
+/// requires a per-world depot (no depot ⇒ ghosts sit queued), and with the
+/// zero-energy config the power gate passes with `ActivePowerBufferId::NONE`
+/// (no core buffer entity needed).
+///
+/// Uses the trusted direct seams on `SpatialSim` (no wire validation), so in
+/// client-server tests it MUST run during world setup, **before any client
+/// joins**: the depot + transport config are replicated, hashed state and
+/// ride the resync snapshot into every mirror. Mid-stream placement while
+/// clients are connected must use the wire op
+/// (`GhostOp::PlaceConstructionDepot`) instead.
+fn place_zero_cost_depot(
+    spatial: &mut factory_drone::SpatialSim,
+    world: WorldId,
+    segment: SegmentId,
+    total: u16,
+) {
+    spatial.set_construction_transport_cost(world, zero_energy_ten_tick_transport_cost());
+    assert!(
+        spatial.place_construction_depot(
+            world,
+            factory_drone::ConstructionDepot {
+                segment,
+                coords: factory_spatial::GlobalPosition::at_origin(0, 0),
+                pool: factory_drone::ConstructionDronePool {
+                    total,
+                    in_flight: 0,
+                },
+                power_buffer: factory_types::ActivePowerBufferId::NONE,
+                power_buffer_generation: 0,
+            },
+        ),
+        "world already had a construction depot"
+    );
+}
+
 /// Asserts a single client is BYTE-IDENTICAL to the server: the combined
 /// determinism `state_hash` (the real oracle), plus the per-world core
 /// ([`Universe::world_state_hash`]) and spatial
@@ -9029,7 +9086,8 @@ fn assert_two_client_converge(
 
 /// Full vertical slice across a 2-client deployment (byte-identical
 /// clients via full resync): a server-origin `PlaceGhost` replicates to both
-/// clients via the spatial frame, the fixed build timer fires, the server
+/// clients via the spatial frame, the depot's drone flies out (10 ticks under
+/// the zero-cost test config), the server
 /// bridge schedules the born-config `Add`, it applies at the identical tick
 /// on the server + both clients (the real entity appears), and the
 /// replicated ghost is dropped by handle-match the same tick — with the
@@ -9046,10 +9104,11 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     // missing entry (matching the snapshot the resync ships into the client),
     // so the spatial baseline converges immediately. The old `force_tick(×5)`
     // workaround for this exact asymmetry is no longer needed.
-    // Seed a construction-drone pool BEFORE the clients join, so the capacity
-    // rides their resync bundle (server seeds, clients learn via
-    // resync); without a free drone the ghost would never dispatch.
-    server.spatial_mut().set_construction_capacity(world, 1);
+    // Place a 1-drone construction depot BEFORE the clients join, so the
+    // depot + transport config ride their resync bundle (server seeds,
+    // clients learn via resync); without a depot the ghost would never
+    // dispatch.
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -9155,7 +9214,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
 fn construction_ghost_late_join_mid_building_tears_down_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     // Wide build time: the `Add` applies ~20 ticks after arrival, so the ghost
     // sits `Building` long enough to late-join into.
     server.spatial_mut().set_construction_build_time(world, 20);
@@ -9291,7 +9350,7 @@ fn construction_ghost_late_join_mid_building_tears_down_two_clients() {
 fn construction_ghost_cancel_committed_add_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     server.spatial_mut().set_construction_build_time(world, 20);
 
     let handle_a = ClientHandle(1);
@@ -9410,7 +9469,7 @@ fn construction_ghost_cancel_committed_add_locks_when_build_time_below_floor() {
     let world = WorldId(0);
     let floor = 5;
     let (mut server, segment_id, cfg) = setup_production_server_with_floor(floor);
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     // build_time (2) < floor (5): the schedule clamps up to the floor, closing the
     // cancel-of-committed-`Add` window.
     server.spatial_mut().set_construction_build_time(world, 2);
@@ -9525,7 +9584,7 @@ fn construction_ghost_cancel_committed_add_locks_when_build_time_below_floor() {
 fn construction_ghost_placer_disconnects_build_completes_v1() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     server.spatial_mut().set_construction_build_time(world, 8);
 
     let handle_a = ClientHandle(1);
@@ -9615,7 +9674,8 @@ fn construction_ghost_placer_disconnects_build_completes_v1() {
 
 /// The SimHost `SpatialSnapshot` save round-trips the full
 /// mid-build construction state — a `Building { add_apply_tick, add_handle }`
-/// ghost, the per-world build time, the pool, and any in-flight flight — so a
+/// ghost, the per-world build time, the depot (with its pool), the transport
+/// config, and any in-flight flight — so a
 /// reload reflects byte-identical state (the durable-ghost-is-source-of-truth
 /// model). Re-driving the in-flight `Add` after a process restart (re-scheduling
 /// it) is the deferred follow-up; this verifies the *state* survives.
@@ -9623,7 +9683,7 @@ fn construction_ghost_placer_disconnects_build_completes_v1() {
 fn construction_ghost_save_round_trip_mid_building_v3() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     server.spatial_mut().set_construction_build_time(world, 12);
 
     server.spatial_mut().request_ghost_placement(
@@ -9671,6 +9731,16 @@ fn construction_ghost_save_round_trip_mid_building_v3() {
                 12,
                 "reloaded build time preserved"
             );
+            // The depot (with its pool bookkeeping) is durable state too.
+            assert!(
+                r_spatial.construction_depot(world).is_some(),
+                "the depot survived the save"
+            );
+            assert_eq!(
+                r_spatial.construction_depot(world),
+                server.spatial().construction_depot(world),
+                "reloaded construction depot preserved"
+            );
             snapped = true;
             break;
         }
@@ -9699,8 +9769,8 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 
     let world = WorldId(0);
     let (mut server, segment_id, _cfg) = setup_production_server();
-    // Seed a construction drone so the placed ghost dispatches.
-    server.spatial_mut().set_construction_capacity(world, 1);
+    // Place a 1-drone depot so the placed ghost dispatches.
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     for _ in 0..5 {
         server.force_tick();
     }
@@ -9790,7 +9860,8 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 /// The client-origin lockstep bar. A **client** submits a
 /// `PlaceGhost` (the wire path: request → server schedule → broadcast →
 /// BOTH server + every client apply the placement at `apply_at_tick` via the
-/// shared `apply_wire_ghost_batch`), the fixed timer builds it, and the
+/// shared `apply_wire_ghost_batch`), the depot's construction drone builds
+/// it, and the
 /// born-config `Add` materializes the real entity. The per-world core + spatial
 /// checksums must converge on EVERY tick across the server and BOTH clients —
 /// including the non-originating client B, which never ran the request yet
@@ -9801,9 +9872,9 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
 fn client_origin_ghost_places_builds_and_converges_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // Seed a construction drone (rides the clients' resync) so the ghost
+    // Place a 1-drone depot (rides the clients' resync) so the ghost
     // dispatches once placed.
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -9854,8 +9925,8 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
         // build is actually running.)
         let in_flight = |s: &factory_drone::SpatialSim| -> u16 {
             s.construction()
-                .world_drone_pool(world)
-                .map(|p| p.in_flight)
+                .world_depot(world)
+                .map(|d| d.pool.in_flight)
                 .unwrap_or(0)
         };
         if in_flight(server.spatial()) > 0 {
@@ -9929,6 +10000,11 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
 fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
+    // A depot with ZERO drones (rides the clients' resync): capacity is a
+    // depot property, so the mid-stream wire `SetConstructionCapacity` below
+    // needs a depot to retune (no depot ⇒ per-op `NoDepot` failure) — but
+    // with zero drones nothing dispatches until that op lands.
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 0);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -10104,9 +10180,9 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
 fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // Seed a construction drone (rides resync) so the placed ghost dispatches —
+    // Place a 1-drone depot (rides resync) so the placed ghost dispatches —
     // flipping it Intent → Construction, which is the lockout trigger.
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -10247,11 +10323,11 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
 fn client_origin_ghost_cross_batch_configure_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // Seed a construction drone (rides resync). The place + cross-batch configure
+    // Place a 1-drone depot (rides resync). The place + cross-batch configure
     // apply in the same pre-tick slot (configure resolves to the just-placed
     // Intent ghost), before that tick's dispatch flips it to Construction — so
     // the configure is honored, then the configured ghost builds.
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -10503,15 +10579,19 @@ fn client_origin_ghost_cancel_intent_two_clients() {
 /// A client places a ghost, lets its construction drone
 /// dispatch (`Construction`, flight `Outbound`), then cancels it **mid-flight**.
 /// The cancel applies while the flight is still en route (`apply_at_tick ≤
-/// arrival_tick + 1`) and **recalls** the drone on every peer: the pool frees,
-/// the flight + ghost drop, and no entity is ever built. `world_state_hash`
-/// converges every tick — the lockstep bar for the recall.
+/// arrival_tick + 1`) and **turns the drone around** on every peer (the
+/// Option C recall): the ghost row + build-queue entry drop at the cancel,
+/// but the flight flips `Returning` with `return_tick = cancel_tick +
+/// (cancel_tick − dispatch_tick)` (retracing the distance covered) and the
+/// pool slot frees only at that landing — NOT instantly. No entity is ever
+/// built. `world_state_hash` converges every tick — the lockstep bar for the
+/// recall.
 #[test]
 fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // Seed a construction drone (rides resync) so the placed ghost dispatches.
-    server.spatial_mut().set_construction_capacity(world, 1);
+    // Place a 1-drone depot (rides resync) so the placed ghost dispatches.
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -10540,8 +10620,8 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
     let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
     let in_flight = |s: &factory_drone::SpatialSim| -> u16 {
         s.construction()
-            .world_drone_pool(world)
-            .map(|p| p.in_flight)
+            .world_depot(world)
+            .map(|d| d.pool.in_flight)
             .unwrap_or(0)
     };
     let is_constructing = |s: &factory_drone::SpatialSim| -> bool {
@@ -10550,7 +10630,16 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
             .is_some_and(|st| matches!(st, factory_drone::GhostState::Construction { .. }))
     };
 
+    // The ghost row is gone once the cancel applies (Option C drops it at the
+    // cancel even though the turned-around flight is still aloft).
+    let ghost_gone = |s: &factory_drone::SpatialSim| -> bool {
+        s.segment_spatial(segment_id)
+            .map(|arc| arc.lock().unwrap().ghosts().active_count() == 0)
+            .unwrap_or(true)
+    };
+
     let mut cancel_submitted = false;
+    let mut cancel_applied = false;
     let mut drone_was_out = false;
     let mut freed_after_cancel = false;
     for i in 0..60 {
@@ -10560,7 +10649,7 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
         assert_two_client_converge(&server, &a, &b, world, &format!("tick {i}"));
 
         // The instant the drone is dispatched (Construction, Outbound), submit the
-        // cancel: it applies a few ticks later, still mid-flight ⇒ recall.
+        // cancel: it applies a few ticks later, still mid-flight ⇒ turn-around.
         if is_constructing(server.spatial()) && !cancel_submitted {
             assert!(
                 is_constructing(a.spatial()) && is_constructing(b.spatial()),
@@ -10589,14 +10678,37 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
             cancel_submitted = true;
         }
 
-        // After the recall applies the pool frees (in_flight back to 0) and stays
-        // free (the ghost is gone, so nothing re-dispatches).
+        // Option C: at the cancel's apply tick the ghost row drops but the
+        // pool must NOT free yet — the flight flipped `Returning` and lands
+        // back at the depot at `cancel_tick + (cancel_tick − dispatch_tick)`.
+        if cancel_submitted && !cancel_applied && ghost_gone(server.spatial()) {
+            cancel_applied = true;
+            for (name, s) in [
+                ("server", server.spatial()),
+                ("A", a.spatial()),
+                ("B", b.spatial()),
+            ] {
+                assert_eq!(
+                    in_flight(s),
+                    1,
+                    "{name}: the pool frees at the turn-around landing, not at \
+                     the cancel apply (tick {i})"
+                );
+            }
+        }
+
+        // Once the turned-around flight lands the pool frees (in_flight back
+        // to 0) and stays free (the ghost is gone, so nothing re-dispatches).
         if cancel_submitted && in_flight(server.spatial()) == 0 {
             freed_after_cancel = true;
         }
     }
     assert!(drone_was_out, "the drone was dispatched (Outbound)");
-    assert!(freed_after_cancel, "the recall freed the pool drone");
+    assert!(cancel_applied, "the cancel applied (ghost row dropped)");
+    assert!(
+        freed_after_cancel,
+        "the turned-around flight landed and freed the pool drone"
+    );
 
     // No entity built (recalled before arrival) on the server + BOTH clients; the
     // pool is free, no flight, no queued ghost — everywhere.
@@ -10643,9 +10755,9 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
 fn client_origin_ghost_configure_while_outbound_builds_new_spec_two_clients() {
     let world = WorldId(0);
     let (mut server, segment_id, cfg) = setup_production_server();
-    // Seed a construction drone so the placed ghost dispatches immediately (the
+    // Place a 1-drone depot so the placed ghost dispatches immediately (the
     // configure then lands while the flight is Outbound).
-    server.spatial_mut().set_construction_capacity(world, 1);
+    place_zero_cost_depot(server.spatial_mut(), world, segment_id, 1);
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
     let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);

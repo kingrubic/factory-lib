@@ -26,13 +26,14 @@
 //! [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 
 use crate::construction::{
-    ConstructionDronePool, ConstructionFlightArrays, ConstructionSubsystem, GhostId,
+    ConstructionDepot, ConstructionFlightArrays, ConstructionSubsystem, GhostId,
 };
 use crate::drone_coord::NetworkOutputs;
 use crate::messages::CancelOp;
 use crate::network::DroneNetwork;
 use crate::segment_spatial_state::SegmentSpatialState;
 use crate::sim::ActiveFlight;
+use crate::transport_cost::TransportCostConfig;
 use crate::transport_cost::TransportCostConfigRegistry;
 use factory_types::{DroneNetworkId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -256,10 +257,10 @@ pub struct SpatialWorldBundle {
     /// rehydrates this world's queue. Empty for a world with no queued
     /// ghosts.
     pub construction_build_queue: Vec<GhostId>,
-    /// This world's construction-drone pool, or `None` when
-    /// the world has none. The per-world bucket of
-    /// `ConstructionSubsystem`. `None` for a world with no pool configured.
-    pub construction_drone_pool: Option<ConstructionDronePool>,
+    /// This world's construction depot (coords, pool, power foot), or
+    /// `None` when the world has none placed. The per-world bucket of
+    /// `ConstructionSubsystem.depots`.
+    pub construction_depot: Option<ConstructionDepot>,
     /// This world's in-flight construction flights. The
     /// per-world bucket of `ConstructionSubsystem.construction_flights`,
     /// shipped so a subscribe-driven resync rehydrates the world's
@@ -272,6 +273,11 @@ pub struct SpatialWorldBundle {
     /// subscribe-driven resync rehydrates the world's build time (which sizes
     /// the cancel-of-committed-`Add` window). `0` ≡ today's behavior.
     pub construction_build_time: Ticks,
+    /// This world's *stored* construction transport-cost config, or `None`
+    /// for the default (absent ≡ default — the normalized storage the
+    /// per-world hash also folds). The per-world bucket of
+    /// `ConstructionSubsystem.construction_transport_costs`.
+    pub construction_transport_cost: Option<TransportCostConfig>,
     /// Client-originated ghost mutations scheduled for this world but not yet
     /// applied. The ghost-family sibling of
     /// `pending_spatial_segment_mutations`; the client rehydrates its
@@ -317,7 +323,7 @@ impl fmt::Debug for SpatialWorldBundle {
                 "construction_build_queue",
                 &self.construction_build_queue.len(),
             )
-            .field("construction_drone_pool", &self.construction_drone_pool)
+            .field("construction_depot", &self.construction_depot)
             .field(
                 "construction_flights",
                 &self.construction_flights.active_count(),

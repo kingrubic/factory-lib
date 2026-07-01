@@ -1188,6 +1188,13 @@ impl<'a> WorldMutator<'a> {
                 factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
                 // Likewise the build-time config — no placeholder.
                 factory_drone::mutation::GhostOp::SetConstructionBuildTime { .. } => {}
+                // Likewise the depot ops + trip-cost config — world-keyed
+                // config-class state with no per-ghost placeholder; they
+                // apply at `apply_at_tick` and the replicated depot converges
+                // via the per-world checksum.
+                factory_drone::mutation::GhostOp::PlaceConstructionDepot { .. }
+                | factory_drone::mutation::GhostOp::RemoveConstructionDepot
+                | factory_drone::mutation::GhostOp::SetConstructionTransportCost { .. } => {}
             }
         }
 

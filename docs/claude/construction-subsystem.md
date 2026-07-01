@@ -7,13 +7,22 @@ layers on top of the closed core (GH #189, the "Model C" of that issue). The
 core never holds a ghost; an entity becomes real only at the born-configured
 `SegmentOp::Add*` the drone commits on arrival.
 
-> **Status: landed (#189 complete, G0–G5).** This doc is the enduring
-> architecture for the construction-request subsystem. It captures the
-> **as-built shape** (G0–G5) and a **forward-direction sketch** (powered depots,
-> per-dispatch routing, materials) that is **not yet built** and **not locked**.
-> The one deliberately-deferred follow-up is the *server-process-restart re-drive*
-> (re-scheduling a `Building` ghost's born-config `Add` after a SimHost reload —
-> see [Save / restart](#save--restart-the-durable-ghost-model)).
+> **Status: landed (#189 complete, G0–G5; #192 P1a landed on top).** This doc
+> is the enduring architecture for the construction-request subsystem as of
+> #189. **#192 P1a supersedes parts of the as-built below**: the per-world
+> abstract pool is now a placed **depot** (`ConstructionDepot`: coords + pool
+> + a private `ActivePowerBuffer` power foot), travel is distance-based per
+> dispatch (`TripCost`, min 2-tick leg — `CONSTRUCTION_BUILD_TICKS` is gone),
+> dispatch is power-gated (server ledger + a both-peer synchronous arrival
+> drain), and cancel-while-Outbound is the **Option C turn-around** (the pool
+> frees at landing). Until the #192 workstream completes (P1b materials) and
+> this doc is re-distilled, the authoritative #192 design is
+> `docs/plans/construction-depots-192.md`; the *forward-direction sketch*
+> below predates that plan and survives only for the parts P1b has not yet
+> landed (materials). The one deliberately-deferred #189 follow-up is the
+> *server-process-restart re-drive* (re-scheduling a `Building` ghost's
+> born-config `Add` after a SimHost reload — see
+> [Save / restart](#save--restart-the-durable-ghost-model)).
 
 ## As-built (G0–G5)
 

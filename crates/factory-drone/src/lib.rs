@@ -58,9 +58,10 @@ pub mod composition {
 pub use cache::{SlotCapacity, StationMeta, SupplierCache, SupplierCandidate};
 pub use composition::{Addon, CompositionDriver};
 pub use construction::{
-    CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
-    ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs, ConstructionSubsystem,
-    GhostArrays, GhostBuildFailureReason, GhostId, GhostState, PendingGhostPlacement,
+    ConstructionArrival, ConstructionCommitRequest, ConstructionDepot, ConstructionDronePool,
+    ConstructionEvent, ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs,
+    ConstructionPowerDrain, ConstructionSubsystem, GhostArrays, GhostBuildFailureReason, GhostId,
+    GhostState, MIN_CONSTRUCTION_TRAVEL_TICKS, OrphanedConstructionFlight, PendingGhostPlacement,
 };
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{

@@ -685,7 +685,19 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   `SPATIAL_PROTOCOL_VERSION` and `factory_protocol::PROTOCOL_VERSION` both
 //   stay put; `wake_traj` goldens are byte-identical (behavior-neutral),
 //   only `state_traj` re-records.
-pub const SAVE_VERSION: u32 = 33;
+// - `34`: GH #192 P1a — construction depots. The spatial addon's
+//   `ConstructionSubsystem` archive (carried in `SpatialSnapshot.construction`
+//   + the per-world resync bundle) reshapes: the per-world `drone_pools` map
+//   becomes `depots: BTreeMap<WorldId, ConstructionDepot>` (segment + coords
+//   + pool + power-buffer ref/generation), a per-world
+//   `construction_transport_costs` map is added (absent ≡ default), and
+//   `ConstructionFlightArrays` gains a `reserved_energy` column (the stamped
+//   per-trip energy the server ledger rebuild sums on restore).
+//   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 35 → 36` bumps in
+//   parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (no core
+//   wire/save/behavior change — the only core touch is the pub widening of
+//   `validate_active_power_buffer_ref`).
+pub const SAVE_VERSION: u32 = 34;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

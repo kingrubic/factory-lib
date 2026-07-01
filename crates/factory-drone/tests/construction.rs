@@ -6,8 +6,8 @@
 //!
 //! - [`GhostArrays`] SoA allocation: free-list reuse + per-slot generation.
 //! - The server-side construction decider: placement → `GhostPlaced`,
-//!   fixed-timer → born-config commit-request (fired exactly once),
-//!   teardown via `remove_ghost`.
+//!   depot-dispatched flight → born-config commit-request at arrival (fired
+//!   exactly once), teardown via `remove_ghost`.
 //! - Server-decide ⇄ client-mirror lockstep: a `GhostPlaced` applied to a
 //!   mirror via `mirror_apply_ghost_placed` produces byte-identical
 //!   `state_hash` to the server's decider placement (and likewise for
@@ -21,11 +21,12 @@ use factory_drone::mutation::{
     apply_wire_ghost_batch, collect_ghost_referenced_handles, resolve_ghost_cross_batch_refs,
 };
 use factory_drone::{
-    CONSTRUCTION_BUILD_TICKS, ConstructionDronePool, ConstructionEvent, ConstructionFlightArrays,
-    ConstructionFlightState, ConstructionSubsystem, GhostArrays, GhostId, GhostState, SpatialSim,
+    ConstructionArrival, ConstructionDepot, ConstructionDronePool, ConstructionEvent,
+    ConstructionFlightArrays, ConstructionFlightState, ConstructionSubsystem, GhostArrays, GhostId,
+    GhostState, SpatialSim, TransportCostConfig,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ScheduledMutationHandle, SegmentId, WorldId};
+use factory_types::{ActivePowerBufferId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
 
 /// A storage-only segment + a freshly-`new()` server `SpatialSim` (no
 /// drone networks ⇒ the scheduler is a pure no-op, so a server and a
@@ -40,6 +41,45 @@ fn build_universe_with_segment(spatial: &mut SpatialSim) -> (Universe, WorldId, 
         .build_for_world(&universe, world);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     (universe, world, segment_id)
+}
+
+/// The legacy fixed one-way construction travel time the pre-depot tests
+/// were written against; reproduced via a zero-energy static-ticks
+/// transport config so their timing assertions carry over.
+const TEST_TRAVEL_TICKS: Ticks = 10;
+
+/// Places a zero-cost test depot in `world` anchored at `segment`: a
+/// fixed `TEST_TRAVEL_TICKS` travel time (no distance term) and zero trip
+/// energy, so no power buffer is needed (the gate passes at charge 0) and
+/// the legacy `CONSTRUCTION_BUILD_TICKS = 10` timing is preserved.
+fn place_test_depot(spatial: &mut SpatialSim, world: WorldId, segment: SegmentId, capacity: u16) {
+    spatial.set_construction_transport_cost(
+        world,
+        TransportCostConfig {
+            local_static_energy: 0,
+            local_energy_per_distance: 0,
+            local_static_ticks: TEST_TRAVEL_TICKS,
+            local_distance_per_tick: 0,
+            global_static_energy: 0,
+            global_energy_per_distance: 0,
+            global_static_ticks: TEST_TRAVEL_TICKS,
+            global_distance_per_tick: 0,
+            max_drone_capacity: 0,
+        },
+    );
+    assert!(spatial.place_construction_depot(
+        world,
+        ConstructionDepot {
+            segment,
+            coords: GlobalPosition::at_origin(0, 0),
+            pool: ConstructionDronePool {
+                total: capacity,
+                in_flight: 0
+            },
+            power_buffer: ActivePowerBufferId::NONE,
+            power_buffer_generation: 0,
+        },
+    ));
 }
 
 #[test]
@@ -108,8 +148,8 @@ fn decider_dispatches_flight_arrives_and_returns() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
 
-    // Seed a 1-drone construction pool, then request a placement.
-    spatial.set_construction_capacity(world, 1);
+    // Seed a 1-drone construction depot, then request a placement.
+    place_test_depot(&mut spatial, world, segment_id, 1);
     spatial.request_ghost_placement(
         world,
         segment_id,
@@ -134,6 +174,8 @@ fn decider_dispatches_flight_arrives_and_returns() {
             ghost_id: g,
             world: w,
             flight,
+            origin,
+            reserved_energy,
             dispatch_tick: d,
             arrival_tick,
             return_tick,
@@ -141,8 +183,14 @@ fn decider_dispatches_flight_arrives_and_returns() {
             assert_eq!(*g, ghost_id);
             assert_eq!(*w, world);
             assert_eq!(*d, dispatch_tick);
-            assert_eq!(*arrival_tick, dispatch_tick + CONSTRUCTION_BUILD_TICKS);
-            assert_eq!(*return_tick, *arrival_tick + CONSTRUCTION_BUILD_TICKS);
+            assert_eq!(
+                *origin,
+                GlobalPosition::at_origin(0, 0),
+                "the flight originates at the depot"
+            );
+            assert_eq!(*reserved_energy, 0, "the zero-cost test config trips free");
+            assert_eq!(*arrival_tick, dispatch_tick + TEST_TRAVEL_TICKS);
+            assert_eq!(*return_tick, *arrival_tick + TEST_TRAVEL_TICKS);
             (*flight, *arrival_tick, *return_tick)
         }
         other => panic!("expected GhostDispatched, got {other:?}"),
@@ -157,8 +205,9 @@ fn decider_dispatches_flight_arrives_and_returns() {
     assert_eq!(
         spatial
             .construction()
-            .world_drone_pool(world)
+            .world_depot(world)
             .unwrap()
+            .pool
             .in_flight,
         1
     );
@@ -203,8 +252,9 @@ fn decider_dispatches_flight_arrives_and_returns() {
     assert_eq!(
         spatial
             .construction()
-            .world_drone_pool(world)
+            .world_depot(world)
             .unwrap()
+            .pool
             .in_flight,
         0,
         "drone returned to the pool at return_tick"
@@ -225,13 +275,15 @@ fn decider_dispatches_flight_arrives_and_returns() {
     assert_eq!(arc.lock().unwrap().ghosts().active_count(), 0);
 }
 
-/// With an empty pool (no capacity) a placed ghost is **not** dispatched — it
-/// stays `Intent` in the build queue, no flight is created. (The default pool is
-/// `{total: 0, in_flight: 0}`, so `available() == 0`.)
+/// With an empty pool (a depot with zero capacity) a placed ghost is **not**
+/// dispatched — it stays `Intent` in the build queue, no flight is created.
+/// (The zero-capacity depot pool is `{total: 0, in_flight: 0}`, so
+/// `available() == 0`.)
 #[test]
 fn decider_does_not_dispatch_without_capacity() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
+    place_test_depot(&mut spatial, world, segment_id, 0);
     spatial.request_ghost_placement(
         world,
         segment_id,
@@ -240,7 +292,7 @@ fn decider_does_not_dispatch_without_capacity() {
     );
     let ghost_id = GhostId::from_segment(segment_id, 0);
     // Tick repeatedly: with no drones the ghost never dispatches.
-    for _ in 0..(CONSTRUCTION_BUILD_TICKS + 5) {
+    for _ in 0..(TEST_TRAVEL_TICKS + 5) {
         spatial.tick(&mut universe);
         let outs = spatial.take_construction_outputs();
         assert!(outs.dispatches.is_empty(), "no dispatch without capacity");
@@ -607,12 +659,12 @@ fn apply_wire_ghost_batch_configure_locked_once_flight_returning() {
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
-    // Dispatch g0 to Construction (seed a drone + tick), then fly it past arrival
+    // Dispatch g0 to Construction (seed a depot + tick), then fly it past arrival
     // so its flight is Returning (the born-config Add committed at arrival). The
     // flight is not yet at return, so its slot is still live.
-    spatial.set_construction_capacity(world, 1);
+    place_test_depot(&mut spatial, world, segment, 1);
     spatial.tick(&mut universe);
-    while universe.current_tick() <= CONSTRUCTION_BUILD_TICKS + 1 {
+    while universe.current_tick() <= TEST_TRAVEL_TICKS + 1 {
         spatial.tick(&mut universe);
     }
     let flight = match spatial
@@ -680,8 +732,8 @@ fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
     )
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
-    // Dispatch g0; the flight is Outbound (arrival is CONSTRUCTION_BUILD_TICKS away).
-    spatial.set_construction_capacity(world, 1);
+    // Dispatch g0; the flight is Outbound (arrival is TEST_TRAVEL_TICKS away).
+    place_test_depot(&mut spatial, world, segment, 1);
     spatial.tick(&mut universe);
     let flight = match spatial
         .segment_spatial(segment)
@@ -702,7 +754,7 @@ fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
         Some(ConstructionFlightState::Outbound),
         "flight is en route",
     );
-    let pool_before = spatial.construction().world_drone_pool(world).unwrap();
+    let pool_before = spatial.construction().world_depot(world).unwrap().pool;
 
     let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
     let outcome = apply_wire_ghost_batch(
@@ -731,7 +783,7 @@ fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
         "configure rewrote the born-config spec",
     );
     assert_eq!(
-        spatial.construction().world_drone_pool(world).unwrap(),
+        spatial.construction().world_depot(world).unwrap().pool,
         pool_before,
         "configure left the pool untouched",
     );
@@ -746,7 +798,7 @@ fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
 
     // Fly to arrival: the born-config commit-request carries the NEW spec.
     let mut built_spec = None;
-    while universe.current_tick() <= CONSTRUCTION_BUILD_TICKS + 1 {
+    while universe.current_tick() <= TEST_TRAVEL_TICKS + 1 {
         spatial.tick(&mut universe);
         for commit in spatial.take_construction_outputs().commits {
             if commit.ghost_id == g0 {
@@ -1079,9 +1131,9 @@ fn apply_wire_ghost_batch_cancel_locked_once_flight_returning() {
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
     // Dispatch g0, then fly past arrival so its flight is Returning.
-    spatial.set_construction_capacity(world, 1);
+    place_test_depot(&mut spatial, world, segment, 1);
     spatial.tick(&mut universe);
-    while universe.current_tick() <= CONSTRUCTION_BUILD_TICKS + 1 {
+    while universe.current_tick() <= TEST_TRAVEL_TICKS + 1 {
         spatial.tick(&mut universe);
     }
 
@@ -1110,8 +1162,10 @@ fn apply_wire_ghost_batch_cancel_locked_once_flight_returning() {
 
 /// G4b cancel-while-Outbound = recall: a `CancelGhost` against a `Construction`
 /// ghost whose drone is still `Outbound` succeeds and **recalls** the drone —
-/// freeing the pool (`in_flight -= 1`), dropping the flight, and tearing down the
-/// ghost row + build-queue entry — with no entity ever built. Server + mirror
+/// the flight turns around (`Returning`, retracing the distance it covered)
+/// and the ghost row + build-queue entry are torn down — with no entity ever
+/// built. The pool slot frees at the drone's **landing**
+/// (`return = now + (now − dispatch)`), not at the cancel. Server + mirror
 /// applying the same cancel converge byte-identical.
 #[test]
 fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
@@ -1128,12 +1182,21 @@ fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
     )
     .unwrap();
-    server.set_construction_capacity(world, 1);
+    place_test_depot(&mut server, world, segment, 1);
     server.tick(&mut u_server);
     let outs = server.take_construction_outputs();
     assert_eq!(outs.dispatches.len(), 1, "server dispatched the ghost");
+    let (flight, dispatch_tick) = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched {
+            flight,
+            dispatch_tick,
+            ..
+        } => (*flight, *dispatch_tick),
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
 
-    // Mirror: identical universe, replay the broadcast capacity + dispatch.
+    // Mirror: identical universe + the identical (replicated) depot, replay the
+    // broadcast dispatch.
     let mut mirror = SpatialSim::new_client_mirror();
     let (mut u_mirror, _w, _s) = build_universe_with_segment(&mut mirror);
     apply_wire_ghost_batch(
@@ -1144,22 +1207,25 @@ fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
     )
     .unwrap();
-    mirror.set_construction_capacity(world, 1);
+    place_test_depot(&mut mirror, world, segment, 1);
     mirror.tick(&mut u_mirror);
     for ev in &outs.dispatches {
         if let ConstructionEvent::GhostDispatched {
             ghost_id,
             world,
             flight,
+            reserved_energy,
             dispatch_tick,
             arrival_tick,
             return_tick,
+            ..
         } = ev
         {
             mirror.mirror_apply_ghost_dispatched(
                 *ghost_id,
                 *world,
                 *flight,
+                *reserved_energy,
                 *dispatch_tick,
                 *arrival_tick,
                 *return_tick,
@@ -1176,8 +1242,9 @@ fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
     assert_eq!(
         server
             .construction()
-            .world_drone_pool(world)
+            .world_depot(world)
             .unwrap()
+            .pool
             .in_flight,
         1,
         "one drone out before the recall"
@@ -1191,23 +1258,35 @@ fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
         os.operation_failures.is_empty() && om.operation_failures.is_empty(),
         "cancel-while-Outbound is allowed (recall)"
     );
-    // Pool freed, flight dropped, ghost row + queue gone — on the server.
+    // The ghost row + queue entry drop at the cancel; the drone turns around
+    // (Returning) and keeps its pool slot until it lands.
+    let cancel_tick = u_server.current_tick();
+    let expected_return = cancel_tick + (cancel_tick - dispatch_tick);
     assert_eq!(
         server
             .construction()
-            .world_drone_pool(world)
-            .unwrap()
-            .in_flight,
-        0,
-        "recall freed the pool"
+            .world_construction_flights(world)
+            .state(flight),
+        Some(ConstructionFlightState::Returning),
+        "recall turned the drone around (turn-around, not an instant free)"
     );
     assert_eq!(
         server
             .construction()
             .world_construction_flights(world)
-            .active_count(),
-        0,
-        "recall dropped the flight"
+            .return_tick(flight),
+        Some(expected_return),
+        "the recalled drone retraces the distance it covered"
+    );
+    assert_eq!(
+        server
+            .construction()
+            .world_depot(world)
+            .unwrap()
+            .pool
+            .in_flight,
+        1,
+        "the pool slot stays claimed until the drone lands"
     );
     assert_eq!(
         server
@@ -1228,6 +1307,38 @@ fn apply_wire_ghost_batch_cancel_while_outbound_recalls() {
         server.state_hash(&u_server),
         mirror.state_hash(&u_mirror),
         "peers converge byte-identical after the same recall"
+    );
+
+    // Fly home: the pool frees only at the computed return tick (the advance
+    // at pre-increment current == expected_return completes the flight).
+    while u_server.current_tick() <= expected_return {
+        let before = u_server.current_tick();
+        server.tick(&mut u_server);
+        mirror.tick(&mut u_mirror);
+        let landed = before == expected_return;
+        assert_eq!(
+            server
+                .construction()
+                .world_depot(world)
+                .unwrap()
+                .pool
+                .in_flight,
+            if landed { 0 } else { 1 },
+            "the pool frees exactly at the turn-around return tick"
+        );
+        assert_eq!(
+            server.state_hash(&u_server),
+            mirror.state_hash(&u_mirror),
+            "peers converge while the recalled drone flies home"
+        );
+    }
+    assert_eq!(
+        server
+            .construction()
+            .world_construction_flights(world)
+            .active_count(),
+        0,
+        "landing freed the flight slot"
     );
 }
 
@@ -1257,10 +1368,10 @@ fn apply_wire_ghost_batch_cancel_outbound_aba_reused_slot_locked() {
     .unwrap();
     let g0 = GhostId::from_segment(segment, 0);
     let g1 = GhostId::from_segment(segment, 1);
-    spatial.set_construction_capacity(world, 1);
-    // Tick until g0 has returned (arrival + return = 2 * CONSTRUCTION_BUILD_TICKS)
+    place_test_depot(&mut spatial, world, segment, 1);
+    // Tick until g0 has returned (arrival + return = 2 * TEST_TRAVEL_TICKS)
     // and g1 has dispatched into the reused slot.
-    while universe.current_tick() <= 2 * CONSTRUCTION_BUILD_TICKS {
+    while universe.current_tick() <= 2 * TEST_TRAVEL_TICKS {
         spatial.tick(&mut universe);
     }
     let arc = spatial.segment_spatial(segment).unwrap();
@@ -1314,7 +1425,8 @@ fn apply_wire_ghost_batch_cancel_outbound_aba_reused_slot_locked() {
 }
 
 /// Drives a server to a dispatched-`Outbound` ghost and brings a client mirror to
-/// the byte-identical state (replaying the broadcast capacity + `GhostDispatched`).
+/// the byte-identical state (placing the identical replicated depot + replaying
+/// the broadcast `GhostDispatched`).
 /// Returns both peers in lockstep at `current_tick == 1`, plus the ghost id + its
 /// flight's `arrival_tick`. Each subsequent `tick` flips/returns the flight
 /// identically on both (the advance is ungated / both-peers), so the cancel/arrival
@@ -1338,7 +1450,7 @@ fn dispatch_ghost_server_and_mirror() -> (
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
     )
     .unwrap();
-    server.set_construction_capacity(world, 1);
+    place_test_depot(&mut server, world, segment, 1);
     server.tick(&mut u_server);
     let outs = server.take_construction_outputs();
     let (ghost, arrival) = match &outs.dispatches[0] {
@@ -1360,22 +1472,25 @@ fn dispatch_ghost_server_and_mirror() -> (
         vec![place(ConstructionSpec::FluidNode, segment, 1, 2)],
     )
     .unwrap();
-    mirror.set_construction_capacity(world, 1);
+    place_test_depot(&mut mirror, world, segment, 1);
     mirror.tick(&mut u_mirror); // decider gated off on the mirror — no dispatch here
     for ev in &outs.dispatches {
         if let ConstructionEvent::GhostDispatched {
             ghost_id,
             world,
             flight,
+            reserved_energy,
             dispatch_tick,
             arrival_tick,
             return_tick,
+            ..
         } = ev
         {
             mirror.mirror_apply_ghost_dispatched(
                 *ghost_id,
                 *world,
                 *flight,
+                *reserved_energy,
                 *dispatch_tick,
                 *arrival_tick,
                 *return_tick,
@@ -1427,11 +1542,27 @@ fn cancel_at_arrival_plus_one_recalls_and_suppresses_commit_both_peers() {
         cs.operation_failures.is_empty() && cm.operation_failures.is_empty(),
         "the Outbound cancel recalls at the boundary"
     );
+    // The recall is a turn-around: the drone flips Returning at the cancel
+    // (retracing its covered distance — dispatched at 0, so it lands at
+    // 2 * arrival) and keeps its pool slot until landing.
+    let expected_return = arrival + arrival;
+    assert_eq!(
+        server
+            .construction()
+            .world_depot(world)
+            .unwrap()
+            .pool
+            .in_flight,
+        1,
+        "the recalled drone still holds its pool slot"
+    );
 
-    // Run the arrival tick + a margin: the flight was recalled, so the advance
-    // never flips it ⇒ NO born-config commit is ever emitted.
+    // Run the arrival tick + a margin past the turn-around landing: the flight
+    // was already flipped Returning by the recall, so the advance never sees an
+    // Outbound arrival ⇒ NO born-config commit is ever emitted, and the drone
+    // lands (pool + slot free) at the computed return tick.
     let mut commits = 0usize;
-    for _ in 0..(CONSTRUCTION_BUILD_TICKS + 2) {
+    while u_server.current_tick() <= expected_return + 1 {
         server.tick(&mut u_server);
         mirror.tick(&mut u_mirror);
         commits += server.take_construction_outputs().commits.len();
@@ -1448,11 +1579,12 @@ fn cancel_at_arrival_plus_one_recalls_and_suppresses_commit_both_peers() {
     assert_eq!(
         server
             .construction()
-            .world_drone_pool(world)
+            .world_depot(world)
             .unwrap()
+            .pool
             .in_flight,
         0,
-        "the recall freed the pool"
+        "the recalled drone landed at its turn-around return tick — pool freed"
     );
     assert_eq!(
         server
@@ -1460,7 +1592,7 @@ fn cancel_at_arrival_plus_one_recalls_and_suppresses_commit_both_peers() {
             .world_construction_flights(world)
             .active_count(),
         0,
-        "the recall dropped the flight"
+        "landing dropped the flight"
     );
 }
 
@@ -1621,7 +1753,7 @@ fn lowering_capacity_below_in_flight_saturates_and_drone_still_returns() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
 
-    spatial.set_construction_capacity(world, 1);
+    place_test_depot(&mut spatial, world, segment_id, 1);
     spatial.request_ghost_placement(
         world,
         segment_id,
@@ -1634,12 +1766,13 @@ fn lowering_capacity_below_in_flight_saturates_and_drone_still_returns() {
         ConstructionEvent::GhostDispatched { return_tick, .. } => *return_tick,
         other => panic!("expected GhostDispatched, got {other:?}"),
     };
-    let pool = spatial.construction().world_drone_pool(world).unwrap();
+    let pool = spatial.construction().world_depot(world).unwrap().pool;
     assert_eq!((pool.total, pool.in_flight, pool.available()), (1, 1, 0));
 
-    // Lower the fleet to 0 while the drone is still out.
-    spatial.set_construction_capacity(world, 0);
-    let pool = spatial.construction().world_drone_pool(world).unwrap();
+    // Lower the fleet to 0 while the drone is still out (retune of the live
+    // depot's pool).
+    assert!(spatial.set_construction_capacity(world, 0));
+    let pool = spatial.construction().world_depot(world).unwrap().pool;
     assert_eq!(
         (pool.total, pool.in_flight, pool.available()),
         (0, 1, 0),
@@ -1652,7 +1785,7 @@ fn lowering_capacity_below_in_flight_saturates_and_drone_still_returns() {
         spatial.tick(&mut universe);
         let _ = spatial.take_construction_outputs();
     }
-    let pool = spatial.construction().world_drone_pool(world).unwrap();
+    let pool = spatial.construction().world_depot(world).unwrap().pool;
     assert_eq!(
         (pool.total, pool.in_flight, pool.available()),
         (0, 0, 0),
@@ -1668,10 +1801,12 @@ fn lowering_capacity_below_in_flight_saturates_and_drone_still_returns() {
     );
 }
 
-/// Two pool-freeing paths around the same tick — a recall (cancel-while-Outbound)
+/// Two pool-freeing paths — a recall (cancel-while-Outbound = turn-around)
 /// on one flight and the return-completion of another — each decrement
-/// `in_flight` exactly once (no double-decrement, no underflow). Driven on the
-/// `ConstructionSubsystem` decider primitives directly to control the timing.
+/// `in_flight` exactly once (no double-decrement, no underflow). The
+/// turn-around itself frees **nothing** (the drone flies home; its slot frees
+/// at landing). Driven on the `ConstructionSubsystem` decider primitives
+/// directly to control the timing.
 #[test]
 fn recall_and_return_each_free_the_pool_exactly_once() {
     let mut sub = ConstructionSubsystem::new();
@@ -1682,41 +1817,76 @@ fn recall_and_return_each_free_the_pool_exactly_once() {
     };
     let g_a = GhostId::from_segment(seg, 0);
     let g_b = GhostId::from_segment(seg, 1);
-    sub.set_construction_capacity(world, 2);
+    assert!(sub.place_depot(
+        world,
+        ConstructionDepot {
+            segment: seg,
+            coords: GlobalPosition::at_origin(0, 0),
+            pool: ConstructionDronePool {
+                total: 2,
+                in_flight: 0
+            },
+            power_buffer: ActivePowerBufferId::NONE,
+            power_buffer_generation: 0,
+        },
+    ));
     sub.enqueue_build(world, g_a);
     sub.enqueue_build(world, g_b);
 
     // A: Outbound, arrives at 10 / returns at 20. B: Outbound, arrives at 5 /
-    // returns at 10. (`dispatch_next` pops the smallest GhostId first, so the
-    // first call dispatches A.)
-    let (da, fa) = sub.dispatch_next(world, 0, 10, 20).unwrap();
-    let (db, _fb) = sub.dispatch_next(world, 0, 5, 10).unwrap();
-    assert_eq!((da, db), (g_a, g_b));
-    assert_eq!(sub.world_drone_pool(world).unwrap().in_flight, 2);
+    // returns at 10.
+    let fa = sub.dispatch_ghost(world, g_a, 0, 10, 20, 0).unwrap();
+    let _fb = sub.dispatch_ghost(world, g_b, 0, 5, 10, 0).unwrap();
+    assert_eq!(sub.world_depot(world).unwrap().pool.in_flight, 2);
 
     // Tick 5: B flips Outbound → Returning; nothing completes yet.
     let arrived = sub.advance_flights(5);
-    assert_eq!(arrived, vec![(world, g_b)]);
-    assert_eq!(sub.world_drone_pool(world).unwrap().in_flight, 2);
-
-    // Tick 10: recall A (still Outbound) AND B reaches its return tick in the
-    // same step — two frees via different paths. Recall first (the pre-tick
-    // cancel slot), then the advance completes B.
-    assert!(sub.recall(world, fa), "A was a live Outbound flight");
     assert_eq!(
-        sub.world_drone_pool(world).unwrap().in_flight,
-        1,
-        "recall freed exactly one"
+        arrived,
+        vec![ConstructionArrival {
+            world,
+            ghost: g_b,
+            reserved_energy: 0
+        }]
+    );
+    assert_eq!(sub.world_depot(world).unwrap().pool.in_flight, 2);
+
+    // Tick 10: turn A (still Outbound) around AND B reaches its return tick in
+    // the same step. The turn-around frees nothing — A flips Returning with the
+    // symmetric return tick 10 + (10 − 0) = 20 — while the advance completes B.
+    assert_eq!(
+        sub.turn_around(world, fa, 10),
+        Some(0),
+        "A was a live Outbound flight (stamped energy returned)"
+    );
+    assert_eq!(
+        sub.world_depot(world).unwrap().pool.in_flight,
+        2,
+        "the turn-around frees nothing — A still flies home"
+    );
+    assert_eq!(
+        sub.world_construction_flights(world).return_tick(fa),
+        Some(20),
+        "A retraces the 10 ticks it covered"
     );
     let arrived = sub.advance_flights(10);
     assert!(
         arrived.is_empty(),
-        "A recalled, B already Returning — no fresh arrival"
+        "A turned around, B already Returning — no fresh arrival"
     );
     assert_eq!(
-        sub.world_drone_pool(world).unwrap().in_flight,
+        sub.world_depot(world).unwrap().pool.in_flight,
+        1,
+        "B's return freed exactly one"
+    );
+
+    // Tick 20: A lands from its turn-around — the second free; each flight
+    // freed the pool exactly once.
+    assert!(sub.advance_flights(20).is_empty());
+    assert_eq!(
+        sub.world_depot(world).unwrap().pool.in_flight,
         0,
-        "B's return freed the second; each flight freed the pool exactly once"
+        "A's landing freed the second; each flight freed the pool exactly once"
     );
     assert_eq!(
         sub.world_construction_flights(world).active_count(),
@@ -1726,7 +1896,8 @@ fn recall_and_return_each_free_the_pool_exactly_once() {
 }
 
 /// `remove_world_cache` scrubs the world's construction buckets (build queue /
-/// drone pool / in-flight flights / build time). This is the seam shared by
+/// depot / in-flight flights / build time / transport-cost config). This is the
+/// seam shared by
 /// world removal (`on_world_removed`, both peers) and client world-unsubscribe
 /// (`handle_world_unsubscribed_inner`), so the per-world construction state is
 /// dropped on both paths instead of being stranded for a recycled `WorldId`.
@@ -1734,7 +1905,7 @@ fn recall_and_return_each_free_the_pool_exactly_once() {
 fn remove_world_cache_scrubs_construction_buckets() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
-    spatial.set_construction_capacity(world, 2);
+    place_test_depot(&mut spatial, world, segment_id, 2);
     spatial.set_construction_build_time(world, 7);
     spatial.request_ghost_placement(
         world,
@@ -1742,9 +1913,9 @@ fn remove_world_cache_scrubs_construction_buckets() {
         ConstructionSpec::FluidNode,
         GlobalPosition::at_origin(0, 0),
     );
-    spatial.tick(&mut universe); // place + dispatch → pool + flight populated
+    spatial.tick(&mut universe); // place + dispatch → depot + flight populated
     let _ = spatial.take_construction_outputs();
-    assert!(spatial.construction().world_drone_pool(world).is_some());
+    assert!(spatial.construction().world_depot(world).is_some());
     assert_eq!(spatial.construction().world_build_time(world), 7);
     assert!(
         !spatial
@@ -1760,7 +1931,7 @@ fn remove_world_cache_scrubs_construction_buckets() {
         spatial.construction().is_empty(),
         "no construction state remains for any world"
     );
-    assert!(spatial.construction().world_drone_pool(world).is_none());
+    assert!(spatial.construction().world_depot(world).is_none());
     assert_eq!(spatial.construction().world_build_time(world), 0);
     assert!(spatial.construction().world_build_queue(world).is_empty());
     assert!(
@@ -1783,16 +1954,23 @@ fn construction_flight_arrays_empty_surface() {
 }
 
 /// `GhostOp::SetConstructionCapacity` applies as a config-class op: it sets the
-/// world's `ConstructionDronePool.total` (creating the pool entry), allocates no
-/// id_mapping, and carries no per-op failure. A second set overwrites `total`.
+/// depot pool's `ConstructionDronePool.total` (capacity is a depot property —
+/// the depot must already be placed), allocates no id_mapping, and carries no
+/// per-op failure. A second set overwrites `total`.
 #[test]
 fn apply_wire_ghost_batch_set_construction_capacity() {
     let mut spatial = SpatialSim::new();
-    let (universe, world, _segment) = build_universe_with_segment(&mut spatial);
+    let (universe, world, segment) = build_universe_with_segment(&mut spatial);
+    // Capacity lives on the depot: place a zero-capacity depot first (the op
+    // is a per-op `NoDepot` failure without one).
+    place_test_depot(&mut spatial, world, segment, 0);
     assert_eq!(
-        spatial.construction().world_drone_pool(world),
-        None,
-        "no pool until capacity is set"
+        spatial.construction().world_depot(world).map(|d| d.pool),
+        Some(ConstructionDronePool {
+            total: 0,
+            in_flight: 0
+        }),
+        "the fresh depot starts with no drones"
     );
 
     let outcome = apply_wire_ghost_batch(
@@ -1809,7 +1987,7 @@ fn apply_wire_ghost_batch_set_construction_capacity() {
         "a capacity config allocates no ghost id"
     );
     assert_eq!(
-        spatial.construction().world_drone_pool(world),
+        spatial.construction().world_depot(world).map(|d| d.pool),
         Some(ConstructionDronePool {
             total: 4,
             in_flight: 0
@@ -1828,8 +2006,9 @@ fn apply_wire_ghost_batch_set_construction_capacity() {
     assert_eq!(
         spatial
             .construction()
-            .world_drone_pool(world)
+            .world_depot(world)
             .unwrap()
+            .pool
             .total,
         1,
     );
@@ -1841,9 +2020,13 @@ fn apply_wire_ghost_batch_set_construction_capacity() {
 #[test]
 fn set_construction_capacity_converges_across_peers() {
     let mut server = SpatialSim::new();
-    let (su, world, _seg) = build_universe_with_segment(&mut server);
+    let (su, world, seg) = build_universe_with_segment(&mut server);
     let mut client = SpatialSim::new_client_mirror();
     let (cu, _w, _s) = build_universe_with_segment(&mut client);
+    // Capacity is a depot property: both peers hold the identical replicated
+    // depot before the op.
+    place_test_depot(&mut server, world, seg, 0);
+    place_test_depot(&mut client, world, seg, 0);
 
     let op = || vec![GhostOp::SetConstructionCapacity { count: 3 }];
     apply_wire_ghost_batch(&su, &mut server, &(), world, op()).unwrap();
@@ -1865,13 +2048,15 @@ fn construction_flight_arrays_push_remove_freelist() {
 
     let mut f = ConstructionFlightArrays::new();
     let g0 = GhostId::from_segment(SegmentId::new(1, 0), 3);
-    let f0 = f.push(g0, 5, 15, 25, ConstructionFlightState::Outbound);
+    let f0 = f.push(g0, 5, 15, 25, 7, ConstructionFlightState::Outbound);
     assert_eq!(f0, FlightId(0));
     assert_eq!(f.active_count(), 1);
     assert_eq!(f.ghost_id(f0), Some(g0));
     assert_eq!(f.state(f0), Some(ConstructionFlightState::Outbound));
+    assert_eq!(f.dispatch_tick(f0), Some(5));
     assert_eq!(f.arrival_tick(f0), Some(15));
     assert_eq!(f.return_tick(f0), Some(25));
+    assert_eq!(f.reserved_energy(f0), Some(7));
 
     // Mutate state; remove; getters go `None`; free-list reuses the slot.
     assert!(f.set_state(f0, ConstructionFlightState::Returning));
@@ -1882,7 +2067,7 @@ fn construction_flight_arrays_push_remove_freelist() {
     assert!(!f.remove(f0), "idempotent re-remove");
 
     let g1 = GhostId::from_segment(SegmentId::new(2, 0), 9);
-    let f1 = f.push(g1, 30, 40, 50, ConstructionFlightState::Outbound);
+    let f1 = f.push(g1, 30, 40, 50, 0, ConstructionFlightState::Outbound);
     assert_eq!(f1, f0, "free-list reuses the tombstoned slot");
     assert_eq!(f.ghost_id(f1), Some(g1));
     assert_eq!(f.capacity(), 1, "reuse did not grow the arrays");
@@ -1902,8 +2087,8 @@ fn server_dispatch_and_mirror_dispatched_converge() {
     let mut mirror = SpatialSim::new_client_mirror();
     let (mut cu, _w, _s) = build_universe_with_segment(&mut mirror);
 
-    // Server: seed a drone, place + dispatch via the decider.
-    server.set_construction_capacity(world, 1);
+    // Server: seed a 1-drone depot, place + dispatch via the decider.
+    place_test_depot(&mut server, world, segment, 1);
     server.request_ghost_placement(
         world,
         segment,
@@ -1934,13 +2119,16 @@ fn server_dispatch_and_mirror_dispatched_converge() {
             ghost_id,
             world,
             flight,
+            reserved_energy,
             dispatch_tick,
             arrival_tick,
             return_tick,
+            ..
         } => (
             *ghost_id,
             *world,
             *flight,
+            *reserved_energy,
             *dispatch_tick,
             *arrival_tick,
             *return_tick,
@@ -1948,14 +2136,14 @@ fn server_dispatch_and_mirror_dispatched_converge() {
         other => panic!("expected GhostDispatched, got {other:?}"),
     };
 
-    // Mirror: capacity arrives via resync (set it directly here), advance the
-    // same tick, then replay the broadcast place + dispatch.
-    mirror.set_construction_capacity(world, 1);
+    // Mirror: the depot is replicated state (place the identical one directly
+    // here), advance the same tick, then replay the broadcast place + dispatch.
+    place_test_depot(&mut mirror, world, segment, 1);
     mirror.tick(&mut cu);
     let (gid, gw, spec, coords, target) = placed;
     mirror.mirror_apply_ghost_placed(gid, gw, spec, coords, target);
-    let (dgid, dw, flight, dt, at, rt) = dispatched;
-    mirror.mirror_apply_ghost_dispatched(dgid, dw, flight, dt, at, rt);
+    let (dgid, dw, flight, energy, dt, at, rt) = dispatched;
+    mirror.mirror_apply_ghost_dispatched(dgid, dw, flight, energy, dt, at, rt);
 
     assert_eq!(
         server.world_state_hash(&su, world),
@@ -1964,50 +2152,98 @@ fn server_dispatch_and_mirror_dispatched_converge() {
     );
 }
 
-/// Orphan cleanup: removing a ghost's segment mid-flight
-/// drops the in-flight construction flight on the next tick and frees the pool;
-/// an un-dispatched (Intent) ghost's queue entry is likewise dropped (so the
-/// dispatch loop can't stall on a vanished ghost).
+/// Orphan cleanup: removing a ghost's segment mid-flight **turns the
+/// `Outbound` flight around** on the next tick (the destination is gone, so
+/// the drone flies home — the pool slot frees at its landing, not instantly);
+/// an un-dispatched (Intent) ghost's queue entry is dropped (so the dispatch
+/// loop can't stall on a vanished ghost).
 #[test]
-fn reconcile_drops_orphaned_flights_and_queue_entries() {
-    // (a) Construction orphan: dispatched ghost's segment removed → flight + pool freed.
+fn reconcile_turns_orphaned_flights_around_and_drops_queue_entries() {
+    // (a) Construction orphan: dispatched ghost's segment removed → the flight
+    // turns around; the pool frees at the computed return tick.
     {
         let mut spatial = SpatialSim::new();
         let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
-        spatial.set_construction_capacity(world, 1);
+        // Anchor the depot on a SECOND segment so removing the ghost's segment
+        // orphans only the ghost (a dead depot segment is the separate
+        // depot-teardown disposition, which drops the flights with the depot).
+        let depot_segment = {
+            let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+            let seg = SegmentBuilder::new()
+                .storage(100, cfg)
+                .build_for_world(&universe, world);
+            spatial.add_segment(&mut universe, world, seg).unwrap()
+        };
+        place_test_depot(&mut spatial, world, depot_segment, 1);
         spatial.request_ghost_placement(
             world,
             segment,
             ConstructionSpec::FluidNode,
             GlobalPosition::at_origin(0, 0),
         );
-        spatial.tick(&mut universe); // dispatch
+        spatial.tick(&mut universe); // dispatch (at tick 0)
+        let flight = match &spatial.take_construction_outputs().dispatches[0] {
+            ConstructionEvent::GhostDispatched { flight, .. } => *flight,
+            other => panic!("expected GhostDispatched, got {other:?}"),
+        };
         assert_eq!(
             spatial
                 .construction()
-                .world_drone_pool(world)
+                .world_depot(world)
                 .unwrap()
+                .pool
                 .in_flight,
             1
         );
         assert!(spatial.remove_segment(&mut universe, segment));
-        spatial.tick(&mut universe); // pre_core reconcile drops the orphan flight
+        let removal_tick = universe.current_tick();
+        spatial.tick(&mut universe); // pre_core reconcile turns the orphan around
+        assert_eq!(
+            spatial
+                .construction()
+                .world_construction_flights(world)
+                .state(flight),
+            Some(ConstructionFlightState::Returning),
+            "the orphaned Outbound flight turned around (flies home)"
+        );
+        assert_eq!(
+            spatial
+                .construction()
+                .world_construction_flights(world)
+                .return_tick(flight),
+            // Turned at the reconcile of pre-increment `removal_tick`:
+            // return = now + (now − dispatch), dispatch was tick 0.
+            Some(removal_tick + removal_tick),
+            "the drone retraces the distance it covered"
+        );
+        assert_eq!(
+            spatial
+                .construction()
+                .world_depot(world)
+                .unwrap()
+                .pool
+                .in_flight,
+            1,
+            "the pool slot stays claimed until the drone lands"
+        );
+        spatial.tick(&mut universe); // the advance at the return tick lands it
         assert_eq!(
             spatial
                 .construction()
                 .world_construction_flights(world)
                 .active_count(),
             0,
-            "orphan flight dropped"
+            "landing freed the flight slot"
         );
         assert_eq!(
             spatial
                 .construction()
-                .world_drone_pool(world)
+                .world_depot(world)
                 .unwrap()
+                .pool
                 .in_flight,
             0,
-            "pool freed for the orphaned flight"
+            "pool freed at the turned-around flight's landing"
         );
     }
     // (b) Intent orphan: un-dispatched ghost's segment removed → queue entry dropped.
@@ -2067,7 +2303,7 @@ fn set_construction_build_time_roundtrips_and_hashes() {
 fn mark_ghost_building_sets_state_and_collects_link() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
-    spatial.set_construction_capacity(world, 1);
+    place_test_depot(&mut spatial, world, segment_id, 1);
     spatial.request_ghost_placement(
         world,
         segment_id,
@@ -2111,7 +2347,7 @@ fn mark_ghost_building_sets_state_and_collects_link() {
 fn cancel_building_window_open_requests_add_cancel_and_removes() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
-    spatial.set_construction_capacity(world, 1);
+    place_test_depot(&mut spatial, world, segment_id, 1);
     spatial.request_ghost_placement(
         world,
         segment_id,
@@ -2162,7 +2398,7 @@ fn cancel_building_window_open_requests_add_cancel_and_removes() {
 fn cancel_building_window_closed_locks() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment_id) = build_universe_with_segment(&mut spatial);
-    spatial.set_construction_capacity(world, 1);
+    place_test_depot(&mut spatial, world, segment_id, 1);
     spatial.request_ghost_placement(
         world,
         segment_id,

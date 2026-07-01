@@ -48,12 +48,13 @@
 use factory_core::world::{ConstructionSpec, DroneCountChange, Universe};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks,
-    TransportMode, WorldId,
+    ActivePowerBufferId, ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId,
+    StationRef, Ticks, TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{GhostId, GhostState, SpatialSim};
+use crate::transport_cost::TransportCostConfig;
+use crate::{ConstructionDepot, ConstructionDronePool, GhostId, GhostState, SpatialSim};
 
 // =============================================================================
 // SpatialSegmentOp — the wire IR
@@ -487,6 +488,47 @@ pub enum GhostOp {
     /// Carries no ghost ref (like `SetConstructionCapacity`); spatial-tier, so
     /// `factory_protocol::PROTOCOL_VERSION` is untouched.
     SetConstructionBuildTime { ticks: Ticks },
+    /// Place this world's construction **depot** (GH #192) — the placed,
+    /// powered building that holds + launches the world's construction
+    /// drones. **One per world**: a second place is a per-op
+    /// `DepotAlreadyPlaced` failure. The op **links** an embedder-created
+    /// core `ActivePowerBuffer` by generation-stamped ref (validated at
+    /// apply — liveness + ABA generation, like the segment family's station
+    /// refs); it creates **no** core entity, so the closed core never names
+    /// "depot" and `factory_protocol::PROTOCOL_VERSION` is untouched.
+    /// `capacity` seeds the depot pool's `total`
+    /// (`SetConstructionCapacity` retunes it later).
+    PlaceConstructionDepot {
+        /// The depot building's segment — its spatial anchor (validated
+        /// live + in this world; the depot dies with it).
+        segment: SegmentId,
+        /// The depot's position — every construction flight's origin.
+        coords: GlobalPosition,
+        /// The private power buffer backing dispatch (embedder-created).
+        power_buffer: ActivePowerBufferId,
+        /// The buffer's ABA generation claim (validated at apply; every
+        /// later drain re-checks it via the `_checked` gate).
+        power_buffer_generation: u16,
+        /// Initial construction-drone fleet size.
+        capacity: u16,
+    },
+    /// Remove this world's construction depot (**config-class** — no
+    /// `OpResult`). A per-op `NoDepot` failure when none is placed. Every
+    /// in-flight construction flight is dropped with it (no home to return
+    /// to): each live `Outbound` flight's ghost goes back to `Intent` + the
+    /// build queue (it waits for a future depot), and the server releases
+    /// the ledger reservations — the replicated
+    /// [`SpatialSim::remove_construction_depot`] disposition, identical on
+    /// every peer.
+    RemoveConstructionDepot,
+    /// Set this world's construction [`TransportCostConfig`]
+    /// (**config-class** — no `OpResult`): the depot→ghost trip
+    /// energy/duration knobs the dispatch decider prices each flight with.
+    /// A default config resets to absent (hash-invariant). Affects only
+    /// future dispatches — in-flight trips keep their stamped energy +
+    /// absolute ticks. Well-formed for any config (costs saturate; travel
+    /// is clamped to the leg horizon and the construction minimum leg).
+    SetConstructionTransportCost { config: TransportCostConfig },
 }
 
 /// Client → server request to place ghosts in a world. **World-scoped**
@@ -748,10 +790,14 @@ pub fn resolve_ghost_cross_batch_refs<H: GhostHandleMappingLookup>(
     for (i, op) in ops.iter_mut().enumerate() {
         let op_index = i as u32;
         match op {
-            // No ref to resolve.
+            // No ref to resolve. (The depot ops' buffer ref is a core-entity
+            // generation stamp, not a ghost-batch cross-ref.)
             GhostOp::PlaceGhost { .. }
             | GhostOp::SetConstructionCapacity { .. }
-            | GhostOp::SetConstructionBuildTime { .. } => {}
+            | GhostOp::SetConstructionBuildTime { .. }
+            | GhostOp::PlaceConstructionDepot { .. }
+            | GhostOp::RemoveConstructionDepot
+            | GhostOp::SetConstructionTransportCost { .. } => {}
             // Configure accepts a cross-batch ref: rewrite it to `External`,
             // or fail it (the op is then skipped by the apply walk).
             GhostOp::ConfigureGhost { ghost, .. } => {
@@ -1185,13 +1231,22 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
             }
             GhostOp::SetConstructionCapacity { count } => {
                 // Config-class spatial-tier capacity op: set this
-                // world's construction-drone fleet size. Well-formed for any
-                // `count` (a `u16`); carries no ref + allocates no id_mapping.
+                // world's construction-drone fleet size (the depot pool's
+                // `total`). Carries no ref + allocates no id_mapping.
                 // Replicated — server + every client apply the identical value
                 // at the same `apply_at_tick`, so the per-world hashed pool
-                // (`ConstructionDronePool.total`) converges. A pure function of
-                // the value, lockstep on both peers.
-                spatial.set_construction_capacity(world_id, *count);
+                // converges. Capacity is a **depot property**: a world with no
+                // depot fails per-op (`NoDepot`), identically on every peer
+                // (the depot is replicated state).
+                if !spatial.set_construction_capacity(world_id, *count) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("NoDepot({:?})", world_id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                }
             }
             GhostOp::SetConstructionBuildTime { ticks } => {
                 // Config-class spatial-tier build-time op: set this
@@ -1200,6 +1255,87 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                 // every client apply the identical value at the same
                 // `apply_at_tick`, so the per-world hashed build time converges.
                 spatial.set_construction_build_time(world_id, *ticks);
+            }
+            GhostOp::PlaceConstructionDepot {
+                segment,
+                coords,
+                power_buffer,
+                power_buffer_generation,
+                capacity,
+            } => {
+                // Depot placement: LINK an embedder-created core buffer by
+                // generation-stamped ref; create no core entity. Three per-op
+                // gates, each over replicated state (identical verdict on
+                // every peer): segment live + in this world; buffer ref live
+                // + ABA generation match; one depot per world.
+                if universe.world_for_segment(*segment) != Some(world_id) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("UnknownSegment({:?})", segment),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                if let Err(e) = universe.validate_active_power_buffer_ref(
+                    world_id,
+                    *power_buffer,
+                    *power_buffer_generation,
+                ) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("StaleActivePowerBufferRef: {:?}", e),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                let placed = spatial.place_construction_depot(
+                    world_id,
+                    ConstructionDepot {
+                        segment: *segment,
+                        coords: *coords,
+                        pool: ConstructionDronePool {
+                            total: *capacity,
+                            in_flight: 0,
+                        },
+                        power_buffer: *power_buffer,
+                        power_buffer_generation: *power_buffer_generation,
+                    },
+                );
+                if !placed {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("DepotAlreadyPlaced({:?})", world_id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                }
+            }
+            GhostOp::RemoveConstructionDepot => {
+                // Depot removal: drops the depot + its world's in-flight
+                // construction flights (each live Outbound ghost requeues to
+                // Intent; the server releases the ledger) — the replicated
+                // `teardown_depot` disposition, identical on every peer.
+                if !spatial.remove_construction_depot(universe, world_id) {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("NoDepot({:?})", world_id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                }
+            }
+            GhostOp::SetConstructionTransportCost { config } => {
+                // Config-class spatial-tier trip-cost op. Well-formed for any
+                // config (costs saturate; travel clamps to the leg horizon +
+                // the construction minimum leg); carries no ref + allocates
+                // no id_mapping. Replicated — identical on every peer.
+                spatial.set_construction_transport_cost(world_id, config.clone());
             }
         }
     }

@@ -2374,23 +2374,30 @@ pub fn tick_sim_inner(
                     ghost_id,
                     world,
                     flight,
+                    origin: _,
+                    reserved_energy,
                     dispatch_tick,
                     arrival_tick,
                     return_tick,
                 } => {
-                    // Mirror the server's pool-limited dispatch:
+                    // Mirror the server's depot dispatch:
                     // push the identical `Outbound` flight (free-list lockstep ⇒
-                    // same `FlightId`, cross-checked against `flight`), bump the
-                    // pool's `in_flight`, drop the ghost from the build queue, and
-                    // flip it `Intent → Construction { flight }` — the same
-                    // replicated build-start transition the config-/cancel-lockout
-                    // predicate reads. The client's `pre_core`
-                    // `advance_construction_flights` (ungated) then advances this
-                    // flight every tick, in lockstep with the server.
+                    // same `FlightId`, cross-checked against `flight`) stamped
+                    // with the wire `reserved_energy` (a partial mirror can't
+                    // recompute it — the ghost's coords may be unheld), bump
+                    // the depot pool's `in_flight`, drop the ghost from the
+                    // build queue, and flip it `Intent → Construction {
+                    // flight }` — the same replicated build-start transition
+                    // the config-/cancel-lockout predicate reads. The client's
+                    // `pre_core` `advance_construction_flights` (ungated) then
+                    // advances this flight every tick, in lockstep with the
+                    // server. `origin` is render-facing (the depot coords) —
+                    // no sim-state use here.
                     spatial.mirror_apply_ghost_dispatched(
                         *ghost_id,
                         *world,
                         *flight,
+                        *reserved_energy,
                         *dispatch_tick,
                         *arrival_tick,
                         *return_tick,
@@ -2421,6 +2428,33 @@ pub fn tick_sim_inner(
                     });
                 }
             }
+        }
+    }
+
+    // Apply this tick's due construction power drains — the client half of
+    // the both-peer synchronous arrival drain. The mirror's own ungated
+    // `pre_core` flight advance composed these from replicated state (the
+    // flight's stamped `reserved_energy` + the depot row); applying them here
+    // — post-run, before the end-of-tick state — matches the server's
+    // construction-bridge position, so the hashed buffer charge converges
+    // with **no wire op**. The `_checked` generation gate makes a
+    // removed/reused buffer slot a deterministic no-op on every peer. The
+    // ledger settle is a mirror no-op (uniform embedder shape).
+    {
+        let spatial = addons.spatial_mut();
+        let drains = spatial.take_due_construction_power_drains();
+        if !drains.is_empty() {
+            let universe = host.universe_mut();
+            for d in &drains {
+                if let Some(mut world) = universe.world_mut(d.world) {
+                    world.drain_active_power_buffer_checked(
+                        d.buffer,
+                        d.buffer_generation,
+                        d.amount,
+                    );
+                }
+            }
+            spatial.settle_construction_power_drains(&drains);
         }
     }
 
@@ -3618,9 +3652,10 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         spatial.active_flights_touching_world,
         spatial.segment_spatial_touching_world,
         spatial.construction_build_queue,
-        spatial.construction_drone_pool,
+        spatial.construction_depot,
         spatial.construction_flights,
         spatial.construction_build_time,
+        spatial.construction_transport_cost,
     );
     // Merge the bundle's filtered self-contained CancelOp queue into
     // the client's universe. Each op's
@@ -3772,6 +3807,11 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                     factory_drone::mutation::GhostOp::SetConstructionCapacity { .. } => {}
                     // Likewise the build-time config.
                     factory_drone::mutation::GhostOp::SetConstructionBuildTime { .. } => {}
+                    // The depot ops + trip-cost config have no eager render
+                    // either; the reshipped ops apply via `scheduled_ghost`.
+                    factory_drone::mutation::GhostOp::PlaceConstructionDepot { .. }
+                    | factory_drone::mutation::GhostOp::RemoveConstructionDepot
+                    | factory_drone::mutation::GhostOp::SetConstructionTransportCost { .. } => {}
                 }
             }
         }

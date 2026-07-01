@@ -29,7 +29,7 @@ use factory_core::world::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
+    CompactEnergy, DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
     StationGeneration, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
     TransportMode, WorldId, tick_later,
 };
@@ -38,8 +38,9 @@ use tracing::info_span;
 
 use crate::cache::SupplierCache;
 use crate::construction::{
-    CONSTRUCTION_BUILD_TICKS, ConstructionCommitRequest, ConstructionDronePool, ConstructionEvent,
-    ConstructionFlightArrays, ConstructionOutputs, ConstructionSubsystem, GhostId, GhostState,
+    ConstructionArrival, ConstructionCommitRequest, ConstructionDepot, ConstructionEvent,
+    ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs, ConstructionPowerDrain,
+    ConstructionSubsystem, GhostId, GhostState, MIN_CONSTRUCTION_TRAVEL_TICKS,
     PendingGhostPlacement,
 };
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
@@ -47,6 +48,7 @@ use crate::network::{CarryHomeRedeposit, DroneNetwork};
 use crate::segment_spatial_state::{
     SchedulerApplyEvent, SchedulerEventKind, SchedulerEventKindTag, SegmentSpatialState,
 };
+use crate::transport::TransportDistance;
 use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 
 /// The Return-side spatial scheduler event from just the owner triple
@@ -757,6 +759,28 @@ pub struct SpatialSim {
     /// NOT reset by `pre_core` (the push happens in the pre-tick ghost apply,
     /// before `pre_core`, and the bridge drains it post-run).
     pending_add_cancels: Vec<ScheduledMutationHandle>,
+    /// **Both-peers transient scratch**: this tick's due construction power
+    /// drains, composed by the ungated `pre_core` flight advance (one per
+    /// arrival, from the flight's stamped `reserved_energy` + the depot row —
+    /// replicated inputs only) and drained by the **embedder** via
+    /// [`Self::take_due_construction_power_drains`] at the post-wave pre-hash
+    /// position (server: the construction bridge; client: the
+    /// construction-event ingest), where it applies each against the core
+    /// buffer with `&mut Universe`. Never crosses a tick boundary (the
+    /// embedder contract — debug-asserted empty at `pre_core`); excluded from
+    /// snapshot / hash / save / wire by construction (the drains are
+    /// re-derivable: an `Outbound` flight implies its future drain).
+    pending_power_drains: Vec<ConstructionPowerDrain>,
+    /// **Server-only** construction power-reservation ledger: per-world sum
+    /// of the stamped `reserved_energy` of every `Outbound` construction
+    /// flight. The dispatch gate reads `charge − ledger ≥ cost` so
+    /// not-yet-drained trips can't be double-spent; reserved at dispatch,
+    /// released at the synchronous arrival drain / turn-around / depot
+    /// removal. Transient (never hashed/saved/wired — clients don't
+    /// dispatch); **rebuilt from the durable flights on snapshot install**
+    /// ([`Self::rebuild_construction_power_ledger`]), which is why the stamp
+    /// lives on the hashed flight row.
+    construction_power_ledger: BTreeMap<WorldId, CompactEnergy>,
 }
 
 impl SpatialSim {
@@ -788,6 +812,8 @@ impl SpatialSim {
             pending_ghost_placements: Vec::new(),
             last_construction_outputs: ConstructionOutputs::default(),
             pending_add_cancels: Vec::new(),
+            pending_power_drains: Vec::new(),
+            construction_power_ledger: BTreeMap::new(),
             last_bounced_redeposits: Vec::new(),
             pending_carry_home: Vec::new(),
             last_cargo_dropped: Vec::new(),
@@ -1150,13 +1176,107 @@ impl SpatialSim {
         &self.construction
     }
 
+    /// Places `world`'s construction depot — the apply seam for the
+    /// spatial-tier [`GhostOp::PlaceConstructionDepot`](crate::mutation::GhostOp),
+    /// called from the shared `apply_wire_ghost_batch` on **both** peers
+    /// (replicated, lockstep; the caller has already validated the segment,
+    /// the buffer ref + generation, and one-depot-per-world — this returns
+    /// `false` on an occupied world as defense in depth).
+    pub fn place_construction_depot(&mut self, world: WorldId, depot: ConstructionDepot) -> bool {
+        self.construction.place_depot(world, depot)
+    }
+
+    /// Removes `world`'s construction depot — the apply seam for the
+    /// spatial-tier [`GhostOp::RemoveConstructionDepot`](crate::mutation::GhostOp),
+    /// on **both** peers. Delegates to the shared crate-private
+    /// `teardown_depot` body (drop the depot + its flights, requeue live
+    /// `Outbound` ghosts, settle the server ledger). Returns `false` when
+    /// the world has no depot (surfaced as a per-op failure).
+    pub fn remove_construction_depot(&mut self, core: &Universe, world: WorldId) -> bool {
+        self.teardown_depot(core, world)
+    }
+
+    /// The world's construction depot, or `None` — the validation read for
+    /// the depot ops + the dispatch-gate tests.
+    pub fn construction_depot(&self, world: WorldId) -> Option<ConstructionDepot> {
+        self.construction.world_depot(world)
+    }
+
+    /// Sets `world`'s construction [`TransportCostConfig`] — the apply seam
+    /// for the spatial-tier
+    /// [`GhostOp::SetConstructionTransportCost`](crate::mutation::GhostOp)
+    /// config op, on **both** peers (replicated, lockstep). Affects only
+    /// future dispatches (in-flight trips keep their stamped energy +
+    /// absolute ticks).
+    pub fn set_construction_transport_cost(&mut self, world: WorldId, config: TransportCostConfig) {
+        self.construction
+            .set_construction_transport_cost(world, config);
+    }
+
+    /// Takes this tick's due construction power drains — one per flight
+    /// arrival, composed by the both-peers `pre_core` advance. The
+    /// **embedder** drains this at its post-wave pre-hash position (server:
+    /// the construction bridge; client: the construction-event ingest) and
+    /// applies each against the core buffer via
+    /// `world_mut(d.world) → drain_active_power_buffer_checked(d.buffer,
+    /// d.buffer_generation, d.amount)`, then calls
+    /// [`Self::settle_construction_power_drains`] with the same slice. Both
+    /// peers apply the identical drains at the identical boundary-relative
+    /// position, so the hashed buffer charge converges — no wire op.
+    pub fn take_due_construction_power_drains(&mut self) -> Vec<ConstructionPowerDrain> {
+        std::mem::take(&mut self.pending_power_drains)
+    }
+
+    /// Settles the server-only power ledger for just-applied arrival drains
+    /// (releases each drain's reservation). Call with the slice returned by
+    /// [`Self::take_due_construction_power_drains`] after applying it. A
+    /// no-op on a client mirror (its ledger is always empty), so embedder
+    /// code is uniform.
+    pub fn settle_construction_power_drains(&mut self, drains: &[ConstructionPowerDrain]) {
+        for d in drains {
+            self.release_construction_power(d.world, d.amount);
+        }
+    }
+
+    /// Rebuilds the server-only construction power ledger from the durable
+    /// flights: per world, Σ of the stamped `reserved_energy` over `Outbound`
+    /// flights (a `Returning` flight's trip already settled — drained at
+    /// arrival or released at turn-around). Called after a snapshot install
+    /// replaces `self.construction` wholesale; nothing else is needed because
+    /// the synchronous drain leaves **nothing pending across a boundary** (a
+    /// drain either applied with its tick or is still implied by an
+    /// `Outbound` flight — which this re-reserves).
+    fn rebuild_construction_power_ledger(&mut self) {
+        self.construction_power_ledger.clear();
+        if self.is_client_mirror {
+            return;
+        }
+        for (world, _) in self.construction.depot_worlds() {
+            let flights = self.construction.world_construction_flights(world);
+            let mut reserved: CompactEnergy = 0;
+            for flight in flights.active_flight_ids() {
+                if flights.state(flight) == Some(ConstructionFlightState::Outbound)
+                    && let Some(energy) = flights.reserved_energy(flight)
+                {
+                    reserved = reserved.saturating_add(energy);
+                }
+            }
+            if reserved > 0 {
+                self.construction_power_ledger.insert(world, reserved);
+            }
+        }
+    }
+
     /// Sets `world`'s construction-drone fleet size — the apply seam for the
     /// spatial-tier [`GhostOp::SetConstructionCapacity`](crate::mutation::GhostOp)
     /// config op, called from the shared `apply_wire_ghost_batch`
     /// on **both** server and every client mirror (replicated, lockstep).
-    /// Sets [`ConstructionDronePool::total`], preserving `in_flight`.
-    pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) {
-        self.construction.set_construction_capacity(world, count);
+    /// Sets the depot pool's `total`, preserving `in_flight`. Returns
+    /// `false` when the world has **no depot** (capacity is a depot
+    /// property) — surfaced as a per-op failure at the apply.
+    #[must_use]
+    pub fn set_construction_capacity(&mut self, world: WorldId, count: u16) -> bool {
+        self.construction.set_construction_capacity(world, count)
     }
 
     /// Sets `world`'s construction **build time** in ticks — the apply seam for
@@ -1252,19 +1372,97 @@ impl SpatialSim {
                 });
         }
 
-        // (2) Dispatch: per world ascending, pool-limited. Reconcile already
-        // dropped dead-segment (orphan) queue entries, so the dispatched ghost's
-        // row is guaranteed live. `worlds_with_build_queue` is collected up front
-        // (it drops the `construction` borrow) so the loop can mutate the queue /
-        // pool / flights as it dispatches.
+        // (2) Dispatch: per world ascending, a **skip-scan** over the queue —
+        // depot- and power-gated per ghost. Reconcile already dropped
+        // dead-segment (orphan) queue entries, so every queued ghost's row is
+        // guaranteed live. A ghost whose trip the depot cannot power *this
+        // tick* is skipped, not head-of-line-blocked: a permanently
+        // unaffordable ghost (trip cost > buffer capacity) must not jam the
+        // ghosts behind it, and the deferred materials gate reuses the same
+        // scan shape. Deterministic: queue order is canonical ascending
+        // `GhostId`, and the gate reads only replicated boundary state minus
+        // the in-scan running reservation.
         let current = core.current_tick();
-        let arrival = current.saturating_add(CONSTRUCTION_BUILD_TICKS);
-        let return_tick = arrival.saturating_add(CONSTRUCTION_BUILD_TICKS);
         for world in self.construction.worlds_with_build_queue() {
-            while let Some((ghost, flight)) =
-                self.construction
-                    .dispatch_next(world, current, arrival, return_tick)
-            {
+            // No depot ⇒ no dispatch (the queue accumulates).
+            let Some(depot) = self.construction.world_depot(world) else {
+                continue;
+            };
+            let mut available_drones = depot.pool.available();
+            if available_drones == 0 {
+                continue;
+            }
+            let cost_config = self.construction.world_transport_cost(world);
+            // The power gate's budget: buffer charge minus what this world's
+            // outstanding (not-yet-drained) trips already reserved. Charge is
+            // hashed, replicated core state settled at the last boundary; the
+            // ledger is the server-only reservation overlay. Dispatches
+            // *within* this scan debit the running budget (two same-tick
+            // dispatches cannot double-spend the same charge).
+            let reserved = self
+                .construction_power_ledger
+                .get(&world)
+                .copied()
+                .unwrap_or(0);
+            let charge = core
+                .world(world)
+                .and_then(|w| w.active_power_buffer_charge(depot.power_buffer))
+                .unwrap_or(0);
+            let mut power_budget = charge.saturating_sub(reserved);
+            for ghost in self.construction.world_build_queue(world).to_vec() {
+                if available_drones == 0 {
+                    break;
+                }
+                // The ghost's build destination — the trip's far endpoint.
+                // Reconcile guarantees a live row for every queued ghost.
+                let coords = self
+                    .segment_spatial
+                    .get(&ghost.originating_segment())
+                    .and_then(|arc| {
+                        arc.lock()
+                            .expect("spatial lock poisoned")
+                            .ghosts()
+                            .coords(ghost.sequence)
+                    });
+                let Some(dest) = coords else {
+                    debug_assert!(
+                        false,
+                        "queued ghost {ghost:?} must have a live row — reconcile drops \
+                         orphans before dispatch"
+                    );
+                    continue;
+                };
+                let cost =
+                    cost_config.cost_for_distance(TransportDistance::between(&depot.coords, &dest));
+                if cost.is_impossible() {
+                    // Unreachable under the current metric (both endpoints
+                    // share the world), but a future metric may say
+                    // "unroutable" — skip deterministically, never dispatch.
+                    continue;
+                }
+                if cost.energy_cost > power_budget {
+                    // Not affordable this tick — skip; the buffer keeps
+                    // charging, the ghost stays queued in order.
+                    continue;
+                }
+                let travel = cost.travel_ticks.max(MIN_CONSTRUCTION_TRAVEL_TICKS);
+                let arrival = current.wrapping_add(travel);
+                let return_tick = arrival.wrapping_add(travel);
+                let flight = self
+                    .construction
+                    .dispatch_ghost(
+                        world,
+                        ghost,
+                        current,
+                        arrival,
+                        return_tick,
+                        cost.energy_cost,
+                    )
+                    .expect("gates checked: depot has a free drone and the ghost is queued");
+                available_drones -= 1;
+                power_budget -= cost.energy_cost;
+                let ledger = self.construction_power_ledger.entry(world).or_insert(0);
+                *ledger = ledger.saturating_add(cost.energy_cost);
                 // Flip the ghost Intent → Construction { flight } on its segment.
                 let set = self
                     .segment_spatial
@@ -1276,16 +1474,14 @@ impl SpatialSim {
                             .set_state(ghost.sequence, GhostState::Construction { flight })
                     })
                     .unwrap_or(false);
-                debug_assert!(
-                    set,
-                    "dispatched ghost {ghost:?} must have a live row — reconcile drops orphans \
-                     before dispatch"
-                );
+                debug_assert!(set, "coords read above proved the row live");
                 self.last_construction_outputs.dispatches.push(
                     ConstructionEvent::GhostDispatched {
                         ghost_id: ghost,
                         world,
                         flight,
+                        origin: depot.coords,
+                        reserved_energy: cost.energy_cost,
                         dispatch_tick: current,
                         arrival_tick: arrival,
                         return_tick,
@@ -1317,13 +1513,38 @@ impl SpatialSim {
         }
         let current = core.current_tick();
         let arrived = self.construction.advance_flights(current);
+        // Compose each arrival's power drain on BOTH peers, from replicated
+        // inputs only (the flight's stamped energy + the depot row): the
+        // embedder applies them against the core buffer at the post-wave
+        // pre-hash position (`take_due_construction_power_drains`), the same
+        // boundary-relative point on server and client, so the hashed charge
+        // converges with no wire op. A missing depot can't happen (removal
+        // drops its flights in the same replicated apply) — skip
+        // deterministically if it somehow does.
+        for arrival in &arrived {
+            let Some(depot) = self.construction.world_depot(arrival.world) else {
+                debug_assert!(
+                    false,
+                    "flight arrived in world {:?} with no depot — depot removal must drop \
+                     its flights",
+                    arrival.world
+                );
+                continue;
+            };
+            self.pending_power_drains.push(ConstructionPowerDrain {
+                world: arrival.world,
+                buffer: depot.power_buffer,
+                buffer_generation: depot.power_buffer_generation,
+                amount: arrival.reserved_energy,
+            });
+        }
         if self.is_client_mirror {
             // Mirror: the state mutations above are the replicated effect; the
             // commit-request emission is server-only (mirrors never schedule the
             // born-config `Add`).
             return;
         }
-        for (world, ghost) in arrived {
+        for ConstructionArrival { world, ghost, .. } in arrived {
             // Read the CURRENT born-config spec + target at arrival. A live row
             // is expected (the ghost is torn down only at the Add's apply, which
             // is post-arrival); an absent row (orphan teardown raced) skips the
@@ -1368,8 +1589,85 @@ impl SpatialSim {
         if self.construction.is_empty() {
             return;
         }
-        self.construction
-            .reconcile_orphans(|seg| core.world_for_segment(seg).is_some());
+        let now = core.current_tick();
+        // Pass 1 — depot-segment death: the depot dies with its anchor
+        // segment, with the same disposition as `RemoveConstructionDepot`
+        // (drop the depot + its world's flights, requeue live `Outbound`
+        // ghosts, release the server ledger). Runs before the ghost-orphan
+        // pass so a doomed flight isn't pointlessly turned around first.
+        for (world, depot_segment) in self.construction.depot_worlds() {
+            if core.world_for_segment(depot_segment).is_none() {
+                self.teardown_depot(core, world);
+            }
+        }
+        // Pass 2 — ghost-segment death: queued ghosts drop out of the build
+        // queue; a dead ghost's `Outbound` flight turns around (its pool slot
+        // frees at landing). Released stamps settle the server ledger
+        // (mirrors carry an empty ledger; the release is a no-op there).
+        let released = self
+            .construction
+            .reconcile_orphans(now, |seg| core.world_for_segment(seg).is_some());
+        for (world, energy) in released {
+            self.release_construction_power(world, energy);
+        }
+    }
+
+    /// Removes `world`'s depot and resolves its in-flight construction
+    /// flights (the shared body of the `RemoveConstructionDepot` apply and
+    /// the depot-segment-death reconcile), on **both** peers: every flight is
+    /// dropped with the depot (no home ⇒ no `Returning` stub), each live
+    /// `Outbound` flight's ghost goes back to `Intent` + the build queue (it
+    /// still wants building; it waits for a future depot), and the stamped
+    /// energy of every `Outbound` flight settles the server-only ledger. A
+    /// pure function of replicated state ⇒ byte-identical on every peer.
+    /// Returns `false` if the world has no depot.
+    pub(crate) fn teardown_depot(&mut self, core: &Universe, world: WorldId) -> bool {
+        let Some((_depot, orphans)) = self.construction.remove_depot(world) else {
+            return false;
+        };
+        for orphan in orphans {
+            if orphan.state != ConstructionFlightState::Outbound {
+                continue;
+            }
+            self.release_construction_power(world, orphan.reserved_energy);
+            // Requeue the ghost iff its row is still live (its own segment
+            // may have died in the same reconcile window).
+            let ghost = orphan.ghost;
+            if core
+                .world_for_segment(ghost.originating_segment())
+                .is_none()
+            {
+                continue;
+            }
+            let requeued = self
+                .segment_spatial
+                .get(&ghost.originating_segment())
+                .map(|arc| {
+                    arc.lock()
+                        .expect("spatial lock poisoned")
+                        .ghosts_mut()
+                        .set_state(ghost.sequence, GhostState::Intent)
+                })
+                .unwrap_or(false);
+            if requeued {
+                self.construction.enqueue_build(world, ghost);
+            }
+        }
+        true
+    }
+
+    /// Releases `amount` of `world`'s construction power reservation
+    /// (arrival drain settled / turn-around / depot teardown). Server-only
+    /// state — on a mirror the ledger is empty and this is a no-op.
+    /// Saturating, and entry-dropping (an empty world entry leaves the map,
+    /// keeping the transient ledger bounded by worlds with outstanding trips).
+    fn release_construction_power(&mut self, world: WorldId, amount: CompactEnergy) {
+        if let Some(reserved) = self.construction_power_ledger.get_mut(&world) {
+            *reserved = reserved.saturating_sub(amount);
+            if *reserved == 0 {
+                self.construction_power_ledger.remove(&world);
+            }
+        }
     }
 
     /// Takes this tick's construction decisions. The server
@@ -1447,11 +1745,16 @@ impl SpatialSim {
     /// construction state stays byte-identical. No-op on the ghost-row flip if
     /// the originating segment is absent on this mirror (the flight/pool/queue
     /// updates still apply — they are keyed by world, not segment).
+    // The args mirror the broadcast `GhostDispatched` payload one-for-one
+    // (minus the render-only `origin`); grouping them would diverge from
+    // that 1:1 shape without aiding the caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn mirror_apply_ghost_dispatched(
         &mut self,
         ghost_id: GhostId,
         world: WorldId,
         flight: FlightId,
+        reserved_energy: CompactEnergy,
         dispatch_tick: Ticks,
         arrival_tick: Ticks,
         return_tick: Ticks,
@@ -1462,6 +1765,7 @@ impl SpatialSim {
             dispatch_tick,
             arrival_tick,
             return_tick,
+            reserved_energy,
         );
         debug_assert_eq!(
             mirror_flight, flight,
@@ -1549,33 +1853,38 @@ impl SpatialSim {
     }
 
     /// Recalls a still-`Outbound` construction drone and drops its ghost
-    /// (cancel-while-Outbound, Option A): frees the pool (`in_flight -= 1`),
-    /// tombstones the flight, and tears down the ghost row + build-queue entry.
-    /// Called **only** from the `CancelGhost` apply arm — on both server and
-    /// every client mirror at the cancel's `apply_at_tick` (the same op at the
-    /// same tick ⇒ byte-identical). A pure function of prior state; the freed
-    /// drone is available for the server's same-tick dispatch (the cancel runs in
-    /// `pre_core` step 1, dispatch in step 2).
+    /// (cancel-while-Outbound, **Option C — turn-around**): the flight flips
+    /// `Returning` with the symmetric `return_tick = now + (now −
+    /// dispatch_tick)` (the drone retraces the distance it covered; its pool
+    /// slot frees at **landing** via the both-peers flight advance, so a
+    /// cancel no longer insta-recycles the drone), the trip's stamped energy
+    /// is released from the server ledger (reserved but never drained — the
+    /// drain fires only at a true arrival), and the ghost row + build-queue
+    /// entry are torn down. Called **only** from the `CancelGhost` apply arm —
+    /// on both server and every client mirror at the cancel's `apply_at_tick`
+    /// (the same op at the same tick, and `return_tick` a pure function of
+    /// replicated flight state + that tick ⇒ byte-identical).
     ///
-    /// **The flight-fate is isolated to this one seam** so the deferred
-    /// distance-based turn-around-on-cancel (the future "Option C")
-    /// swaps just this call for a turn-around — leaving a `Returning` flight
-    /// rather than dropping it — with no change to the predicate or the wire. The
-    /// recall is **wire-event-free**: every peer computes it from the replicated
-    /// `CancelGhost` apply, so there is no `FlightRecalled` broadcast (that keeps
-    /// the swap a no-bump change).
+    /// **The flight-fate stays isolated to this one seam** (the G4b
+    /// guardrail this swap cashes in). The recall is **wire-event-free**:
+    /// every peer computes it from the replicated `CancelGhost` apply, so
+    /// there is no `FlightRecalled` broadcast. The `Returning` flight
+    /// outlives its ghost — the advance's completion never reads the ghost
+    /// row (only `Outbound` arrivals do).
     pub fn recall_ghost_flight(&mut self, core: &Universe, ghost_id: GhostId, flight: FlightId) {
         // Precondition (the CancelGhost arm validates it before calling): an
         // Outbound flight building this ghost. Asserted — not assumed downstream —
-        // so a future caller (e.g. the "Option C" turn-around) that forgets the
-        // check fails loudly under sanity-check. This is the input contract, not a
-        // "cancelled ⇒ no flight" postcondition (Option C leaves a Returning flight).
+        // so a caller that forgets the check fails loudly under sanity-check.
         debug_assert!(
             self.ghost_flight_is_outbound(core, ghost_id, flight),
             "recall_ghost_flight requires an Outbound flight building this ghost"
         );
-        if let Some(world) = core.world_for_segment(ghost_id.originating_segment()) {
-            self.construction.recall(world, flight);
+        if let Some(world) = core.world_for_segment(ghost_id.originating_segment())
+            && let Some(energy) = self
+                .construction
+                .turn_around(world, flight, core.current_tick())
+        {
+            self.release_construction_power(world, energy);
         }
         self.remove_ghost(core, ghost_id);
     }
@@ -5491,8 +5800,10 @@ impl SpatialSim {
 
         // REPLACE-apply the cross-segment construction state:
         // a resyncing / late-joining client rehydrates the full build
-        // queue + construction-drone pool (disconnect-safety).
+        // queue + depot (disconnect-safety). The server-only power ledger
+        // rebuilds from the durable flights (Σ Outbound stamps).
         self.construction = spatial.construction;
+        self.rebuild_construction_power_ledger();
     }
 
     /// Spatial-tier sibling of `Universe::apply_world_snapshot`.
@@ -5511,11 +5822,11 @@ impl SpatialSim {
     /// **not** consumed here — the client forwards each self-contained
     /// `CancelOp` to [`Self::queue_cancel`].
     ///
-    /// `construction_build_queue` / `construction_drone_pool` /
+    /// `construction_build_queue` / `construction_depot` /
     /// `construction_flights` are this world's bucket of the construction
     /// subsystem, applied as a per-world REPLACE so a
     /// subscribe-driven resync (which skips `SpatialUniverseContext`)
-    /// rehydrates the world's queue + pool + in-flight construction flights.
+    /// rehydrates the world's queue + depot + in-flight construction flights.
     // The args mirror the destructured `SpatialWorldBundle` per-world
     // fields (active-flights + segment-spatial + the construction
     // bucket) one-for-one; grouping them would diverge from that 1:1
@@ -5529,9 +5840,10 @@ impl SpatialSim {
         active_flights_touching_world: Vec<ActiveFlight>,
         segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
         construction_build_queue: Vec<GhostId>,
-        construction_drone_pool: Option<ConstructionDronePool>,
+        construction_depot: Option<ConstructionDepot>,
         construction_flights: ConstructionFlightArrays,
         construction_build_time: Ticks,
+        construction_transport_cost: Option<TransportCostConfig>,
     ) {
         // Drop the old segments' scheduler-facing spatial entries in
         // lockstep with the `world.segments.clear()` that
@@ -5585,13 +5897,16 @@ impl SpatialSim {
         }
 
         // Per-world REPLACE of this world's construction subsystem bucket,
-        // in lockstep with the segment/flight installs above.
+        // in lockstep with the segment/flight installs above. (The bundle
+        // apply is a client-mirror path, so no ledger rebuild is needed —
+        // and `rebuild_construction_power_ledger` is a mirror no-op anyway.)
         self.construction.install_world_bundle(
             world_id,
             construction_build_queue,
-            construction_drone_pool,
+            construction_depot,
             construction_flights,
             construction_build_time,
+            construction_transport_cost,
         );
     }
 
@@ -5636,8 +5951,10 @@ impl SpatialSim {
         }
         self.segment_spatial = segment_spatial;
 
-        // REPLACE-apply the cross-segment construction state.
+        // REPLACE-apply the cross-segment construction state. The
+        // server-only power ledger rebuilds from the durable flights.
         self.construction = spatial.construction;
+        self.rebuild_construction_power_ledger();
     }
 
     /// Returns a 64-bit hash of the canonical universe + spatial state.
@@ -5734,22 +6051,26 @@ impl SpatialSim {
             .map(|seg_id| (seg_id, self.segment_spatial_clone_or_seeded(seg_id)))
             .collect();
         // Fold the cross-segment construction state for this world:
-        // the per-world build queue + construction-drone pool +
-        // in-flight construction flights. Per-ghost rows already ride
-        // `segment_repr` via `GhostArrays`; these are not per-segment, so
-        // they must be bucketed by owning world here for the per-world hash
-        // to cover all construction state. Empty for a world with no
-        // construction state → stable bytes, both sides agree.
+        // the per-world build queue + depot (pool, power foot, coords) +
+        // in-flight construction flights + the config knobs. Per-ghost rows
+        // already ride `segment_repr` via `GhostArrays`; these are not
+        // per-segment, so they must be bucketed by owning world here for the
+        // per-world hash to cover all construction state. Empty for a world
+        // with no construction state → stable bytes, both sides agree (the
+        // transport-cost term folds the *stored* form — absent ≡ default —
+        // matching the normalized storage).
         let construction_repr: (
             Vec<GhostId>,
-            Option<ConstructionDronePool>,
+            Option<ConstructionDepot>,
             ConstructionFlightArrays,
             Ticks,
+            Option<TransportCostConfig>,
         ) = (
             self.construction.world_build_queue(world_id).to_vec(),
-            self.construction.world_drone_pool(world_id),
+            self.construction.world_depot(world_id),
             self.construction.world_construction_flights(world_id),
             self.construction.world_build_time(world_id),
+            self.construction.world_transport_cost_stored(world_id),
         );
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&(segment_repr, construction_repr))
             .expect("per-world spatial repr rkyv serialization is infallible");
@@ -6770,6 +7091,26 @@ impl SpatialSim {
             core,
             &mut [self as &mut dyn crate::composition::Addon],
         );
+        // This convenience wrapper IS an embedder, so it fulfils the
+        // embedder half of the both-peer synchronous construction power
+        // drain right here — post-run, before the caller can read
+        // end-of-tick state — the same boundary-relative position the
+        // production embedders use (server bridge / client construction
+        // ingest, which run their own copies of this step because they
+        // drive `CompositionDriver::run` directly).
+        let drains = self.take_due_construction_power_drains();
+        if !drains.is_empty() {
+            for d in &drains {
+                if let Some(mut world) = core.world_mut(d.world) {
+                    world.drain_active_power_buffer_checked(
+                        d.buffer,
+                        d.buffer_generation,
+                        d.amount,
+                    );
+                }
+            }
+            self.settle_construction_power_drains(&drains);
+        }
         self.take_outputs()
     }
 }
@@ -6802,15 +7143,24 @@ impl crate::composition::Addon for SpatialSim {
         self.reconcile_segment_spatial(core);
 
         // Construction subsystem. All three passes touch only
-        // `self.construction` / `self.segment_spatial` (the build queue, pool,
+        // `self.construction` / `self.segment_spatial` (the build queue, depot,
         // flight SoA, ghost rows) — never the worker-owned `DroneNetwork` — so
         // they are safe here, before the scheduler hand-off below. Order is
         // load-bearing (design §11):
         //   reconcile orphans → advance flights → (server) dispatch.
         //
-        // (a) Orphan cleanup (both peers): drop dead-segment build-queue ghosts
-        //     + in-flight flights so the dispatch loop sees only live work and
-        //     no flight outlives its segment.
+        // The previous tick's due power drains must be gone: the embedder
+        // contract is to take + apply them at its post-wave position every
+        // tick (server bridge / client construction ingest) — a leftover here
+        // means a missed drain and a diverged buffer charge.
+        debug_assert!(
+            self.pending_power_drains.is_empty(),
+            "pending construction power drains not drained last tick — the embedder must \
+             take_due_construction_power_drains() + apply them every tick"
+        );
+        // (a) Orphan cleanup (both peers): drop dead-segment build-queue
+        //     ghosts, turn dead-ghost Outbound flights around, and tear down
+        //     dead-segment depots, so the dispatch loop sees only live work.
         self.reconcile_construction_orphans(core);
         // (b) Reset this tick's output accumulator. The advance + decider append
         //     to it; the server bridge drains it via `take_construction_outputs`

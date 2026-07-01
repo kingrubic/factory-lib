@@ -16,11 +16,15 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
 use factory_core::world::{ConstructionSpec, SegmentMutationBatch, Universe};
 use factory_drone::SpatialSim;
-use factory_drone::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
+use factory_drone::{
+    ConstructionDepot, ConstructionDronePool, DemandExpired, FlightDirection, FlightDisposition,
+    FlightInfo, TransportCostConfig,
+};
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, Power, RequestId, ScheduledMutationHandle, SegmentId,
-    StationId, StationRef, StationSlotId, Ticks, TransportMode, WorldId,
+    ActivePowerBufferId, DroneNetworkId, FlightId, ItemType, Power, RequestId,
+    ScheduledMutationHandle, SegmentId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    WorldId,
 };
 
 const ITEM: ItemType = 1;
@@ -566,8 +570,8 @@ fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
 
 /// Construction-ghost placement parity. Places a server-origin
 /// ghost in the supplier segment at tick 5 (on top of the live 1s2d drone
-/// topology) with **no construction capacity**, so the ghost stays `Intent` in
-/// the build queue (the dispatch loop has no free drone). The construction
+/// topology) with **no construction depot**, so the ghost stays `Intent` in
+/// the build queue (no depot ⇒ no dispatch). The construction
 /// decider runs sequentially in `pre_core` and the ghost row / build queue are
 /// inert to the parallel core wave, so the seq and par4 trajectories must match
 /// byte-for-byte — this pins that the construction state does not perturb
@@ -593,12 +597,55 @@ fn run_ghost_place_build(thread_count: usize, golden: &str) {
     assert_or_record(golden, &traj);
 }
 
-/// Capacity-limited construction-drone flight parity. Seeds a
-/// **1-drone** construction pool and places **two** server-origin ghosts at tick
-/// 5, so the build staggers across dispatch waves: the first ghost flies
-/// immediately (arrival = dispatch + `CONSTRUCTION_BUILD_TICKS`, return =
-/// arrival + `CONSTRUCTION_BUILD_TICKS`), and only when its drone **returns** to
-/// the pool does the second ghost dispatch. Exercises the full both-peers advance
+/// Zero-energy, fixed-10-tick construction depot placed via the trusted
+/// direct seams (`world` 0, anchored to the supplier segment, at the origin —
+/// the same coords the ghost scenarios build at, so every trip is a 10-tick
+/// leg). The config pins the legacy fixed build-travel timing (the removed
+/// `CONSTRUCTION_BUILD_TICKS = 10`) these scenarios' timelines were recorded
+/// against; zero energy means the dispatch power gate passes with no real
+/// power buffer (`ActivePowerBufferId::NONE`). Construction dispatch requires
+/// a per-world depot — scenarios that never place one keep their ghosts
+/// `Intent` (exactly like the old zero-capacity pool).
+fn place_zero_cost_depot(s: &mut SpatialSim, total: u16) {
+    s.set_construction_transport_cost(
+        WorldId(0),
+        TransportCostConfig {
+            local_static_energy: 0,
+            local_energy_per_distance: 0,
+            local_static_ticks: 10,
+            local_distance_per_tick: 0,
+            global_static_energy: 0,
+            global_energy_per_distance: 0,
+            global_static_ticks: 10,
+            global_distance_per_tick: 0,
+            max_drone_capacity: 0,
+        },
+    );
+    assert!(
+        s.place_construction_depot(
+            WorldId(0),
+            ConstructionDepot {
+                segment: SegmentId::new(0, 0),
+                coords: GlobalPosition::at_origin(0, 0),
+                pool: ConstructionDronePool {
+                    total,
+                    in_flight: 0,
+                },
+                power_buffer: ActivePowerBufferId::NONE,
+                power_buffer_generation: 0,
+            },
+        ),
+        "world 0 already had a construction depot"
+    );
+}
+
+/// Capacity-limited construction-drone flight parity. Places a **1-drone**
+/// depot (zero-cost, fixed-10-tick travel config) and places **two**
+/// server-origin ghosts at tick 5, so the build staggers across dispatch
+/// waves: the first ghost flies immediately (arrival = dispatch + 10,
+/// return = arrival + 10 under the test config), and only when its drone
+/// **returns** to the depot does the second ghost dispatch. Exercises the
+/// full both-peers advance
 /// (Outbound→Returning at arrival, completion + pool-free at return) plus the
 /// server-only pool-limited dispatch. All of it is sequential `pre_core` work
 /// inert to the parallel core wave, so seq and par4 must match byte-for-byte.
@@ -614,7 +661,7 @@ fn run_ghost_capacity_build(thread_count: usize, golden: &str) {
     let mut placed = false;
     let traj = record(u, s, 50, |_u, s, tick| {
         if tick == 0 {
-            s.set_construction_capacity(WorldId(0), 1);
+            place_zero_cost_depot(s, 1);
         }
         if tick == 5 && !placed {
             for _ in 0..2 {
@@ -980,16 +1027,18 @@ fn ghost_cancel_parallel4() {
     run_ghost_cancel(4, "ghost_cancel_par4");
 }
 
-/// Client-origin cancel-while-Outbound = recall parity. Seeds a
-/// 1-drone construction pool and places a ghost via the shared wire apply at tick
-/// 5, so the decider dispatches it the same tick (its flight is `Outbound`,
-/// arrival = 5 + `CONSTRUCTION_BUILD_TICKS`). At tick 7 — while the flight is
-/// still en route — a `CancelGhost` recalls the drone: the pool frees, the flight
-/// drops, and the ghost row + build-queue entry are torn down (no entity built).
-/// All of it is sequential `pre_core` / pre-tick work inert to the parallel core
-/// wave, so seq and par4 must match byte-for-byte; this pins that the recall
-/// (the relaxed Outbound predicate + the flight/pool/row teardown) is
-/// parallel-deterministic.
+/// Client-origin cancel-while-Outbound = turn-around parity. Places a
+/// 1-drone depot (zero-cost, fixed-10-tick travel config) and places a ghost
+/// via the shared wire apply at tick 5, so the decider dispatches it the same
+/// tick (its flight is `Outbound`, arrival = 5 + 10 = 15). At tick 7 — while
+/// the flight is still en route — a `CancelGhost` **turns the drone around**
+/// (the Option C recall): the ghost row + build-queue entry drop at the
+/// cancel (no entity built), the flight flips `Returning` with `return_tick
+/// = 7 + (7 − 5) = 9`, and the pool slot frees at that landing — NOT at the
+/// cancel itself. All of it is sequential `pre_core` / pre-tick work inert to
+/// the parallel core wave, so seq and par4 must match byte-for-byte; this
+/// pins that the turn-around (the relaxed Outbound predicate + the row
+/// teardown + the deferred pool-free) is parallel-deterministic.
 fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
     let (u, s) = build_drone_universe(thread_count);
     let segment = SegmentId::new(0, 0);
@@ -997,7 +1046,7 @@ fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
     let mut cancelled = false;
     let traj = record(u, s, 40, |u, s, tick| {
         if tick == 0 {
-            s.set_construction_capacity(WorldId(0), 1);
+            place_zero_cost_depot(s, 1);
         }
         if tick == 5 && !placed {
             factory_drone::mutation::apply_wire_ghost_batch(
@@ -1015,8 +1064,9 @@ fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
             placed = true;
         }
         if tick == 7 && !cancelled {
-            // The ghost dispatched at tick 5 (1-drone pool); its flight is still
-            // Outbound (arrival is at tick 15), so the cancel recalls cleanly.
+            // The ghost dispatched at tick 5 (1-drone depot); its flight is
+            // still Outbound (arrival is at tick 15), so the cancel turns it
+            // around cleanly.
             let outcome = factory_drone::mutation::apply_wire_ghost_batch(
                 u,
                 s,
@@ -1032,9 +1082,26 @@ fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
             .expect("world present at apply time");
             assert!(
                 outcome.operation_failures.is_empty(),
-                "the Outbound ghost was recalled cleanly"
+                "the Outbound ghost's cancel applied cleanly (turn-around)"
             );
             cancelled = true;
+        }
+        // Option C non-degeneracy pins (scenario shape, not the golden): the
+        // pool has NOT freed right after the cancel — the turned-around
+        // flight lands at tick 9 — and HAS freed once it lands.
+        if tick == 8 {
+            let depot = s.construction_depot(WorldId(0)).expect("depot placed");
+            assert_eq!(
+                depot.pool.in_flight, 1,
+                "the pool frees at the turn-around landing (tick 9), not at the cancel"
+            );
+        }
+        if tick == 10 {
+            let depot = s.construction_depot(WorldId(0)).expect("depot placed");
+            assert_eq!(
+                depot.pool.in_flight, 0,
+                "the turned-around flight landed at tick 9 and freed the pool"
+            );
         }
     });
     assert!(

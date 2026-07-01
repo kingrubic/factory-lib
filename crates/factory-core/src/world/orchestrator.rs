@@ -1417,9 +1417,13 @@ impl Universe {
 
     /// Validates an external `ActivePowerBufferId` against the per-slot
     /// generation sidecar in `Universe.active_power_buffer_arrays`. See
-    /// [`Self::validate_energy_buffer_ref`] for the shape and error
-    /// semantics.
-    pub(super) fn validate_active_power_buffer_ref(
+    /// `Self::validate_energy_buffer_ref` (private sibling) for the shape
+    /// and error semantics.
+    ///
+    /// `pub` (like [`Self::validate_station_ref`]): consumer-tier wire
+    /// ingress that links a buffer by generation-stamped ref validates here
+    /// (e.g. the drone tier's construction-depot power foot).
+    pub fn validate_active_power_buffer_ref(
         &self,
         world: WorldId,
         id: ActivePowerBufferId,

@@ -1,6 +1,6 @@
 # Construction depots (#192) — implementation plan
 
-> **Status: design GO — ready to implement (P1a next).** Four Codex design-review
+> **Status: P1a LANDED (local main); P1b (materials) next.** Four Codex design-review
 > rounds: R1/R2 (2026-06-29, against the pre-#200 draft) surfaced the power
 > settle-at-apply gap + the materials free-build hole and the workstream **held**
 > for the upstream logistics fix; that fix landed as **#200 bounce-and-react**
