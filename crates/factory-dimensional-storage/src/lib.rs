@@ -22,9 +22,9 @@
 //!
 //! The per-tick **reconcile** (read the snapshot → schedule the `Immediate`
 //! ops → settle the ledger at apply against each `OpResult`) is driven by a
-//! server bridge in `factory-server` (D2b); the determinism-critical contract
+//! server bridge in `factory-server`; the determinism-critical contract
 //! is **settle-at-apply** (§4.1) so the committed ledger is always
-//! storage-consistent. Replication + persistence + the client mirror are D3.
+//! storage-consistent. Replication + persistence + the client mirror layer on top.
 //!
 //! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/dimensional-storage.md
 //! [`out-of-band-consumers.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/out-of-band-consumers.md
@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, HashMap};
 /// `CAPACITY_BROADCAST_INTERVAL` (the closest existing low-rate advisory
 /// cadence; tied to a system-wide threshold rather than a magic number). The
 /// pool is player-facing advisory data with no `predict_*` optimistic path in
-/// D3, so this trades a little wire rate for snappy feedback on the acting
+/// the client mirror, so this trades a little wire rate for snappy feedback on the acting
 /// player's own deposits/withdraws.
 pub const DIMENSIONAL_BROADCAST_INTERVAL: u32 = 10;
 
@@ -101,8 +101,8 @@ pub struct Endpoint {
 /// ledger plus the endpoint registry.
 ///
 /// Owned by `factory-server::DedicatedServer` and driven once per tick by the
-/// D2b reconcile bridge. **Server-only** (advisory; clients receive a
-/// replicated mirror in D3 and never run the reconcile). A default-constructed
+/// reconcile bridge. **Server-only** (advisory; clients receive a
+/// replicated mirror and never run the reconcile). A default-constructed
 /// instance with no registered endpoints is inert — the reconcile is a no-op —
 /// so composing it into a server that doesn't use dimensional storage costs
 /// nothing.

@@ -399,7 +399,7 @@ impl DroneNetwork {
             // survives — capture its cargo identity so the composer can
             // carry it home. PULL `Converted` (far supplier removed,
             // pre-pickup) carries nothing; the other dispositions remove
-            // the owner (drop + notify, P1/P2).
+            // the owner (drop + notify).
             if matches!(entry.disposition, FlightCleanupDisposition::Converted)
                 && entry.flight.direction == FlightDirection::Push
             {

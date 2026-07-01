@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn drain_due_also_fires_stale_entries() {
-        // Simulates the D7 scenario: an entry was planted at tick 5 but the
+        // Simulates a stale-entry drain: an entry was planted at tick 5 but the
         // pump didn't run until the local universe was at tick 10+1. The
         // stale entry must still drain (or it orphans) and fire alongside
         // the current bucket.

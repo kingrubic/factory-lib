@@ -14,7 +14,7 @@
 //! touch the whole phase needs is the `SAVE_VERSION` bump, because the
 //! blob layout changed.
 //!
-//! P0 is a **single-addon fold**: the orchestrator owns one addon
+//! The assembly is a **single-addon fold**: the orchestrator owns one addon
 //! (`SpatialSim`), so the section vector has length one. The generic
 //! multi-addon fold (and the `compose_addons!` macro that generates it)
 //! arrives with later phases; the surface here already takes the addon
@@ -60,7 +60,7 @@ pub struct SaveBlob {
     /// Core's serialized surface (`factory-core` owns this type).
     pub universe: UniverseSnapshot,
     /// One `(tag, serialize(addon.save()))` section per addon, in
-    /// registration order (length 1 in the P0 single-addon fold).
+    /// registration order (length 1 in the single-addon fold).
     pub addons: Vec<(AddonTag, Vec<u8>)>,
 }
 
@@ -74,8 +74,8 @@ pub struct SaveBlob {
 pub trait AddonSave: Addon {
     /// The compile-time section tag (Regime 1 — see plan §5/§18). Two
     /// builds of the same source agree on this `u16`; load routes a
-    /// section back to its addon by it. (P1 hoists tagging onto the
-    /// object-safe `Addon` trait alongside `apply_phase`; for P0 the
+    /// section back to its addon by it. (Tagging could later move onto the
+    /// object-safe `Addon` trait alongside `apply_phase`; for now the
     /// save facet is the only consumer, so it lives here.)
     const TAG: AddonTag;
 
@@ -97,7 +97,7 @@ pub trait AddonSave: Addon {
 }
 
 /// Assemble the composite [`SaveBlob`] for `core` plus one `addon`
-/// (P0 single-addon fold).
+/// (single-addon fold).
 fn build_save_blob<A: AddonSave>(core: &Universe, addon: &A) -> Result<SaveBlob, SaveError> {
     let state = addon.save(core);
     let section = rkyv::to_bytes::<RancorError>(&state)
@@ -132,7 +132,7 @@ pub fn to_save_bytes<A: AddonSave>(core: &Universe, addon: &A) -> Result<Vec<u8>
 ///
 /// Canonical fold: hash the core snapshot bytes, then mix each addon's
 /// own [`AddonSave::state_hash`] keyed by its [`AddonTag`]. Deterministic
-/// and registration-order-stable (length 1 in the P0 single-addon fold).
+/// and registration-order-stable (length 1 in the single-addon fold).
 /// *Canonical-but-slow*: allocates the serialized core buffer on every
 /// call.
 pub fn state_hash<A: AddonSave>(core: &Universe, addon: &A) -> u64 {

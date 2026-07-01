@@ -68,7 +68,7 @@ pub struct AddonTag(pub u16);
 /// Equality is structural and **order-sensitive**: registration order is
 /// part of the identity (matched builds agree by construction, so a
 /// differing order is itself a build skew ⇒ refuse). A compact
-/// const-folded fingerprint over the same data is a Regime-2 / P4
+/// const-folded fingerprint over the same data is a Regime-2
 /// `compose_addons!` concern, deliberately not built here.
 ///
 /// `core_version` is the embedder-supplied core wire token
@@ -158,11 +158,11 @@ impl std::error::Error for BuildCompatMismatch {}
 /// An addon-side failure surfaced through the typed save facet
 /// (`factory_composition::AddonSave::load`).
 ///
-/// P0 carries only the load-apply failure; the composition layer owns
+/// It carries only the load-apply failure; the composition layer owns
 /// the framing/version errors ([`SaveError`](../factory_core/world/enum.SaveError.html))
 /// and maps an `AddonError` into one when it assembles the composite
 /// blob. Wire-decode / version-mismatch variants arrive with the wire
-/// and handshake phases (P2/P3).
+/// and handshake phases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddonError {
     /// An addon could not apply its save section in `AddonSave::load`

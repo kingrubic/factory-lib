@@ -150,7 +150,7 @@ impl GhostId {
 ///   carrying the in-flight [`FlightId`] (recall while `Outbound`).
 /// * `Building` — the drone has arrived and the born-config `Add` is scheduled.
 ///   Carries the `Add`'s `add_apply_tick` (the cancel-of-committed-
-///   `Add` window boundary, G5b) and its `add_handle` (the handle-match teardown
+///   `Add` window boundary) and its `add_handle` (the handle-match teardown
 ///   linkage, on the **canonical hashed row** so a resyncing/late-joining client
 ///   rebuilds `ghost_add_handles` from the installed rows — the server-only side
 ///   map is learned from live `GhostCommitting` and cleared on resync).
@@ -165,7 +165,7 @@ pub enum GhostState {
     Building {
         /// Tick the born-config `Add` applies (the entity materializes). The
         /// cancel-of-committed-`Add` window is open while
-        /// `cancel_op.apply_at_tick < add_apply_tick` (G5b).
+        /// `cancel_op.apply_at_tick < add_apply_tick`.
         add_apply_tick: Ticks,
         /// The scheduled born-config `Add`'s handle — the handle-match teardown
         /// linkage, carried on the hashed row so it rehydrates with the ghost on
@@ -423,7 +423,7 @@ pub enum ConstructionEvent {
     /// `Construction → Building { add_apply_tick, add_handle }` — the server in
     /// the bridge (post-`CompositionDriver::run`, before `world_state_hash`), the
     /// client in this event's ingest (post-run, before the checksum) — the same
-    /// replicated-transition plumbing as G4's `GhostDispatched`. The client also
+    /// replicated-transition plumbing as `GhostDispatched`. The client also
     /// records `add_handle → ghost_id` for the handle-match teardown when the
     /// `Add` applies (`docs/claude/overlay.md`).
     GhostCommitting {
@@ -763,7 +763,7 @@ pub struct ConstructionSubsystem {
     /// [`GhostOp::SetConstructionBuildTime`](crate::mutation::GhostOp) config op;
     /// the server bridge passes it as the `schedule_server_mutation` delay (clamped
     /// up to the apply floor). A larger build time opens the cancel-of-committed-
-    /// `Add` window (G5b). **Only non-zero entries are stored** — absent ≡ `0`, so
+    /// `Add` window. **Only non-zero entries are stored** — absent ≡ `0`, so
     /// the per-world hash is invariant (a world that never set a build time and one
     /// reset to `0` are byte-identical).
     construction_build_times: BTreeMap<WorldId, Ticks>,

@@ -2,10 +2,10 @@
 //! caps, and outstanding withdraw reservations.
 //!
 //! Server-authoritative **advisory** state — it rides no lockstep wire (design
-//! [`dimensional-storage.md`] §3.1/§6). The reconcile (D2b) settles it **at
-//! apply** against each op's `OpResult`, never at schedule (§4.1, the
-//! determinism-review BLOCKING fix): a deposit credits exactly what left the
-//! pusher, and a withdraw holds only a *tentative reservation* until its push
+//! [`dimensional-storage.md`] §3.1/§6). The reconcile settles it **at
+//! apply** against each op's `OpResult`, never at schedule (§4.1): a deposit
+//! credits exactly what left the pusher, and a withdraw holds only a *tentative
+//! reservation* until its push
 //! applies. The committed balance is therefore always storage-consistent.
 //!
 //! [`dimensional-storage.md`]: https://github.com/richkcho/factory-lib/blob/main/docs/claude/dimensional-storage.md
@@ -34,14 +34,14 @@ pub struct DimensionalPool {
     /// Outstanding tentative withdraw reservations per item type, kept sparse
     /// (a zero reservation has no entry). `available = balance − reserved`.
     reservations: BTreeMap<ItemType, u64>,
-    /// Items whose **balance** changed since the last advisory flush (D3) —
+    /// Items whose **balance** changed since the last advisory flush —
     /// drained by [`take_dirty`](Self::take_dirty) into the periodic
     /// `{buckets, caps}` broadcast delta. **Not** serialized (transient runtime
     /// state; reconnecting clients receive a full snapshot, §5). Reservations
     /// never mark dirty — they are server-only and never replicated, so only
     /// committed balance changes ride the wire.
     dirty_buckets: BTreeSet<ItemType>,
-    /// Items whose **cap** changed since the last advisory flush (D3). Tracked
+    /// Items whose **cap** changed since the last advisory flush. Tracked
     /// separately from [`dirty_buckets`](Self::dirty_buckets) so the (almost
     /// always empty) cap delta isn't dragged along by every bucket change.
     dirty_caps: BTreeSet<ItemType>,
@@ -138,7 +138,7 @@ impl DimensionalPool {
     }
 
     // =========================================================================
-    // Reconcile settle arithmetic (driven by the D2b server bridge at apply).
+    // Reconcile settle arithmetic (driven by the server bridge at apply).
     // Pub because the bridge lives in `factory-server` (cross-crate).
     // =========================================================================
 
@@ -232,7 +232,7 @@ impl DimensionalPool {
     }
 
     // =========================================================================
-    // Advisory replication (D3) — the dirty drain feeding the periodic
+    // Advisory replication — the dirty drain feeding the periodic
     // `{buckets, caps}` broadcast delta. The committed *balance* changes ride
     // the wire; reservations never do (server-only).
     // =========================================================================

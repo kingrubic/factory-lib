@@ -429,12 +429,12 @@ pub enum GhostIdRef {
 /// Ghost-tier player mutation wire op family. **World-scoped** —
 /// each op carries its own target `segment`/`ghost` (a paste spans segments).
 ///
-/// G2: `PlaceGhost`. G3a adds `ConfigureGhost` (config-class whole-spec
-/// replace; copy-paste = a batch of these). G3c adds `CancelGhost`.
-/// `GhostIdRef::PendingInScheduled` cross-batch refs are G3b.
+/// `PlaceGhost`; `ConfigureGhost` — a config-class whole-spec replace
+/// (copy-paste = a batch of these); `CancelGhost`.
+/// `GhostIdRef::PendingInScheduled` carries the cross-batch refs.
 ///
 /// The `spec` fields are **boxed**: a `ConstructionSpec` wraps the ~240-byte
-/// core entity specs, and the tiny `CancelGhost` variant (G3c) would otherwise
+/// core entity specs, and the tiny `CancelGhost` variant would otherwise
 /// make every `GhostOp` in a (potentially large copy-paste) batch carry that
 /// footprint — the same `large_enum_variant` rationale as
 /// [`ConstructionEvent::GhostPlaced`](crate::ConstructionEvent::GhostPlaced).
@@ -482,7 +482,7 @@ pub enum GhostOp {
     /// no `OpResult`; the world is the enclosing request's `world_id`). The
     /// spatial-tier build-time config: the born-config `Add` is
     /// scheduled `ticks` after the drone arrives (clamped up to the apply floor),
-    /// so a larger value opens the cancel-of-committed-`Add` window (G5b). `0` ≡
+    /// so a larger value opens the cancel-of-committed-`Add` window. `0` ≡
     /// today's behavior (the `Add` applies at the apply floor after arrival).
     /// Carries no ghost ref (like `SetConstructionCapacity`); spatial-tier, so
     /// `factory_protocol::PROTOCOL_VERSION` is untouched.
@@ -559,14 +559,14 @@ pub struct AppliedGhostMutation {
 pub struct GhostOperationFailureInfo {
     /// Human-readable description of the failure.
     pub reason: String,
-    /// Whether the failure cascaded from a dependency. Always `false` for G2
+    /// Whether the failure cascaded from a dependency. Always `false`
     /// (no cross-batch refs); preserved for shape parity with the spatial sibling.
     pub is_dependency_failure: bool,
 }
 
 /// Allocated `GhostId`s for a batch's successful placements, keyed by
 /// `op_index`. Each tuple is `(op_index, ghost_id, slot_generation)` — the
-/// `slot_generation` is the ABA stamp a future `GhostIdRef::External` (G3)
+/// `slot_generation` is the ABA stamp a future `GhostIdRef::External`
 /// validates against. Sorted by `op_index` (single-bin walk), so it is
 /// byte-identical across peers under the lockstep contract.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -834,7 +834,7 @@ pub fn collect_ghost_referenced_handles(ops: &[GhostOp], out: &mut Vec<Scheduled
 /// accepted: the born-config `Add`'s own apply-time validation is the real
 /// backstop (a bad spec surfaces as the `Add`'s `operation_failures`, routed by
 /// the server bridge). The `MalformedSpec` per-op failure path in
-/// `apply_wire_ghost_batch` is the seam G3/G4 tighten without a wire change.
+/// `apply_wire_ghost_batch` is the seam future validation tightens without a wire change.
 fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
     true
 }
@@ -873,7 +873,7 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 ///
 /// A placed ghost starts in [`GhostState::Intent`], enqueued for a construction
 /// drone; the build-completion tick is set on its **flight** at dispatch,
-/// not here. The only apply-tick-sensitive step is the G5b
+/// not here. The only apply-tick-sensitive step is the
 /// cancel-of-committed-`Add` window predicate, which reads the supplied
 /// `apply_at_tick`.
 ///
@@ -882,7 +882,7 @@ fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
 /// `current_tick() + 1` (the pre-tick apply slot). The lockstep production
 /// callers (`apply_pending_ghost_mutations_impl` /
 /// `apply_scheduled_ghost_mutations_impl`) call [`apply_wire_ghost_batch_at`]
-/// with the **replicated wire `apply_at_tick`** instead, so the G5b predicate
+/// with the **replicated wire `apply_at_tick`** instead, so the predicate
 /// is a pure function of replicated state regardless of local drain timing.
 pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
     universe: &Universe,
@@ -905,7 +905,7 @@ pub fn apply_wire_ghost_batch<H: GhostHandleMappingLookup>(
 /// [`apply_wire_ghost_batch`] with an explicit `apply_at_tick` — the lockstep
 /// entry point both production callers use. `apply_at_tick` is the batch's
 /// **replicated** apply tick (the server's scheduled `apply_at_tick`, broadcast
-/// on `GhostMutationScheduled`), so the G5b cancel-of-committed-`Add` predicate
+/// on `GhostMutationScheduled`), so the cancel-of-committed-`Add` predicate
 /// (`apply_at_tick < add_apply_tick`) is a pure function of replicated state —
 /// server and every client decide identically even if a client were to drain an
 /// overdue bin at a later local tick.
@@ -1057,7 +1057,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     // spec was captured into the commit at arrival, so a configure
                     // can no longer change what the `Add` builds — always locked.
                     // Only a whole-build cancel is meaningful once
-                    // committed (G5b).
+                    // committed.
                     GhostState::Building { .. } => false,
                 };
                 if !configurable {
@@ -1137,7 +1137,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                 // cancel is allowed while the ghost is:
                 //   * `Intent` — clean teardown (drop the row + build-queue entry);
                 //   * `Construction { Outbound }` — recall the drone (free the pool,
-                //     drop the flight + the ghost — G4b Option A);
+                //     drop the flight + the ghost — Option A);
                 //   * `Building` with the born-config `Add` not yet applied
                 //     (`apply_tick < add_apply_tick`) — the
                 //     cancel-of-committed-`Add`: drop the ghost row (replicated) and

@@ -251,7 +251,7 @@ enum OutgoingReserveOutcome {
 ///   the demander `Deposit` always targets the *removed* demander (PUSH
 ///   `Converted` = the far demander was removed), so it ABA-skips at apply
 ///   on its own and never needs sweeping. Suppressing the `[Deposit]`
-///   sweep is *load-bearing* for the carry-home — the P0 redirect deposit
+///   sweep is *load-bearing* for the carry-home — the redirect deposit
 ///   (back to the supplier) shares the flight's `correlation`, so a
 ///   `[Deposit]` sweep would delete it and lose the cargo.
 ///   `EnergyWithdraw` is intentionally OMITTED for both: a Converted
@@ -703,8 +703,8 @@ pub struct SpatialSim {
     /// **Non-projected transient staging** (cargo-drop, server
     /// side). Observational `CargoDropped`s decided OUTSIDE `post_core` — the
     /// between-tick removal cleanup ([`Self::cleanup_drone_network_for_removed_station`],
-    /// P1: OwnerKilledReturning C/G) and the pre_core cancel apply
-    /// ([`Self::cancel`], P2: OwnerKilledOutbound A). `react_to_deposit_bounces`
+    /// OwnerKilledReturning C/G) and the pre_core cancel apply
+    /// ([`Self::cancel`], OwnerKilledOutbound A). `react_to_deposit_bounces`
     /// (every server tick, `post_core`) drains this, merges it with the tick's
     /// deposit-bounce drops, sorts by `correlation`, and assigns
     /// `last_cargo_dropped` — so the three producers accumulate deterministically
@@ -1177,7 +1177,7 @@ impl SpatialSim {
     /// broadcast.
     ///
     /// **Server-only** (a no-op + debug-assert on a client mirror; mirrors
-    /// learn placements from the broadcast). For G1 the ghost is stored in
+    /// learn placements from the broadcast). For the server-origin ghost path the ghost is stored in
     /// and built into `segment` (target == originating segment).
     /// Client-origin placement with wire-ingress validation is a separate path.
     pub fn request_ghost_placement(
@@ -1230,8 +1230,8 @@ impl SpatialSim {
         for placement in std::mem::take(&mut self.pending_ghost_placements) {
             let Some(arc) = self.segment_spatial.get(&placement.segment) else {
                 // Segment tombstoned between request and drain — drop the
-                // request (no row to place). G2 surfaces this as a
-                // wire-ingress rejection; for server-origin G1 it is inert.
+                // request (no row to place). The wire path surfaces this as a
+                // wire-ingress rejection; for the server-origin path it is inert.
                 continue;
             };
             let sequence = arc
@@ -1303,7 +1303,7 @@ impl SpatialSim {
     /// (the per-world checksum sees them identically); only the **commit
     /// emission** for an arrived flight is server-gated. Each arrival's
     /// born-config commit-request reads the ghost's **current** spec (so a
-    /// configure-while-Outbound in G4b is honored), appended to
+    /// configure-while-Outbound is honored), appended to
     /// `last_construction_outputs` for the bridge.
     ///
     /// Reads the pre-increment `core.current_tick()` (the §3.4 clock): a flight
@@ -1486,7 +1486,7 @@ impl SpatialSim {
     /// `(GhostId, slot generation)`.
     ///
     /// **Seed-missing, not skip-missing**: unlike the
-    /// G1 mirror/teardown seams (which no-op on an absent `segment_spatial`
+    /// mirror/teardown seams (which no-op on an absent `segment_spatial`
     /// entry, relying on the `pre_core` reconcile having run), this seam runs in
     /// the **pre-tick apply slot** — *before* this tick's reconcile — so it
     /// `entry(..).or_insert_with(seed)`s the segment's spatial state if absent.
@@ -1657,7 +1657,7 @@ impl SpatialSim {
     /// `add_apply_tick` under `add_handle`. Called on the **server** in the
     /// construction bridge (after `CompositionDriver::run`, before the world
     /// checksum) and on the **client** in the `GhostCommitting` ingest (post-run,
-    /// before the checksum) — the same replicated-transition slot as G4's
+    /// before the checksum) — the same replicated-transition slot as
     /// `GhostDispatched`, so the hashed row converges every tick. `add_handle` is
     /// carried on the hashed row so a resyncing/late-joining client rebuilds its
     /// `ghost_add_handles` index from the installed `Building` rows. Returns
@@ -2589,7 +2589,7 @@ impl SpatialSim {
     /// **Cargo (will be) aboard** needs both an enqueued, not-yet-delivered
     /// `PortDeposit` — which excludes a never-enqueued flight, since carrying
     /// that home would deposit `qty` the supplier never withdrew = duplication
-    /// (the round-1 BLOCKING) — AND that the paired `PortWithdraw` fires
+    /// — AND that the paired `PortWithdraw` fires
     /// **before** the `Converted` cancel sweeps it. The withdraw fires at its
     /// enqueued `dispatch_tick`; the cancel sweeps `[Withdraw]` at
     /// `apply_at_tick = now + drone_pipeline_delay`. So it's aboard iff the
@@ -2603,7 +2603,7 @@ impl SpatialSim {
     /// max(new_return_tick, now + 1)` (serial-tick-safe; the min-1-tick
     /// leg already guarantees `new_return_tick > now`) and reads the owner
     /// generation as the ABA stamp, gated on `is_valid` (a removed owner →
-    /// `None`; the drop is then caught by P1 should the supplier be
+    /// `None`; the drop is then caught by the removal cleanup should the supplier be
     /// removed inside the redirect window).
     fn compose_carry_home(
         &self,
@@ -2892,7 +2892,7 @@ impl SpatialSim {
     ///
     /// Bounces arrive in non-deterministic worker-grab order; sort by
     /// `correlation` (unique per flight) so the local sweep order and the wire
-    /// op order are reproducible (the P1 determinism lesson). The flight's
+    /// op order are reproducible. The flight's
     /// demander (segment + station) and the swept deposit's delivery tick are
     /// recovered from `active_flights`: PUSH delivers at the far demander
     /// (`dst`) on `dst_arrival_tick`, PULL at the owner/home (`src`) on
@@ -3452,7 +3452,7 @@ impl SpatialSim {
         //
         // Because the enqueue is deferred to post_core, a *supplier* removal in
         // the same between-tick window will not yet find the redirect as a
-        // pending owner-targeted deposit in the effect queue — so the P1 drop
+        // pending owner-targeted deposit in the effect queue — so the drop
         // notify below also consults `pending_carry_home` (and consumes the
         // matching staged entry so react does not later broadcast an
         // unrecoverable redirect).
@@ -5798,7 +5798,7 @@ impl SpatialSim {
 
 /// The spatial/drone reference addon's compile-time wire/save tag — the
 /// canonical single source of truth both wire ends and the composite-save
-/// path agree on (Regime 1). The first (and, in P0/P2, only) registered
+/// path agree on (Regime 1). The first (and, with a single addon, only) registered
 /// addon. Re-exported at the crate root so `factory-server` /
 /// `factory-client` / `factory-host` route addon wire frames by it without
 /// each hard-coding the `u16`.
