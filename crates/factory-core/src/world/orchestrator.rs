@@ -2336,6 +2336,20 @@ impl Universe {
         if let Some(w) = self.worlds.get_mut(world_id) {
             w.segments.remove(&segment);
             w.segment_ids_cache.remove(&segment);
+            // Sweep the world-side power-buffer node index (GH #191) of refs
+            // into the removed segment. The buffers die with their segment,
+            // but `node_segment_power_buffers` is world-level and serialized
+            // in `WorldSnapshot`, so whole-segment teardown must prune it the
+            // way single-buffer removal does (the `removed_power_buffers`
+            // retain in the commit wrapper). Left unpruned, stale refs
+            // accumulate across segment churn and — if the `SegmentId` is
+            // later reused via `insert_segment` — could alias a live buffer
+            // at a topology rewrite. The displaced charging demand was already
+            // reported offline via `online_charging_demand()` above.
+            w.node_segment_power_buffers.retain(|_node, refs| {
+                refs.retain(|r| r.segment != segment);
+                !refs.is_empty()
+            });
         }
         self.segment_to_world.remove(&segment);
         // The scheduler-facing `segment_spatial` entry is not dropped
@@ -2373,8 +2387,10 @@ impl Universe {
 
     /// Runs the **drone-free, `NetworkOutputs`-free** front half of the
     /// closed deterministic core tick:
-    /// PHASE 1 power generation/satisfaction + PHASE 1a fill active
-    /// power buffers, per world. `pub` cross-crate phase seam — the
+    /// PHASE 1 power generation/satisfaction, per world. (Power-buffer
+    /// charging is no longer a `core_pre` phase — since #191 it runs at the
+    /// per-segment wave head in `prepare_and_run_segment`.) `pub`
+    /// cross-crate phase seam — the
     /// external `SpatialSim` driver calls this; core cannot name
     /// `SegmentSpatialState` / `NetworkOutputs` / the cancel-lane,
     /// so the drone phases are driver-orchestrated around the core

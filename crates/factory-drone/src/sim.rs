@@ -3182,14 +3182,13 @@ impl SpatialSim {
     /// — it is only touched at the future delivery tick, but must be
     /// validated at commit).
     ///
-    /// Callers MUST run this **before** [`Self::reserve_flight_energy`] so
-    /// such a flight is rejected with **no orphaned reservation**
-    /// (the reserve precedes the per-target generation read, so an
-    /// in-place fail-soft at the read would leave a reservation taken
-    /// against a flight that is then dropped). `is_valid` provides
-    /// the true liveness guarantee that a bounds-only `generation()`
-    /// read cannot
-    /// (`generation()` returns `Some` for a tombstoned-but-in-bounds slot).
+    /// Callers MUST run this **before** committing/stamping a flight so an
+    /// invalid-target flight is rejected before dispatch — before the
+    /// consumer-side trip-energy stamp + power-drain ledger entry (GH #191)
+    /// that a then-dropped flight would otherwise orphan. `is_valid`
+    /// provides the true liveness guarantee that a bounds-only
+    /// `generation()` read cannot (`generation()` returns `Some` for a
+    /// tombstoned-but-in-bounds slot).
     ///
     /// **Scope (deliberately narrow):** this gate only concerns a
     /// dead/OOB *station* on a segment the peer *holds*. A target whose

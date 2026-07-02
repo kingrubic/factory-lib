@@ -644,12 +644,11 @@ impl<'a> ClientWorldMut<'a> {
 ///
 /// Kind coverage today: **factories** (per-segment observation caches),
 /// **belts** (per-segment observed list gates sync + bounds cache growth),
-/// **active power buffers** (per-world caches), **fluid tanks** (per-world
-/// caches keyed by tank-resolved network), **stations** (per-segment
-/// observation caches), **routers** (per-segment observation caches), and
-/// **storages** (per-segment observation caches), and **segment power
-/// buffers** (per-segment observation caches, GH #191). Fluid nodes have no
-/// observation cache yet. The struct is `#[non_exhaustive]` so adding new
+/// **fluid tanks** (per-world caches keyed by tank-resolved network),
+/// **stations** (per-segment observation caches), **routers** (per-segment
+/// observation caches), **storages** (per-segment observation caches), and
+/// **segment power buffers** (per-segment observation caches, GH #191).
+/// Fluid nodes have no observation cache yet. The struct is `#[non_exhaustive]` so adding new
 /// kinds is backwards compatible — construct via `new()` /
 /// `with_factories()` / `with_belts()` / `with_stations()` /
 /// `with_routers()` / `with_storages()` / field updates on a mutable

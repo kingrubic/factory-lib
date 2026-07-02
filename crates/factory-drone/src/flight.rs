@@ -403,7 +403,20 @@ impl FlightArrays {
     /// the far-endpoint arrival, one leg after dispatch). The
     /// server-only power-drain ledger rebuilds from these stamps at
     /// restore, **never** from the live (mutable) `power_source` link.
-    /// `Returning` rows are skipped — their drain already fired.
+    ///
+    /// Non-`Outbound` rows are skipped. For a normally-`Returning` flight
+    /// this is exact: its drain fired at `dispatch_tick` (well past), so
+    /// the live charge already reflects it. The one bounded exception is a
+    /// `Converted` flight (far station removed mid-outbound → now
+    /// `Returning`) whose queued drain has NOT yet fired: conversion
+    /// rewrote `arrival_ticks` to the return-home arrival, so the original
+    /// `dispatch_tick` is no longer recoverable here to re-ledger it (there
+    /// is no stored dispatch-tick column). A restore inside the small
+    /// `[convert, dispatch_tick)` window therefore under-reserves that
+    /// buffer until the queued drain fires — bounded, self-correcting (the
+    /// apply-time drain clamps to available charge: no negative, no crash),
+    /// and server-only (scheduling advisory, off the lockstep wire), so it
+    /// is left as-is rather than paying a new SoA/save column to close it.
     pub(crate) fn power_ledger_entries(
         &self,
     ) -> impl Iterator<Item = (RequestId, SegmentId, PowerBufferId, CompactEnergy, Ticks)> + '_

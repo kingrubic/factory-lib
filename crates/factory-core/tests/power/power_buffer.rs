@@ -259,6 +259,52 @@ fn stale_generation_drain_skips_reused_slot() {
     }
 }
 
+/// A world-tier attach/detach whose generation claim matches a
+/// **removed-but-not-yet-reused** slot must return `EntityNotFound`, not
+/// panic. `AttachPowerBuffer`/`DetachPowerBuffer` are `Scheduled` world ops
+/// that apply ticks after acceptance, while `RemovePowerBuffer` rides the
+/// segment tier — so a remove can land between accept and apply, leaving the
+/// slot dead with its generation un-bumped (`remove` does not bump; only
+/// reuse does). The generation gate alone is liveness-blind, so the apply
+/// re-gates on liveness. Regression for the #191 review.
+#[test]
+fn attach_detach_on_removed_slot_errs_not_panics() {
+    use factory_core::power::PowerNodeError;
+
+    let (mut universe, world, node, segment) = setup();
+    let (id, generation) = add_buffer(&mut universe, segment, 10_000, 200);
+
+    // Remove the buffer WITHOUT reusing the slot: the generation is
+    // preserved (only reuse bumps it), so a claim carrying `generation`
+    // still matches the live slot generation at apply.
+    let mut batch = SegmentMutationBatch::new();
+    batch.remove_power_buffer(id);
+    universe
+        .commit_segment_batch(segment, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        buffer_charge(&universe, segment, id),
+        None,
+        "slot is dead (not reused)"
+    );
+
+    // Attach with the matching (stale) generation: must error, not panic.
+    let attach = universe.world_mut(world).unwrap().attach_power_buffer(
+        PowerBufferRef::new(segment, id),
+        generation.raw(),
+        node,
+    );
+    assert_eq!(attach, Err(PowerNodeError::EntityNotFound));
+
+    // Detach with the matching (stale) generation: must error, not panic.
+    let detach = universe
+        .world_mut(world)
+        .unwrap()
+        .detach_power_buffer(PowerBufferRef::new(segment, id), generation.raw());
+    assert_eq!(detach, Err(PowerNodeError::EntityNotFound));
+}
+
 #[test]
 fn wire_validation_rejects_stale_ref_at_ingress() {
     let (mut universe, _world, _node, segment) = setup();

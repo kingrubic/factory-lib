@@ -417,6 +417,19 @@ impl PowerBufferArrays {
             .map(|i| (self.network_ids[i], self.charge_rate[i] as Power))
     }
 
+    /// Cached network ids for every live **attached** row (non-`NONE`
+    /// network). The #209 membership invariant walked by
+    /// `World::sanity_check_power`: each must resolve to a live network —
+    /// a stale cached id (the #209 class) would otherwise charge silently
+    /// from a reused/gap network slot.
+    #[cfg(feature = "sanity-check")]
+    pub fn attached_networks(&self) -> impl Iterator<Item = PowerNetworkId> + '_ {
+        self.is_alive
+            .iter_set_bits()
+            .map(|i| self.network_ids[i])
+            .filter(|n| !n.is_none())
+    }
+
     /// Verifies internal invariants. Gated behind `--features sanity-check`.
     ///
     /// Invariants:

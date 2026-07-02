@@ -18,6 +18,7 @@
 //!   satisfaction — the same value the wave-head fill scaled by.
 
 use factory_core::logistics::SlotLimitConfigRegistry;
+use factory_core::power::POWER_SCALE;
 use factory_core::world::segment::Segment;
 use factory_types::{CompactEnergy, CompactPower, PowerBufferId, Ticks};
 
@@ -76,7 +77,7 @@ impl PowerBufferCacheEntry {
         self.capacity = capacity as f32;
         // Same formula as PowerBufferArrays::fill_power_buffers:
         // effective_charge_per_tick = charge_rate * satisfaction / POWER_SCALE
-        self.fill_rate = (charge_rate as f64 * satisfaction as f64 / 1024.0) as f32;
+        self.fill_rate = (charge_rate as f64 * satisfaction as f64 / POWER_SCALE as f64) as f32;
     }
 
     /// Returns the sync tick (when this entry was last synced).

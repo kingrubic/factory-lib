@@ -489,6 +489,22 @@ impl World {
         // Compare against each live network's internal counters.
         // Skip dead networks (absorbed during merge, no nodes map to them).
         let live_networks = self.power_node_graph.all_networks();
+
+        // GH #191/#209 membership invariant: every live attached power
+        // buffer's cached network id must resolve to a live network. The
+        // topology-rewrite sites keep this cache fresh; a stale id (the
+        // #209 class — a buffer stranded on an absorbed/reused network slot)
+        // would charge silently from a gap slot rather than surface, so
+        // assert it here to make a future regression a sanity-check failure.
+        for segment_arc in self.segments.values() {
+            let seg = segment_arc.lock().expect("segment lock poisoned");
+            for network_id in seg.power_buffer_arrays().attached_networks() {
+                debug_assert!(
+                    live_networks.contains(&network_id),
+                    "power buffer cached on network {network_id:?} which is not live (stale membership, GH #209)"
+                );
+            }
+        }
         for (network_id, net) in self.power_networks.iter() {
             if !live_networks.contains(&network_id) {
                 continue;
@@ -2303,9 +2319,16 @@ impl World {
             Some(live) if live.raw() == claimed_generation => {}
             _ => return Err(PowerNodeError::EntityNotFound),
         }
+        // The generation match is liveness-blind — `generation_of` keeps a
+        // tombstoned-not-yet-reused slot's generation, so a claim on a
+        // removed buffer whose slot has not been reused still matches. This
+        // op applies ticks after acceptance (a segment-tier `RemovePowerBuffer`
+        // can land in the window), so re-gate on liveness here: `node()` is
+        // `None` for a dead slot → `EntityNotFound`, never a panic (the #119
+        // apply-time-ABA discipline, cf. `PowerBufferArrays::drain_checked`).
         if !arrays
             .node(buffer.local)
-            .expect("liveness checked above")
+            .ok_or(PowerNodeError::EntityNotFound)?
             .is_none()
         {
             return Err(PowerNodeError::EntityAlreadyAttached);
@@ -2339,16 +2362,20 @@ impl World {
             Some(live) if live.raw() == claimed_generation => {}
             _ => return Err(PowerNodeError::EntityNotFound),
         }
+        // See `attach_power_buffer`: the generation match is liveness-blind,
+        // so re-gate on liveness (`node()` is `None` for a dead slot) — a
+        // stale-but-generation-matching claim on a removed buffer returns
+        // `EntityNotFound` instead of panicking.
         if arrays
             .node(buffer.local)
-            .expect("liveness checked above")
+            .ok_or(PowerNodeError::EntityNotFound)?
             .is_none()
         {
             return Err(PowerNodeError::NotConnected);
         }
         let displaced = arrays
             .set_attachment(buffer.local, PowerNodeId::NONE, PowerNetworkId::NONE)
-            .expect("liveness checked above");
+            .expect("liveness re-checked above");
         drop(seg);
         if let Some(refs) = self.node_segment_power_buffers.get_mut(&displaced.old_node) {
             refs.retain(|r| *r != buffer);

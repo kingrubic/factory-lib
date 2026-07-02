@@ -3968,7 +3968,7 @@ pub(crate) mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 100);
 
         // At tick 50, power drops - power system schedules wake for tick 51
-        // (Simulating: StationPowerBuffers detects buffer empty, schedules wake)
+        // (Simulating: the power phase detects the network dropped, schedules a wake)
         arrays.wake(fid, 51, None); // Earlier wake replaces tick 100
 
         // wake_at_tick is now 51 (earlier wake wins)

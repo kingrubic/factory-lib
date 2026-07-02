@@ -5,7 +5,7 @@
 //! Constructed by [`crate::NetworkedClient::render_view`] and
 //! `factory_host::ListenHost::render_view`. Borrows `&ClientServices` only —
 //! every entity kind the renderer reads (factories, belts, fluid buffers,
-//! active power buffers, fluid network pools, stations, routers, storages)
+//! segment power buffers, fluid network pools, stations, routers, storages)
 //! has a typed cache accessor below.
 
 use std::borrow::Cow;

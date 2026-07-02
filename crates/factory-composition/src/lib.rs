@@ -54,11 +54,13 @@
 //! (the drone addon's cancel sweeps + agent-domain scheduler-event
 //! drain) is sound only while `core_pre` stays **inert** w.r.t. the
 //! state it touches (station slot reservations, the drone reservoir,
-//! `reserved_energy` releases, spatial queues, `active_flights`, the
-//! station-dirty bitmap): `core_pre` only updates power networks +
-//! per-world **active** power buffers, and its sole read of the
-//! per-segment `StationPowerBuffers` is `is_charging_online` (via
-//! `sanity_check_power`, `--features sanity-check` only). **A
+//! spatial queues, `active_flights`, the station-dirty bitmap):
+//! `core_pre` only updates power networks (generation/satisfaction).
+//! Since #191 it neither fills power buffers (charging moved to the
+//! per-segment wave head, `prepare_and_run_segment`) nor holds any
+//! reservation state, and its sole read of the per-segment
+//! `PowerBufferArrays` is `is_charging_online` (via `sanity_check_power`,
+//! `--features sanity-check` only). **A
 //! `core_pre` change that starts reading or writing that state
 //! re-times every addon's `pre_core` work — re-derive this contract
 //! before landing one.** The substrate apply itself no longer depends
@@ -401,8 +403,8 @@ impl CompositionDriver {
             addon.pre_core(core);
         }
 
-        // Closed deterministic core front half (power + fill active
-        // buffers), drone-free. Inert w.r.t. addon-drain-touched state
+        // Closed deterministic core front half (power generation +
+        // satisfaction), drone-free. Inert w.r.t. addon-drain-touched state
         // (module doc, "The in-wave apply contract"). CORE SEAM.
         core.run_closed_tick_core_pre();
 
