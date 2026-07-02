@@ -24,9 +24,9 @@ use factory_spatial::{WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
     EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
-    PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId, PowerNetworkRef,
-    PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StorageRef, Ticks, WorldId,
+    PassiveConsumerId, PassiveGeneratorId, PowerBufferRef, PowerConsumerRef, PowerNetworkId,
+    PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId,
+    RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -203,6 +203,12 @@ pub struct World {
     pub(super) node_passive_consumers: BTreeMap<PowerNodeId, Vec<PassiveConsumerId>>,
     pub(super) active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays,
     pub(super) node_active_buffers: BTreeMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    /// Node index for the segment-resident consumer-agnostic power buffers
+    /// (GH #191) — the `node_active_buffers` twin, keyed to cross-segment
+    /// refs because the SoA rows live on segments. Maintained at
+    /// attach/detach/node-removal + the segment-batch remove sweep; consumed
+    /// by the network-split component walk.
+    pub(super) node_segment_power_buffers: BTreeMap<PowerNodeId, Vec<PowerBufferRef>>,
     pub(super) passive_generator_arrays: super::power_api::PassiveGeneratorArrays,
     pub(super) node_passive_generators: BTreeMap<PowerNodeId, Vec<PassiveGeneratorId>>,
     pub(super) cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays,
@@ -228,6 +234,7 @@ impl World {
             node_passive_consumers: BTreeMap::new(),
             active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays::new(),
             node_active_buffers: BTreeMap::new(),
+            node_segment_power_buffers: BTreeMap::new(),
             passive_generator_arrays: super::power_api::PassiveGeneratorArrays::new(),
             node_passive_generators: BTreeMap::new(),
             cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
@@ -292,6 +299,7 @@ impl World {
             node_passive_consumers: self.node_passive_consumers.clone(),
             active_power_buffer_arrays: self.active_power_buffer_arrays.clone(),
             node_active_buffers: self.node_active_buffers.clone(),
+            node_segment_power_buffers: self.node_segment_power_buffers.clone(),
             passive_generator_arrays: self.passive_generator_arrays.clone(),
             node_passive_generators: self.node_passive_generators.clone(),
             cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
@@ -1206,6 +1214,31 @@ impl Universe {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         check_tombstoned_generation(segment.storage_arrays(), r, r.local, claimed_generation)
+    }
+
+    /// Validates an external `PowerBufferRef` (a consumer-agnostic segment
+    /// power buffer, GH #191) against the per-slot generation sidecar in
+    /// the segment's `PowerBufferArrays`. Same contract as
+    /// [`Self::validate_storage_ref`].
+    pub(super) fn validate_power_buffer_ref(
+        &self,
+        r: PowerBufferRef,
+        claimed_generation: u16,
+    ) -> Result<(), super::ref_validation::StaleRefError<PowerBufferRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        check_tombstoned_generation(
+            segment.power_buffer_arrays(),
+            r,
+            r.local,
+            claimed_generation,
+        )
     }
 
     /// Validates an external `ConnectionBufferRef` against the per-slot
@@ -2194,6 +2227,17 @@ impl Universe {
                 net.report_consumer_offline(power);
             }
         }
+        // Drop the world-side node-index entries for removed
+        // consumer-agnostic power buffers (GH #191). The displaced charging
+        // demand already rode `power_consumers_offline` above.
+        for &(buffer_id, node_id) in &commit_result.removed_power_buffers {
+            if node_id.is_none() {
+                continue;
+            }
+            if let Some(refs) = world.node_segment_power_buffers.get_mut(&node_id) {
+                refs.retain(|r| !(r.segment == segment && r.local == buffer_id));
+            }
+        }
         for &(network_id, power) in &commit_result.power_generators_removed {
             if let Some(net) = world.power_networks.get_mut(network_id) {
                 net.unregister_fuel_generator(power);
@@ -2340,6 +2384,12 @@ impl Universe {
             }
 
             for (network_id, charge_rate) in seg.power_buffers().online_charging_demand() {
+                if let Some(net) = world.power_networks.get(network_id) {
+                    net.report_consumer_offline(charge_rate);
+                }
+            }
+
+            for (network_id, charge_rate) in seg.power_buffer_arrays().online_charging_demand() {
                 if let Some(net) = world.power_networks.get(network_id) {
                     net.report_consumer_offline(charge_rate);
                 }
@@ -2669,6 +2719,14 @@ impl Universe {
             segment.wake_station(station_id);
         }
 
+        // Consumer-agnostic power buffers (GH #191) charge at the same
+        // wave-head position — after the substrate-effect apply (drains
+        // observable to the same-tick fill), before `run()`. No wake arm.
+        let satisfactions = &segment.network_satisfactions;
+        segment
+            .power_buffer_arrays
+            .fill_power_buffers(satisfactions, networks);
+
         // Run segment — fluid networks are segment-local and updated within run().
         // Per-tick sync bitmaps are populated during run().
         segment.run(networks, stack_size_config, slot_limit_registry);
@@ -2959,6 +3017,7 @@ impl Universe {
         world.node_passive_consumers = world_snapshot.node_passive_consumers;
         world.active_power_buffer_arrays = world_snapshot.active_power_buffer_arrays;
         world.node_active_buffers = world_snapshot.node_active_buffers;
+        world.node_segment_power_buffers = world_snapshot.node_segment_power_buffers;
         world.passive_generator_arrays = world_snapshot.passive_generator_arrays;
         world.node_passive_generators = world_snapshot.node_passive_generators;
         world.cyclic_generator_arrays = world_snapshot.cyclic_generator_arrays;
@@ -3025,6 +3084,7 @@ impl Universe {
             world.node_passive_consumers = world_snapshot.node_passive_consumers;
             world.active_power_buffer_arrays = world_snapshot.active_power_buffer_arrays;
             world.node_active_buffers = world_snapshot.node_active_buffers;
+            world.node_segment_power_buffers = world_snapshot.node_segment_power_buffers;
             world.passive_generator_arrays = world_snapshot.passive_generator_arrays;
             world.node_passive_generators = world_snapshot.node_passive_generators;
             world.cyclic_generator_arrays = world_snapshot.cyclic_generator_arrays;

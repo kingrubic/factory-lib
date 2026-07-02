@@ -9,11 +9,35 @@ docs** (`closed-core-boundary.md` litmus + state partition,
 `docs/plans/README.md`.
 
 **Status (2026-07-02):** design **reviewed → GO** (4 Codex rounds, constrained
-mandate per `docs/claude/design-review.md`; history in §9). Implementation not
-started. The [#191 issue comment](https://github.com/richkcho/factory-lib/issues/191#issuecomment-4862890934)
+mandate per `docs/claude/design-review.md`; history in §9). **P1a landed**
+(see the landing order in §7); P1b next. The
+[#191 issue comment](https://github.com/richkcho/factory-lib/issues/191#issuecomment-4862890934)
 is the review-artifact snapshot; **this file is the living plan** during
 implementation. The #191 issue body carries the deletion checklist (the
 no-cruft close condition) and the History of the direction inversion.
+
+**P1a as-landed deviations** (implementation-layer, design semantics
+unchanged):
+- **Attach/detach are world-tier `PowerTopologyOp::{AttachPowerBuffer,
+  DetachPowerBuffer}`**, not `SegmentOp`s as §1 sketched: the segment-batch
+  apply (`commit_inner`) deliberately has `&mut Segment` only — node
+  validation and the node index are world state, so attachment follows the
+  `AttachToPowerNode`/`AttachActivePowerBuffer` precedent (this is exactly
+  why stations hold raw network ids, i.e. the #209 mechanism). They carry
+  the new external-only `SegmentPowerBufferWireRef` — a world batch cannot
+  name a pending segment entity, so placement is segment-batch-then-world-
+  batch (the composition contract's two-step fallback is the primary path).
+- **The SoA gained a `nodes: Vec<PowerNodeId>` column** (authoritative
+  attachment; `network_ids` stays the cached resolution) — mirrors the APB's
+  `node` column; needed for detach/node-removal/remove-while-attached
+  bookkeeping.
+- **Three topology-rewrite sites, not two**: the disconnect-split
+  (`disconnect_power_nodes`) is a separate reconcile from the node-removal
+  split — caught by the §7 regression pair's cached-network assert (the
+  charge-continuity assert alone false-passed).
+- `RemovePowerBuffer` is a segment op; its world-side node-index sweep rides
+  a new `CommitResult::removed_power_buffers` carrier processed by the
+  Universe commit wrapper (the `power_consumers_offline` pattern).
 
 **Decisions locked (user, 2026-07-02):**
 - **Lower into segment-local** — generalize the segment mechanism; retire the

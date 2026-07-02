@@ -615,7 +615,18 @@ pub struct UnsubscribeWorld {
 ///   the core `Storage` rkyv archive that rides the resync `WorldSnapshotBundle`.
 ///   `factory_core::world::SAVE_VERSION 30 → 31` bumps in parallel;
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged.
-pub const PROTOCOL_VERSION: u32 = 41;
+/// - `42`: GH #191 P1a — segment-local consumer-agnostic power buffers.
+///   `SegmentOp` gains `{AddPowerBuffer, RemovePowerBuffer,
+///   DrainPowerBuffer}` (the drain on the segment `Immediate` lane);
+///   `PowerTopologyOp` gains `{AttachPowerBuffer, DetachPowerBuffer}` (node
+///   attachment is world-tier, the `AttachToPowerNode` precedent) with the
+///   new external-only `SegmentPowerBufferWireRef`; `SegmentIdMappings`
+///   gains the `power_buffers` vec. The segment archive riding the resync
+///   `WorldSnapshotBundle` reshapes (`Segment.power_buffer_arrays`).
+///   `factory_core::world::SAVE_VERSION 35 → 36` bumps in parallel;
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged (no
+///   spatial payload — the drone-side cutover is P1b).
+pub const PROTOCOL_VERSION: u32 = 42;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

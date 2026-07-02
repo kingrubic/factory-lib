@@ -13,6 +13,7 @@ mod power {
     mod node_graph_tests;
     mod partial_satisfaction;
     mod passive_consumer;
+    mod power_buffer;
     mod satisfaction_reschedule;
     mod satisfaction_sync;
     // Tests assert against client-cache-tracking bitmap state, which

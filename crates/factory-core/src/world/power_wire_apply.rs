@@ -118,6 +118,10 @@ pub fn apply_power_topology_ops(
                 &mut pending,
                 &mut result,
             ),
+            PowerTopologyOp::AttachPowerBuffer { .. }
+            | PowerTopologyOp::DetachPowerBuffer { .. } => {
+                apply_segment_power_buffer_op(world, op, op_index, world_id, &pending)
+            }
         };
         if let Err(kind) = outcome {
             result.op_failures.push((op_index, kind));
@@ -599,6 +603,44 @@ fn apply_active_power_buffer_op(
             Ok(())
         }
         _ => unreachable!("apply_active_power_buffer_op dispatched with non-apb op"),
+    }
+}
+
+/// Applies the segment-resident consumer-agnostic power-buffer attachment
+/// ops (GH #191). The buffer ref is external-only (its lifecycle lives in
+/// segment batches), so there is no pending table to consult; the node ref
+/// resolves against this batch's `AddPowerNode`s like every other
+/// attachment. The World methods gate the caller's generation claim at
+/// apply (the op applies ticks after acceptance).
+fn apply_segment_power_buffer_op(
+    world: &mut WorldMut<'_>,
+    op: &PowerTopologyOp,
+    op_index: u32,
+    world_id: WorldId,
+    pending: &PendingTables,
+) -> Result<(), WorldMutationErrorKind> {
+    match op {
+        PowerTopologyOp::AttachPowerBuffer { buffer, node } => {
+            let node = resolve_node(node, &pending.nodes, op_index, world_id)?;
+            world
+                .attach_power_buffer(
+                    factory_types::PowerBufferRef::new(buffer.segment, buffer.buffer),
+                    buffer.generation,
+                    node,
+                )
+                .map_err(|e| apply_failed(op_index, &e))?;
+            Ok(())
+        }
+        PowerTopologyOp::DetachPowerBuffer { buffer } => {
+            world
+                .detach_power_buffer(
+                    factory_types::PowerBufferRef::new(buffer.segment, buffer.buffer),
+                    buffer.generation,
+                )
+                .map_err(|e| apply_failed(op_index, &e))?;
+            Ok(())
+        }
+        _ => unreachable!("apply_segment_power_buffer_op dispatched with non-segment-buffer op"),
     }
 }
 

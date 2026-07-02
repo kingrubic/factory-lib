@@ -16,6 +16,7 @@ pub mod buffers;
 pub mod cycle;
 pub mod network;
 pub mod node_graph;
+pub mod power_buffer;
 
 pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use cycle::{PowerCycle, PowerCycleId};
@@ -24,6 +25,7 @@ pub use node_graph::{
     ConnectionResult, DisconnectionResult, NodeRemovalResult, PowerNetAlloc, PowerNodeError,
     PowerNodeGraph,
 };
+pub use power_buffer::{DisplacedNetwork, PowerBufferArrays};
 
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef,

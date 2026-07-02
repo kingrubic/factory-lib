@@ -15,8 +15,8 @@
 use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
 use factory_core::world::{ItemLossReport, SegmentMutationBatch};
 use factory_types::{
-    BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, SegmentId,
-    StationId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, PowerBufferId, RouterId,
+    SegmentId, StationId, StorageId, Ticks,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -128,6 +128,7 @@ pub fn build_id_mappings_remapped(
         fluid_nodes: collect(&result.added_fluid_nodes, |p| p),
         fluid_tanks: collect(&result.added_fluid_tanks, |p| translate(tank_inverse, p)),
         fluid_sources: collect(&result.added_fluid_sources, |p| p),
+        power_buffers: collect(&result.added_power_buffers, |p| p),
     }
 }
 
@@ -575,6 +576,11 @@ pub struct SegmentIdMappings {
     /// per-slot generation; used by `{Remove,Attach,Detach}PassiveFluidSource`
     /// wire ops that cite the generation on `External` refs.
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
+    /// Consumer-agnostic power-buffer id mappings (GH #191). The third
+    /// tuple element is the per-slot generation; clients record it and
+    /// supply it back on `PowerBufferIdRef::External` refs (and on the
+    /// world-tier `PowerTopologyOp::{Attach,Detach}PowerBuffer` claims).
+    pub power_buffers: Vec<(u16, PowerBufferId, u16)>,
 }
 
 /// Out-of-band outcome returned by [`apply_universe_op`]. Carries
@@ -1309,6 +1315,7 @@ mod tests {
                 belts: vec![],
                 stations: vec![],
                 fluid_nodes: vec![],
+                power_buffers: vec![],
             },
             item_loss: ItemLossReport::default(),
             operation_failures: vec![],
@@ -1332,6 +1339,7 @@ mod tests {
             routers: vec![],
             belts: vec![(0, BeltId::new(20), 0), (1, BeltId::new(21), 5)],
             stations: vec![],
+            power_buffers: vec![(0, PowerBufferId::new(2), 3)],
             fluid_nodes: vec![(0, FluidNodeId(7), 0)],
         };
         let rt = roundtrip!(mappings, SegmentIdMappings);

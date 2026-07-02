@@ -67,8 +67,8 @@ use crate::world::power_wire_ops::{
 use crate::world::ref_validation::StaleRefError;
 use crate::world::view::WorldRef;
 use factory_types::{
-    ActivePowerBufferId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerNodeId,
-    PoweredEntityId, WorldId,
+    ActivePowerBufferId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef,
+    PowerNodeId, PoweredEntityId, WorldId,
 };
 
 /// Validates a slice of world-tier wire ops against `world`. Thin
@@ -151,6 +151,10 @@ struct ProjectedState {
     buf_attach: HashMap<ProjectedEntity<EnergyBufferId>, AttachState>,
     con_attach: HashMap<ProjectedEntity<PassiveConsumerId>, AttachState>,
     apb_attach: HashMap<ProjectedEntity<ActivePowerBufferId>, AttachState>,
+    // Segment-resident consumer-agnostic power buffers (GH #191):
+    // external-only refs (their lifecycle lives in segment batches), so
+    // keyed by the cross-segment ref directly.
+    seg_pb_attach: HashMap<PowerBufferRef, AttachState>,
 }
 
 impl ProjectedNode {
@@ -495,6 +499,46 @@ fn validate_op(
         PowerTopologyOp::DrainActivePowerBuffer { id, .. } => {
             let (real_id, _) = resolve_apb(id, state, op_index)?;
             check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+
+        // ---------- Segment-resident consumer-agnostic power buffer ----------
+        PowerTopologyOp::AttachPowerBuffer { buffer, node } => {
+            let r = PowerBufferRef::new(buffer.segment, buffer.buffer);
+            universe
+                .validate_power_buffer_ref(r, buffer.generation)
+                .map_err(|_| WorldMutationErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "segment power buffer ref is stale or unknown".to_string(),
+                })?;
+            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_node_exists(world, node_ref, op_index, node_idx)?;
+            if let Some(AttachState::Attached) = state.seg_pb_attach.get(&r) {
+                return Err(WorldMutationErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "segment power buffer already attached earlier in this batch"
+                        .to_string(),
+                });
+            }
+            state.seg_pb_attach.insert(r, AttachState::Attached);
+            Ok(())
+        }
+        PowerTopologyOp::DetachPowerBuffer { buffer } => {
+            let r = PowerBufferRef::new(buffer.segment, buffer.buffer);
+            universe
+                .validate_power_buffer_ref(r, buffer.generation)
+                .map_err(|_| WorldMutationErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "segment power buffer ref is stale or unknown".to_string(),
+                })?;
+            if let Some(AttachState::Detached) = state.seg_pb_attach.get(&r) {
+                return Err(WorldMutationErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "segment power buffer already detached earlier in this batch"
+                        .to_string(),
+                });
+            }
+            state.seg_pb_attach.insert(r, AttachState::Detached);
             Ok(())
         }
     }

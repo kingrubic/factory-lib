@@ -17,15 +17,15 @@ use crate::production::{FactoryBufferPort, Recipe};
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
     FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, PendingBeltId,
-    PendingEdgeSpec, PendingFluidTankId, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
-    StationSpec, StorageIdRef, StorageSpec,
+    PendingEdgeSpec, PendingFluidTankId, PowerBufferIdRef, RouterIdRef, RouterSpec,
+    SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
-    BeltRef, CompactFluidVolume, FactoryRef, FluidNodeRef, FluidRate, FluidTankRef, FluidVolume,
-    ItemType, PassiveFluidSourceRef, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageRef,
+    BeltRef, CompactEnergy, CompactFluidVolume, CompactPower, FactoryRef, FluidNodeRef, FluidRate,
+    FluidTankRef, FluidVolume, ItemType, PassiveFluidSourceRef, PowerBufferRef, RouterRef,
+    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -336,6 +336,30 @@ pub enum SegmentOp {
         slot: StationSlotId,
         quantity: u16,
     },
+    /// Add a consumer-agnostic power buffer (GH #191), **unattached**
+    /// (node attach is the world-tier `PowerTopologyOp::AttachPowerBuffer`
+    /// — a segment batch cannot reference world-graph entities). Maps to
+    /// `SegmentMutationBatch::add_power_buffer`.
+    AddPowerBuffer {
+        capacity: CompactEnergy,
+        charge_rate: CompactPower,
+    },
+    /// Remove a consumer-agnostic power buffer. Maps to
+    /// `SegmentMutationBatch::remove_power_buffer`.
+    RemovePowerBuffer { buffer: PowerBufferIdRef },
+    /// Best-effort drain of a consumer-agnostic power buffer — the
+    /// out-of-band consumer's energy debit (the energy analog of
+    /// `StoragePull`; segment `Immediate` lane). `External` refs carry
+    /// their generation claim into the **apply-time** gate (the
+    /// #119-class ABA defense — accept-time validation alone leaves a
+    /// one-tick remove-and-reuse window). Clamps to the available
+    /// charge; returns the drained amount via
+    /// `OpResult::PowerBufferDrain`. Maps to
+    /// `SegmentMutationBatch::drain_power_buffer`.
+    DrainPowerBuffer {
+        buffer: PowerBufferIdRef,
+        amount: CompactEnergy,
+    },
 }
 
 /// The connect-time apply-latency lane a scheduled segment mutation rides.
@@ -382,16 +406,23 @@ impl SegmentOp {
     ///   leftover stacks via `OpResult::StoragePushStacks`; reserves nothing,
     ///   restructures nothing.
     ///
+    /// - [`SegmentOp::DrainPowerBuffer`] — the energy analog of
+    ///   `StoragePull` on the consumer-agnostic power buffer (GH #191): a
+    ///   best-effort clamp-at-apply debit, double-gated at apply (liveness +
+    ///   the `External` ref's generation claim), never cancelled, reserves
+    ///   nothing, restructures nothing.
+    ///
     /// The combat consumer's *energy* debit is the world-tier
     /// `PowerTopologyOp::DrainActivePowerBuffer` (draining a turret's **active
     /// power buffer**, not a drone station) — its low-latency lane lives in
-    /// `factory_server::world_batch_floor`, not here. Widen this set only by
-    /// re-running the §3.1 checklist for the new op.
+    /// `factory_server::world_batch_floor`, not here — until #191 P2 lowers
+    /// the battery onto the segment tier and this op takes over. Widen this
+    /// set only by re-running the §3.1 checklist for the new op.
     pub fn latency_class(&self) -> LatencyClass {
         match self {
-            SegmentOp::StoragePull { .. } | SegmentOp::StoragePushStacks { .. } => {
-                LatencyClass::Immediate
-            }
+            SegmentOp::StoragePull { .. }
+            | SegmentOp::StoragePushStacks { .. }
+            | SegmentOp::DrainPowerBuffer { .. } => LatencyClass::Immediate,
             _ => LatencyClass::Scheduled,
         }
     }
@@ -674,6 +705,29 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             } => {
                 m.station_slot_remove_items(*station, *slot, *quantity);
             }
+            SegmentOp::AddPowerBuffer {
+                capacity,
+                charge_rate,
+            } => {
+                // Builder allocates the `PendingPowerBufferId`; downstream
+                // ops address it by its ordinal inside the batch.
+                let _ = m.add_power_buffer(*capacity, *charge_rate);
+            }
+            SegmentOp::RemovePowerBuffer { buffer } => {
+                m.remove_power_buffer(*buffer);
+            }
+            SegmentOp::DrainPowerBuffer { buffer, amount } => {
+                // An `External` ref threads its generation claim into the
+                // apply-time gate (the #119-class defense — the accept→apply
+                // window is one tick, wide enough for a remove-and-reuse);
+                // a `Pending` ref names a buffer created in this very batch,
+                // so the fresh id drains ungated.
+                let claimed = match buffer {
+                    PowerBufferIdRef::External { generation, .. } => Some(*generation),
+                    _ => None,
+                };
+                m.drain_power_buffer_claimed((*buffer).into(), claimed, *amount);
+            }
         }
     }
 }
@@ -757,6 +811,7 @@ pub enum WireRefKind {
     FluidTank,
     PassiveFluidSource,
     FluidNode,
+    PowerBuffer,
 }
 
 /// Stale-ref detail for a single failing ref, without the specific ref type
@@ -855,8 +910,21 @@ fn validate_op_at_index(
         SegmentOp::AddFactory { .. }
         | SegmentOp::AddStorage { .. }
         | SegmentOp::AddRouter { .. }
-        | SegmentOp::AddStation { .. } => {
+        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddPowerBuffer { .. } => {
             // These adds don't reference existing entities.
+        }
+        SegmentOp::RemovePowerBuffer { buffer } | SegmentOp::DrainPowerBuffer { buffer, .. } => {
+            if let PowerBufferIdRef::External { id, generation } = buffer {
+                let r = PowerBufferRef::new(segment_id, *id);
+                universe
+                    .validate_power_buffer_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::PowerBuffer,
+                        error: e.into(),
+                    })?;
+            }
         }
         SegmentOp::AddEdge { spec } => {
             // `AddEdge` endpoints can reference existing factories,
@@ -1298,7 +1366,10 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::FactoryBufferPush { .. }
         | SegmentOp::FactoryBufferPull { .. }
         | SegmentOp::StationSlotAddItems { .. }
-        | SegmentOp::StationSlotRemoveItems { .. } => Ok(()),
+        | SegmentOp::StationSlotRemoveItems { .. }
+        | SegmentOp::AddPowerBuffer { .. }
+        | SegmentOp::RemovePowerBuffer { .. }
+        | SegmentOp::DrainPowerBuffer { .. } => Ok(()),
     }
 }
 
@@ -1568,7 +1639,10 @@ mod cascade_remap_tests {
                 | SegmentOp::FactoryBufferPush { .. }
                 | SegmentOp::FactoryBufferPull { .. }
                 | SegmentOp::StationSlotAddItems { .. }
-                | SegmentOp::StationSlotRemoveItems { .. } => "no-pending-belt-or-tank",
+                | SegmentOp::StationSlotRemoveItems { .. }
+                | SegmentOp::AddPowerBuffer { .. }
+                | SegmentOp::RemovePowerBuffer { .. }
+                | SegmentOp::DrainPowerBuffer { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test

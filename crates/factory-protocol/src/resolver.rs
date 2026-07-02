@@ -27,12 +27,13 @@ use factory_core::world::mutation::{BeltEndpointRef, BufferedNodeRef, Connection
 use factory_core::world::wire_ops::WireRefKind;
 use factory_core::world::{
     BeltIdRef, FactoryIdRef, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef,
-    PendingEdgeSpec, RouterIdRef, SegmentOp, StationIdRef, StorageIdRef,
+    PendingEdgeSpec, PowerBufferIdRef, RouterIdRef, SegmentOp, StationIdRef, StorageIdRef,
 };
 use factory_types::{
     BeltGeneration, BeltId, FactoryGeneration, FactoryId, FluidNodeGeneration, FluidNodeId,
-    PassiveFluidSourceGeneration, PassiveFluidSourceId, RouterGeneration, RouterId,
-    ScheduledMutationHandle, SegmentId, StationGeneration, StationId, StorageGeneration, StorageId,
+    PassiveFluidSourceGeneration, PassiveFluidSourceId, PowerBufferGeneration, PowerBufferId,
+    RouterGeneration, RouterId, ScheduledMutationHandle, SegmentId, StationGeneration, StationId,
+    StorageGeneration, StorageId,
 };
 
 use crate::AppliedMappings;
@@ -161,6 +162,11 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             out.push(*handle);
         }
     }
+    fn push_power_buffer(r: &PowerBufferIdRef, out: &mut Vec<ScheduledMutationHandle>) {
+        if let PowerBufferIdRef::PendingInScheduled { handle, .. } = r {
+            out.push(*handle);
+        }
+    }
     fn push_buffered(n: &BufferedNodeRef, out: &mut Vec<ScheduledMutationHandle>) {
         match n {
             BufferedNodeRef::ScheduledFactory { handle, .. }
@@ -186,7 +192,10 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             | SegmentOp::AddRouter { .. }
             | SegmentOp::AddStation { .. }
             | SegmentOp::AddFluidNode
-            | SegmentOp::AddPassiveFluidSource { .. } => {}
+            | SegmentOp::AddPassiveFluidSource { .. }
+            | SegmentOp::AddPowerBuffer { .. } => {}
+            SegmentOp::RemovePowerBuffer { buffer }
+            | SegmentOp::DrainPowerBuffer { buffer, .. } => push_power_buffer(buffer, out),
             SegmentOp::RemoveFactory { factory, .. }
             | SegmentOp::SetFactoryRecipe { factory, .. }
             | SegmentOp::ClearFactoryRecipe { factory }
@@ -271,6 +280,9 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
     fn is_cb_source(r: &PassiveFluidSourceIdRef) -> bool {
         matches!(r, PassiveFluidSourceIdRef::PendingInScheduled { .. })
     }
+    fn is_cb_power_buffer(r: &PowerBufferIdRef) -> bool {
+        matches!(r, PowerBufferIdRef::PendingInScheduled { .. })
+    }
     fn is_cb_buffered(n: &BufferedNodeRef) -> bool {
         matches!(
             n,
@@ -295,7 +307,11 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         | SegmentOp::AddRouter { .. }
         | SegmentOp::AddStation { .. }
         | SegmentOp::AddFluidNode
-        | SegmentOp::AddPassiveFluidSource { .. } => false,
+        | SegmentOp::AddPassiveFluidSource { .. }
+        | SegmentOp::AddPowerBuffer { .. } => false,
+        SegmentOp::RemovePowerBuffer { buffer } | SegmentOp::DrainPowerBuffer { buffer, .. } => {
+            is_cb_power_buffer(buffer)
+        }
         SegmentOp::RemoveFactory { factory, .. }
         | SegmentOp::SetFactoryRecipe { factory, .. }
         | SegmentOp::ClearFactoryRecipe { factory }
@@ -483,8 +499,34 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         | SegmentOp::AddRouter { .. }
         | SegmentOp::AddStation { .. }
         | SegmentOp::AddFluidNode
-        | SegmentOp::AddPassiveFluidSource { .. } => {
+        | SegmentOp::AddPassiveFluidSource { .. }
+        | SegmentOp::AddPowerBuffer { .. } => {
             // No refs to rewrite.
+        }
+        SegmentOp::RemovePowerBuffer { buffer } => {
+            reject_remove_ref!(
+                buffer,
+                WireRefKind::PowerBuffer,
+                op_idx,
+                failures,
+                failed,
+                PowerBufferIdRef
+            );
+        }
+        SegmentOp::DrainPowerBuffer { buffer, .. } => {
+            rewrite_ref!(
+                buffer,
+                WireRefKind::PowerBuffer,
+                op_idx,
+                handle_index,
+                request_segment,
+                failures,
+                failed,
+                PowerBufferIdRef,
+                PowerBufferId,
+                PowerBufferGeneration,
+                |m: &SegmentIdMappings| m.power_buffers.as_slice()
+            );
         }
         SegmentOp::RemoveFactory { factory, .. } => {
             reject_remove_ref!(
@@ -1324,6 +1366,7 @@ mod tests {
             fluid_nodes: vec![(0, FluidNodeId(1), 1)],
             fluid_tanks: vec![(0, FluidTankId(1), 1)],
             fluid_sources: vec![(0, PassiveFluidSourceId(1), 1)],
+            power_buffers: vec![(0, PowerBufferId(1), 1)],
         }
     }
 

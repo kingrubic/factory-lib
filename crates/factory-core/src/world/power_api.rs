@@ -35,8 +35,8 @@ use factory_types::{
     ActivePowerBufferGeneration, ActivePowerBufferId, CompactEnergy, CompactPower,
     CyclicGeneratorGeneration, CyclicGeneratorId, Energy, EnergyBufferGeneration, EnergyBufferId,
     FactoryRef, PassiveConsumerGeneration, PassiveConsumerId, PassiveGeneratorGeneration,
-    PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PowerRemainder, PowerRole,
-    PoweredEntityId, Ticks,
+    PassiveGeneratorId, Power, PowerBufferRef, PowerNetworkId, PowerNodeId, PowerRemainder,
+    PowerRole, PoweredEntityId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
@@ -578,6 +578,11 @@ impl World {
             for (network_id, demand) in seg.power_buffers().online_charging_demand() {
                 *expected_online_consumption.entry(network_id).or_default() += demand;
             }
+
+            // Consumer-agnostic power-buffer charging demand (GH #191)
+            for (network_id, demand) in seg.power_buffer_arrays().online_charging_demand() {
+                *expected_online_consumption.entry(network_id).or_default() += demand;
+            }
         }
 
         // Active power buffer charging demand
@@ -827,6 +832,35 @@ impl World {
             // Charge is retained locally
         }
 
+        // Detach segment-resident consumer-agnostic power buffers (GH #191)
+        // on this node before removal. Charge is retained locally; displaced
+        // charging demand is reported offline on each buffer's cached
+        // network.
+        let seg_bufs_on_node = self
+            .node_segment_power_buffers
+            .remove(&node_id)
+            .unwrap_or_default();
+        for r in seg_bufs_on_node {
+            let Some(segment_arc) = self.segments.get(&r.segment) else {
+                continue;
+            };
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            let Some(displaced) = seg.power_buffer_arrays_mut().set_attachment(
+                r.local,
+                PowerNodeId::NONE,
+                PowerNetworkId::NONE,
+            ) else {
+                continue;
+            };
+            drop(seg);
+            if displaced.was_charging_online
+                && !displaced.old_network.is_none()
+                && let Some(net) = self.power_networks.get(displaced.old_network)
+            {
+                net.report_consumer_offline(displaced.charge_rate as Power);
+            }
+        }
+
         // Detach passive generators on this node before removal
         let passive_gens_on_node = self
             .node_passive_generators
@@ -913,6 +947,12 @@ impl World {
                 heir_network,
                 Some(&mut seg.cache_tracking),
             );
+            // Consumer-agnostic power buffers (GH #191): the same cached-
+            // network rewrite. The heir inherits the old network object's
+            // counters, so flags stay put; split-off components are
+            // retargeted heir → new in the per-component walk below.
+            seg.power_buffer_arrays
+                .remap_network(old_network, heir_network);
         }
 
         // Handle each split-off component
@@ -964,6 +1004,29 @@ impl World {
                         if self.active_power_buffer_arrays.is_charging_online[idx] {
                             online_consumption_moving +=
                                 self.active_power_buffer_arrays.charge_rate[idx] as Power;
+                        }
+                    }
+                }
+            }
+
+            // Segment-resident consumer-agnostic power buffers (GH #191) on
+            // moved nodes: retarget the cached network column (heir → new;
+            // the pre-walk heir remap above rewrote old → heir) and move
+            // their reported charge demand with the same bulk transfer —
+            // flags stay put, so there is no demand gap.
+            for &node_id in &nodes_in_new {
+                if let Some(refs) = self.node_segment_power_buffers.get(&node_id) {
+                    for r in refs {
+                        let Some(segment_arc) = self.segments.get(&r.segment) else {
+                            continue;
+                        };
+                        let mut seg = segment_arc.lock().expect("segment lock poisoned");
+                        if let Some((rate, online)) = seg
+                            .power_buffer_arrays_mut()
+                            .retarget_network(r.local, new_network)
+                            && online
+                        {
+                            online_consumption_moving += rate as Power;
                         }
                     }
                 }
@@ -1233,6 +1296,30 @@ impl World {
                         if self.active_power_buffer_arrays.is_charging_online[idx] {
                             online_consumption_moving +=
                                 self.active_power_buffer_arrays.charge_rate[idx] as Power;
+                        }
+                    }
+                }
+            }
+
+            // Segment-resident consumer-agnostic power buffers (GH #191) on
+            // moved nodes: retarget the cached network column to the
+            // split-off network (`network_a` keeps its id, so unmoved
+            // buffers' columns are already correct) and move their reported
+            // charge demand with the same bulk transfer — flags stay put,
+            // so there is no demand gap.
+            for &node_id in &nodes_in_new_network {
+                if let Some(refs) = self.node_segment_power_buffers.get(&node_id) {
+                    for r in refs {
+                        let Some(segment_arc) = self.segments.get(&r.segment) else {
+                            continue;
+                        };
+                        let mut seg = segment_arc.lock().expect("segment lock poisoned");
+                        if let Some((rate, online)) = seg
+                            .power_buffer_arrays_mut()
+                            .retarget_network(r.local, result.network_b)
+                            && online
+                        {
+                            online_consumption_moving += rate as Power;
                         }
                     }
                 }
@@ -1701,6 +1788,11 @@ impl World {
                 new_network,
                 Some(&mut seg.cache_tracking),
             );
+            // Consumer-agnostic power buffers (GH #191): the same cached-
+            // network rewrite. Reported demand transferred to the surviving
+            // network's counters wholesale above, so flags stay put.
+            seg.power_buffer_arrays
+                .remap_network(old_network, new_network);
         }
 
         // Release the absorbed network slot so it reenters the DenseMap
@@ -2472,6 +2564,94 @@ impl World {
             self.active_power_buffer_arrays.is_charging_online[idx] = false;
         }
         Ok(charge)
+    }
+
+    /// Attaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// to a power node: validates the node against the graph, gates the
+    /// caller's generation claim against the buffer's slot sidecar (the
+    /// world-tier op applies ticks after acceptance — a removed-and-reused
+    /// slot must not be silently re-attached), writes the node + the cached
+    /// network resolution into the segment SoA, and records the world-side
+    /// node-index entry. Demand reporting happens in the segment's fill
+    /// phase (an unattached buffer was never charging-online, so nothing is
+    /// displaced).
+    pub fn attach_power_buffer(
+        &mut self,
+        buffer: PowerBufferRef,
+        claimed_generation: u16,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node)
+            .ok_or(PowerNodeError::NodeNotFound(node))?;
+        let segment_arc = self
+            .segments
+            .get(&buffer.segment)
+            .ok_or(PowerNodeError::EntityNotFound)?;
+        let mut seg = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = seg.power_buffer_arrays_mut();
+        match arrays.generation_of(buffer.local) {
+            Some(live) if live.raw() == claimed_generation => {}
+            _ => return Err(PowerNodeError::EntityNotFound),
+        }
+        if !arrays
+            .node(buffer.local)
+            .expect("liveness checked above")
+            .is_none()
+        {
+            return Err(PowerNodeError::EntityAlreadyAttached);
+        }
+        arrays.set_attachment(buffer.local, node, network_id);
+        drop(seg);
+        self.node_segment_power_buffers
+            .entry(node)
+            .or_default()
+            .push(buffer);
+        Ok(())
+    }
+
+    /// Detaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// from its power node. The buffer retains its charge; displaced
+    /// charging demand is reported offline on its cached network. Errors
+    /// with [`PowerNodeError::EntityNotFound`] on a dead/stale claim and
+    /// [`PowerNodeError::NotConnected`] if the buffer is unattached.
+    pub fn detach_power_buffer(
+        &mut self,
+        buffer: PowerBufferRef,
+        claimed_generation: u16,
+    ) -> Result<(), PowerNodeError> {
+        let segment_arc = self
+            .segments
+            .get(&buffer.segment)
+            .ok_or(PowerNodeError::EntityNotFound)?;
+        let mut seg = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = seg.power_buffer_arrays_mut();
+        match arrays.generation_of(buffer.local) {
+            Some(live) if live.raw() == claimed_generation => {}
+            _ => return Err(PowerNodeError::EntityNotFound),
+        }
+        if arrays
+            .node(buffer.local)
+            .expect("liveness checked above")
+            .is_none()
+        {
+            return Err(PowerNodeError::NotConnected);
+        }
+        let displaced = arrays
+            .set_attachment(buffer.local, PowerNodeId::NONE, PowerNetworkId::NONE)
+            .expect("liveness checked above");
+        drop(seg);
+        if let Some(refs) = self.node_segment_power_buffers.get_mut(&displaced.old_node) {
+            refs.retain(|r| *r != buffer);
+        }
+        if displaced.was_charging_online
+            && !displaced.old_network.is_none()
+            && let Some(net) = self.power_networks.get(displaced.old_network)
+        {
+            net.report_consumer_offline(displaced.charge_rate as Power);
+        }
+        Ok(())
     }
 
     /// Drains energy from an active power buffer.

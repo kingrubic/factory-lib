@@ -49,9 +49,9 @@ use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
     FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
     FluidRate, FluidTankId, FluidTankRef, FluidVolume, ItemType, PassiveConsumerId,
-    PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
-    PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef,
-    WorldId,
+    PassiveFluidSourceId, PassiveGeneratorId, PowerBufferRef, PowerNetworkId, PowerNetworkRef,
+    PowerNodeId, PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StorageRef, WorldId,
 };
 
 use super::mutation::{CommitFailures, CommitResult};
@@ -974,6 +974,33 @@ impl<'a> WorldMut<'a> {
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
         self.world_data_mut().detach_active_power_buffer(id)
+    }
+
+    /// Attaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// to a power node. See
+    /// [`World::attach_power_buffer`](crate::world::World::attach_power_buffer)
+    /// for the generation-claim contract.
+    pub fn attach_power_buffer(
+        &mut self,
+        buffer: PowerBufferRef,
+        claimed_generation: u16,
+        node: PowerNodeRef,
+    ) -> Result<(), PowerNodeError> {
+        let local = self.check_node(node)?;
+        self.world_data_mut()
+            .attach_power_buffer(buffer, claimed_generation, local)
+    }
+
+    /// Detaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// from its node. See
+    /// [`World::detach_power_buffer`](crate::world::World::detach_power_buffer).
+    pub fn detach_power_buffer(
+        &mut self,
+        buffer: PowerBufferRef,
+        claimed_generation: u16,
+    ) -> Result<(), PowerNodeError> {
+        self.world_data_mut()
+            .detach_power_buffer(buffer, claimed_generation)
     }
 
     pub fn drain_active_power_buffer(

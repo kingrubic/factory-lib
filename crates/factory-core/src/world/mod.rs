@@ -31,14 +31,14 @@ pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, E
 pub use construction_spec::ConstructionSpec;
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
-    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderStationRef, CommitFailures,
-    CommitResult, CompactionResult, ConnectionTarget, DroneCountChange, EndpointChange,
-    FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef, ItemLossReport,
-    MutationError, OpResult, OperationFailure, PassiveFluidSourceIdRef, PendingBeltId,
-    PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId, PendingFluidTankId,
-    PendingPassiveFluidSourceId, PendingRouterId, PendingStationId, PendingStorageId,
-    RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation, SegmentMutationBatch, StationIdRef,
-    StationSpec, StorageIdRef, StorageSpec,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderPowerBufferRef, BuilderStationRef,
+    CommitFailures, CommitResult, CompactionResult, ConnectionTarget, DroneCountChange,
+    EndpointChange, FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef,
+    ItemLossReport, MutationError, OpResult, OperationFailure, PassiveFluidSourceIdRef,
+    PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId, PendingFluidTankId,
+    PendingPassiveFluidSourceId, PendingPowerBufferId, PendingRouterId, PendingStationId,
+    PendingStorageId, PowerBufferIdRef, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation,
+    SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 // The render-only flight registry lives in
 // `factory_drone::{ActiveFlight, FlightStatus}` with the `SpatialSim`
@@ -49,7 +49,8 @@ pub use orchestrator::{
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
+    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, SegmentPowerBufferWireRef, WorldIdMappings,
+    WorldMutationErrorKind, WorldOp,
 };
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
 // `check_dense_map_generation` is re-exported `pub` so

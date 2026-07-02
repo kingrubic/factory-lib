@@ -22,7 +22,8 @@
 
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, EnergyBufferId, PassiveConsumerId,
-    PassiveGeneratorId, PowerNodeId, PowerNodeRef, PoweredEntityId, SegmentId, WorldId,
+    PassiveGeneratorId, PowerBufferId, PowerNodeId, PowerNodeRef, PoweredEntityId, SegmentId,
+    WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -83,6 +84,23 @@ pub enum ActivePowerBufferIdRef {
         generation: u16,
     },
     PendingInBatch(u16),
+}
+
+/// Wire reference to a **segment-resident** consumer-agnostic power buffer
+/// (GH #191) named from a world-tier op. External-only by construction: the
+/// buffer lives in a *segment* batch's id space, so a world batch cannot
+/// name a pending one — place the buffer first
+/// (`SegmentOp::AddPowerBuffer`), then attach it from a world batch.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentPowerBufferWireRef {
+    /// The owning segment.
+    pub segment: SegmentId,
+    /// The buffer's slot id within that segment's `PowerBufferArrays`.
+    pub buffer: PowerBufferId,
+    /// The caller's claimed slot generation — checked at apply (the op
+    /// applies ticks after acceptance, so accept-time validation alone
+    /// leaves a remove-and-reuse window).
+    pub generation: u16,
 }
 
 // =============================================================================
@@ -223,6 +241,26 @@ pub enum PowerTopologyOp {
     DrainActivePowerBuffer {
         id: ActivePowerBufferIdRef,
         amount: CompactEnergy,
+    },
+
+    // -------------------------------------------------------------------------
+    // Segment-resident consumer-agnostic power buffer attachment (GH #191).
+    // Lifecycle (`Add`/`Remove`) and the best-effort drain are **segment**
+    // ops (`SegmentOp::{AddPowerBuffer, RemovePowerBuffer,
+    // DrainPowerBuffer}`); only the node attachment lives on the world tier,
+    // because node validation and the node index are world state (the same
+    // reason factories attach via `AttachToPowerNode`).
+    // -------------------------------------------------------------------------
+    /// Attach a segment power buffer to a power node. Maps to
+    /// `World::attach_power_buffer`.
+    AttachPowerBuffer {
+        buffer: SegmentPowerBufferWireRef,
+        node: PowerNodeIdRef,
+    },
+    /// Detach a segment power buffer from its node (charge retained). Maps
+    /// to `World::detach_power_buffer`.
+    DetachPowerBuffer {
+        buffer: SegmentPowerBufferWireRef,
     },
 }
 

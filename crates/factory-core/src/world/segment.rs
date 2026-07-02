@@ -13,7 +13,7 @@ use crate::logistics::{
     Belt, BeltClassificationResult, BeltRunResult, BeltSleepArrays, RouterArrays, RouterInfo,
     SlotLimitConfigRegistry, StackSizeConfig, Storage, StorageArrays,
 };
-use crate::power::{PowerNetwork, StationPowerBuffers};
+use crate::power::{PowerBufferArrays, PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::utils::FlatVecMap;
 use crate::utils::cache_tracking::ArenaLens;
@@ -136,6 +136,11 @@ pub struct Segment {
     pub(super) router_arrays: RouterArrays,
     /// Segment-local power buffers for all power consumers.
     pub(super) power_buffers: StationPowerBuffers,
+    /// Segment-local **consumer-agnostic** power buffers (GH #191): placeable
+    /// energy stores charged ∝ satisfaction, drained by out-of-core consumers
+    /// through generation-gated best-effort drains. No consumer identity, no
+    /// reservation state in core. See `crate::power::power_buffer`.
+    pub(super) power_buffer_arrays: PowerBufferArrays,
     /// Segment-local fluid buffers for factory fluid I/O.
     pub(super) fluid_buffers: FluidBuffers,
     /// Fluid networks owned by this segment.
@@ -578,6 +583,9 @@ impl Segment {
         if self.power_buffers != other.power_buffers {
             diffs.push("power_buffers");
         }
+        if self.power_buffer_arrays != other.power_buffer_arrays {
+            diffs.push("power_buffer_arrays");
+        }
         if self.network_satisfactions != other.network_satisfactions {
             diffs.push("network_satisfactions");
         }
@@ -618,6 +626,7 @@ impl PartialEq for Segment {
 
             // Power state
             && self.power_buffers == other.power_buffers
+            && self.power_buffer_arrays == other.power_buffer_arrays
             && self.network_satisfactions == other.network_satisfactions
             && self.network_power_delivered == other.network_power_delivered
 
@@ -694,6 +703,7 @@ impl Segment {
             storages: storage_arrays,
             router_arrays,
             power_buffers,
+            power_buffer_arrays: PowerBufferArrays::new(),
             fluid_buffers: FluidBuffers::new(),
             fluid_networks: DenseMap::new(),
             fluid_network_generations: Vec::new(),

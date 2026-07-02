@@ -3,7 +3,7 @@
 //! Contains methods for getting/setting power network satisfaction ratios,
 //! power delivery tracking, and factory power queries.
 
-use crate::power::{PowerNetwork, StationPowerBuffers};
+use crate::power::{PowerBufferArrays, PowerNetwork, StationPowerBuffers};
 use crate::world::power_api::{POWER_CHANGED_BIT, POWER_WAKE_BIT};
 use factory_types::{FactoryId, PowerNetworkId, Ticks};
 use std::collections::HashSet;
@@ -19,6 +19,18 @@ impl Segment {
     /// Returns a mutable reference to the segment's power buffers.
     pub fn power_buffers_mut(&mut self) -> &mut StationPowerBuffers {
         &mut self.power_buffers
+    }
+
+    /// Returns a reference to the segment's consumer-agnostic power buffers
+    /// (GH #191).
+    pub fn power_buffer_arrays(&self) -> &PowerBufferArrays {
+        &self.power_buffer_arrays
+    }
+
+    /// Returns a mutable reference to the segment's consumer-agnostic power
+    /// buffers (GH #191).
+    pub fn power_buffer_arrays_mut(&mut self) -> &mut PowerBufferArrays {
+        &mut self.power_buffer_arrays
     }
 
     /// Sets the network satisfaction ratios for this segment.

@@ -69,7 +69,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use factory_spatial::WorldCoords;
 use factory_types::{
     ActivePowerBufferId, CyclicGeneratorId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId,
-    PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
+    PowerBufferRef, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
@@ -115,6 +115,9 @@ pub struct WorldSnapshot {
     /// Active power buffer SoA arrays.
     pub(crate) active_power_buffer_arrays: ActivePowerBufferArrays,
     pub(crate) node_active_buffers: BTreeMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    /// Node index for the segment-resident consumer-agnostic power buffers
+    /// (GH #191). The SoA rows themselves ride each `Segment`'s archive.
+    pub(crate) node_segment_power_buffers: BTreeMap<PowerNodeId, Vec<PowerBufferRef>>,
 
     /// Passive generator SoA arrays (always-on power supply).
     pub(crate) passive_generator_arrays: PassiveGeneratorArrays,
@@ -708,7 +711,18 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   36 → 37` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
 //   unchanged (no core wire/save/behavior change — the only core touches
 //   are comment/doc updates in `drone/station.rs`).
-pub const SAVE_VERSION: u32 = 35;
+// - `36`: GH #191 P1a — segment-local consumer-agnostic power buffers.
+//   `Segment` gains the `power_buffer_arrays: PowerBufferArrays` SoA
+//   (charge/capacity/charge_rate/network_ids/energy_remainder/
+//   is_charging_online + a `PowerBufferGeneration` tombstone sidecar),
+//   reshaping the segment archive carried in `UniverseSnapshot`.
+//   `factory_protocol::PROTOCOL_VERSION 41 → 42` bumps in parallel (the
+//   new `SegmentOp::{AddPowerBuffer, RemovePowerBuffer, AttachPowerBuffer,
+//   DetachPowerBuffer, DrainPowerBuffer}` family + the segment archive
+//   rides the resync `WorldSnapshotBundle`);
+//   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged (no
+//   spatial payload — the drone-side cutover is P1b).
+pub const SAVE_VERSION: u32 = 36;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

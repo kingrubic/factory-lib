@@ -84,13 +84,14 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId,
-    FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId, FluidNodeGeneration,
-    FluidNodeId, FluidProducerId, FluidRate, FluidRequirement, FluidTankGeneration, FluidTankId,
-    FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration, PassiveFluidSourceId, PortId,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterGeneration,
-    RouterId, ScheduledMutationHandle, SlotLimitConfigId, StationGeneration, StationId,
-    StationSlotId, StorageGeneration, StorageId,
+    BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactEnergy, CompactFluidVolume,
+    CompactPower, DroneNetworkId, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
+    FluidNodeGeneration, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
+    FluidTankGeneration, FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration,
+    PassiveFluidSourceId, PortId, Power, PowerBufferGeneration, PowerBufferId, PowerNetworkId,
+    PowerNodeId, PowerRole, ResearchContribution, RouterGeneration, RouterId,
+    ScheduledMutationHandle, SlotLimitConfigId, StationGeneration, StationId, StationSlotId,
+    StorageGeneration, StorageId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -177,6 +178,14 @@ pending_id!(
     ///
     /// See [`PendingFactoryId`] for sizing rationale.
     PendingStationId
+);
+
+pending_id!(
+    /// Pending power buffer ID for a consumer-agnostic power buffer
+    /// (GH #191) that will be created on commit.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingPowerBufferId
 );
 
 pending_id!(
@@ -397,6 +406,13 @@ id_ref!(
     PassiveFluidSourceGeneration
 );
 
+id_ref!(
+    /// Reference to a consumer-agnostic power buffer (GH #191): either an
+    /// existing one, or a buffer being added earlier in the same mutation
+    /// batch.
+    PowerBufferIdRef, PowerBufferId, PendingPowerBufferId, PowerBufferGeneration
+);
+
 // =============================================================================
 // Builder-side ref types (no generation — in-process use only)
 // =============================================================================
@@ -519,6 +535,12 @@ builder_ref!(
     /// [`PassiveFluidSourceIdRef`] on the wire.
     BuilderPassiveFluidSourceRef, PassiveFluidSourceIdRef, PassiveFluidSourceId,
     PendingPassiveFluidSourceId
+);
+
+builder_ref!(
+    /// Builder-side reference to a consumer-agnostic power buffer (GH #191).
+    /// Paired with [`PowerBufferIdRef`] on the wire.
+    BuilderPowerBufferRef, PowerBufferIdRef, PowerBufferId, PendingPowerBufferId
 );
 
 // =============================================================================
@@ -1529,6 +1551,9 @@ pub enum OpResult {
     StationSlotAddItems(u16),
     /// `station_slot_remove_items` — count of items actually removed.
     StationSlotRemoveItems(u16),
+    /// `drain_power_buffer` — energy actually drained (clamped to the
+    /// available charge; `0` for a dead/stale buffer).
+    PowerBufferDrain(CompactEnergy),
 }
 
 // =============================================================================
@@ -1570,6 +1595,9 @@ pub struct CommitResult {
     /// the typed `StationGeneration` captured at allocation; lowered to
     /// `u16` at the wire boundary.
     pub added_stations: Vec<Option<(StationId, StationGeneration)>>,
+    /// Per-position results for queued `AddPowerBuffer` ops (GH #191). See
+    /// [`Self::added_factories`] for the shape rationale.
+    pub added_power_buffers: Vec<Option<(PowerBufferId, PowerBufferGeneration)>>,
     /// Per-position results for queued `AddFluidNode` ops. The second tuple
     /// element is the slot's generation (`FluidNodeGeneration` lowered to `u16`)
     /// — `0` for a fresh slot, bumped for a reused (freed-then-readded) slot.
@@ -1584,6 +1612,12 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_consumption).
     /// The caller (Universe) should call `report_consumer_offline` for each.
     pub power_consumers_offline: Vec<(PowerNetworkId, Power)>,
+    /// Consumer-agnostic power buffers removed by this batch (GH #191),
+    /// with the node each was attached to at removal (`NONE` = unattached).
+    /// The caller (Universe) drops each buffer's world-side
+    /// `node_segment_power_buffers` index entry (displaced charging demand
+    /// already rides [`Self::power_consumers_offline`]).
+    pub removed_power_buffers: Vec<(PowerBufferId, PowerNodeId)>,
     /// Power generators removed (theoretical capacity to unregister).
     /// Each tuple is (network_id, power_output).
     /// The caller (Universe) should call `unregister_fuel_generator` for each.
@@ -2143,6 +2177,14 @@ pub(crate) enum PendingOperation {
         pending_id: PendingRouterId,
         spec: RouterSpec,
     },
+    /// Add a new consumer-agnostic power buffer (GH #191), unattached
+    /// (`network_ids = NONE`; node attach is the world-tier
+    /// `PowerTopologyOp::AttachPowerBuffer`).
+    AddPowerBuffer {
+        pending_id: PendingPowerBufferId,
+        capacity: CompactEnergy,
+        charge_rate: CompactPower,
+    },
     /// Remove a factory (cascade = remove connected edges).
     RemoveFactory {
         factory: BuilderFactoryRef,
@@ -2165,6 +2207,23 @@ pub(crate) enum PendingOperation {
     },
     /// Remove a belt.
     RemoveBelt { belt: BuilderBeltRef },
+    /// Remove a consumer-agnostic power buffer (GH #191). Displaced charging
+    /// demand rides `CommitResult::power_consumers_offline`; the removed id
+    /// rides `CommitResult::removed_power_buffers` so the Universe wrapper
+    /// can drop the world-side node-index entry.
+    RemovePowerBuffer { buffer: BuilderPowerBufferRef },
+    /// Best-effort drain of a consumer-agnostic power buffer (GH #191) —
+    /// the out-of-band consumer's energy debit (segment `Immediate` lane).
+    /// Clamps to available charge; writes the drained amount via
+    /// `OpResult::PowerBufferDrain`.
+    DrainPowerBuffer {
+        buffer: BuilderPowerBufferRef,
+        /// Apply-time ABA gate for `Existing` refs stamped by the wire —
+        /// `None` for builder-side callers holding a fresh id (and for
+        /// `Pending` refs, whose entity is created in this very batch).
+        claimed_generation: Option<PowerBufferGeneration>,
+        amount: CompactEnergy,
+    },
     /// Reconnect a dangling edge to new endpoints.
     ReconnectEdge {
         belt: BuilderBeltRef,
@@ -2512,6 +2571,7 @@ pub struct SegmentMutationBatch {
     pending_fluid_node_count: u16,
     pending_fluid_tank_count: u16,
     pending_fluid_source_count: u16,
+    pending_power_buffer_count: u16,
 }
 
 impl Default for SegmentMutationBatch {
@@ -2564,6 +2624,7 @@ impl SegmentMutationBatch {
             pending_fluid_node_count: 0,
             pending_fluid_tank_count: 0,
             pending_fluid_source_count: 0,
+            pending_power_buffer_count: 0,
         }
     }
 
@@ -2596,6 +2657,7 @@ impl SegmentMutationBatch {
             && self.pending_fluid_node_count == 0
             && self.pending_fluid_tank_count == 0
             && self.pending_fluid_source_count == 0
+            && self.pending_power_buffer_count == 0
     }
 }
 
@@ -3010,6 +3072,9 @@ impl SegmentMutationBatch {
         result
             .added_fluid_sources
             .resize_with(self.pending_fluid_source_count as usize, || None);
+        result
+            .added_power_buffers
+            .resize_with(self.pending_power_buffer_count as usize, || None);
         // `op_results` parallels `self.pending`: every queued op gets a
         // slot at its apply-time op_index. Apply helpers for ops that
         // emit a sync return value (storage_pull, factory_buffer_*,
@@ -3089,6 +3154,16 @@ impl SegmentMutationBatch {
         }
         for (_, pending_id, spec) in ops.station_adds {
             add_station_to_segment(segment, pending_id, spec, &mut result);
+        }
+        // Power-buffer adds are infallible (no spec validation — an
+        // unattached buffer starts at charge 0 / network NONE).
+        for (_, pending_id, capacity, charge_rate) in ops.power_buffer_adds {
+            let id = segment.power_buffer_arrays.add(capacity, charge_rate);
+            let generation = segment
+                .power_buffer_arrays
+                .generation_of(id)
+                .expect("freshly added power buffer has a live generation");
+            result.added_power_buffers[pending_id.0 as usize] = Some((id, generation));
         }
         for (_, pending_id) in ops.fluid_node_adds {
             add_fluid_node_to_segment(segment, pending_id, &mut result);
@@ -3501,6 +3576,25 @@ impl SegmentMutationBatch {
                 }
             }
         }
+        // Power-buffer drains (GH #191) — apply in **wire order** within the
+        // bin. `External` wire refs carry an apply-time generation claim
+        // (the #119-class gate: a slot removed and reused between the
+        // consumer's stamp and this apply must not fund the debit);
+        // builder-side / pending refs drain best-effort on the fresh id.
+        // Always writes the result slot (0 for a dead/stale buffer) so
+        // consumers read the drained amount without consulting failures.
+        for (op_index, buffer_ref, claimed, amount) in ops.power_buffer_drains {
+            let Some(id) = buffer_ref.resolve(&result.added_power_buffers) else {
+                continue;
+            };
+            let drained = match claimed {
+                Some(generation) => segment
+                    .power_buffer_arrays
+                    .drain_checked(id, generation, amount),
+                None => segment.power_buffer_arrays.drain_best_effort(id, amount),
+            };
+            result.op_results[op_index] = Some(OpResult::PowerBufferDrain(drained));
+        }
         // Station-slot item ops (add + remove) — apply in **wire order**
         // within the bin, same shape as the storage_item_ops and
         // factory_buffer_item_ops loops above.
@@ -3582,6 +3676,26 @@ impl SegmentMutationBatch {
                 continue;
             }
             apply_removal(segment, removal_op, &mut result);
+        }
+        // Power-buffer removals (GH #191) — after the add phase like every
+        // removal. Adds are infallible, so there is no dep-failure set;
+        // an unresolvable pending ref (or an already-dead id) silently
+        // skips, mirroring the resolve → is_valid shape. Displaced charging
+        // demand rides `power_consumers_offline`; the removed id rides
+        // `removed_power_buffers` for the Universe wrapper's node-index
+        // sweep.
+        for (_, buffer_ref) in ops.power_buffer_removals {
+            let Some(id) = buffer_ref.resolve(&result.added_power_buffers) else {
+                continue;
+            };
+            if let Some(displaced) = segment.power_buffer_arrays.remove(id) {
+                if displaced.was_charging_online && !displaced.old_network.is_none() {
+                    result
+                        .power_consumers_offline
+                        .push((displaced.old_network, displaced.charge_rate as Power));
+                }
+                result.removed_power_buffers.push((id, displaced.old_node));
+            }
         }
         for (op_index, source_ref) in ops.fluid_source_detaches {
             if let Err(e) = apply_passive_fluid_source_detach(segment, source_ref, &mut result) {
@@ -3848,6 +3962,76 @@ impl SegmentMutationBatch {
             spec,
         });
         id
+    }
+
+    /// Queues a consumer-agnostic power buffer (GH #191) to be added,
+    /// **unattached** (`network_ids = NONE` — it never charges until the
+    /// world-tier `PowerTopologyOp::AttachPowerBuffer` attaches it to a
+    /// power node). Returns a [`PendingPowerBufferId`] that later ops in the
+    /// same batch can reference via [`BuilderPowerBufferRef::Pending`].
+    pub fn add_power_buffer(
+        &mut self,
+        capacity: CompactEnergy,
+        charge_rate: CompactPower,
+    ) -> PendingPowerBufferId {
+        let id = PendingPowerBufferId::from_position(Self::alloc_pending(
+            &mut self.pending_power_buffer_count,
+            "power buffer",
+        ));
+        self.pending.push(PendingOperation::AddPowerBuffer {
+            pending_id: id,
+            capacity,
+            charge_rate,
+        });
+        id
+    }
+
+    /// Queues a consumer-agnostic power buffer removal (GH #191). Displaced
+    /// charging demand is reported offline by the commit wrapper; consumers'
+    /// stale generation-stamped claims decay to no-op drains.
+    pub fn remove_power_buffer(&mut self, buffer: impl Into<BuilderPowerBufferRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemovePowerBuffer {
+            buffer: buffer.into(),
+        });
+        self
+    }
+
+    /// Queues a best-effort power-buffer drain (GH #191) — the out-of-band
+    /// consumer's energy debit. Clamps to the available charge and writes
+    /// the drained amount via `OpResult::PowerBufferDrain`. No apply-time
+    /// generation gate — in-process callers hold a fresh id; the wire path
+    /// (which stamps a claim at accept time and applies a tick later) routes
+    /// through the claimed variant instead.
+    pub fn drain_power_buffer(
+        &mut self,
+        buffer: impl Into<BuilderPowerBufferRef>,
+        amount: CompactEnergy,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::DrainPowerBuffer {
+            buffer: buffer.into(),
+            claimed_generation: None,
+            amount,
+        });
+        self
+    }
+
+    /// [`Self::drain_power_buffer`] with an apply-time generation gate — the
+    /// wire-ingress variant (`SegmentOp::DrainPowerBuffer` with an
+    /// `External` ref). If the claim mismatches the live slot at apply, the
+    /// drain no-ops (the #119-class defense: a removed-and-reused slot must
+    /// not fund a stale consumer's debit).
+    pub(crate) fn drain_power_buffer_claimed(
+        &mut self,
+        buffer: BuilderPowerBufferRef,
+        claimed_generation: Option<PowerBufferGeneration>,
+        amount: CompactEnergy,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::DrainPowerBuffer {
+            buffer,
+            claimed_generation,
+            amount,
+        });
+        self
     }
 
     /// Queues a fluid node to be added. The node is created in its own
@@ -4838,6 +5022,17 @@ struct CategorizedOps {
     /// Filled in wire order; commit_inner iterates in that order. See
     /// `StationSlotItemOp` doc.
     station_slot_item_ops: Vec<(usize, StationSlotItemOp)>,
+    /// Consumer-agnostic power buffer ops (GH #191): adds run in the add
+    /// phase, removals after, drains in wire order at the consolidated
+    /// item-op position.
+    power_buffer_adds: Vec<(usize, PendingPowerBufferId, CompactEnergy, CompactPower)>,
+    power_buffer_removals: Vec<(usize, BuilderPowerBufferRef)>,
+    power_buffer_drains: Vec<(
+        usize,
+        BuilderPowerBufferRef,
+        Option<PowerBufferGeneration>,
+        CompactEnergy,
+    )>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -4882,11 +5077,31 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut storage_item_ops: Vec<(usize, StorageItemOp)> = Vec::new();
     let mut factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)> = Vec::new();
     let mut station_slot_item_ops: Vec<(usize, StationSlotItemOp)> = Vec::new();
+    let mut power_buffer_adds = Vec::new();
+    let mut power_buffer_removals = Vec::new();
+    let mut power_buffer_drains = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
             PendingOperation::AddFactory { pending_id, spec } => {
                 factory_adds.push((op_index, pending_id, spec));
+            }
+            PendingOperation::AddPowerBuffer {
+                pending_id,
+                capacity,
+                charge_rate,
+            } => {
+                power_buffer_adds.push((op_index, pending_id, capacity, charge_rate));
+            }
+            PendingOperation::RemovePowerBuffer { buffer } => {
+                power_buffer_removals.push((op_index, buffer));
+            }
+            PendingOperation::DrainPowerBuffer {
+                buffer,
+                claimed_generation,
+                amount,
+            } => {
+                power_buffer_drains.push((op_index, buffer, claimed_generation, amount));
             }
             PendingOperation::AddStorage { pending_id, spec } => {
                 storage_adds.push((op_index, pending_id, spec));
@@ -5217,6 +5432,9 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         storage_item_ops,
         factory_buffer_item_ops,
         station_slot_item_ops,
+        power_buffer_adds,
+        power_buffer_removals,
+        power_buffer_drains,
     }
 }
 

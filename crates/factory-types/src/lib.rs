@@ -564,6 +564,27 @@ impl FactoryId {
     }
 }
 
+define_simple_id!(PowerBufferId, u16);
+
+impl PowerBufferId {
+    /// Creates a new power buffer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// at wire ingress: `Universe::validate_power_buffer_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `PowerBufferArrays`.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 // =============================================================================
 // Cross-Segment Reference Types
 // =============================================================================
@@ -576,6 +597,7 @@ define_ref_type!(ConnectionBufferRef, ConnectionBufferId);
 define_ref_type!(FluidTankRef, FluidTankId);
 define_ref_type!(PassiveFluidSourceRef, PassiveFluidSourceId);
 define_ref_type!(PowerConsumerRef, PowerConsumerId);
+define_ref_type!(PowerBufferRef, PowerBufferId);
 
 // =============================================================================
 // Node IDs (for segment topology)
@@ -676,6 +698,17 @@ define_generation!(
     /// power-consumer check (and vice versa). Wire-ingress
     /// only (`validate_power_consumer_ref`) — never rides a deferred carrier.
     PowerConsumerGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `PowerBufferArrays` (`PowerBufferId`) —
+    /// the segment-local consumer-agnostic power buffer (GH #191).
+    ///
+    /// Rides the wire on `SegmentOp::{RemovePowerBuffer, AttachPowerBuffer,
+    /// DetachPowerBuffer, DrainPowerBuffer}` as a raw `u16` claimed
+    /// generation, checked at wire ingress and (for the best-effort drain)
+    /// re-gated at apply.
+    PowerBufferGeneration
 );
 
 define_generation!(
