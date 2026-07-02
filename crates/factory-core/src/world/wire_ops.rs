@@ -406,17 +406,16 @@ impl SegmentOp {
     ///   leftover stacks via `OpResult::StoragePushStacks`; reserves nothing,
     ///   restructures nothing.
     ///
-    /// - [`SegmentOp::DrainPowerBuffer`] — the energy analog of
-    ///   `StoragePull` on the consumer-agnostic power buffer (GH #191): a
-    ///   best-effort clamp-at-apply debit, double-gated at apply (liveness +
-    ///   the `External` ref's generation claim), never cancelled, reserves
-    ///   nothing, restructures nothing.
+    /// - [`SegmentOp::DrainPowerBuffer`] — the combat consumer's *energy*
+    ///   debit (a turret draining its battery — a segment power buffer, GH
+    ///   #191), the energy analog of `StoragePull`: a best-effort
+    ///   clamp-at-apply debit, double-gated at apply (liveness + the
+    ///   `External` ref's generation claim), never cancelled, reserves
+    ///   nothing, restructures nothing. With it, both combat writes ride
+    ///   this one segment lane; the world tier has no `Immediate` lane
+    ///   (GH #191 P2b retired it with its only op).
     ///
-    /// The combat consumer's *energy* debit is the world-tier
-    /// `PowerTopologyOp::DrainActivePowerBuffer` (draining a turret's **active
-    /// power buffer**, not a drone station) — its low-latency lane lives in
-    /// `factory_server::world_batch_floor`, not here — until #191 P2 lowers
-    /// the battery onto the segment tier and this op takes over. Widen this
+    /// Widen this
     /// set only by re-running the §3.1 checklist for the new op.
     pub fn latency_class(&self) -> LatencyClass {
         match self {

@@ -6,9 +6,9 @@
 //!
 //! ## Universe-level tombstoned SoA slot lifecycle invariants
 //!
-//! `EnergyBufferId`, `PassiveConsumerId`, `PassiveGeneratorId`,
-//! `CyclicGeneratorId`, and `ActivePowerBufferId` are narrow `u32` slot
-//! indices. Each of the five SoA containers carries a per-slot
+//! `EnergyBufferId`, `PassiveConsumerId`, `PassiveGeneratorId`, and
+//! `CyclicGeneratorId` are narrow `u32` slot
+//! indices. Each of the four SoA containers carries a per-slot
 //! `generations` sidecar (a distinct `*Generation` newtype per container)
 //! that is consulted only at wire ingress
 //! via the corresponding `Universe::validate_*_ref` method.
@@ -23,20 +23,18 @@
 
 use crate::power::cycle::PowerCycleId;
 use crate::power::{
-    ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
-    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
-    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerError, PassiveConsumerInfo,
+    PassiveGeneratorError, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
 };
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    ActivePowerBufferGeneration, ActivePowerBufferId, CompactEnergy, CompactPower,
-    CyclicGeneratorGeneration, CyclicGeneratorId, Energy, EnergyBufferGeneration, EnergyBufferId,
-    FactoryRef, PassiveConsumerGeneration, PassiveConsumerId, PassiveGeneratorGeneration,
-    PassiveGeneratorId, Power, PowerBufferRef, PowerNetworkId, PowerNodeId, PowerRemainder,
-    PowerRole, PoweredEntityId, Ticks,
+    CompactEnergy, CompactPower, CyclicGeneratorGeneration, CyclicGeneratorId, Energy,
+    EnergyBufferGeneration, EnergyBufferId, FactoryRef, PassiveConsumerGeneration,
+    PassiveConsumerId, PassiveGeneratorGeneration, PassiveGeneratorId, Power, PowerBufferRef,
+    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
@@ -366,123 +364,6 @@ impl_tombstoned_arrays!(
     columns = [cycle_id, peak_power, node]
 );
 
-// =============================================================================
-// Active Power Buffer SoA
-// =============================================================================
-
-/// Bespoke tombstoned SoA for active power buffers (chargeable, externally
-/// drainable): narrow `u32` `ActivePowerBufferId` keys, `PackedBitmap`
-/// liveness, parallel `Vec` columns iterated every tick in
-/// `fill_active_power_buffers`. See the module doc block for slot lifecycle
-/// invariants and the atomicity contract in
-/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
-///
-/// Active power buffers own their charge locally and charge from network
-/// satisfaction each tick. Used for drone batteries, vehicle charges, etc.
-#[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
-pub(crate) struct ActivePowerBufferArrays {
-    // === TOMBSTONE TRACKING ===
-    pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<ActivePowerBufferGeneration>,
-    pub(crate) dead_count: usize,
-    pub(crate) free_list: BTreeSet<u32>,
-
-    // === HOT PATH (every tick in fill_active_power_buffers) ===
-    /// Maximum capacity (Joules).
-    pub(crate) capacity: Vec<CompactEnergy>,
-    /// Charge rate (J/tick at 100% satisfaction).
-    pub(crate) charge_rate: Vec<CompactPower>,
-    /// Current local charge (Joules).
-    pub(crate) charge: Vec<CompactEnergy>,
-    /// Fractional energy accumulator (same pattern as `PowerBufferArrays`).
-    pub(crate) energy_remainder: Vec<PowerRemainder>,
-    /// Whether this buffer's charge demand is currently reported as online.
-    pub(crate) is_charging_online: Vec<bool>,
-
-    // === WARM PATH (attach/detach/info) ===
-    /// Power node this buffer is attached to. `PowerNodeId::NONE` = unattached.
-    pub(crate) node: Vec<PowerNodeId>,
-}
-
-impl ActivePowerBufferArrays {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn add(
-        &mut self,
-        capacity: CompactEnergy,
-        charge_rate: CompactPower,
-    ) -> ActivePowerBufferId {
-        if let Some(reuse_idx) = self.free_list.pop_first() {
-            let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].bumped();
-            self.is_alive.set(idx);
-            self.capacity[idx] = capacity;
-            self.charge[idx] = 0;
-            self.energy_remainder[idx] = 0;
-            self.is_charging_online[idx] = false;
-            self.charge_rate[idx] = charge_rate;
-            self.node[idx] = PowerNodeId::NONE;
-            self.dead_count -= 1;
-            ActivePowerBufferId::new(reuse_idx)
-        } else {
-            let idx = self.capacity.len();
-            self.is_alive.resize(idx + 1);
-            self.is_alive.set(idx);
-            self.generations.push(ActivePowerBufferGeneration::ZERO);
-            self.capacity.push(capacity);
-            self.charge.push(0);
-            self.energy_remainder.push(0);
-            self.is_charging_online.push(false);
-            self.charge_rate.push(charge_rate);
-            self.node.push(PowerNodeId::NONE);
-            ActivePowerBufferId::new(idx as u32)
-        }
-    }
-
-    pub(crate) fn remove(&mut self, id: ActivePowerBufferId) -> bool {
-        self.mark_removed(id)
-    }
-
-    #[cfg(feature = "sanity-check")]
-    pub(crate) fn sanity_check(&self) {
-        let len = self.capacity.len();
-        debug_assert_eq!(self.charge.len(), len);
-        debug_assert_eq!(self.energy_remainder.len(), len);
-        debug_assert_eq!(self.is_charging_online.len(), len);
-        debug_assert_eq!(self.charge_rate.len(), len);
-        debug_assert_eq!(self.node.len(), len);
-        self.sanity_check_tombstone_invariants(len);
-
-        for idx in self.is_alive.iter_set_bits() {
-            debug_assert!(
-                self.charge[idx] <= self.capacity[idx],
-                "active_buffer[{}]: charge={} > capacity={}",
-                idx,
-                self.charge[idx],
-                self.capacity[idx]
-            );
-        }
-    }
-}
-
-impl_tombstoned_arrays!(
-    ActivePowerBufferArrays,
-    ActivePowerBufferId,
-    narrow,
-    u32,
-    generation = ActivePowerBufferGeneration,
-    columns = [
-        capacity,
-        charge_rate,
-        charge,
-        energy_remainder,
-        is_charging_online,
-        node
-    ]
-);
-
 /// Computes a buffer's proportional share of the network pool.
 ///
 /// `charge = pool_level * buffer_capacity / pool_capacity`
@@ -521,7 +402,6 @@ impl World {
     pub(super) fn sanity_check_power(&self) {
         self.energy_buffer_arrays.sanity_check();
         self.passive_consumer_arrays.sanity_check();
-        self.active_power_buffer_arrays.sanity_check();
         self.passive_generator_arrays.sanity_check();
         self.cyclic_generator_arrays.sanity_check();
 
@@ -574,21 +454,9 @@ impl World {
                 }
             }
 
-            // Station charging demand (drone stations consume power while charging)
             // Consumer-agnostic power-buffer charging demand (GH #191)
             for (network_id, demand) in seg.power_buffer_arrays().online_charging_demand() {
                 *expected_online_consumption.entry(network_id).or_default() += demand;
-            }
-        }
-
-        // Active power buffer charging demand
-        for idx in self.active_power_buffer_arrays.is_alive.iter_set_bits() {
-            if self.active_power_buffer_arrays.is_charging_online[idx] {
-                let node_id = self.active_power_buffer_arrays.node[idx];
-                if let Some(network_id) = self.power_node_graph.network_for_node(node_id) {
-                    *expected_online_consumption.entry(network_id).or_default() +=
-                        self.active_power_buffer_arrays.charge_rate[idx] as Power;
-                }
             }
         }
 
@@ -806,28 +674,6 @@ impl World {
             self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
         }
 
-        // Detach active power buffers on this node before removal
-        let active_bufs_on_node = self
-            .node_active_buffers
-            .remove(&node_id)
-            .unwrap_or_default();
-        for &buf_id in &active_bufs_on_node {
-            debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
-            let idx = buf_id.idx();
-            if self.active_power_buffer_arrays.is_charging_online[idx] {
-                if let Some(nid) = network_id
-                    && let Some(net) = self.power_networks.get(nid)
-                {
-                    net.report_consumer_offline(
-                        self.active_power_buffer_arrays.charge_rate[idx] as Power,
-                    );
-                }
-                self.active_power_buffer_arrays.is_charging_online[idx] = false;
-            }
-            self.active_power_buffer_arrays.node[idx] = PowerNodeId::NONE;
-            // Charge is retained locally
-        }
-
         // Detach segment-resident consumer-agnostic power buffers (GH #191)
         // on this node before removal. Charge is retained locally; displaced
         // charging demand is reported offline on each buffer's cached
@@ -988,20 +834,6 @@ impl World {
                     // the network actually changes; no separate
                     // affected_factories collection needed.
                     self.sync_factory_network(factory_ref, Some(new_network));
-                }
-            }
-
-            // Include active buffer charging demand in online_consumption transfer
-            for &node_id in &nodes_in_new {
-                if let Some(buf_ids) = self.node_active_buffers.get(&node_id) {
-                    for &buf_id in buf_ids {
-                        debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
-                        let idx = buf_id.idx();
-                        if self.active_power_buffer_arrays.is_charging_online[idx] {
-                            online_consumption_moving +=
-                                self.active_power_buffer_arrays.charge_rate[idx] as Power;
-                        }
-                    }
                 }
             }
 
@@ -1280,20 +1112,6 @@ impl World {
                     }
                     self.sync_factory_network(factory_ref, Some(result.network_b));
                     affected_factories.push(factory_ref);
-                }
-            }
-
-            // Include active buffer charging demand in online_consumption transfer
-            for &node_id in &nodes_in_new_network {
-                if let Some(buf_ids) = self.node_active_buffers.get(&node_id) {
-                    for &buf_id in buf_ids {
-                        debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
-                        let idx = buf_id.idx();
-                        if self.active_power_buffer_arrays.is_charging_online[idx] {
-                            online_consumption_moving +=
-                                self.active_power_buffer_arrays.charge_rate[idx] as Power;
-                        }
-                    }
                 }
             }
 
@@ -2456,112 +2274,6 @@ impl World {
         })
     }
 
-    // =========================================================================
-    // Active Power Buffer Management
-    // =========================================================================
-
-    /// Creates a new active power buffer.
-    ///
-    /// Starts empty and unattached. Attach to a power node to begin charging.
-    pub fn add_active_power_buffer(
-        &mut self,
-        capacity: CompactEnergy,
-        charge_rate: CompactPower,
-    ) -> ActivePowerBufferId {
-        self.active_power_buffer_arrays.add(capacity, charge_rate)
-    }
-
-    /// Removes an active power buffer. If attached, reports offline first.
-    pub fn remove_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-    ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return Err(ActivePowerBufferError::BufferNotFound(id));
-        }
-        let idx = id.idx();
-        let charge = self.active_power_buffer_arrays.charge[idx];
-        let node_id = self.active_power_buffer_arrays.node[idx];
-
-        if !node_id.is_none() {
-            if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
-                ids.retain(|&b| b != id);
-            }
-            if self.active_power_buffer_arrays.is_charging_online[idx]
-                && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
-                && let Some(net) = self.power_networks.get(network_id)
-            {
-                net.report_consumer_offline(
-                    self.active_power_buffer_arrays.charge_rate[idx] as Power,
-                );
-            }
-        }
-
-        self.active_power_buffer_arrays.remove(id);
-        Ok(charge)
-    }
-
-    /// Attaches an active power buffer to a power node.
-    ///
-    /// The buffer begins charging from the node's network on the next tick.
-    /// Charge is retained from before attachment.
-    pub fn attach_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-        node: PowerNodeId,
-    ) -> Result<(), PowerNodeError> {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return Err(PowerNodeError::EntityNotFound);
-        }
-        let idx = id.idx();
-        if !self.active_power_buffer_arrays.node[idx].is_none() {
-            return Err(PowerNodeError::EntityAlreadyAttached);
-        }
-        self.power_node_graph
-            .network_for_node(node)
-            .ok_or(PowerNodeError::NodeNotFound(node))?;
-
-        self.active_power_buffer_arrays.node[idx] = node;
-        self.node_active_buffers.entry(node).or_default().push(id);
-        // Demand reporting happens in fill_active_power_buffers phase
-        Ok(())
-    }
-
-    /// Detaches an active power buffer from its power node.
-    ///
-    /// The buffer retains its current local charge.
-    pub fn detach_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-    ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return Err(ActivePowerBufferError::BufferNotFound(id));
-        }
-        let idx = id.idx();
-        let node_id = self.active_power_buffer_arrays.node[idx];
-        if node_id.is_none() {
-            return Err(ActivePowerBufferError::NotAttached);
-        }
-        let charge = self.active_power_buffer_arrays.charge[idx];
-
-        self.active_power_buffer_arrays.node[idx] = PowerNodeId::NONE;
-
-        if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
-            ids.retain(|&b| b != id);
-        }
-        if self.active_power_buffer_arrays.is_charging_online[idx] {
-            if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
-                && let Some(net) = self.power_networks.get(network_id)
-            {
-                net.report_consumer_offline(
-                    self.active_power_buffer_arrays.charge_rate[idx] as Power,
-                );
-            }
-            self.active_power_buffer_arrays.is_charging_online[idx] = false;
-        }
-        Ok(charge)
-    }
-
     /// Attaches a segment-resident consumer-agnostic power buffer (GH #191)
     /// to a power node: validates the node against the graph, gates the
     /// caller's generation claim against the buffer's slot sidecar (the
@@ -2648,216 +2360,6 @@ impl World {
             net.report_consumer_offline(displaced.charge_rate as Power);
         }
         Ok(())
-    }
-
-    /// Drains energy from an active power buffer.
-    ///
-    /// Returns `Ok(())` if the full amount was consumed, or
-    /// [`ActivePowerBufferError`] if the buffer is missing or holds less than
-    /// `amount`. This strict variant backs the client/host prediction path;
-    /// the out-of-band combat seam uses
-    /// [`Self::drain_active_power_buffer_best_effort`]. The actual subtraction
-    /// is shared with the best-effort variant (single lookup site).
-    pub fn drain_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-        amount: CompactEnergy,
-    ) -> Result<(), ActivePowerBufferError> {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return Err(ActivePowerBufferError::BufferNotFound(id));
-        }
-        let available = self.active_power_buffer_arrays.charge[id.idx()];
-        if available < amount {
-            return Err(ActivePowerBufferError::InsufficientCharge {
-                available,
-                requested: amount,
-            });
-        }
-        let drained = self.drain_active_power_buffer_best_effort(id, amount);
-        debug_assert_eq!(drained, amount, "guarded by the available >= amount check");
-        Ok(())
-    }
-
-    /// Best-effort, infallible-at-apply drain of an active power buffer:
-    /// debits `min(amount, charge)` and returns the amount actually drained
-    /// (0 for an invalid/tombstoned id — stale-id calls silently no-op).
-    ///
-    /// This is the **out-of-band consumer** seam (a combat turret draining
-    /// its battery, the energy analog of a best-effort `StoragePull`). Unlike
-    /// the strict [`Self::drain_active_power_buffer`] — which the client/host
-    /// prediction path uses and which *fails* on insufficient charge — this
-    /// clamps, making `PowerTopologyOp::DrainActivePowerBuffer` qualify for the
-    /// world-tier `Immediate` apply-latency lane (`factory_server`'s
-    /// `world_batch_floor` §3.1 #4: best-effort / infallible-at-apply). The
-    /// turret reads `active_power_buffer_charge` from its snapshot each tick,
-    /// so a stale over-read merely clamps here rather than erroring.
-    ///
-    /// This does **no** generation check — the wire path uses
-    /// [`Self::drain_active_power_buffer_checked`] for that. Direct callers
-    /// already hold a fresh id.
-    pub fn drain_active_power_buffer_best_effort(
-        &mut self,
-        id: ActivePowerBufferId,
-        amount: CompactEnergy,
-    ) -> CompactEnergy {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return 0;
-        }
-        let idx = id.idx();
-        let drained = amount.min(self.active_power_buffer_arrays.charge[idx]);
-        self.active_power_buffer_arrays.charge[idx] -= drained;
-        drained
-    }
-
-    /// Generation-gated best-effort drain — the apply-time defense for the
-    /// out-of-band combat drain, the world-tier analog of the segment tier's
-    /// station-generation gate.
-    ///
-    /// If `claimed_generation` does not match the live slot generation (the
-    /// buffer was removed and the slot reused by a *new* active power buffer
-    /// between the consumer's read and this apply), the drain is **skipped**
-    /// — it debits nothing and returns 0 — so a stale combat drain never
-    /// touches the new occupant. On a match (or a still-live original) it
-    /// delegates to [`Self::drain_active_power_buffer_best_effort`]. Returns
-    /// the amount actually drained.
-    pub fn drain_active_power_buffer_checked(
-        &mut self,
-        id: ActivePowerBufferId,
-        claimed_generation: u16,
-        amount: CompactEnergy,
-    ) -> CompactEnergy {
-        // `check_tombstoned_generation` folds the liveness check and the
-        // generation comparison; an Err means tombstoned OR reused-with-a-
-        // different-generation. Either way, skip (best-effort, no failure).
-        if crate::world::ref_validation::check_tombstoned_generation(
-            &self.active_power_buffer_arrays,
-            id,
-            id,
-            claimed_generation,
-        )
-        .is_err()
-        {
-            return 0;
-        }
-        self.drain_active_power_buffer_best_effort(id, amount)
-    }
-
-    /// Returns info about an active power buffer.
-    pub fn active_power_buffer_info(
-        &self,
-        id: ActivePowerBufferId,
-    ) -> Option<ActivePowerBufferInfo> {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return None;
-        }
-        let idx = id.idx();
-        let node_id = self.active_power_buffer_arrays.node[idx];
-        let network = node_id
-            .to_option()
-            .and_then(|n| self.power_node_graph.network_for_node(n));
-        let satisfaction = network
-            .and_then(|nid| self.power_networks.get(nid))
-            .map(|n| n.satisfaction())
-            .unwrap_or(0);
-        Some(ActivePowerBufferInfo {
-            capacity: self.active_power_buffer_arrays.capacity[idx],
-            charge_rate: self.active_power_buffer_arrays.charge_rate[idx],
-            charge: self.active_power_buffer_arrays.charge[idx],
-            node: node_id.to_option(),
-            network,
-            satisfaction,
-        })
-    }
-
-    /// Returns the current charge of an active power buffer.
-    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<CompactEnergy> {
-        if !self.active_power_buffer_arrays.is_valid(id) {
-            return None;
-        }
-        Some(self.active_power_buffer_arrays.charge[id.idx()])
-    }
-
-    // =========================================================================
-    // Active Power Buffer Fill Phase
-    // =========================================================================
-
-    /// Fills active power buffers based on network satisfaction ratios.
-    ///
-    /// Uses the same fractional accumulator pattern as `PowerBufferArrays`.
-    /// Reports charging demand online/offline on the power network.
-    ///
-    /// Called once per tick during PHASE 1a of the core tick (see
-    /// `Universe::run_closed_tick_core_pre`), after satisfaction is
-    /// computed but before segment execution.
-    pub(super) fn fill_active_power_buffers(&mut self) {
-        use crate::power::POWER_SCALE;
-        const DIVISOR: u64 = POWER_SCALE;
-
-        // Phase 1: pre-collect (idx, network_id, satisfaction) with immutable borrows
-        let arrays = &self.active_power_buffer_arrays;
-        let graph = &self.power_node_graph;
-        let nets = &self.power_networks;
-
-        let buffer_networks: Vec<(usize, PowerNetworkId, u64)> = arrays
-            .is_alive
-            .iter_set_bits()
-            .filter_map(|idx| {
-                let node_id = arrays.node[idx];
-                if node_id.is_none() {
-                    return None;
-                }
-                let network_id = graph.network_for_node(node_id)?;
-                let satisfaction = nets.get(network_id).map(|n| n.satisfaction()).unwrap_or(0);
-                Some((idx, network_id, satisfaction))
-            })
-            .collect();
-
-        // Phase 2: charge buffers (mutable access to arrays only)
-        // Collect demand transitions to apply after to avoid borrow conflict
-        let mut demand_changes: Vec<(PowerNetworkId, Power, bool)> = Vec::new();
-        let arrays = &mut self.active_power_buffer_arrays;
-
-        for (idx, network_id, satisfaction) in buffer_networks {
-            // Demand is decided by fullness at the START of the tick, BEFORE
-            // charging: a buffer below capacity is drawing from the network
-            // this tick (it loads the grid at consumer priority), so it must
-            // report charge demand — even if its `charge_rate` tops it back off
-            // within the tick. Deciding on the POST-charge level instead would
-            // let a buffer drained ≤ charge_rate/tick refill silently and never
-            // load the network ("free" charge), under-accounting consumption.
-            let was_full = arrays.charge[idx] >= arrays.capacity[idx];
-
-            // Charge based on satisfaction (same formula as PowerBufferArrays)
-            if satisfaction > 0 {
-                let energy_scaled = arrays.charge_rate[idx] as u64 * satisfaction;
-                let accum = arrays.energy_remainder[idx] as u64 + energy_scaled;
-                let add_amount = accum / DIVISOR;
-                arrays.energy_remainder[idx] = (accum % DIVISOR) as PowerRemainder;
-                let new_charge =
-                    (arrays.charge[idx] as u64 + add_amount).min(arrays.capacity[idx] as u64);
-                arrays.charge[idx] = new_charge as CompactEnergy;
-            }
-
-            // Report demand transitions off the pre-charge fullness.
-            if !was_full && !arrays.is_charging_online[idx] {
-                demand_changes.push((network_id, arrays.charge_rate[idx] as Power, true));
-                arrays.is_charging_online[idx] = true;
-            } else if was_full && arrays.is_charging_online[idx] {
-                demand_changes.push((network_id, arrays.charge_rate[idx] as Power, false));
-                arrays.is_charging_online[idx] = false;
-            }
-        }
-
-        // Phase 3: apply demand transitions to power networks
-        for (network_id, rate, online) in demand_changes {
-            if let Some(net) = self.power_networks.get(network_id) {
-                if online {
-                    net.report_consumer_online(rate);
-                } else {
-                    net.report_consumer_offline(rate);
-                }
-            }
-        }
     }
 
     // =========================================================================
@@ -3020,18 +2522,6 @@ mod compact_tail_tests {
         let ids: Vec<_> = (0..10)
             .map(|i| arr.add(PowerCycleId(0), i as CompactPower, PowerNodeId::NONE))
             .collect();
-        for id in ids.iter().skip(5) {
-            arr.remove(*id);
-        }
-        arr.compact_tail();
-        assert_eq!(arr.generations().len(), 5);
-        assert_eq!(arr.dead_count(), 0);
-    }
-
-    #[test]
-    fn active_power_buffer_compact_tail_drops_trailing_dead_slots() {
-        let mut arr = ActivePowerBufferArrays::new();
-        let ids: Vec<_> = (0..10).map(|i| arr.add(1000, i as CompactPower)).collect();
         for id in ids.iter().skip(5) {
             arr.remove(*id);
         }

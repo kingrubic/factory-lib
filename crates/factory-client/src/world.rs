@@ -26,15 +26,14 @@ use factory_core::world::mutation::{CommitFailures, CommitResult, SegmentMutatio
 use factory_core::world::segment::Segment;
 use factory_core::world::{AddSegmentError, Universe, WorldMut, WorldRef};
 use factory_types::{
-    ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
-    FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume,
-    PassiveFluidSourceId, PowerBufferId, PowerBufferRef, RouterId, RouterRef, SegmentId, StationId,
-    StationRef, StorageId, StorageRef, WorldId,
+    BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId,
+    FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, PassiveFluidSourceId,
+    PowerBufferId, PowerBufferRef, RouterId, RouterRef, SegmentId, StationId, StationRef,
+    StorageId, StorageRef, WorldId,
 };
 
 use std::collections::HashMap;
 
-use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::entity_cache::EntityCache;
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
@@ -659,9 +658,6 @@ impl<'a> ClientWorldMut<'a> {
 /// Cross-world refs (factory refs whose segment belongs to a different world)
 /// are silently skipped by the facade, matching the convention documented on
 /// the `ObservationMut` type.
-///
-/// Active power buffer ids are world-scoped through the enclosing
-/// [`ObservationMut`]'s `world_id`, not carried on the id itself.
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ObservationSet {
@@ -672,9 +668,6 @@ pub struct ObservationSet {
     /// world are skipped silently. Belt sync is gated on observation — belts
     /// in segments with an empty observed list are not cached at all.
     pub belts: Vec<BeltRef>,
-    /// Active power buffers to observe this frame. Scoped to the
-    /// [`ObservationMut`]'s world.
-    pub active_power_buffers: Vec<ActivePowerBufferId>,
     /// Fluid tanks to observe this frame. Observation is stored verbatim
     /// (not pre-resolved to a fluid network) so pipe splits/merges that
     /// reassign a tank's network don't strand the observation — the tank
@@ -726,14 +719,6 @@ impl ObservationSet {
         }
     }
 
-    /// Creates a set containing only the given active power buffers.
-    pub fn with_active_power_buffers(active_power_buffers: Vec<ActivePowerBufferId>) -> Self {
-        Self {
-            active_power_buffers,
-            ..Self::default()
-        }
-    }
-
     /// Creates a set containing only the given fluid tanks.
     pub fn with_fluid_tanks(fluid_tanks: Vec<FluidTankRef>) -> Self {
         Self {
@@ -778,7 +763,6 @@ impl ObservationSet {
     pub fn clear(&mut self) {
         self.factories.clear();
         self.belts.clear();
-        self.active_power_buffers.clear();
         self.fluid_tanks.clear();
         self.stations.clear();
         self.routers.clear();
@@ -790,7 +774,6 @@ impl ObservationSet {
     pub fn is_empty(&self) -> bool {
         self.factories.is_empty()
             && self.belts.is_empty()
-            && self.active_power_buffers.is_empty()
             && self.fluid_tanks.is_empty()
             && self.stations.is_empty()
             && self.routers.is_empty()
@@ -882,22 +865,6 @@ impl<'a> ObservationRef<'a> {
             return None;
         }
         self.services.fluid_buffer_cache(segment)
-    }
-
-    /// Returns the active power buffer cache for this world, or `None` if no
-    /// APB has been observed in this world yet (the cache is created lazily).
-    pub fn active_power_buffer_cache(
-        &self,
-    ) -> Option<&EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
-        self.services.active_power_buffer_cache(self.world_id)
-    }
-
-    /// Returns the list of observed active power buffer ids for this world,
-    /// or `None` if no APB cache has been created for this world yet.
-    pub fn observed_active_power_buffers(&self) -> Option<&[ActivePowerBufferId]> {
-        self.services
-            .active_power_buffer_cache(self.world_id)
-            .map(|c| c.observed())
     }
 
     /// Returns the fluid network pool cache for this world, or `None` if no
@@ -1316,48 +1283,6 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Active power buffer observation (world-scoped).
-    //
-    // APB ids are globally unique (`u32`) but the underlying cache partitions
-    // by `WorldId` — so observing an APB through a world-B facade observes it
-    // in world B's cache only. If the APB isn't actually hosted by this world,
-    // the next `sync_*` simply removes the unresolved entry, preventing
-    // cross-world observation leaks.
-    // -------------------------------------------------------------------------
-
-    /// Replaces the observed APB set for this world and immediately syncs
-    /// cache entries from universe state.
-    pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
-        self.services
-            .set_observed_active_power_buffers(self.world_id, ids);
-        let tick = self.universe.current_tick();
-        self.services
-            .sync_active_power_buffers(self.universe, self.world_id, tick);
-    }
-
-    /// Adds a single APB to this world's observation set and immediately syncs
-    /// the cache entry from universe state.
-    pub fn observe_active_power_buffer(&mut self, id: ActivePowerBufferId) {
-        self.services.observe_active_power_buffer(self.world_id, id);
-        let tick = self.universe.current_tick();
-        self.services
-            .sync_single_active_power_buffer(self.world_id, id, self.universe, tick);
-    }
-
-    /// Removes an APB from this world's observation set. Cache entry is kept
-    /// until the next cleanup sweep to avoid HashMap churn.
-    pub fn unobserve_active_power_buffer(&mut self, id: ActivePowerBufferId) {
-        self.services
-            .unobserve_active_power_buffer(self.world_id, id);
-    }
-
-    /// Cleans up stale entries from the APB cache for this world.
-    pub fn cleanup_active_power_buffer_cache(&mut self) {
-        self.services
-            .cleanup_active_power_buffer_cache(self.world_id);
-    }
-
-    // -------------------------------------------------------------------------
     // Fluid tank observation.
     //
     // Observation is keyed by FluidTankRef (authoritative game handle); the
@@ -1415,14 +1340,6 @@ impl<'a> ObservationMut<'a> {
     // `extend_observation` is additive. `clear_observation` drops everything.
     // Cross-world refs are silently skipped.
     // -------------------------------------------------------------------------
-
-    /// Returns `true` if this world already has an APB cache partition (i.e.
-    /// has observed at least one APB at some point since creation).
-    fn has_apb_cache(&self) -> bool {
-        self.services
-            .active_power_buffer_cache(self.world_id)
-            .is_some()
-    }
 
     /// Returns `true` if this world already has a fluid network pool cache.
     fn has_fluid_network_pool_cache(&self) -> bool {
@@ -1600,13 +1517,8 @@ impl<'a> ObservationMut<'a> {
                 .sync_observed_power_buffers(self.universe, seg);
         }
 
-        // APBs. Skip when the set is empty and no cache exists yet, so a
-        // factories-only renderer doesn't materialize an empty APB partition.
-        if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
-            self.set_observed_active_power_buffers(&set.active_power_buffers);
-        }
-
-        // Fluid tanks. Same empty-partition guard as APBs.
+        // Fluid tanks. Skip when the set is empty and no cache exists yet, so
+        // a factories-only renderer doesn't materialize an empty partition.
         if !set.fluid_tanks.is_empty() || self.has_fluid_network_pool_cache() {
             self.set_observed_fluid_tanks(&set.fluid_tanks);
         }
@@ -1618,8 +1530,7 @@ impl<'a> ObservationMut<'a> {
     pub fn extend_observation(&mut self, set: &ObservationSet) {
         for &fref in &set.factories {
             // Route through `self.observe_factory` so the `contains_segment`
-            // + cache-sync pair stays in one place; factory and APB paths
-            // are symmetric here.
+            // + cache-sync pair stays in one place.
             self.observe_factory(fref.segment, fref.local);
         }
         for &bref in &set.belts {
@@ -1636,9 +1547,6 @@ impl<'a> ObservationMut<'a> {
         }
         for &pref in &set.power_buffers {
             self.observe_power_buffer(pref.segment, pref.local);
-        }
-        for &apb_id in &set.active_power_buffers {
-            self.observe_active_power_buffer(apb_id);
         }
         // Tanks: register all, then sync ONCE. `observe_fluid_tank` eagerly
         // syncs (which walks every observed tank); calling it in a loop is
@@ -1709,13 +1617,8 @@ impl<'a> ObservationMut<'a> {
         for seg in power_buffer_segments {
             self.services.set_observed_power_buffers(seg, &[]);
         }
-        // Only touch the APB cache if one exists — don't materialize an
-        // empty partition for worlds that never observed APBs.
-        if self.has_apb_cache() {
-            self.services
-                .set_observed_active_power_buffers(self.world_id, &[]);
-        }
-        // Same guard for the fluid tank cache.
+        // Only touch the fluid tank cache if one exists — don't materialize
+        // an empty partition for worlds that never observed tanks.
         if self.has_fluid_network_pool_cache() {
             self.services.set_observed_fluid_tanks(self.world_id, &[]);
             let tick = self.universe.current_tick();

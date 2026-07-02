@@ -14,12 +14,12 @@
 //! infrastructure for tracking which entities are observed and managing their
 //! cached entries.
 //!
-//! Per-entry sync glue is dispatched via the [`SyncFromSegment`] /
-//! [`SyncFromWorldRef`] traits — each entry type implements one (or both),
-//! and [`EntityCache::sync_from_segment`] / [`EntityCache::sync_from_world_ref`]
-//! iterate the observed set calling the trait method for each id, pruning
-//! ones that signal `false`. Parallel [`EntityCache::sync_dirty_from_segment`]
-//! / [`EntityCache::sync_dirty_from_world_ref`] consume only the `dirty`
+//! Per-entry sync glue is dispatched via the [`SyncFromSegment`] trait —
+//! each entry type implements it,
+//! and [`EntityCache::sync_from_segment`]
+//! iterates the observed set calling the trait method for each id, pruning
+//! ones that signal `false`. The parallel [`EntityCache::sync_dirty_from_segment`]
+//! consumes only the `dirty`
 //! sidecar — populated by [`EntityCache::mark_dirty`] from sim-side dirty
 //! signals — for caches whose entries are mostly idle between mutations.
 
@@ -27,7 +27,6 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use factory_core::logistics::SlotLimitConfigRegistry;
-use factory_core::world::WorldRef;
 use factory_core::world::segment::Segment;
 use factory_drone::SegmentSpatialState;
 use factory_types::Ticks;
@@ -48,12 +47,6 @@ impl EntityId for factory_types::FactoryId {
 impl EntityId for factory_types::BeltId {
     fn idx(&self) -> usize {
         (*self).idx()
-    }
-}
-
-impl EntityId for factory_types::ActivePowerBufferId {
-    fn idx(&self) -> usize {
-        self.0 as usize
     }
 }
 
@@ -116,15 +109,6 @@ pub trait SyncFromSegmentAndSpatial {
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) -> bool;
-}
-
-/// Per-entry sync glue for cache entries whose authoritative source is a
-/// world-scoped [`WorldRef`]. Implemented by per-world cache entries (e.g.
-/// active power buffer). Return `false` to signal that `id` is gone from the
-/// world — the cache will prune both the entry and the observation slot.
-pub trait SyncFromWorldRef {
-    type Id: EntityId;
-    fn sync_from_world_ref(&mut self, id: Self::Id, world: &WorldRef<'_>, tick: Ticks) -> bool;
 }
 
 /// Container for observed entities and their cached states.
@@ -462,44 +446,6 @@ where
         self.sync_dirty_with(|id, entry| {
             entry.sync_from_segment_and_spatial(id, segment, spatial, slot_limit_registry, tick)
         });
-    }
-}
-
-impl<Id, Entry> EntityCache<Id, Entry>
-where
-    Id: EntityId,
-    Entry: Default + SyncFromWorldRef<Id = Id>,
-{
-    /// World-source sibling of [`EntityCache::sync_from_segment`]. Iterates
-    /// observed ids, dispatches to [`SyncFromWorldRef::sync_from_world_ref`],
-    /// prunes on `false`. Same disjoint-borrow shape; allocation-free in the
-    /// steady state.
-    pub fn sync_from_world_ref(&mut self, world: &WorldRef<'_>, tick: Ticks) {
-        let Self {
-            observed, entries, ..
-        } = self;
-        let mut prune: Vec<Id> = Vec::new();
-        for &id in observed.iter() {
-            let entry = entries.entry(id).or_default();
-            if !entry.sync_from_world_ref(id, world, tick) {
-                prune.push(id);
-            }
-        }
-        if !prune.is_empty() {
-            for id in &prune {
-                entries.remove(id);
-            }
-            // See `sync_from_segment` — prune is sorted, retain keeps
-            // entries and observed in sync, no needs_cleanup change.
-            observed.retain(|id| prune.binary_search(id).is_err());
-        }
-    }
-
-    /// World-source sibling of [`EntityCache::sync_dirty_from_segment`].
-    /// Drains the dirty set and syncs only those entries; same
-    /// prune-on-`false` contract as the iterate-all driver.
-    pub fn sync_dirty_from_world_ref(&mut self, world: &WorldRef<'_>, tick: Ticks) {
-        self.sync_dirty_with(|id, entry| entry.sync_from_world_ref(id, world, tick));
     }
 }
 

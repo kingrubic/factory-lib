@@ -20,8 +20,8 @@ use factory_types::{Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 
 pub use factory_core::world::{
-    ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
+    EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef, PowerIdKind, PowerNodeIdRef,
+    PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 
 // =============================================================================

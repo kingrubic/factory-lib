@@ -21,9 +21,8 @@
 //! crate-hop.
 
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, EnergyBufferId, PassiveConsumerId,
-    PassiveGeneratorId, PowerBufferId, PowerNodeId, PowerNodeRef, PoweredEntityId, SegmentId,
-    WorldId,
+    CompactEnergy, CompactPower, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId,
+    PowerBufferId, PowerNodeId, PowerNodeRef, PoweredEntityId, SegmentId, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -71,16 +70,6 @@ pub enum EnergyBufferIdRef {
 pub enum PassiveConsumerIdRef {
     External {
         id: PassiveConsumerId,
-        generation: u16,
-    },
-    PendingInBatch(u16),
-}
-
-/// Wire reference to an active power buffer.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActivePowerBufferIdRef {
-    External {
-        id: ActivePowerBufferId,
         generation: u16,
     },
     PendingInBatch(u16),
@@ -222,28 +211,6 @@ pub enum PowerTopologyOp {
     },
 
     // -------------------------------------------------------------------------
-    // Active power buffer lifecycle + attachment + drain.
-    // -------------------------------------------------------------------------
-    AddActivePowerBuffer {
-        capacity: CompactEnergy,
-        charge_rate: CompactPower,
-    },
-    RemoveActivePowerBuffer {
-        id: ActivePowerBufferIdRef,
-    },
-    AttachActivePowerBuffer {
-        id: ActivePowerBufferIdRef,
-        node: PowerNodeIdRef,
-    },
-    DetachActivePowerBuffer {
-        id: ActivePowerBufferIdRef,
-    },
-    DrainActivePowerBuffer {
-        id: ActivePowerBufferIdRef,
-        amount: CompactEnergy,
-    },
-
-    // -------------------------------------------------------------------------
     // Segment-resident consumer-agnostic power buffer attachment (GH #191).
     // Lifecycle (`Add`/`Remove`) and the best-effort drain are **segment**
     // ops (`SegmentOp::{AddPowerBuffer, RemovePowerBuffer,
@@ -264,47 +231,13 @@ pub enum PowerTopologyOp {
     },
 }
 
-impl PowerTopologyOp {
-    /// Classify this world-tier op into its apply-latency lane — the
-    /// world-power-topology sibling of
-    /// [`SegmentOp::latency_class`](crate::world::SegmentOp::latency_class).
-    ///
-    /// Only [`PowerTopologyOp::DrainActivePowerBuffer`] is
-    /// [`LatencyClass::Immediate`](crate::world::LatencyClass): it is the combat out-of-band consumer's
-    /// energy debit (draining a turret's **active power buffer**), and it
-    /// satisfies the §3.1 checklist — not cancellable, invalidates no
-    /// in-flight effect (a clamped charge subtract, never a retype/remove of
-    /// the buffer), reserves nothing, and is best-effort / infallible-at-apply
-    /// (the wire apply uses
-    /// [`drain_active_power_buffer_best_effort`](crate::world::World::drain_active_power_buffer_best_effort)).
-    ///
-    /// **ABA safety.** If a buffer slot is removed and reused by a *new* active
-    /// power buffer between the consumer's read and the drain's apply, the
-    /// drain must not hit the new occupant. This is closed at apply time by
-    /// `drain_active_power_buffer_checked` (used by the wire apply for an
-    /// `External` ref): it compares the ref's generation against the live slot
-    /// generation and **skips** the debit on a mismatch — the world-tier analog
-    /// of the segment tier's station-generation gate, needed here because
-    /// `resolve_apb` resolves by index alone. Best-effort clamping is a second
-    /// line of defense: a freshly-`Add`ed buffer starts at `charge = 0` (it is
-    /// filled only later, in the core tick's `fill_active_power_buffers`, after
-    /// the pre-tick mutation apply), so even an ungated same-tick reuse would
-    /// debit 0. No generation gate runs on the *scheduling* path for either
-    /// origin (the `validate_power_topology_ops` ingress validator is the
-    /// embedder's pre-submit tool, not on the server accept/apply pipeline) —
-    /// the gate is purely apply-time.
-    ///
-    /// Every **topology** op (add/remove/attach/detach a buffer, connect /
-    /// disconnect nodes, …) restructures the network and stays `Scheduled`
-    /// (the conservative default).
-    pub fn latency_class(&self) -> crate::world::LatencyClass {
-        use crate::world::LatencyClass;
-        match self {
-            PowerTopologyOp::DrainActivePowerBuffer { .. } => LatencyClass::Immediate,
-            _ => LatencyClass::Scheduled,
-        }
-    }
-}
+// Note: `PowerTopologyOp` has no `latency_class` — every world-tier op is
+// `Scheduled` (restructures the network; the conservative default). The
+// world tier's `Immediate` lane retired with its only op
+// (`DrainActivePowerBuffer`, GH #191 P2b: the combat battery drain moved to
+// the segment tier's `SegmentOp::DrainPowerBuffer`). A future world-tier
+// `Immediate` op re-derives its lane from the §3.1 checklist in
+// `docs/claude/out-of-band-consumers.md`.
 
 // =============================================================================
 // World-scope op family wrapper
@@ -361,7 +294,6 @@ pub struct WorldIdMappings {
     pub passive_generators: Vec<(u16, PassiveGeneratorId, u16)>,
     pub energy_buffers: Vec<(u16, EnergyBufferId, u16)>,
     pub passive_consumers: Vec<(u16, PassiveConsumerId, u16)>,
-    pub active_power_buffers: Vec<(u16, ActivePowerBufferId, u16)>,
 }
 
 // =============================================================================
@@ -380,7 +312,6 @@ pub enum PowerIdKind {
     PassiveGenerator,
     EnergyBuffer,
     PassiveConsumer,
-    ActivePowerBuffer,
 }
 
 /// Categories of power-topology rejection errors.

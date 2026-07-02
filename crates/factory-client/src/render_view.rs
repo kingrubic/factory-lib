@@ -14,11 +14,9 @@ use factory_core::drone::StationInfo;
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
 use factory_types::{
-    ActivePowerBufferId, FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, StationId,
-    StorageId, WorldId,
+    FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, StationId, StorageId, WorldId,
 };
 
-use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::entity_cache::EntityCache;
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
@@ -94,14 +92,6 @@ impl<'a> RenderView<'a> {
         self.services.fluid_buffer_cache(segment)
     }
 
-    /// Per-world active-power-buffer cache.
-    pub fn active_power_buffer_cache(
-        &self,
-        world: WorldId,
-    ) -> Option<&EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
-        self.services.active_power_buffer_cache(world)
-    }
-
     /// Per-world fluid-network-pool cache.
     pub fn fluid_network_pool_cache(&self, world: WorldId) -> Option<&FluidNetworkPoolCache> {
         self.services.fluid_network_pool_cache(world)
@@ -168,11 +158,9 @@ impl<'a> RenderView<'a> {
         self.services.storage_cache(segment)
     }
 
-    /// Per-segment power-buffer cache (GH #191 P2a): charge/capacity with
+    /// Per-segment power-buffer cache (GH #191): charge/capacity with
     /// sub-tick fill interpolation for observed segment power buffers — a
-    /// combat battery's charge bar. The segment-tier sibling of
-    /// [`Self::active_power_buffer_cache`] (which GH #191 P2b retires with
-    /// the world-tier entity).
+    /// combat battery's charge bar.
     pub fn power_buffer_cache(
         &self,
         segment: SegmentId,

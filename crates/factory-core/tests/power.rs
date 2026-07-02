@@ -7,7 +7,6 @@
 mod common;
 
 mod power {
-    mod active_power_buffer;
     mod energy_buffers;
     mod fuel_bootstrap;
     mod node_graph_tests;

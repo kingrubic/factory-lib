@@ -68,16 +68,15 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_spatial::WorldCoords;
 use factory_types::{
-    ActivePowerBufferId, CyclicGeneratorId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId,
-    PowerBufferRef, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
+    CyclicGeneratorId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef,
+    PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
 use super::power_api::{
-    ActivePowerBufferArrays, CyclicGeneratorArrays, EnergyBufferArrays, PassiveConsumerArrays,
-    PassiveGeneratorArrays,
+    CyclicGeneratorArrays, EnergyBufferArrays, PassiveConsumerArrays, PassiveGeneratorArrays,
 };
 use super::segment::Segment;
 
@@ -112,9 +111,6 @@ pub struct WorldSnapshot {
     pub(crate) passive_consumer_arrays: PassiveConsumerArrays,
     pub(crate) node_passive_consumers: BTreeMap<PowerNodeId, Vec<PassiveConsumerId>>,
 
-    /// Active power buffer SoA arrays.
-    pub(crate) active_power_buffer_arrays: ActivePowerBufferArrays,
-    pub(crate) node_active_buffers: BTreeMap<PowerNodeId, Vec<ActivePowerBufferId>>,
     /// Node index for the segment-resident consumer-agnostic power buffers
     /// (GH #191). The SoA rows themselves ride each `Segment`'s archive.
     pub(crate) node_segment_power_buffers: BTreeMap<PowerNodeId, Vec<PowerBufferRef>>,
@@ -751,7 +747,18 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   (`GhostOp::PlaceConstructionDepot` carries a `PowerSourceWireRef`);
 //   `factory_protocol::PROTOCOL_VERSION` unchanged (no core wire change —
 //   #211 claims 44).
-pub const SAVE_VERSION: u32 = 38;
+// - `39`: GH #191 P2b — the world-tier active-power-buffer entity family
+//   retires (it had zero consumers after P2a). `WorldSnapshot` loses the
+//   `active_power_buffer_arrays: ActivePowerBufferArrays` row and the
+//   `node_active_buffers` node index; the types themselves are deleted.
+//   `factory_protocol::PROTOCOL_VERSION 43 → 44` bumps in parallel (the
+//   `PowerTopologyOp::{Add,Remove,Attach,Detach,Drain}ActivePowerBuffer`
+//   wire family + `ActivePowerBufferIdRef` + `WorldIdMappings.
+//   active_power_buffers` + `PowerIdKind::ActivePowerBuffer` are deleted;
+//   `PowerTopologyOp` rides the resync `WorldSnapshotBundle`'s pending
+//   mutations). `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
+//   unchanged (no spatial payload). #211 now claims 45.
+pub const SAVE_VERSION: u32 = 39;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

@@ -669,7 +669,7 @@ impl ConcurrentNetworkedClient {
     /// ```ignore
     /// client.with_observation(world, |obs| {
     ///     obs.observe_factory(seg, fid);
-    ///     obs.set_observed_active_power_buffers(&apb_ids);
+    ///     obs.set_observed_power_buffers(seg, &buffer_ids);
     /// });
     /// ```
     pub fn with_observation<F, R>(&self, world: WorldId, f: F) -> Option<R>

@@ -22,11 +22,11 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_spatial::{WorldCoords, WorldGeometry};
 use factory_types::{
-    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
-    FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId,
-    PassiveGeneratorId, PowerBufferRef, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
-    PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StorageRef, Ticks, WorldId,
+    BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, FactoryId, FactoryRef,
+    FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef,
+    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -201,10 +201,8 @@ pub struct World {
     pub(super) node_buffers: BTreeMap<PowerNodeId, Vec<EnergyBufferId>>,
     pub(super) passive_consumer_arrays: super::power_api::PassiveConsumerArrays,
     pub(super) node_passive_consumers: BTreeMap<PowerNodeId, Vec<PassiveConsumerId>>,
-    pub(super) active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays,
-    pub(super) node_active_buffers: BTreeMap<PowerNodeId, Vec<ActivePowerBufferId>>,
     /// Node index for the segment-resident consumer-agnostic power buffers
-    /// (GH #191) — the `node_active_buffers` twin, keyed to cross-segment
+    /// (GH #191) — the `node_buffers` sibling, keyed to cross-segment
     /// refs because the SoA rows live on segments. Maintained at
     /// attach/detach/node-removal + the segment-batch remove sweep; consumed
     /// by the network-split component walk.
@@ -232,8 +230,6 @@ impl World {
             node_buffers: BTreeMap::new(),
             passive_consumer_arrays: super::power_api::PassiveConsumerArrays::new(),
             node_passive_consumers: BTreeMap::new(),
-            active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays::new(),
-            node_active_buffers: BTreeMap::new(),
             node_segment_power_buffers: BTreeMap::new(),
             passive_generator_arrays: super::power_api::PassiveGeneratorArrays::new(),
             node_passive_generators: BTreeMap::new(),
@@ -297,8 +293,6 @@ impl World {
             node_buffers: self.node_buffers.clone(),
             passive_consumer_arrays: self.passive_consumer_arrays.clone(),
             node_passive_consumers: self.node_passive_consumers.clone(),
-            active_power_buffer_arrays: self.active_power_buffer_arrays.clone(),
-            node_active_buffers: self.node_active_buffers.clone(),
             node_segment_power_buffers: self.node_segment_power_buffers.clone(),
             passive_generator_arrays: self.passive_generator_arrays.clone(),
             node_passive_generators: self.node_passive_generators.clone(),
@@ -1426,32 +1420,6 @@ impl Universe {
         )
     }
 
-    /// Validates an external `ActivePowerBufferId` against the per-slot
-    /// generation sidecar in `Universe.active_power_buffer_arrays`. See
-    /// `Self::validate_energy_buffer_ref` (private sibling) for the shape
-    /// and error semantics.
-    ///
-    /// `pub` (like [`Self::validate_station_ref`]): consumer-tier wire
-    /// ingress that links a buffer by generation-stamped ref validates here
-    /// (e.g. the drone tier's construction-depot power foot).
-    pub fn validate_active_power_buffer_ref(
-        &self,
-        world: WorldId,
-        id: ActivePowerBufferId,
-        claimed_generation: u16,
-    ) -> Result<(), super::ref_validation::StaleRefError<ActivePowerBufferId>> {
-        use super::ref_validation::check_tombstoned_generation;
-        check_tombstoned_generation(
-            &self
-                .world_data(world)
-                .expect("world not found")
-                .active_power_buffer_arrays,
-            id,
-            id,
-            claimed_generation,
-        )
-    }
-
     /// Validates an external `PassiveGeneratorId` against the per-slot
     /// generation sidecar in `Universe.passive_generator_arrays`. See
     /// [`Self::validate_energy_buffer_ref`] for the shape and error
@@ -2441,18 +2409,7 @@ impl Universe {
                 dw.update_power_networks(any_cycle_changed, current_tick, pool);
 
                 dw.wake_and_collect_power_changes();
-            }
-        }
 
-        // =====================================================================
-        // PHASE 1a: Fill Active Power Buffers (per world)
-        // =====================================================================
-        {
-            for (_, dw) in self.worlds.iter_mut() {
-                if dw.active_power_buffer_arrays.alive_count() > 0 {
-                    let _span = info_span!("fill_active_power_buffers").entered();
-                    dw.fill_active_power_buffers();
-                }
                 dw.sanity_check_power();
             }
         }
@@ -2977,8 +2934,6 @@ impl Universe {
         world.node_buffers = world_snapshot.node_buffers;
         world.passive_consumer_arrays = world_snapshot.passive_consumer_arrays;
         world.node_passive_consumers = world_snapshot.node_passive_consumers;
-        world.active_power_buffer_arrays = world_snapshot.active_power_buffer_arrays;
-        world.node_active_buffers = world_snapshot.node_active_buffers;
         world.node_segment_power_buffers = world_snapshot.node_segment_power_buffers;
         world.passive_generator_arrays = world_snapshot.passive_generator_arrays;
         world.node_passive_generators = world_snapshot.node_passive_generators;
@@ -3044,8 +2999,6 @@ impl Universe {
             world.node_buffers = world_snapshot.node_buffers;
             world.passive_consumer_arrays = world_snapshot.passive_consumer_arrays;
             world.node_passive_consumers = world_snapshot.node_passive_consumers;
-            world.active_power_buffer_arrays = world_snapshot.active_power_buffer_arrays;
-            world.node_active_buffers = world_snapshot.node_active_buffers;
             world.node_segment_power_buffers = world_snapshot.node_segment_power_buffers;
             world.passive_generator_arrays = world_snapshot.passive_generator_arrays;
             world.node_passive_generators = world_snapshot.node_passive_generators;
@@ -4749,10 +4702,7 @@ mod world_power_sidecar_tests {
     use super::*;
     use crate::power::PowerCycle;
     use crate::world::ref_validation::StaleRefError;
-    use factory_types::{
-        ActivePowerBufferId, CyclicGeneratorId, EnergyBufferId, PassiveConsumerId,
-        PassiveGeneratorId,
-    };
+    use factory_types::{CyclicGeneratorId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId};
 
     // -------------------------------------------------------------------
     // EnergyBufferId
@@ -5004,59 +4954,6 @@ mod world_power_sidecar_tests {
     }
 
     // -------------------------------------------------------------------
-    // ActivePowerBufferId
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn active_power_buffer_slot_reuse_bumps_generation() {
-        let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial::WorldCoords::default());
-        let id0 = universe
-            .world_mut(world)
-            .unwrap()
-            .add_active_power_buffer(1_000, 100);
-        universe
-            .world_mut(world)
-            .unwrap()
-            .remove_active_power_buffer(id0)
-            .unwrap();
-        let id1 = universe
-            .world_mut(world)
-            .unwrap()
-            .add_active_power_buffer(2_000, 200);
-        assert_eq!(id1.idx(), id0.idx());
-        assert_eq!(
-            universe
-                .world_data(WorldId(0))
-                .unwrap()
-                .active_power_buffer_arrays
-                .generation(id1.idx())
-                .map(u16::from),
-            Some(1)
-        );
-        assert!(matches!(
-            universe
-                .validate_active_power_buffer_ref(world, id0, 0)
-                .unwrap_err(),
-            StaleRefError::Mismatch { .. }
-        ));
-        universe
-            .validate_active_power_buffer_ref(world, id1, 1)
-            .unwrap();
-    }
-
-    #[test]
-    fn active_power_buffer_validate_rejects_out_of_range_slot() {
-        let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial::WorldCoords::default());
-        let bogus = ActivePowerBufferId::new(5);
-        let err = universe
-            .validate_active_power_buffer_ref(world, bogus, 0)
-            .unwrap_err();
-        assert!(matches!(err, StaleRefError::NotFound { .. }));
-    }
-
-    // -------------------------------------------------------------------
     // Id size sanity checks
     // -------------------------------------------------------------------
 
@@ -5065,7 +4962,6 @@ mod world_power_sidecar_tests {
         // Universe-level power ids are u32-indexed (no generation field).
         assert_eq!(core::mem::size_of::<EnergyBufferId>(), 4);
         assert_eq!(core::mem::size_of::<PassiveConsumerId>(), 4);
-        assert_eq!(core::mem::size_of::<ActivePowerBufferId>(), 4);
         assert_eq!(core::mem::size_of::<PassiveGeneratorId>(), 4);
         assert_eq!(core::mem::size_of::<CyclicGeneratorId>(), 4);
     }

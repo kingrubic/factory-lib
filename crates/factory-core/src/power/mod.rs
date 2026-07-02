@@ -26,9 +26,8 @@ pub use node_graph::{
 pub use power_buffer::{DisplacedNetwork, PowerBufferArrays};
 
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef,
-    PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
-    WorldId,
+    CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef, PassiveConsumerId,
+    PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, WorldId,
 };
 
 /// Error types for energy buffer operations.
@@ -125,40 +124,6 @@ impl std::fmt::Display for PassiveGeneratorError {
 
 impl std::error::Error for PassiveGeneratorError {}
 
-/// Error types for active power buffer operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActivePowerBufferError {
-    /// The buffer ID does not exist.
-    BufferNotFound(ActivePowerBufferId),
-    /// The buffer is not attached to any power node.
-    NotAttached,
-    /// Insufficient charge to drain the requested amount.
-    InsufficientCharge {
-        available: CompactEnergy,
-        requested: CompactEnergy,
-    },
-}
-
-impl std::fmt::Display for ActivePowerBufferError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BufferNotFound(id) => write!(f, "active power buffer {:?} not found", id),
-            Self::NotAttached => {
-                write!(f, "active power buffer is not attached to any power node")
-            }
-            Self::InsufficientCharge {
-                available,
-                requested,
-            } => write!(
-                f,
-                "insufficient charge: {available} available, {requested} requested"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ActivePowerBufferError {}
-
 /// Result of attaching a powered entity to a power node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerAttachResult {
@@ -217,28 +182,6 @@ pub struct PassiveConsumerInfo {
     pub node: Option<PowerNodeId>,
     /// Network this consumer is on (derived from node), if any.
     pub network: Option<PowerNetworkId>,
-}
-
-/// Information about an active power buffer.
-///
-/// Unlike energy buffers (which contribute charge to the network pool),
-/// active power buffers own their charge locally and charge from network
-/// satisfaction each tick. External code drains them via the API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActivePowerBufferInfo {
-    /// Maximum energy capacity (Joules).
-    pub capacity: CompactEnergy,
-    /// Charge rate (J/tick at 100% satisfaction).
-    pub charge_rate: CompactPower,
-    /// Current charge level (Joules).
-    pub charge: CompactEnergy,
-    /// Power node this buffer is attached to, if any.
-    pub node: Option<PowerNodeId>,
-    /// Network this buffer is on (derived from node), if any.
-    pub network: Option<PowerNetworkId>,
-    /// Current network satisfaction ratio (0-1024, where 1024 = 100%).
-    /// Zero if unattached.
-    pub satisfaction: u64,
 }
 
 /// Statistics for a power network.

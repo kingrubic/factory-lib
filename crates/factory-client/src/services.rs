@@ -15,16 +15,13 @@ use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, PowerBufferId, RouterId,
-    SegmentId, StationId, StorageId, Ticks, WorldId,
+    BeltId, FactoryId, FactoryRef, FluidTankRef, PowerBufferId, RouterId, SegmentId, StationId,
+    StorageId, Ticks, WorldId,
 };
 
-use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::buffer_cache::SegmentBufferCache;
-use crate::entity_cache::{
-    EntityCache, SyncFromSegment, SyncFromSegmentAndSpatial, SyncFromWorldRef,
-};
+use crate::entity_cache::{EntityCache, SyncFromSegment, SyncFromSegmentAndSpatial};
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
@@ -79,14 +76,6 @@ pub struct ClientServices {
     /// the factory dirty bitmap.
     factory_buffer_state_caches:
         HashMap<SegmentId, EntityCache<FactoryId, FactoryBufferStateCacheEntry>>,
-    /// Per-world active power buffer caches with observation tracking.
-    ///
-    /// APBs are world-local entities (each world has its own power graph), so
-    /// the cache partitions by [`WorldId`] to keep observation state scoped to
-    /// the world a consumer is viewing. Cross-world observation would leak
-    /// state across worlds; partitioning prevents that.
-    active_power_buffer_caches:
-        HashMap<WorldId, EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>>,
     /// Per-world fluid network pool caches.
     ///
     /// Observation is tank-keyed ([`FluidTankRef`]) but cache entries are
@@ -116,9 +105,7 @@ pub struct ClientServices {
     /// interpolation — read directly from the entry's snapshot.
     storage_caches: HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
     /// Per-segment power-buffer caches with observation tracking (GH #191
-    /// P2a — the segment-tier battery/trip-energy render row; the
-    /// world-tier `active_power_buffer_caches` retires with its entity at
-    /// P2b).
+    /// P2a — the segment-tier battery/trip-energy render row).
     ///
     /// Power buffers are segment-local; population is gated on observation.
     /// Charge interpolates sub-tick via the satisfaction-scaled fill rate,
@@ -571,130 +558,6 @@ impl ClientServices {
     /// whose belt-observation set needs to be cleared or replaced.
     pub fn belt_observation_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
         self.belt_observations.keys().copied()
-    }
-
-    // === Active Power Buffer Cache Operations ===
-
-    /// Returns a reference to the active power buffer cache for a world, or
-    /// `None` if no cache has been created for that world yet.
-    ///
-    /// Caches are created lazily on first observe — a world with no observed
-    /// APBs returns `None` here.
-    pub fn active_power_buffer_cache(
-        &self,
-        world_id: WorldId,
-    ) -> Option<&EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
-        self.active_power_buffer_caches.get(&world_id)
-    }
-
-    /// Returns a mutable reference to the active power buffer cache for a
-    /// world, creating an empty cache if needed.
-    pub fn active_power_buffer_cache_mut(
-        &mut self,
-        world_id: WorldId,
-    ) -> &mut EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry> {
-        self.active_power_buffer_caches.entry(world_id).or_default()
-    }
-
-    /// Returns a mutable reference to the active power buffer cache for a
-    /// world without creating one.
-    ///
-    /// Use this when invalidating a cache entry (e.g. after removing an APB)
-    /// where the cache may legitimately not exist yet — using
-    /// [`Self::active_power_buffer_cache_mut`] would materialize an empty partition
-    /// and defeat the lazy-creation contract on
-    /// [`Self::active_power_buffer_cache`].
-    pub fn active_power_buffer_cache_opt_mut(
-        &mut self,
-        world_id: WorldId,
-    ) -> Option<&mut EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
-        self.active_power_buffer_caches.get_mut(&world_id)
-    }
-
-    /// Sets the active power buffers to observe for a world (replaces current set).
-    pub fn set_observed_active_power_buffers(
-        &mut self,
-        world_id: WorldId,
-        ids: &[ActivePowerBufferId],
-    ) {
-        self.active_power_buffer_caches
-            .entry(world_id)
-            .or_default()
-            .set_observed(ids);
-    }
-
-    /// Adds an active power buffer to the observation set for a world.
-    pub fn observe_active_power_buffer(&mut self, world_id: WorldId, id: ActivePowerBufferId) {
-        self.active_power_buffer_caches
-            .entry(world_id)
-            .or_default()
-            .observe(id);
-    }
-
-    /// Removes an active power buffer from the observation set for a world.
-    pub fn unobserve_active_power_buffer(&mut self, world_id: WorldId, id: ActivePowerBufferId) {
-        if let Some(cache) = self.active_power_buffer_caches.get_mut(&world_id) {
-            cache.unobserve(id);
-        }
-    }
-
-    /// Syncs observed active power buffer caches for a world from universe state.
-    ///
-    /// Unlike segment-level caches (which sync from execution bitmaps),
-    /// active power buffers always charge every tick, so all observed
-    /// buffers are synced unconditionally. No-op if the world has no cache.
-    ///
-    /// Observed ids that don't resolve to an APB in this world (cross-world
-    /// or stale ids handed to `observe_active_power_buffer` by mistake) are
-    /// pruned from both `entries` and `observed` here. Without the `observed`
-    /// prune, a leaked id would be re-scanned every tick forever.
-    pub fn sync_active_power_buffers(
-        &mut self,
-        universe: &Universe,
-        world_id: WorldId,
-        tick: Ticks,
-    ) {
-        let Some(cache) = self.active_power_buffer_caches.get_mut(&world_id) else {
-            return;
-        };
-        let Some(world) = universe.world(world_id) else {
-            return;
-        };
-        cache.sync_from_world_ref(&world, tick);
-    }
-
-    /// Syncs a single active power buffer's cache entry for a world.
-    ///
-    /// Used after drain/detach operations to reset the interpolation baseline.
-    /// No-op if the APB isn't observed in this world or the world has no cache.
-    /// Mirrors [`Self::sync_active_power_buffers`]' unresolved-id pruning for
-    /// defensive symmetry: if `info` is `None`, the id is dropped from both
-    /// `entries` and `observed`.
-    pub fn sync_single_active_power_buffer(
-        &mut self,
-        world_id: WorldId,
-        id: ActivePowerBufferId,
-        universe: &Universe,
-        tick: Ticks,
-    ) {
-        let Some(cache) = self.active_power_buffer_caches.get_mut(&world_id) else {
-            return;
-        };
-        if !cache.is_observed(id) {
-            return;
-        }
-        let Some(world) = universe.world(world_id) else {
-            // World gone entirely — drop the cache entry to avoid a dangling
-            // observation on a non-existent world.
-            cache.remove(id);
-            cache.unobserve(id);
-            return;
-        };
-        let entry = cache.get_or_create(id);
-        if !entry.sync_from_world_ref(id, &world, tick) {
-            cache.remove(id);
-            cache.unobserve(id);
-        }
     }
 
     // === Fluid Network Pool Cache Operations ===
@@ -1383,13 +1246,6 @@ impl ClientServices {
         }
     }
 
-    /// Cleans up stale entries from a world's active power buffer cache.
-    pub fn cleanup_active_power_buffer_cache(&mut self, world_id: WorldId) {
-        if let Some(cache) = self.active_power_buffer_caches.get_mut(&world_id) {
-            cache.cleanup_stale();
-        }
-    }
-
     /// Removes all caches for a segment_id.
     pub fn remove_segment(&mut self, segment_id: SegmentId) {
         self.factory_caches.remove(&segment_id);
@@ -1461,16 +1317,16 @@ impl ClientServices {
     /// Sets the observed station ids for a segment (replaces current set).
     ///
     /// Eagerly drops cache entries for stations no longer in the observed
-    /// set via `cleanup_stale()`. This diverges from `set_observed_factories`
-    /// / `set_observed_active_power_buffers`, which defer cleanup to a
+    /// set via `cleanup_stale()`. This diverges from `set_observed_factories`,
+    /// which defers cleanup to a
     /// periodic sweep — but matches the slot-reuse defense documented on
     /// `unobserve_station`: leftover entries for tombstoned `StationId`s
     /// could be silently re-bound when a freed slot is reclaimed.
     ///
     /// When `ids` is empty and no partition exists yet, skip materialization
     /// to avoid creating an empty `EntityCache` that nothing will ever read.
-    /// An existing drained partition is left in place (matches the factory /
-    /// APB pattern: `observed_*` returns `Some(&[])` after a drain) and is
+    /// An existing drained partition is left in place (matches the factory
+    /// pattern: `observed_*` returns `Some(&[])` after a drain) and is
     /// reclaimed via `remove_segment` when the segment goes away.
     pub fn set_observed_stations(&mut self, segment_id: SegmentId, ids: &[StationId]) {
         if ids.is_empty() && !self.station_caches.contains_key(&segment_id) {
@@ -1494,8 +1350,8 @@ impl ClientServices {
     /// a tombstoned narrow index, and a leftover entry could be
     /// silently re-bound to the next station that reclaims the freed
     /// slot. Matches `unobserve_belt`'s eager-remove pattern; diverges
-    /// from `unobserve_factory` / `unobserve_active_power_buffer`,
-    /// which leave entries for the next `cleanup_*_cache` sweep.
+    /// from `unobserve_factory`,
+    /// which leaves entries for the next `cleanup_*_cache` sweep.
     pub fn unobserve_station(&mut self, segment_id: SegmentId, id: StationId) {
         if let Some(cache) = self.station_caches.get_mut(&segment_id) {
             cache.unobserve(id);
@@ -1563,7 +1419,7 @@ impl ClientServices {
     /// segment state. Used after `observe_station` so newly-observed stations
     /// get populated entries before the next tick.
     ///
-    /// Mirrors [`Self::sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// Prune-on-`false` shape (shared by every `sync_single_*` sibling):
     /// if the station is gone from the segment the just-created default
     /// entry is dropped from both `entries` and `observed` so renderers
     /// never see a phantom zero entry.
@@ -1750,7 +1606,7 @@ impl ClientServices {
     /// segment state. Used after `observe_router` so newly-observed routers
     /// get populated entries before the next tick.
     ///
-    /// Mirrors [`Self::sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// Mirrors [`Self::sync_single_station`]'s prune-on-`false` shape:
     /// if the router is gone from the segment (stale id, race against
     /// removal) the just-created default entry is dropped from both
     /// `entries` and `observed` so renderers never see a phantom zero entry.
@@ -1920,7 +1776,7 @@ impl ClientServices {
     /// segment state. Used after `observe_storage` so newly-observed storages
     /// get populated entries before the next tick.
     ///
-    /// Mirrors [`Self::sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// Mirrors [`Self::sync_single_station`]'s prune-on-`false` shape:
     /// if the storage is gone from the segment the just-created default
     /// entry is dropped from both `entries` and `observed` so renderers
     /// never see a phantom zero entry.

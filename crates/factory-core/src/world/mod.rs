@@ -48,9 +48,8 @@ pub use orchestrator::{
 };
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{
-    ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, SegmentPowerBufferWireRef, WorldIdMappings,
-    WorldMutationErrorKind, WorldOp,
+    EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef, PowerIdKind, PowerNodeIdRef,
+    PowerTopologyOp, SegmentPowerBufferWireRef, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
 // `check_dense_map_generation` is re-exported `pub` so

@@ -39,19 +39,18 @@
 //! uses `PowerNodeError::CrossWorldConnection`.
 //!
 //! Per-world slot-index IDs (`EnergyBufferId`, `PassiveConsumerId`,
-//! `ActivePowerBufferId`, `PassiveGeneratorId`) route directly through the
+//! `PassiveGeneratorId`) route directly through the
 //! per-world arrays and cannot cross-pollinate.
 
 use std::sync::{Arc, Mutex};
 
 use factory_spatial::WorldCoords;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
-    FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
-    FluidRate, FluidTankId, FluidTankRef, FluidVolume, ItemType, PassiveConsumerId,
-    PassiveFluidSourceId, PassiveGeneratorId, PowerBufferRef, PowerNetworkId, PowerNetworkRef,
-    PowerNodeId, PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
-    StorageRef, WorldId,
+    CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId, FactoryFluidPort, FactoryRef,
+    FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate, FluidTankId,
+    FluidTankRef, FluidVolume, ItemType, PassiveConsumerId, PassiveFluidSourceId,
+    PassiveGeneratorId, PowerBufferRef, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
+    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StorageRef, WorldId,
 };
 
 use super::mutation::{CommitFailures, CommitResult};
@@ -64,9 +63,8 @@ use crate::fluid::{
 };
 use crate::logistics::{ObservedStorageState, RouterInfo};
 use crate::power::{
-    ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
-    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
-    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerError, PassiveConsumerInfo,
+    PassiveGeneratorError, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
 };
 use crate::production::{FactoryBufferInfo, FactoryStatus};
@@ -424,17 +422,6 @@ impl<'a> WorldRef<'a> {
 
     pub fn passive_consumer_info(&self, id: PassiveConsumerId) -> Option<PassiveConsumerInfo> {
         self.world.passive_consumer_info(id)
-    }
-
-    pub fn active_power_buffer_info(
-        &self,
-        id: ActivePowerBufferId,
-    ) -> Option<ActivePowerBufferInfo> {
-        self.world.active_power_buffer_info(id)
-    }
-
-    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<CompactEnergy> {
-        self.world.active_power_buffer_charge(id)
     }
 
     /// Current charge of a segment-resident consumer-agnostic power buffer
@@ -951,40 +938,8 @@ impl<'a> WorldMut<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Power entity lifecycle — active power buffer.
+    // Power entity attachment — segment-resident power buffer.
     // -------------------------------------------------------------------------
-
-    pub fn add_active_power_buffer(
-        &mut self,
-        capacity: CompactEnergy,
-        charge_rate: CompactPower,
-    ) -> ActivePowerBufferId {
-        self.world_data_mut()
-            .add_active_power_buffer(capacity, charge_rate)
-    }
-
-    pub fn remove_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-    ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.world_data_mut().remove_active_power_buffer(id)
-    }
-
-    pub fn attach_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-        node: PowerNodeRef,
-    ) -> Result<(), PowerNodeError> {
-        let local = self.check_node(node)?;
-        self.world_data_mut().attach_active_power_buffer(id, local)
-    }
-
-    pub fn detach_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-    ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.world_data_mut().detach_active_power_buffer(id)
-    }
 
     /// Attaches a segment-resident consumer-agnostic power buffer (GH #191)
     /// to a power node. See
@@ -1011,39 +966,6 @@ impl<'a> WorldMut<'a> {
     ) -> Result<(), PowerNodeError> {
         self.world_data_mut()
             .detach_power_buffer(buffer, claimed_generation)
-    }
-
-    pub fn drain_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-        amount: CompactEnergy,
-    ) -> Result<(), ActivePowerBufferError> {
-        self.world_data_mut().drain_active_power_buffer(id, amount)
-    }
-
-    /// Best-effort, infallible-at-apply drain (the out-of-band combat-turret
-    /// seam): clamps to current charge and returns the amount drained. See
-    /// [`World::drain_active_power_buffer_best_effort`](crate::world::World::drain_active_power_buffer_best_effort).
-    pub fn drain_active_power_buffer_best_effort(
-        &mut self,
-        id: ActivePowerBufferId,
-        amount: CompactEnergy,
-    ) -> CompactEnergy {
-        self.world_data_mut()
-            .drain_active_power_buffer_best_effort(id, amount)
-    }
-
-    /// Generation-gated best-effort drain (the wire-apply path for the combat
-    /// drain): skips on a stale/reused-slot generation. See
-    /// [`World::drain_active_power_buffer_checked`](crate::world::World::drain_active_power_buffer_checked).
-    pub fn drain_active_power_buffer_checked(
-        &mut self,
-        id: ActivePowerBufferId,
-        claimed_generation: u16,
-        amount: CompactEnergy,
-    ) -> CompactEnergy {
-        self.world_data_mut()
-            .drain_active_power_buffer_checked(id, claimed_generation, amount)
     }
 
     // -------------------------------------------------------------------------

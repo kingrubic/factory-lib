@@ -80,9 +80,8 @@ use factory_addon_types::decode_addon_frame;
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
 use factory_client::factory_core::logistics::SlotLimitConfig;
 use factory_client::factory_core::power::{
-    ActivePowerBufferError, NetworkStats, PassiveGeneratorError, PowerAttachResult,
-    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
-    PowerNodeError,
+    NetworkStats, PassiveGeneratorError, PowerAttachResult, PowerConnectionMutationResult,
+    PowerDetachResult, PowerDisconnectionMutationResult, PowerNodeError,
 };
 use factory_client::factory_core::production::{FactoryBufferInfo, FactoryBufferPort};
 use factory_client::factory_core::world::mutation::{
@@ -104,10 +103,9 @@ use factory_server::{
     ServerSubsystem, ServerView,
 };
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, FactoryId, FactoryRef, FluidNetworkRef,
-    FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId,
-    PassiveGeneratorId, PowerNetworkRef, PowerNodeRef, PoweredEntityId, SegmentId,
-    SlotLimitConfigId, StorageRef, Ticks, WorldId,
+    CompactPower, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate,
+    FluidTankId, FluidVolume, PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkRef,
+    PowerNodeRef, PoweredEntityId, SegmentId, SlotLimitConfigId, StorageRef, Ticks, WorldId,
 };
 
 use std::sync::{Arc, Mutex};
@@ -1011,55 +1009,6 @@ impl ListenHost {
         self.client
             .sync_factory_caches_after_mutation(world, &result.affected_factories);
         Ok(result)
-    }
-
-    /// Creates a new active power buffer in the specified world.
-    pub fn add_active_power_buffer(
-        &mut self,
-        world: WorldId,
-        capacity: CompactEnergy,
-        charge_rate: CompactPower,
-    ) -> ActivePowerBufferId {
-        self.core_world_mut_unchecked(world)
-            .add_active_power_buffer(capacity, charge_rate)
-    }
-
-    /// Removes an active power buffer. On success, drops the APB's observed
-    /// cache entry so later observers don't see stale state.
-    pub fn remove_active_power_buffer(
-        &mut self,
-        world: WorldId,
-        id: ActivePowerBufferId,
-    ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        let result = self
-            .core_world_mut_unchecked(world)
-            .remove_active_power_buffer(id)?;
-        self.client.drop_apb_cache_after_removal(world, id);
-        Ok(result)
-    }
-
-    /// Attaches an active power buffer to a power node.
-    pub fn attach_active_power_buffer(
-        &mut self,
-        id: ActivePowerBufferId,
-        node: PowerNodeRef,
-    ) -> Result<(), PowerNodeError> {
-        self.core_world_mut_unchecked(node.world)
-            .attach_active_power_buffer(id, node)
-    }
-
-    /// Drains energy from an active power buffer. On success, re-syncs the
-    /// APB cache so interpolation restarts from the new baseline.
-    pub fn drain_active_power_buffer(
-        &mut self,
-        world: WorldId,
-        id: ActivePowerBufferId,
-        amount: CompactEnergy,
-    ) -> Result<(), ActivePowerBufferError> {
-        self.core_world_mut_unchecked(world)
-            .drain_active_power_buffer(id, amount)?;
-        self.client.sync_apb_cache_after_mutation(world, id);
-        Ok(())
     }
 
     /// Returns the current satisfaction ratio for a power network.

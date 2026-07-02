@@ -1,12 +1,10 @@
 //! Segment power-buffer observation caching for efficient rendering
-//! (GH #191 P2a).
+//! (GH #191).
 //!
 //! Provides [`PowerBufferCacheEntry`] for caching **segment** power-buffer
 //! state (the consumer-agnostic `PowerBufferArrays` row — a combat
 //! battery, a station/depot trip-energy foot) with sub-tick charge
-//! interpolation, the segment-tier sibling of
-//! [`ActivePowerBufferCacheEntry`](crate::active_power_buffer_cache::ActivePowerBufferCacheEntry)
-//! (the world-tier cache, which GH #191 P2b retires with its entity).
+//! interpolation.
 //!
 //! # Design
 //!

@@ -26,7 +26,7 @@
 //! - **Stale refs / wire-ABA**: `Existing { id, generation }` whose
 //!   claimed generation does not match the server's per-slot sidecar
 //!   (for `PowerNetwork`, `PassiveGenerator`, `EnergyBuffer`,
-//!   `PassiveConsumer`, `ActivePowerBuffer` — each has a real sidecar).
+//!   `PassiveConsumer` — each has a real sidecar).
 //!   `PowerNodeId` uses a monotonic counter, so stale-node refs surface
 //!   as `NotFound` at existence check time (see
 //!   [`docs/claude/id-generation.md`](../../../../../docs/claude/id-generation.md)
@@ -45,8 +45,7 @@
 //! - `[AttachToPowerNode(e, n1), AttachToPowerNode(e, n2)]` → second
 //!   fails the same way (entity already attached).
 //! - Similar "double-attach" and "double-detach" coverage for passive
-//!   generators, energy buffers, passive consumers, and active power
-//!   buffers.
+//!   generators, energy buffers, and passive consumers.
 //!
 //! Entity attachment *is* seeded from live world state via
 //! `network_for_entity`, so an `AttachToPowerNode` on an already-
@@ -61,14 +60,14 @@
 use std::collections::HashMap;
 
 use crate::world::power_wire_ops::{
-    ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldMutationErrorKind, WorldOp,
+    EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef, PowerIdKind, PowerNodeIdRef,
+    PowerTopologyOp, WorldMutationErrorKind, WorldOp,
 };
 use crate::world::ref_validation::StaleRefError;
 use crate::world::view::WorldRef;
 use factory_types::{
-    ActivePowerBufferId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef,
-    PowerNodeId, PoweredEntityId, WorldId,
+    EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef, PowerNodeId,
+    PoweredEntityId, WorldId,
 };
 
 /// Validates a slice of world-tier wire ops against `world`. Thin
@@ -120,7 +119,6 @@ struct ProjectedState {
     pending_gens: Vec<Option<PassiveGeneratorId>>,
     pending_bufs: Vec<Option<EnergyBufferId>>,
     pending_cons: Vec<Option<PassiveConsumerId>>,
-    pending_apbs: Vec<Option<ActivePowerBufferId>>,
 
     // Track in-batch removals of `Existing` refs too — so a later op
     // referencing the removed id surfaces as a projected-state failure
@@ -129,7 +127,6 @@ struct ProjectedState {
     removed_gens: HashMap<PassiveGeneratorId, ()>,
     removed_bufs: HashMap<EnergyBufferId, ()>,
     removed_cons: HashMap<PassiveConsumerId, ()>,
-    removed_apbs: HashMap<ActivePowerBufferId, ()>,
 
     // Direct edges touched by `ConnectPowerNodes`/`DisconnectPowerNodes`
     // earlier in the batch, normalized so `(a, b)` and `(b, a)` collide.
@@ -150,7 +147,6 @@ struct ProjectedState {
     gen_attach: HashMap<ProjectedEntity<PassiveGeneratorId>, AttachState>,
     buf_attach: HashMap<ProjectedEntity<EnergyBufferId>, AttachState>,
     con_attach: HashMap<ProjectedEntity<PassiveConsumerId>, AttachState>,
-    apb_attach: HashMap<ProjectedEntity<ActivePowerBufferId>, AttachState>,
     // Segment-resident consumer-agnostic power buffers (GH #191):
     // external-only refs (their lifecycle lives in segment batches), so
     // keyed by the cross-segment ref directly.
@@ -451,57 +447,6 @@ fn validate_op(
             Ok(())
         }
 
-        // ---------- Active power buffer ----------
-        PowerTopologyOp::AddActivePowerBuffer { .. } => {
-            state.pending_apbs.push(Some(ActivePowerBufferId::new(0)));
-            Ok(())
-        }
-        PowerTopologyOp::RemoveActivePowerBuffer { id } => {
-            let (real_id, pending_idx) = resolve_apb(id, state, op_index)?;
-            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
-            if let Some(n) = pending_idx {
-                state.pending_apbs[n] = None;
-            } else {
-                state.removed_apbs.insert(real_id, ());
-            }
-            Ok(())
-        }
-        PowerTopologyOp::AttachActivePowerBuffer { id, node } => {
-            let (real_id, apb_idx) = resolve_apb(id, state, op_index)?;
-            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
-            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
-            check_node_exists(world, node_ref, op_index, node_idx)?;
-            let key = ProjectedEntity::from_resolved(apb_idx, real_id);
-            if let Some(AttachState::Attached) = state.apb_attach.get(&key) {
-                return Err(WorldMutationErrorKind::InvalidOperation {
-                    op_index,
-                    reason: "active power buffer already attached earlier in this batch"
-                        .to_string(),
-                });
-            }
-            state.apb_attach.insert(key, AttachState::Attached);
-            Ok(())
-        }
-        PowerTopologyOp::DetachActivePowerBuffer { id } => {
-            let (real_id, apb_idx) = resolve_apb(id, state, op_index)?;
-            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
-            let key = ProjectedEntity::from_resolved(apb_idx, real_id);
-            if let Some(AttachState::Detached) = state.apb_attach.get(&key) {
-                return Err(WorldMutationErrorKind::InvalidOperation {
-                    op_index,
-                    reason: "active power buffer already detached earlier in this batch"
-                        .to_string(),
-                });
-            }
-            state.apb_attach.insert(key, AttachState::Detached);
-            Ok(())
-        }
-        PowerTopologyOp::DrainActivePowerBuffer { id, .. } => {
-            let (real_id, _) = resolve_apb(id, state, op_index)?;
-            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
-            Ok(())
-        }
-
         // ---------- Segment-resident consumer-agnostic power buffer ----------
         PowerTopologyOp::AttachPowerBuffer { buffer, node } => {
             let r = PowerBufferRef::new(buffer.segment, buffer.buffer);
@@ -637,14 +582,6 @@ resolver_for_world_scoped_kind!(
     pending_cons,
     removed_cons
 );
-resolver_for_world_scoped_kind!(
-    resolve_apb,
-    ActivePowerBufferIdRef,
-    ActivePowerBufferId,
-    PowerIdKind::ActivePowerBuffer,
-    pending_apbs,
-    removed_apbs
-);
 
 // ---------------------------------------------------------------------------
 // Existence / generation checks
@@ -735,26 +672,6 @@ fn check_con_exists(
         } => match universe.validate_passive_consumer_ref(world_id, id, claimed) {
             Ok(_) => Ok(()),
             Err(e) => Err(stale_ref_kind(PowerIdKind::PassiveConsumer, op_index, &e)),
-        },
-    }
-}
-
-fn check_apb_exists(
-    universe: &crate::world::Universe,
-    world_id: WorldId,
-    id: ActivePowerBufferId,
-    r: &ActivePowerBufferIdRef,
-    op_index: u32,
-    _state: &ProjectedState,
-) -> Result<(), WorldMutationErrorKind> {
-    match *r {
-        ActivePowerBufferIdRef::PendingInBatch(_) => Ok(()),
-        ActivePowerBufferIdRef::External {
-            generation: claimed,
-            ..
-        } => match universe.validate_active_power_buffer_ref(world_id, id, claimed) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(stale_ref_kind(PowerIdKind::ActivePowerBuffer, op_index, &e)),
         },
     }
 }

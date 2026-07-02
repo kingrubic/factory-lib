@@ -639,7 +639,21 @@ pub struct UnsubscribeWorld {
 ///   `power_consumer_ids`). `factory_core::world::SAVE_VERSION
 ///   36 → 37` and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION
 ///   37 → 38` bump in parallel.
-pub const PROTOCOL_VERSION: u32 = 43;
+/// - `44`: GH #191 P2b — the world-tier active-power-buffer entity family
+///   retires (zero consumers after P2a lowered the combat battery and the
+///   depot power foot onto segment buffers). `PowerTopologyOp` loses
+///   `{Add, Remove, Attach, Detach, Drain}ActivePowerBuffer` and
+///   `ActivePowerBufferIdRef`; `WorldIdMappings` loses
+///   `active_power_buffers`; `PowerIdKind` loses `ActivePowerBuffer`. The
+///   world-tier `Immediate` apply-latency lane (`world_batch_floor`) is
+///   pruned with its only op — every remaining `PowerTopologyOp`
+///   restructures the network and takes the scheduled floor. The world
+///   archive riding the resync `WorldSnapshotBundle` reshapes
+///   (`WorldSnapshot` loses `active_power_buffer_arrays` +
+///   `node_active_buffers`). `factory_core::world::SAVE_VERSION 38 → 39`
+///   bumps in parallel; `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
+///   unchanged (no spatial payload).
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

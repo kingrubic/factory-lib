@@ -89,7 +89,6 @@
 //! Use [`RenderTick`] for sub-tick interpolation (combines integer tick + fractional component).
 //! Caches sync on wake events; reads interpolate on query without mutating the cache.
 
-mod active_power_buffer_cache;
 mod belt_cache;
 mod buffer_cache;
 pub mod concurrent;
@@ -112,9 +111,8 @@ mod storage_cache;
 pub mod world;
 mod world_mutations;
 
-pub use active_power_buffer_cache::ActivePowerBufferCacheEntry;
 pub use belt_cache::{BeltCacheEntry, DisplayAt, LocalBeltCache};
-pub use entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
+pub use entity_cache::{EntityCache, SyncFromSegment};
 pub use factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
@@ -162,9 +160,8 @@ pub use factory_core::logistics::{
     StackSizeConfig,
 };
 pub use factory_core::power::{
-    ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
-    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
-    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerError, PassiveConsumerInfo,
+    PassiveGeneratorError, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNodeError,
 };
 pub use factory_core::production::{
@@ -201,8 +198,8 @@ use factory_protocol::{
     UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{
-    ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId,
-    StationRef, Ticks, TransportCostConfigId, WorldId,
+    ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId, StationRef, Ticks,
+    TransportCostConfigId, WorldId,
 };
 use tracing::{info, warn};
 
@@ -1394,28 +1391,6 @@ impl NetworkedClient {
             world,
             affected_factories,
         );
-    }
-
-    /// Re-syncs the active-power-buffer cache entry for `id` after a core
-    /// [`factory_core::world::WorldMut`] mutation (e.g. detach / drain).
-    /// **Listen-host internal.** See
-    /// [`Self::sync_factory_caches_after_mutation`] for the rationale.
-    #[doc(hidden)]
-    pub fn sync_apb_cache_after_mutation(&mut self, world: WorldId, id: ActivePowerBufferId) {
-        let tick = self.host.universe().current_tick();
-        self.services
-            .sync_single_active_power_buffer(world, id, self.host.universe_mut(), tick);
-    }
-
-    /// Drops the active-power-buffer cache entry for `id` after a core
-    /// [`factory_core::world::WorldMut`] removal. **Listen-host internal.**
-    /// See [`Self::sync_factory_caches_after_mutation`] for the rationale.
-    #[doc(hidden)]
-    pub fn drop_apb_cache_after_removal(&mut self, world: WorldId, id: ActivePowerBufferId) {
-        self.services.unobserve_active_power_buffer(world, id);
-        if let Some(cache) = self.services.active_power_buffer_cache_opt_mut(world) {
-            cache.remove(id);
-        }
     }
 
     /// Processes an input event and returns output events.
@@ -3247,7 +3222,6 @@ pub(crate) fn post_tick_sync(
         .world_sync_scratch
         .extend(universe.worlds_iter().map(|(id, _)| id));
     for &world_id in &sim_state.world_sync_scratch {
-        services.sync_active_power_buffers(universe, world_id, tick);
         services.sync_fluid_network_pools(universe, world_id, tick);
     }
     sync_span.exit();

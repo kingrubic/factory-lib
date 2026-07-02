@@ -756,11 +756,6 @@ define_generation!(
 );
 
 define_generation!(
-    /// ABA-defense generation for `ActivePowerBufferArrays` (`ActivePowerBufferId`).
-    ActivePowerBufferGeneration
-);
-
-define_generation!(
     /// ABA-defense generation for `PassiveGeneratorArrays` (`PassiveGeneratorId`).
     PassiveGeneratorGeneration
 );
@@ -925,7 +920,6 @@ impl PowerNetworkRef {
 
 define_simple_id!(EnergyBufferId, u32);
 define_simple_id!(PassiveConsumerId, u32);
-define_simple_id!(ActivePowerBufferId, u32);
 define_simple_id!(PassiveGeneratorId, u32);
 define_simple_id!(CyclicGeneratorId, u32);
 
@@ -953,22 +947,6 @@ impl PassiveConsumerId {
     ///
     /// Narrow id — no generation field. See
     /// `Universe::validate_passive_consumer_ref` (factory-core).
-    #[inline]
-    pub const fn new(idx: u32) -> Self {
-        Self(idx)
-    }
-
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.0 as usize
-    }
-}
-
-impl ActivePowerBufferId {
-    /// Creates a new active power buffer ID at the given slot index.
-    ///
-    /// Narrow id — no generation field. See
-    /// `Universe::validate_active_power_buffer_ref` (factory-core).
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)

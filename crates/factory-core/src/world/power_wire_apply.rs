@@ -16,13 +16,13 @@
 //! the applied response as a full-batch failure themselves.
 
 use crate::world::power_wire_ops::{
-    ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
+    EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef, PowerIdKind, PowerNodeIdRef,
+    PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 use crate::world::view::WorldMut;
 use factory_types::{
-    ActivePowerBufferId, EnergyBufferId, FactoryRef, PassiveConsumerId, PassiveGeneratorId,
-    PowerNodeId, PowerNodeRef, PoweredEntityId, WorldId,
+    EnergyBufferId, FactoryRef, PassiveConsumerId, PassiveGeneratorId, PowerNodeId, PowerNodeRef,
+    PoweredEntityId, WorldId,
 };
 
 /// Outcome of applying a `PowerTopologyOp` batch.
@@ -47,7 +47,6 @@ struct PendingTables {
     gens: Vec<Option<PassiveGeneratorId>>,
     bufs: Vec<Option<EnergyBufferId>>,
     cons: Vec<Option<PassiveConsumerId>>,
-    apbs: Vec<Option<ActivePowerBufferId>>,
 }
 
 /// Applies a slice of world-tier wire ops against `world`. Thin wrapper
@@ -106,18 +105,6 @@ pub fn apply_power_topology_ops(
             | PowerTopologyOp::SetPassiveConsumerPower { .. } => {
                 apply_passive_consumer_op(world, op, op_index, world_id, &mut pending, &mut result)
             }
-            PowerTopologyOp::AddActivePowerBuffer { .. }
-            | PowerTopologyOp::RemoveActivePowerBuffer { .. }
-            | PowerTopologyOp::AttachActivePowerBuffer { .. }
-            | PowerTopologyOp::DetachActivePowerBuffer { .. }
-            | PowerTopologyOp::DrainActivePowerBuffer { .. } => apply_active_power_buffer_op(
-                world,
-                op,
-                op_index,
-                world_id,
-                &mut pending,
-                &mut result,
-            ),
             PowerTopologyOp::AttachPowerBuffer { .. }
             | PowerTopologyOp::DetachPowerBuffer { .. } => {
                 apply_segment_power_buffer_op(world, op, op_index, world_id, &pending)
@@ -210,12 +197,6 @@ apply_resolver!(
     PassiveConsumerId,
     PowerIdKind::PassiveConsumer
 );
-apply_resolver!(
-    resolve_apb,
-    ActivePowerBufferIdRef,
-    ActivePowerBufferId,
-    PowerIdKind::ActivePowerBuffer
-);
 
 // Remove arms need "is this a pending slot? if so, return its index so we
 // can invalidate it after the remove succeeds" — the apply-resolvers above
@@ -277,12 +258,6 @@ apply_remove_resolver!(
     PassiveConsumerIdRef,
     PassiveConsumerId,
     PowerIdKind::PassiveConsumer
-);
-apply_remove_resolver!(
-    resolve_apb_for_remove,
-    ActivePowerBufferIdRef,
-    ActivePowerBufferId,
-    PowerIdKind::ActivePowerBuffer
 );
 
 fn apply_failed(op_index: u32, e: &dyn std::fmt::Debug) -> WorldMutationErrorKind {
@@ -525,84 +500,6 @@ fn apply_passive_consumer_op(
             Ok(())
         }
         _ => unreachable!("apply_passive_consumer_op dispatched with non-consumer op"),
-    }
-}
-
-fn apply_active_power_buffer_op(
-    world: &mut WorldMut<'_>,
-    op: &PowerTopologyOp,
-    op_index: u32,
-    world_id: WorldId,
-    pending: &mut PendingTables,
-    result: &mut PowerTopologyApplyResult,
-) -> Result<(), WorldMutationErrorKind> {
-    match op {
-        PowerTopologyOp::AddActivePowerBuffer {
-            capacity,
-            charge_rate,
-        } => {
-            let id = world.add_active_power_buffer(*capacity, *charge_rate);
-            let pending_index = pending.apbs.len() as u16;
-            pending.apbs.push(Some(id));
-            result
-                .id_mappings
-                .active_power_buffers
-                .push((pending_index, id, 0));
-            Ok(())
-        }
-        PowerTopologyOp::RemoveActivePowerBuffer { id } => {
-            let (apb_id, pending_idx) = resolve_apb_for_remove(id, &pending.apbs, op_index)?;
-            world
-                .remove_active_power_buffer(apb_id)
-                .map_err(|e| apply_failed(op_index, &e))?;
-            if let Some(n) = pending_idx {
-                pending.apbs[n] = None;
-            }
-            Ok(())
-        }
-        PowerTopologyOp::AttachActivePowerBuffer { id, node } => {
-            let id = resolve_apb(id, &pending.apbs, op_index)?;
-            let node = resolve_node(node, &pending.nodes, op_index, world_id)?;
-            world
-                .attach_active_power_buffer(id, node)
-                .map_err(|e| apply_failed(op_index, &e))?;
-            Ok(())
-        }
-        PowerTopologyOp::DetachActivePowerBuffer { id } => {
-            let id = resolve_apb(id, &pending.apbs, op_index)?;
-            world
-                .detach_active_power_buffer(id)
-                .map_err(|e| apply_failed(op_index, &e))?;
-            Ok(())
-        }
-        PowerTopologyOp::DrainActivePowerBuffer { id, amount } => {
-            let apb_id = resolve_apb(id, &pending.apbs, op_index)?;
-            // Best-effort / infallible-at-apply: a turret's out-of-band drain
-            // clamps to the buffer's current charge rather than failing, so
-            // `DrainActivePowerBuffer` qualifies for the world-tier `Immediate`
-            // apply-latency lane. It produces no `op_failures` entry and no
-            // drained-amount result — a clamped or gated drain is silent; the
-            // out-of-band consumer reconciles via its next `active_power_buffer_charge`
-            // snapshot read, not the apply result.
-            //
-            // ABA gate: an `External` ref carries the generation the consumer
-            // observed; `drain_active_power_buffer_checked` skips the debit if
-            // the slot was removed and reused by a new buffer (generation
-            // mismatch) — the world-tier analog of the station-generation
-            // gate, applied here because `resolve_apb` resolves by index alone.
-            // A `PendingInBatch` ref names a buffer added earlier in *this*
-            // batch, so it has no stale-generation hazard.
-            match id {
-                ActivePowerBufferIdRef::External { generation, .. } => {
-                    world.drain_active_power_buffer_checked(apb_id, *generation, *amount);
-                }
-                ActivePowerBufferIdRef::PendingInBatch(_) => {
-                    world.drain_active_power_buffer_best_effort(apb_id, *amount);
-                }
-            }
-            Ok(())
-        }
-        _ => unreachable!("apply_active_power_buffer_op dispatched with non-apb op"),
     }
 }
 

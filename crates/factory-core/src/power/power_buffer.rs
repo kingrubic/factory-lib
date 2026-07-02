@@ -19,7 +19,7 @@
 //! consulted at wire ingress via `Universe::validate_power_buffer_ref` and
 //! re-gated at apply by [`PowerBufferArrays::drain_checked`] (the drain is
 //! deferred-keyed by consumers, so apply-time ABA defense is load-bearing —
-//! the world-tier `drain_active_power_buffer_checked` precedent).
+//! the #119 station-generation-gate discipline).
 //!
 //! The hand-rolled [`PowerBufferArrays::add`] and the
 //! [`PowerBufferArrays::remove`] → macro-emitted `mark_removed` paths are the
@@ -320,8 +320,8 @@ impl PowerBufferArrays {
     }
 
     /// Generation-gated best-effort drain — the apply-time ABA defense for
-    /// deferred-keyed consumer drains (the segment-tier analog of the
-    /// world-tier `drain_active_power_buffer_checked`). If
+    /// deferred-keyed consumer drains (the #119 station-generation-gate
+    /// discipline). If
     /// `claimed_generation` does not match the live slot generation (the
     /// buffer was removed, or removed and the slot reused, between the
     /// consumer's stamp and this apply), the drain is **skipped** — it debits
