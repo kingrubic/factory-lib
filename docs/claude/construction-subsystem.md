@@ -16,9 +16,10 @@ P1b consume-at-pickup materials).
 > below). Forward work is issue-tracked, not doc-tracked: **#205** relays
 > (cheap range extenders), **#206** personal roboport (mobile per-dispatch
 > origin), **#207** dimensional material backing (multi-entry source list),
-> **#197** server-process restart re-drive (the one deferred #189 item),
-> **#191** power-buffer convergence, **#204** the segment-lifecycle
-> contract, **#188** the in-band addon promotion.
+> **#208** the drone-in-motion render mirror, **#197** server-process
+> restart re-drive (the one deferred #189 item), **#191** power-buffer
+> convergence, **#204** the segment-lifecycle contract, **#188** the
+> in-band addon promotion.
 
 ## The lifecycle in one pass
 
@@ -325,5 +326,6 @@ scheduled-mutation cancel/lockout discipline.
   apply-latency tiers.
 - `docs/claude/overlay.md` — the handle-match teardown pattern the
   ghost-drop reuses.
-- GH #189 / #192 (closed) — the design history; #205 / #206 / #207 — the
-  filed forward work (relays, personal roboport, dimensional backing).
+- GH #189 / #192 (closed) — the design history; #205 / #206 / #207 / #208 —
+  the filed forward work (relays, personal roboport, dimensional backing,
+  the drone-in-motion render mirror).
