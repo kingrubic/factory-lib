@@ -544,7 +544,8 @@ legacy-test convention + parity outcome are recorded there too).
 ### Deferred (see §5)
 
 Dimensional/`StoragePull` material backing + the ordered source-list
-generalization; P2 relays; P3 personal roboport.
+generalization (filed **#207**); P2 relays (filed **#205**); P3 personal
+roboport (filed **#206**).
 
 ## 5. Out of scope / deferred / known limitations
 
@@ -553,11 +554,18 @@ generalization; P2 relays; P3 personal roboport.
 - **All of #191** (D4 rationale).
 - **Dimensional material backing** + its consume-timing (`StoragePull` +
   `OpResult` settle) + the multi-entry material-source list — additive on the
-  D1 ref seam; couples #198.
+  D1 ref seam; couples #198. **Filed as #207** (2026-07-02; consolidates the
+  persisted fragments + open questions).
 - **Logistics-*drone* fill of a `Storage` backing** — P1b's logistics fill is
   via demand **station slots**.
 - **Relays (P2), personal roboport / mobile origin (P3), drone-in-motion render
-  mirror** — own issues; P1 ships a single static depot per world.
+  mirror** — own issues; P1 ships a single static depot per world. **P2 filed
+  as #205** with the user's 2026-07-02 clarification: relays are **cheap range
+  extenders** (coverage geometry for the world's one depot — the depot
+  singleton + D3's no-depot-ref-on-wire derivability survive), NOT independent
+  depots; the multi-depot mesh stays separately deferred. **P3 filed as #206**
+  (the mobile per-dispatch-origin sketch + the P1b material-station
+  interaction).
 - **Multi-depot-per-world mesh; exotic travel** (pathfinding, speed tiers — the
   broadcast-ticks model admits them with no wire change).
 - **#197 server-restart `Add` re-drive** — unchanged scope; note the D4 drain is
