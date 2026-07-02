@@ -2667,8 +2667,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
     use factory_spatial::DroneModeConfig;
     use factory_spatial::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
-        DroneNetworkId, FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId,
-        TransportMode,
+        DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId,
+        StationId, StationRef, StationSlotId, TransportMode,
     };
 
     const ITEM_X: ItemType = 1;
@@ -2697,7 +2697,6 @@ fn bundle_replay_dropped_by_tick_cursor() {
         config: station_cfg,
         coordinates: coords,
         network_id: drone_net,
-        power_network_id: None,
         local_drones: DroneModeConfig::default(),
         global_drones: DroneModeConfig::default(),
     });
@@ -2734,6 +2733,9 @@ fn bundle_replay_dropped_by_tick_cursor() {
         dispatch_tick: 3,
         dst_arrival_tick: 3,
         return_tick: 3,
+        // Unpowered synthetic flight (energy_cost == 0): no drain enqueued.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     let bundle = || DroneSegmentOutputs {
         flights: vec![flight],
@@ -2901,16 +2903,12 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// stamps the events with OLD's generation; the station-generation ABA gate in
 /// `apply_scheduler_event` then finds `stamp (OLD) != NEW.generation` and
 /// SKIPs the `Dispatch`, leaving NEW's reservoir untouched at `available == 8`,
-/// `in_flight == 0` — and this assertion FAILS. (The matching `reserved_energy`
-/// desync is proven on the server/spatial side by the test
-/// cited above and by `c1_pre_mutation_ingest_diverges_reserving_old`; here the
-/// drone reservoir is the wire-path-observable witness of the *same* post-vs-
-/// pre-mutation stamp, because a freshly wire-added station has zero buffered
-/// energy at ingest — there is no point in the wire path to seed it between the
-/// mutation apply and the co-located ingest — whereas its drone reservoir is
-/// seeded by the `AddStation` spec and is observable immediately. We therefore
-/// use `energy_cost = 0` so the energy reservation no-ops and the drone
-/// reservoir is the clean signal.)
+/// `in_flight == 0` — and this assertion FAILS. (The drone reservoir is the
+/// wire-path-observable witness of the post-vs-pre-mutation stamp: a freshly
+/// wire-added station has no linked power buffer at ingest, so the flight is
+/// unpowered — `energy_cost = 0`, NONE power stamp, no drain enqueued — and
+/// the reservoir, seeded by the `AddStation` spec and observable immediately,
+/// is the clean signal.)
 #[test]
 fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
@@ -2926,7 +2924,8 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     use factory_protocol::ScheduledMutationOrigin;
     use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
-        FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
+        FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, StationId, StationRef,
+        StationSlotId, Ticks, TransportMode,
     };
 
     const ITEM_X: ItemType = 1;
@@ -2944,7 +2943,6 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
         config: StationConfig::new(vec![supplier_supply_slot()], cfg),
         coordinates: supplier_coords,
         network_id: drone_net,
-        power_network_id: None,
         local_drones: DroneModeConfig::new(DRONES),
         global_drones: DroneModeConfig::default(),
     };
@@ -2982,7 +2980,6 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
             config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg),
             coordinates: demander_coords,
             network_id: drone_net,
-            power_network_id: None,
             local_drones: DroneModeConfig::new(0),
             global_drones: DroneModeConfig::default(),
         });
@@ -3053,11 +3050,10 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     // --- Stash the same-tick flight (owner == slot 0 == X) ---------------
     // Push flight: owner = src = supplier slot 0; `enqueue_flight_events`
     // stamps the Dispatch (dispatch_tick) + Return (return_tick) scheduler
-    // events on the owner segment with the owner's CURRENT generation, and
-    // reserves `energy_cost` against the owner. We set `energy_cost = 0`
-    // because a freshly wire-added station has zero buffered energy at ingest
-    // (no seam to seed it between the same-tick mutation apply and the
-    // co-located ingest); the drone reservoir — seeded by the AddStation spec
+    // events on the owner segment with the owner's CURRENT generation. We use
+    // an unpowered flight (`energy_cost = 0`, NONE power stamp — no drain
+    // enqueued) because a freshly wire-added station has no linked power
+    // buffer at ingest; the drone reservoir — seeded by the AddStation spec
     // and live immediately — is the wire-path-observable witness instead.
     let flight = FlightInfo {
         flight_id: FlightId(0),
@@ -3077,6 +3073,8 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
         dispatch_tick: apply_at_tick + 1,
         dst_arrival_tick: apply_at_tick + 2,
         return_tick: apply_at_tick + 5,
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     let dispatch_tick = flight.dispatch_tick;
     let _ = client.process(ClientInput::ReceiveAddonTick {
@@ -3350,7 +3348,6 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
         config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
         network_id: drone_net,
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
@@ -3376,7 +3373,6 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
         config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_C, 100)], cfg),
         coordinates: GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
         network_id: drone_net,
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
@@ -3490,7 +3486,6 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
         config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0)),
         network_id: drone_net,
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
@@ -4661,11 +4656,9 @@ fn setup_station_projection_client(
         .unwrap();
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(1, 1000, false)], cfg)
-            .with_energy_buffer_capacity(1000),
+        config: StationConfig::new(vec![StationSlotConfig::supply(1, 1000, false)], cfg),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: drone_net,
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });

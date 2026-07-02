@@ -19,8 +19,11 @@ use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId, StorageId, WorldId,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
+    StorageId, WorldId,
 };
+
+use super::super::common::add_linked_power_buffer;
 
 const ITEM_C: ItemType = 3;
 const CYCLE_TICKS: u16 = 5;
@@ -84,7 +87,6 @@ fn build_supplier_segment(
     world: WorldId,
     segment_id: SegmentId,
     power_node: PowerNodeRef,
-    power_net: PowerNetworkRef,
     output: ItemType,
     coords: GlobalPosition,
     initial_items: u16,
@@ -149,14 +151,12 @@ fn build_supplier_segment(
     let supplier_config = StationConfig::new(
         vec![StationSlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
-    )
-    .with_energy_buffer_capacity(1000);
+    );
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: DroneNetworkId(0),
-        power_network_id: Some(power_net.local),
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
@@ -167,6 +167,10 @@ fn build_supplier_segment(
         .commit_segment_batch_paired(core, seg_id, batch)
         .expect("supplier segment present")
         .expect("supplier station add should commit");
+
+    // #191: charged linked trip-energy buffer (also exercises the
+    // power-buffer arrays across the snapshot round-trip).
+    add_linked_power_buffer(core, spatial, seg_id, StationId::new(0), 1000, 1000);
 
     seg_id
 }
@@ -179,7 +183,6 @@ fn build_demander_segment(
     core: &mut Universe,
     world: WorldId,
     segment_id: SegmentId,
-    power_net: PowerNetworkRef,
     demand_items: &[(ItemType, GlobalPosition)],
     cfg: SlotLimitConfigId,
 ) -> SegmentId {
@@ -202,13 +205,11 @@ fn build_demander_segment(
         let demander_config = StationConfig::new(
             vec![StationSlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(1000);
+        );
         batch.add_station(StationSpec {
             config: demander_config,
             coordinates: *coords,
             network_id: DroneNetworkId(0),
-            power_network_id: Some(power_net.local),
             local_drones: DroneModeConfig::new(2),
             global_drones: DroneModeConfig::default(),
         });
@@ -217,6 +218,12 @@ fn build_demander_segment(
         .commit_segment_batch_paired(core, seg_id, batch)
         .expect("demander segment present")
         .expect("demander station adds should commit");
+
+    // #191: the demanders own the PULL drones — back each with a
+    // charged linked trip-energy buffer.
+    for i in 0..demand_items.len() {
+        add_linked_power_buffer(core, spatial, seg_id, StationId::new(i as u16), 1000, 1000);
+    }
 
     seg_id
 }
@@ -237,8 +244,8 @@ fn drone_mid_flight_roundtrip() {
     let world = universe.add_world(factory_spatial::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
-    let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
+    let (power_node_0, _power_net_0) = create_segment_power_network(&mut universe, world);
+    let (_power_node_1, _power_net_1) = create_segment_power_network(&mut universe, world);
 
     let _drone_network_id = spatial.add_drone_network();
 
@@ -249,7 +256,6 @@ fn drone_mid_flight_roundtrip() {
         world,
         SegmentId::new(0, 0),
         power_node_0,
-        power_net_0,
         ITEM_C,
         GlobalPosition::at_origin(0, 0),
         20,
@@ -262,7 +268,6 @@ fn drone_mid_flight_roundtrip() {
         &mut universe,
         world,
         SegmentId::new(1, 0),
-        power_net_1,
         &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );

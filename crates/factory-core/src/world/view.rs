@@ -51,7 +51,7 @@ use factory_types::{
     FluidRate, FluidTankId, FluidTankRef, FluidVolume, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerBufferRef, PowerNetworkId, PowerNetworkRef,
     PowerNodeId, PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StorageRef, WorldId,
+    StorageRef, WorldId,
 };
 
 use super::mutation::{CommitFailures, CommitResult};
@@ -285,12 +285,9 @@ impl<'a> WorldRef<'a> {
     // accessors live on `factory_drone::SpatialSim::{station_info,
     // station_coords}`.
 
-    pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe.station_energy_level(station)
-    }
+    // There is no `WorldRef::station_energy_level`: a station carries
+    // no core energy state (GH #191) — read the linked segment
+    // `PowerBufferArrays` row's charge instead.
 
     // There is no `WorldRef::station_drone_counts`: drone counts are
     // spatial-side state, and the joined accessor lives on

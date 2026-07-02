@@ -29,9 +29,9 @@ use factory_core::world::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, ScheduledMutationHandle,
-    SegmentId, StationGeneration, StationId, StationRef, StationSlotId, Ticks,
-    TransportCostConfigId, TransportMode, WorldId, tick_later,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, PowerBufferGeneration,
+    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, StationGeneration, StationId,
+    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode, WorldId, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -97,7 +97,7 @@ fn return_scheduler_event(
 /// scheduler events composed by [`SpatialSim::enqueue_flight_events`]
 /// directly (not via this function).
 ///
-/// The `port`/`node` segment derived per direction equals the segment
+/// The `port` segment derived per direction equals the segment
 /// [`SpatialSim::enqueue_flight_events`] routes the effect onto, so a
 /// correctly-routed enqueue never lands an effect on the wrong
 /// segment.
@@ -106,7 +106,11 @@ fn return_scheduler_event(
 /// time (station-slot ABA defense — see [`CoreEffect`] doc) and
 /// must be captured by the caller INSIDE the per-segment lock that
 /// owns the target station's `SegmentStationArrays`. Per-kind target:
-/// * `EnergyWithdraw` — owner station (`flight.src.local` on `flight.src.segment`).
+/// * `EnergyWithdraw` — owner station (`flight.src.local` on
+///   `flight.src.segment`; the drain's buffer identity is the
+///   flight's **carried** commit stamp, never re-derived — callers
+///   only bucket this kind for a stamped flight
+///   (`power_source != NONE`)).
 /// * `Withdraw` — supplier station (PUSH=src, PULL=dst).
 /// * `Deposit` — demander station (PUSH=dst, PULL=src).
 fn core_effect_for(
@@ -115,16 +119,12 @@ fn core_effect_for(
     station_generation: StationGeneration,
 ) -> CoreEffect {
     match kind {
-        EffectKind::EnergyWithdraw => CoreEffect::PortEnergyWithdraw {
-            node: CorePort {
-                segment: flight.src.segment,
-                port: PortId {
-                    station: flight.src.local,
-                    slot: StationSlotId(0),
-                },
-            },
-            station_generation,
-            qty: flight.energy_cost,
+        EffectKind::EnergyWithdraw => CoreEffect::PowerBufferDrain {
+            buffer: flight.power_source,
+            buffer_generation: flight.power_source_generation,
+            owner: flight.src.local,
+            owner_generation: station_generation,
+            amount: flight.energy_cost,
         },
         EffectKind::Withdraw => {
             let (segment, station, slot) = match flight.direction {
@@ -259,10 +259,11 @@ enum OutgoingReserveOutcome {
 ///   `EnergyWithdraw` is intentionally OMITTED for both: a Converted
 ///   flight still physically flies a round-trip on the re-routed return,
 ///   so the energy is genuinely consumed at `dispatch_tick`. The
-///   `PortEnergyWithdraw` stays queued and the reservation taken at
-///   commit fires normally. Adding `EnergyWithdraw` to this mask would
-///   silently double-refund (release the reservation AND skip the
-///   consume), corrupting energy conservation.
+///   `PowerBufferDrain` stays queued and fires normally (the
+///   server-only ledger entry retires via the strictly-past sweep).
+///   Adding `EnergyWithdraw` to this mask would silently refund a
+///   physically-flown trip (skip the drain), corrupting energy
+///   conservation.
 /// * `AgedOut` ⇒ both empty.
 struct CancelMasks {
     substrate: &'static [EffectKind],
@@ -953,6 +954,28 @@ pub struct SpatialSim {
     /// ([`Self::rebuild_construction_power_ledger`]), which is why the stamp
     /// lives on the hashed flight row.
     construction_power_ledger: BTreeMap<WorldId, CompactEnergy>,
+    /// **Server-only** logistics trip-energy ledger (GH #191):
+    /// `(owner segment, power buffer) -> correlation -> (drain apply
+    /// tick, amount)` — one entry per committed, not-yet-applied
+    /// `PowerBufferDrain`. The flight-commit gate
+    /// (`enqueue_outputs` Pass 1) reads `charge(live) − Σ entries ≥
+    /// trip cost` so charge already committed to an earlier flight
+    /// can't be double-spent before its drain applies. Entries drop
+    /// at: commit rollback (outgoing-cargo failure, Pass 1.6),
+    /// cancel-recall of a still-queued drain (the cancel sweep), and
+    /// the `pre_core` sweep retiring **strictly-past** entries
+    /// (`apply_at < now` — a due drain applies at the wave head of
+    /// its own tick, after that tick's `pre_core`; retiring at
+    /// `apply_at <= now` would expose one tick of still-undrained
+    /// charge to same-tick commit gates; the ≤1-tick overlap in the
+    /// other direction double-counts conservatively — a marginal
+    /// commit may abort, never over-commit). Transient (never
+    /// hashed/saved/wired — mirrors hold an empty map); **rebuilt from
+    /// the stamped flight rows on snapshot install**
+    /// ([`Self::rebuild_power_drain_ledger`]) — never from the live,
+    /// mutable `power_source` link.
+    power_drain_ledger:
+        BTreeMap<(SegmentId, PowerBufferId), BTreeMap<RequestId, (Ticks, CompactEnergy)>>,
 }
 
 impl SpatialSim {
@@ -986,6 +1009,7 @@ impl SpatialSim {
             pending_add_cancels: Vec::new(),
             pending_power_drains: Vec::new(),
             construction_power_ledger: BTreeMap::new(),
+            power_drain_ledger: BTreeMap::new(),
             last_bounced_redeposits: Vec::new(),
             pending_carry_home: Vec::new(),
             last_cargo_dropped: Vec::new(),
@@ -1437,6 +1461,84 @@ impl SpatialSim {
                 self.construction_power_ledger.insert(world, reserved);
             }
         }
+    }
+
+    /// Outstanding committed-but-not-yet-applied trip energy against one
+    /// power buffer (GH #191): Σ over the buffer's
+    /// [`Self::power_drain_ledger`] entries, widened to `u64` so the sum
+    /// cannot overflow the commit gate's comparison.
+    fn power_ledger_outstanding(&self, segment: SegmentId, buffer: PowerBufferId) -> u64 {
+        self.power_drain_ledger
+            .get(&(segment, buffer))
+            .map(|entries| entries.values().map(|&(_, amount)| amount as u64).sum())
+            .unwrap_or(0)
+    }
+
+    /// Drops one flight's ledger entry (commit rollback or cancel-recall
+    /// of a still-queued drain). No-op if absent — mirrors hold an empty
+    /// ledger, and a fired drain's entry may already have been retired
+    /// by the `pre_core` sweep.
+    fn power_ledger_remove(
+        &mut self,
+        segment: SegmentId,
+        buffer: PowerBufferId,
+        correlation: RequestId,
+    ) {
+        if let Some(entries) = self.power_drain_ledger.get_mut(&(segment, buffer)) {
+            entries.remove(&correlation);
+            if entries.is_empty() {
+                self.power_drain_ledger.remove(&(segment, buffer));
+            }
+        }
+    }
+
+    /// Retires **strictly-past** ledger entries (`apply_at < now`): their
+    /// drains applied at their own tick's wave head, so the committed
+    /// energy is now reflected in the live charge and must stop being
+    /// double-counted. Runs every `pre_core`, BEFORE `enqueue_outputs`'
+    /// commit gates read the ledger. Keeping `apply_at == now` entries
+    /// one extra tick (they apply at THIS tick's wave head, after this
+    /// `pre_core`) double-counts conservatively — a marginal same-tick
+    /// commit may abort, never over-commit.
+    fn sweep_power_drain_ledger(&mut self, now: Ticks) {
+        self.power_drain_ledger.retain(|_, entries| {
+            entries.retain(|_, &mut (apply_at, _)| !factory_types::tick_is_after(now, apply_at));
+            !entries.is_empty()
+        });
+    }
+
+    /// Rebuilds the server-only logistics trip-energy ledger from the
+    /// stamped flight rows: every active `Outbound` flight with a
+    /// non-`NONE` `power_source` stamp re-enters the ledger.
+    /// **Never consults the live `power_source` link** (mutable since
+    /// commit; the stamp is the authority). May transiently include a
+    /// strictly-past stamp (an `Outbound` flight whose drain already
+    /// fired) — the `pre_core` sweep retires those before any commit
+    /// gate reads the ledger, so the over-reservation never outlives
+    /// one boundary and errs conservative. Called after a snapshot
+    /// install replaces `drone_networks` wholesale; client-mirror no-op
+    /// (mirrors never commit, their ledger stays empty).
+    fn rebuild_power_drain_ledger(&mut self) {
+        self.power_drain_ledger.clear();
+        if self.is_client_mirror {
+            return;
+        }
+        let mut rebuilt: BTreeMap<
+            (SegmentId, PowerBufferId),
+            BTreeMap<RequestId, (Ticks, CompactEnergy)>,
+        > = BTreeMap::new();
+        for (_, network_arc) in self.drone_networks.iter() {
+            let network = network_arc.lock().expect("drone network lock poisoned");
+            for (correlation, segment, buffer, amount, dispatch_tick) in
+                network.power_ledger_entries()
+            {
+                rebuilt
+                    .entry((segment, buffer))
+                    .or_default()
+                    .insert(correlation, (dispatch_tick, amount));
+            }
+        }
+        self.power_drain_ledger = rebuilt;
     }
 
     /// Sets `world`'s construction-drone fleet size — the apply seam for the
@@ -2982,66 +3084,21 @@ impl SpatialSim {
 // =============================================================================
 
 impl SpatialSim {
-    /// Apply the substrate-level energy reservation for a flight on its
-    /// owner segment. The energy debit lands on `flight.src.segment`
-    /// in both directions: under `Push` the owner IS the supplier, under
-    /// `Pull` the owner is the demander (which dispatches and pays for the
-    /// round-trip). The caller holds the owner segment's `Mutex<Segment>`
-    /// guard. Returns `false` iff `available_energy < flight.energy_cost`
-    /// (consumer dead OR scheduler/substrate desync).
-    ///
-    /// Production scheduler pre-checks `available_energy >= energy_cost`
-    /// in the transport-mode arm at `network.rs::*::schedule_*_trips`,
-    /// so callers `debug_assert!` the return value as a loud-fail
-    /// tripwire for cache/substrate desync. The substrate column is the
-    /// authoritative bookkeeping; the cache pre-check stays as the fast
-    /// scheduler-side filter.
-    ///
-    /// Shared by both flight-commit ingress paths:
-    /// - server batched [`Self::enqueue_outputs`] (per-owner-segment
-    ///   loop, called for every committed flight before the substrate
-    ///   effect enqueue);
-    /// - per-flight [`Self::enqueue_flight_events`] (client
-    ///   wire-ingest and tests; called at the top of the function before
-    ///   the per-segment substrate enqueue loop).
-    #[must_use = "silently dropping the bool opens an energy-overcommit window: \
-                  a failed reservation must abort the flight commit"]
-    fn reserve_flight_energy(seg: &mut Segment, flight: &FlightInfo) -> bool {
-        let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
-        let owner_node = CorePort {
-            segment: flight.src.segment,
-            port: PortId {
-                station: flight.src.local,
-                slot: StationSlotId(0),
-            },
-        };
-        port_state.apply_port_energy_reserve(owner_node, flight.energy_cost, power_buffers)
-    }
-
-    /// Releases the energy reservation taken by [`Self::reserve_flight_energy`]
-    /// on the owner (`flight.src`). Used to ROLL BACK the energy
-    /// reserve when the *subsequent* outgoing-cargo reserve fails (a stale
-    /// supplier cache committed a flight against availability a belt has
-    /// since drained), so a dropped flight never orphans its energy
-    /// reservation. `seg` must be `flight.src.segment`.
-    /// `release_energy_reservation` is `is_valid`-guarded and the reserve
-    /// succeeded immediately prior, so `reserved_energy >= energy_cost`.
-    fn release_flight_energy(seg: &mut Segment, flight: &FlightInfo) {
-        let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
-        let consumer_id = port_state
-            .station_arrays()
-            .power_consumer_id(flight.src.local);
-        power_buffers.release_energy_reservation(consumer_id, flight.energy_cost);
-    }
+    // There is no `reserve_flight_energy` / `release_flight_energy`
+    // pair anymore (GH #191): core holds no energy reservation state.
+    // The server's flight commit gates `charge − ledger ≥ cost` against
+    // the live `PowerBufferArrays` charge + the server-only
+    // `power_drain_ledger` (`enqueue_outputs` Pass 1), and the only
+    // lockstep artifact is the queued `PowerBufferDrain` effect — the
+    // per-flight ingress (`enqueue_flight_events`) reserves nothing.
 
     /// Attempts the outgoing-cargo reservation for `flight` on the
     /// supplier slot, inside `seg` (which MUST be the supplier segment —
-    /// `target_station_for(Withdraw, flight).0`). Mirrors energy's checked
-    /// reserve ([`StationPowerBuffers::slot_reserve_energy`]): a stale
+    /// `target_station_for(Withdraw, flight).0`): a stale
     /// supplier cache can commit a flight against availability a belt has
     /// since drained, so the live `available_to_supply` is re-checked here.
     /// On success the supplier station is marked dirty (`reserved_outgoing`
-    /// is client-visible via `StationSlotInfo`, unlike `reserved_energy`).
+    /// is client-visible via `StationSlotInfo`).
     ///
     /// Returns an [`OutgoingReserveOutcome`] so callers can keep the right
     /// posture: `Insufficient` (live `< quantity`) is the EXPECTED belt-race
@@ -3049,8 +3106,7 @@ impl SpatialSim {
     /// slot on a held segment, which the `reject_invalid_flight_targets`
     /// pre-pass does not catch at the
     /// slot level) is a malformed-flight tripwire the caller `debug_assert!`s
-    /// **after releasing the segment lock** (no-poison). Both failures must
-    /// roll back the energy reserve. Callers handle the
+    /// **after releasing the segment lock** (no-poison). Callers handle the
     /// supplier-segment-ABSENT case separately (do NOT call this — leave the
     /// pre-existing partial-apply behavior; see
     /// `reject_invalid_flight_targets`'s scope note).
@@ -3257,8 +3313,8 @@ impl SpatialSim {
     pub fn enqueue_flight_events(&mut self, core: &Universe, flight: &FlightInfo) {
         // Past-tick guard. `drain_effects_at(tick)` matches the
         // exact tick only; a flight whose `dispatch_tick` has already
-        // passed would strand its `PortEnergyWithdraw` (and the matching
-        // `reserved_energy` reservation) until tick-wrap. Production
+        // passed would strand its queued effects (the `PowerBufferDrain`
+        // included) until tick-wrap. Production
         // server scheduling future-stamps via `drone_pipeline_delay ≥ 1`,
         // so this guard only fires under degenerate client/test ingest
         // (e.g. severe lag, or a test fixture using `dispatch_tick: 0`
@@ -3284,12 +3340,12 @@ impl SpatialSim {
             return;
         }
 
-        // Validate-then-act pre-pass: reject this flight
-        // BEFORE taking the energy reservation below if any station it
-        // will stamp (owner energy / supplier `Withdraw` / demander
-        // `Deposit`) is dead/OOB on a segment we hold — no reserve, no
+        // Validate-then-act pre-pass: reject this flight up front if
+        // any station it
+        // will stamp (owner drain / supplier `Withdraw` / demander
+        // `Deposit`) is dead/OOB on a segment we hold — no
         // substrate/spatial enqueue, no `active_flights` upsert, no stamp,
-        // so no orphaned reservation and no `.expect()` panic in release.
+        // no `.expect()` panic in release.
         // The helper owns the dev-loud `debug_assert!` and is scoped to
         // held-segment stations only; a target whose *segment* is absent
         // falls through to the existing owner-`else { return }` /
@@ -3300,41 +3356,18 @@ impl SpatialSim {
             return;
         }
 
-        // Take the substrate-level energy reservation BEFORE
-        // building any other state. A failed reservation aborts the
-        // flight commit wholesale — no substrate effects, no spatial
-        // scheduler events, no `active_flights` upsert. Production
-        // scheduler pre-check (`network.rs::*::schedule_*_trips` arm)
-        // guarantees `slot_reserve_energy` returns true; the `false`
-        // branch is the loud-fail tripwire for cache/substrate desync
-        // or a vanished owner segment. Without this skip, release builds
-        // would silently enqueue cargo
-        // without energy bookkeeping — an energy leak. (The station-slot
-        // ABA path is
-        // closed at the apply / cancel-release seams via the
-        // `station_generation` stamp on the three enqueued substrate
-        // variants, not here at flight commit.)
-        // Capture the owner station's generation
-        // INSIDE the reserve lock so the stamp matches the slot
-        // `reserve_flight_energy` just took the reservation against.
-        // Used by the spatial-side `Dispatch` + `Return` events further
+        // Capture the owner station's generation under the owner
+        // segment lock (there is no energy reservation to take here
+        // since GH #191 — the server's commit gate + ledger own
+        // overcommit prevention, and this per-flight path consumes the
+        // flight's already-committed carried stamp). Used by the
+        // spatial-side `Dispatch` + `Return` events further
         // down (and by Pass-2 substrate stamping on `flight.src.segment`'s
-        // lock). Captured here (not down at the spatial enqueue) because
-        // taking the segment lock TWICE would introduce a race window
-        // where a structural mutation could bump the owner's generation
-        // between the reserve and the stamp.
+        // lock). Captured once here so the Dispatch/Return stamps match
+        // one consistent read of the owner slot.
         let owner_station_generation: Option<StationGeneration> =
             if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
-                let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                if !Self::reserve_flight_energy(&mut seg, flight) {
-                    debug_assert!(
-                        false,
-                        "scheduler pre-check should have ensured available_energy >= energy_cost \
-                     (flight {:?}, src consumer {:?}, qty {})",
-                        flight.request_id, flight.src.local, flight.energy_cost
-                    );
-                    return;
-                }
+                let seg = seg_arc.lock().expect("segment lock poisoned");
                 let owner_gen = seg
                     .port_state()
                     .station_arrays()
@@ -3359,8 +3392,8 @@ impl SpatialSim {
                 // endpoint's world is unsubscribed but a NON-owner endpoint
                 // world IS held (the per-flight broadcast filter delivers to
                 // either-endpoint subscribers). Skip the owner-RESIDENT work
-                // — the energy reserve above (nothing to reserve on a segment
-                // we don't hold) and the `Dispatch`/`Return` spatial scheduler
+                // — the owner-generation capture above and the
+                // `Dispatch`/`Return` spatial scheduler
                 // events below (guarded by `segment_spatial.get(&src)`, which
                 // is absent here in lockstep with the core segment) — but
                 // **fall through** to the per-target held-segment effects: the
@@ -3414,8 +3447,7 @@ impl SpatialSim {
             ),
         };
 
-        // Reserve the supplier's outgoing cargo, mirroring the energy
-        // reserve above. Three cases:
+        // Reserve the supplier's outgoing cargo. Three cases:
         //  - supplier segment ABSENT: do NOT reserve, do NOT reject — the
         //    substrate `Withdraw` enqueue below also skips an absent segment
         //    (`if let Some(seg_arc)`); rejecting here would break the
@@ -3426,10 +3458,10 @@ impl SpatialSim {
         //  - supplier segment PRESENT but slot dead/OOB, OR live
         //    `available_to_supply < quantity` (stale supplier-cache
         //    over-commit, since broadcasts are only every
-        //    `CAPACITY_BROADCAST_INTERVAL`): roll back the energy reserve
-        //    taken above and drop the flight wholesale — symmetric to the
-        //    energy skip-on-fail (no substrate/spatial enqueue, no
-        //    `active_flights` upsert, no orphaned reservation).
+        //    `CAPACITY_BROADCAST_INTERVAL`): drop the flight wholesale
+        //    (no substrate/spatial enqueue, no `active_flights` upsert;
+        //    nothing to roll back — energy holds no core reservation
+        //    since GH #191).
         if let Some(supplier_arc) = core.segment_arc(supplier_seg) {
             let outcome = {
                 let mut supplier = supplier_arc.lock().expect("segment lock poisoned");
@@ -3444,25 +3476,15 @@ impl SpatialSim {
                 // scheduler committed against stale availability; drop the
                 // flight quietly (the demander re-requests next broadcast, its
                 // `reserved_incoming` self-corrects via the stale-reservation
-                // timeout, exactly as a dropped energy flight). Energy
-                // never FALLS between broadcasts (charging only adds; a
-                // withdraw decrements buffer + reserved equally), so its own
-                // reserve keeps a tripwire while this item path does not.
+                // timeout).
                 // `InvalidSlot` is the slot-level tripwire (a dead/OOB slot on
-                // a held segment the pre-pass does not catch). Either
-                // failure rolls back the energy reserve taken above so the
-                // dropped flight leaves no orphan (no substrate/spatial
-                // enqueue, no `active_flights` upsert).
+                // a held segment the pre-pass does not catch).
                 debug_assert!(
                     outcome != OutgoingReserveOutcome::InvalidSlot,
                     "supplier slot dead/OOB on a held segment at outgoing reserve \
                      (the pre-pass validates the station, not the slot) — flight {:?}",
                     flight.request_id
                 );
-                if let Some(owner_arc) = core.segment_arc(flight.src.segment) {
-                    let mut owner = owner_arc.lock().expect("segment lock poisoned");
-                    Self::release_flight_energy(&mut owner, flight);
-                }
                 return;
             }
         }
@@ -3473,7 +3495,7 @@ impl SpatialSim {
         // the spatial-side scheduler queue (no substrate side), and
         // the dispatch-tick reservoir decrement also rides spatial —
         // only the energy debit stays on the substrate
-        // (`PortEnergyWithdraw`).
+        // (`PowerBufferDrain`).
         //
         // Pre-aggregate per-segment substrate events so each distinct
         // segment takes its `Mutex<Segment>` exactly once. Order
@@ -3483,11 +3505,17 @@ impl SpatialSim {
         // due-effect drain in `pre_core`).
         let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> =
             BTreeMap::new();
-        // Dispatch-tick on src segment: substrate energy debit.
-        substrate_per_segment
-            .entry(flight.src.segment)
-            .or_default()
-            .push((flight.dispatch_tick, EffectKind::EnergyWithdraw));
+        // Dispatch-tick on src segment: the trip-energy drain — only
+        // for a POWERED flight (a committed stamp aboard). An unpowered
+        // trip (`power_source == NONE` ⇔ `energy_cost == 0`) enqueues
+        // no drain at all: there is no buffer to debit and a zero drain
+        // would only add hashed queue bytes.
+        if !flight.power_source.is_none() {
+            substrate_per_segment
+                .entry(flight.src.segment)
+                .or_default()
+                .push((flight.dispatch_tick, EffectKind::EnergyWithdraw));
+        }
         // Pickup-tick on supplier: substrate cargo withdraw. PUSH picks up at
         // home (`dispatch_tick`); PULL picks up at the far supplier on arrival
         // (`dst_arrival_tick`) — distance-based pickup.
@@ -3550,8 +3578,8 @@ impl SpatialSim {
         // reservoir increment + wake at return_tick — the
         // agent-domain half of the flight's events.
         // Stamp `owner_station_generation`
-        // (captured above inside the reserve lock) so apply silently
-        // skips on owner-station ABA.
+        // (captured above under the owner segment lock) so apply
+        // silently skips on owner-station ABA.
         if let Some(spatial_mut) = self.segment_spatial.get(&flight.src.segment) {
             let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
             // The owner segment is held (its `segment_spatial` entry exists
@@ -4048,7 +4076,7 @@ impl SpatialSim {
     ///
     /// `&self`: mutates only the target core segment through its interior
     /// `Arc<Mutex<Segment>>`. The mask is `[Deposit]` only (no
-    /// `PortEnergyWithdraw`, so no `reserved_energy` to release — the
+    /// `PowerBufferDrain`, so no queued drain to sweep — the
     /// `#[must_use]` contract concerns that case), and the demander's
     /// `reserved_incoming` is released independently by the flight's per-delivery
     /// `DeliveryCleanup` (untouched by this core sweep). A partial mirror that
@@ -4376,34 +4404,31 @@ impl SpatialSim {
             // segment block below — where `released_suppliers` is scoped — to
             // the spatial re-lock, which arms the periodic capacity broadcast.
             let mut released_any = false;
+            // Still-queued `PowerBufferDrain`s swept on this segment —
+            // their server-only ledger entries drop after the segment
+            // lock releases (queue-presence is the discriminator: a
+            // fired drain is not in the queue and its entry retires via
+            // the `pre_core` strictly-past sweep instead). Mirrors
+            // no-op (empty ledger).
+            let mut swept_drains: Vec<PowerBufferId> = Vec::new();
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                // `sweep_effects` returns the swept entries so
-                // we can release the substrate-level energy reservation
-                // for each unfired `PortEnergyWithdraw`. Queue-presence
-                // is the release discriminator: a still-queued Withdraw
-                // means apply hasn't fired yet, so `reserved_energy`
-                // still holds the qty; fired entries are NOT in the
-                // queue (they were drained by `pre_core`'s due-effect
-                // drain) and already decremented
-                // both columns.
+                // `sweep_effects` returns the swept entries so we can
+                // undo per-kind bookkeeping for each unfired effect.
+                // Queue-presence is the discriminator throughout: a
+                // still-queued effect means apply hasn't fired yet;
+                // fired entries are NOT in the queue (they were drained
+                // by the wave-head due-effect drain).
                 //
-                // Station-slot ABA defense: gate the release on
-                // the owner station's liveness + generation match
-                // against the stamp captured at enqueue. A mismatch
-                // means the owner was tombstoned (and possibly slot-
-                // reused) between enqueue and cancel apply — OLD's
-                // `reserved_energy` was zeroed at tombstone in
-                // `StationPowerBuffers::remove_consumer`, and NEW
-                // (if any) must not be touched. `is_valid` + generation
-                // are both required (a tombstoned-not-yet-reused slot
-                // keeps its pre-tombstone generation, so the gen check
-                // alone would falsely match). Stamping the OWNER
-                // station's generation (not the `PowerConsumerId`'s)
-                // is the load-bearing guard — a reused station gets a
-                // fresh `PowerConsumerId` via the power-buffers freelist
-                // whose generation has no meaningful relationship to
-                // OLD's.
+                // Station-slot ABA defense: gate each release on the
+                // target station's liveness + generation match against
+                // the stamp captured at enqueue. A mismatch means the
+                // station was tombstoned (and possibly slot-reused)
+                // between enqueue and cancel apply — NEW (if any) must
+                // not be touched. `is_valid` + generation are both
+                // required (a tombstoned-not-yet-reused slot keeps its
+                // pre-tombstone generation, so the gen check alone
+                // would falsely match).
                 // Suppliers whose outgoing reservation we released
                 // (for the cache dirty-mark), and the subset whose
                 // `available_to_supply` went 0 → positive (for the
@@ -4411,24 +4436,20 @@ impl SpatialSim {
                 let mut released_suppliers: Vec<StationId> = Vec::new();
                 let mut belt_wake_slots: Vec<(StationId, StationSlotId)> = Vec::new();
                 let current_tick = {
-                    let (port_state, power_buffers, _, ctick) = seg.port_power_parts_mut();
+                    let (port_state, _power, _, ctick) = seg.port_power_parts_mut();
                     let swept = port_state.sweep_effects(op.correlation, masks.substrate);
                     for ee in swept {
                         match ee.effect {
-                            CoreEffect::PortEnergyWithdraw {
-                                node,
-                                station_generation,
-                                qty,
-                            } => {
-                                let st = node.port.station;
-                                if !port_state
-                                    .station_arrays()
-                                    .station_aba_ok(st, station_generation)
-                                {
-                                    continue;
-                                }
-                                let consumer_id = port_state.station_arrays().power_consumer_id(st);
-                                power_buffers.release_energy_reservation(consumer_id, qty);
+                            // A swept (unfired) `PowerBufferDrain`: no
+                            // core state to undo (nothing was reserved
+                            // — GH #191), only the server-only ledger
+                            // entry to drop so the commit gate stops
+                            // double-counting the killed flight.
+                            // Collected here, dropped after the lock
+                            // (the ledger lives on `self`, not the
+                            // segment).
+                            CoreEffect::PowerBufferDrain { buffer, .. } => {
+                                swept_drains.push(buffer);
                             }
                             // A swept (unfired) `PortWithdraw` means the
                             // drone never picked up the cargo (cancelled before
@@ -4506,6 +4527,11 @@ impl SpatialSim {
                 for (st, slot) in belt_wake_slots {
                     seg.wake_supply_slot_output_belts(st, slot, current_tick);
                 }
+            }
+            // Drop the swept drains' server-only ledger entries
+            // (post-lock — the ledger lives on `self`). Mirror no-op.
+            for buffer in swept_drains {
+                self.power_ledger_remove(*seg_id, buffer, op.correlation);
             }
             // No-poison: the segment lock has now
             // dropped. A release-side underflow — clearing more
@@ -5783,7 +5809,7 @@ impl SpatialSim {
     /// drone-count reduction invisible to the decide pass rejects here
     /// instead of tripping the dispatch-time phantom-flight gate.
     ///
-    /// Every rejected flight (validity / availability / energy-reserve
+    /// Every rejected flight (validity / availability / power-gate
     /// / outgoing-cargo failure — NOT suppression, whose cleanup cancel
     /// already owns the release) composes one AgedOut-class rejection
     /// `CancelOp` (`flight: None`, `target_never_enqueued: true`,
@@ -5829,19 +5855,6 @@ impl SpatialSim {
         // runs sequentially in `SpatialSim::pre_core` (a single addon
         // hook); no concurrent contention with other tick-time
         // work on the same segments.
-        // Pass 1 — bucket energy reservations by supplier segment
-        // (= `flight.src.segment`, since the energy debit is always on
-        // the dispatcher / src), then lock each supplier segment ONCE
-        // and take all of its reservations in flight order. Tracks
-        // rejected `request_id`s so Pass 2 can skip them.
-        let mut energy_reservations_per_segment: BTreeMap<SegmentId, Vec<&FlightInfo>> =
-            BTreeMap::new();
-        for flight in &outputs.flights {
-            energy_reservations_per_segment
-                .entry(flight.src.segment)
-                .or_default()
-                .push(flight);
-        }
         // ===== Bundle pre-pass (a): suppression. A same-batch
         // cancel flagged `target_never_enqueued` was composed by a
         // between-tick removal cleanup that saw its flight sitting in
@@ -5955,74 +5968,171 @@ impl SpatialSim {
                 rejected_flights.insert(flight.request_id);
             }
         }
-        // Capture owner-station generation INSIDE
-        // the Pass-1 reserve lock (one lock per unique src segment) so
-        // the stamp matches the slot that just took the reservation.
-        // Stashed by `request_id` so Pass 2's spatial-event enqueue
-        // (`Dispatch` + `Return`) can pull the stamp without re-locking
-        // (which would introduce a race window for owner ABA between
-        // the reserve and the stamp).
+        // Pass 1 — the power-source commit gate (GH #191) + the
+        // owner-generation capture, bucketed by owner (`src`) segment
+        // (the energy payer in both directions), flights in original
+        // order; one spatial + one segment lock per unique owner
+        // segment (sequential, never nested). Per non-rejected flight:
+        //  * `energy_cost == 0` — unpowered trip: NONE stamp stays, no
+        //    gate, no ledger entry (and no drain will be enqueued).
+        //  * `energy_cost > 0` — ONE authoritative read of the live
+        //    `power_source` link at this commit position, then the
+        //    gate `charge(live) − ledger(outstanding) ≥ cost` under
+        //    the owner segment lock, so `(link, charge, ledger)` are
+        //    mutually consistent. Pass ⇒ stamp the flight's wire
+        //    payload in place (the batch fans out post-retain, so the
+        //    wire carries the committed stamp), record the network-row
+        //    stamp (applied after the lock loop — no nested
+        //    segment→network locks), and insert the server-only ledger
+        //    entry keyed at the drain's apply tick (`dispatch_tick`) —
+        //    later same-batch commits against the same buffer see it.
+        //    Fail (link `None`/generation-dead, or insufficient
+        //    uncommitted charge) ⇒ reject through the existing
+        //    rejected-flight path, QUIETLY: unlike the pre-#191 core
+        //    reserve, mid-window decreases are legal (the
+        //    `Immediate`-lane `DrainPowerBuffer` op and a second
+        //    drone network sharing the buffer can both spend charge
+        //    between the decide pass and this commit), so a gate miss
+        //    is an expected race, not a desync tripwire — the
+        //    demander re-requests next broadcast.
+        // The owner-station generation is captured under the same
+        // segment lock (stashed by `request_id` for Pass 2's
+        // Dispatch/Return stamps, as before).
         let mut owner_generations: BTreeMap<RequestId, StationGeneration> = BTreeMap::new();
-        for (seg_id, flights) in &energy_reservations_per_segment {
-            if let Some(seg_arc) = core.segment_arc(*seg_id) {
-                let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                for flight in flights {
-                    // Skip flights the pre-pass already
-                    // rejected — do NOT reserve (avoids an orphaned
-                    // reservation). Pass 2 skips them too.
-                    if rejected_flights.contains(&flight.request_id) {
-                        continue;
-                    }
-                    if !Self::reserve_flight_energy(&mut seg, flight) {
-                        // Pipeline window caveat: a
-                        // between-tick mutation sits between the
-                        // worker's pre-check (decide tick) and this
-                        // reserve (enqueue tick). Today no mutation
-                        // class reduces a station's available_energy
-                        // in that window (removals are suppressed,
-                        // drone-count cuts hit the availability gate,
-                        // belt drain has the outgoing-cargo reserve) —
-                        // if one is added (power-network surgery,
-                        // config change), it must extend the pre-pass
-                        // gates or this tripwire becomes a legitimate
-                        // race: downgrade it to the quiet reject the
-                        // release path already takes (lockstep-safe).
-                        debug_assert!(
-                            false,
-                            "scheduler pre-check should have ensured available_energy >= \
-                             energy_cost (flight {:?}, src consumer {:?}, qty {})",
-                            flight.request_id, flight.src.local, flight.energy_cost
-                        );
-                        rejected_flights.insert(flight.request_id);
-                        continue;
-                    }
-                    // Owner gen captured against the same slot the
-                    // reserve just hit. Used for the spatial Dispatch
-                    // + Return stamps in Pass 2 below.
-                    let owner_gen = seg
-                        .port_state()
-                        .station_arrays()
-                        .generation(flight.src.local.idx())
-                        .unwrap_or_else(|| {
-                            // Fail-soft: unreachable (pre-pass
-                            // validated the owner live); release-safe.
-                            debug_assert!(
-                                false,
-                                "owner station idx {} OOB at flight commit \
-                                 (pre-pass should have rejected)",
-                                flight.src.local.idx()
-                            );
-                            StationGeneration::ZERO
-                        });
-                    owner_generations.insert(flight.request_id, owner_gen);
-                }
-            } else {
+        let mut owner_buckets: BTreeMap<SegmentId, Vec<usize>> = BTreeMap::new();
+        for (i, flight) in outputs.flights.iter().enumerate() {
+            if rejected_flights.contains(&flight.request_id) {
+                continue;
+            }
+            owner_buckets.entry(flight.src.segment).or_default().push(i);
+        }
+        // Network-row stamps, applied after the per-segment loop.
+        let mut network_stamps: Vec<(
+            DroneNetworkId,
+            FlightId,
+            RequestId,
+            PowerBufferId,
+            PowerBufferGeneration,
+            CompactEnergy,
+        )> = Vec::new();
+        for (seg_id, flight_indices) in &owner_buckets {
+            let Some(seg_arc) = core.segment_arc(*seg_id) else {
                 // Owner segment vanished mid-tick — reject every flight
                 // bucketed under it. The substrate / spatial / registry
                 // passes below skip these by `request_id`.
-                for flight in flights {
-                    rejected_flights.insert(flight.request_id);
+                for &i in flight_indices {
+                    rejected_flights.insert(outputs.flights[i].request_id);
                 }
+                continue;
+            };
+            // The authoritative link reads — one spatial lock per owner
+            // segment, dropped before the segment lock below (the
+            // house no-nested-locks discipline; `enqueue_outputs` is
+            // sequential in `pre_core`, so the two reads stay mutually
+            // consistent).
+            let links: Vec<Option<(PowerBufferId, PowerBufferGeneration)>> =
+                match self.segment_spatial.get(seg_id) {
+                    Some(m) => {
+                        let sp = m.lock().expect("spatial lock poisoned");
+                        flight_indices
+                            .iter()
+                            .map(|&i| {
+                                sp.station_index()
+                                    .power_source(outputs.flights[i].src.local)
+                            })
+                            .collect()
+                    }
+                    None => vec![None; flight_indices.len()],
+                };
+            let seg = seg_arc.lock().expect("segment lock poisoned");
+            for (bi, &i) in flight_indices.iter().enumerate() {
+                let (request_id, src_local, energy_cost, dispatch_tick, network_id, flight_id) = {
+                    let f = &outputs.flights[i];
+                    (
+                        f.request_id,
+                        f.src.local,
+                        f.energy_cost,
+                        f.dispatch_tick,
+                        f.network_id,
+                        f.flight_id,
+                    )
+                };
+                // Owner gen captured under the same lock the gate
+                // reads charge under. Used for the spatial Dispatch
+                // + Return stamps in Pass 2 below.
+                let owner_gen = seg
+                    .port_state()
+                    .station_arrays()
+                    .generation(src_local.idx())
+                    .unwrap_or_else(|| {
+                        // Fail-soft: unreachable (pre-pass
+                        // validated the owner live); release-safe.
+                        debug_assert!(
+                            false,
+                            "owner station idx {} OOB at flight commit \
+                             (pre-pass should have rejected)",
+                            src_local.idx()
+                        );
+                        StationGeneration::ZERO
+                    });
+                owner_generations.insert(request_id, owner_gen);
+                if energy_cost == 0 {
+                    // Unpowered trip — NONE stamp stays on the payload.
+                    continue;
+                }
+                // Gate: live link, live buffer generation, then
+                // uncommitted charge ≥ cost (u64 so the ledger sum
+                // cannot overflow the compare).
+                let target = links[bi].filter(|&(buffer, generation)| {
+                    seg.power_buffer_arrays().generation_of(buffer) == Some(generation)
+                });
+                let Some((buffer, generation)) = target else {
+                    rejected_flights.insert(request_id);
+                    continue;
+                };
+                let charge = seg.power_buffer_arrays().charge(buffer).unwrap_or(0) as u64;
+                let outstanding = self.power_ledger_outstanding(*seg_id, buffer);
+                if charge < outstanding.saturating_add(energy_cost as u64) {
+                    rejected_flights.insert(request_id);
+                    continue;
+                }
+                // Commit: ledger entry + carried wire stamp +
+                // deferred network-row stamp.
+                self.power_drain_ledger
+                    .entry((*seg_id, buffer))
+                    .or_default()
+                    .insert(request_id, (dispatch_tick, energy_cost));
+                outputs.flights[i].power_source = buffer;
+                outputs.flights[i].power_source_generation = generation;
+                network_stamps.push((
+                    network_id,
+                    flight_id,
+                    request_id,
+                    buffer,
+                    generation,
+                    energy_cost,
+                ));
+            }
+        }
+        // Network-row stamps (the restore ledger rebuild's source) —
+        // applied post-loop so no segment lock is held across the
+        // network mutex. The networks are driver-owned here (the
+        // scheduler hand-off happens after `enqueue_outputs`), so the
+        // locks are uncontended. A flight later rejected by Pass 1.5
+        // keeps its row stamp harmlessly: the row is retired (freed)
+        // by the caller and `power_ledger_entries` reads active rows
+        // only.
+        for (network_id, flight_id, request_id, buffer, generation, energy_cost) in network_stamps {
+            if let Some(arc) = self.drone_networks.get(network_id) {
+                arc.lock()
+                    .expect("drone network lock poisoned")
+                    .stamp_flight_power_source(
+                        flight_id,
+                        request_id,
+                        buffer,
+                        generation,
+                        energy_cost,
+                    );
             }
         }
 
@@ -6107,34 +6217,26 @@ impl SpatialSim {
                 flight.request_id
             );
         }
-        // Pass 1.6 — roll back energy for flights whose outgoing
-        // reserve failed (rare stale-cache over-commit), so a dropped flight
-        // leaves no orphaned energy reservation taken in Pass 1. Bucketed by
-        // owner/`src` segment; empty on the happy path. The re-lock is safe:
-        // `enqueue_outputs` runs sequentially in `SpatialSim::pre_core` with
-        // no concurrent mutator.
-        if !item_reserve_failed.is_empty() {
-            let mut energy_rollback_per_segment: BTreeMap<SegmentId, Vec<&FlightInfo>> =
-                BTreeMap::new();
-            for &flight in &item_reserve_failed {
-                energy_rollback_per_segment
-                    .entry(flight.src.segment)
-                    .or_default()
-                    .push(flight);
-            }
-            for (seg_id, flights) in &energy_rollback_per_segment {
-                if let Some(seg_arc) = core.segment_arc(*seg_id) {
-                    let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                    for &flight in flights {
-                        Self::release_flight_energy(&mut seg, flight);
-                    }
-                }
+        // Pass 1.6 — drop the server-only ledger entries for flights
+        // whose outgoing reserve failed (rare stale-cache over-commit),
+        // so a dropped flight's committed energy stops gating later
+        // commits. No segment lock needed (nothing was reserved in
+        // core — GH #191); the rejected flight enqueues no drain and
+        // is retained out of the wire batch, its Pass-1 wire stamp
+        // never leaving this function.
+        for &flight in &item_reserve_failed {
+            if !flight.power_source.is_none() {
+                self.power_ledger_remove(
+                    flight.src.segment,
+                    flight.power_source,
+                    flight.request_id,
+                );
             }
         }
 
         // ===== Rejection cancels: the
         // rejected set is final here (validity + availability +
-        // energy-reserve + outgoing-cargo failures). Compose ONE
+        // power-gate + outgoing-cargo failures). Compose ONE
         // AgedOut-class `CancelOp` per rejected flight, in original
         // flight order — `flight: None` (nothing was enqueued; AgedOut's
         // existing `flight_id == NONE ⇒ step-2 return` shape),
@@ -6370,11 +6472,16 @@ impl SpatialSim {
         // `enqueue_flight_events`: EnergyWithdraw on src,
         // Withdraw on supplier, Deposit on demander. The bucket key
         // == the per-kind target segment (which `target_station_for`
-        // re-derives at lock time as a self-check).
-        substrate_per_segment
-            .entry(flight.src.segment)
-            .or_default()
-            .push((flight.dispatch_tick, EffectKind::EnergyWithdraw, flight_idx));
+        // re-derives at lock time as a self-check). The drain is
+        // bucketed only for a POWERED flight (Pass 1 stamped a
+        // committed drain target) — an unpowered trip enqueues no
+        // drain, mirroring `enqueue_flight_events`.
+        if !flight.power_source.is_none() {
+            substrate_per_segment
+                .entry(flight.src.segment)
+                .or_default()
+                .push((flight.dispatch_tick, EffectKind::EnergyWithdraw, flight_idx));
+        }
         substrate_per_segment
             .entry(supplier_seg)
             .or_default()
@@ -6702,6 +6809,10 @@ impl SpatialSim {
         // rebuilds from the durable flights (Σ Outbound stamps).
         self.construction = spatial.construction;
         self.rebuild_construction_power_ledger();
+        // The logistics trip-energy ledger rebuilds the same way — from
+        // the stamped `DroneNetwork` flight rows just installed, never
+        // the live `power_source` link (GH #191).
+        self.rebuild_power_drain_ledger();
     }
 
     /// Spatial-tier sibling of `Universe::apply_world_snapshot`.
@@ -6850,9 +6961,12 @@ impl SpatialSim {
         self.segment_spatial = segment_spatial;
 
         // REPLACE-apply the cross-segment construction state. The
-        // server-only power ledger rebuilds from the durable flights.
+        // server-only power ledgers rebuild from the durable flights
+        // (construction: Σ Outbound stamps; logistics: the stamped
+        // flight rows — GH #191).
         self.construction = spatial.construction;
         self.rebuild_construction_power_ledger();
+        self.rebuild_power_drain_ledger();
     }
 
     /// Returns a 64-bit hash of the canonical universe + spatial state.
@@ -7459,9 +7573,6 @@ impl SpatialSim {
             coordinates: idx.coordinates(station.local),
             network_id: idx.network_id(station.local),
             config: core_fields.config,
-            energy_level: core_fields.energy_level,
-            energy_capacity: core_fields.energy_capacity,
-            energy_charge_rate: core_fields.energy_charge_rate,
             slots: core_fields.slots,
             available_local_drones: idx
                 .available_drones_for_mode(station.local, TransportMode::Local),
@@ -7626,6 +7737,53 @@ impl SpatialSim {
         // Phase 2: post-spatial-drop, cross-crate cache-dirty mark.
         let mut seg = core_segment_arc.lock().expect("segment lock poisoned");
         seg.mark_stations_dirty_batch(&[sid]);
+        Ok(())
+    }
+
+    /// Write a station's trip-energy `power_source` link (GH #191).
+    /// Called by [`crate::mutation::apply_wire_spatial_segment_batch`]
+    /// (the `SetStationPowerSource` arm) AFTER station-ref, co-segment,
+    /// and buffer-ref validation — this seam encapsulates the private
+    /// `station_index_mut().set_power_source` mutator + the wake.
+    ///
+    /// Returns `DroneError::StationNotFound` if the segment is absent
+    /// or the station is tombstoned at apply time (the same typed-error
+    /// posture as [`Self::apply_station_drone_count_change`] — a silent
+    /// `Ok(())` would record no per-op failure and desync the peers'
+    /// failure lists).
+    ///
+    /// **Wake-neutral**: the link write itself wakes nothing — a
+    /// re-linked sleeping station is picked up by the demand-gen timed
+    /// retry (≤ one `CAPACITY_BROADCAST_INTERVAL` + 1), and keeping the
+    /// op wake-free keeps scenario setups out of the wake-trace parity
+    /// oracle (any wake diff across the #191 cutover is a regression
+    /// signal, so config ops must not mint new wakes).
+    ///
+    /// Lock order mirrors the drone-count seam: segment (liveness
+    /// read, dropped) → spatial (link write). No cache-dirty
+    /// mark — the link is spatial-owned state with no client
+    /// station-cache projection.
+    pub fn apply_station_power_source_change(
+        &mut self,
+        core: &Universe,
+        segment: SegmentId,
+        sid: StationId,
+        source: Option<(PowerBufferId, PowerBufferGeneration)>,
+    ) -> Result<(), DroneError> {
+        let Some(core_segment_arc) = core.segment_arc(segment) else {
+            return Err(DroneError::StationNotFound);
+        };
+        {
+            let core_seg = core_segment_arc.lock().expect("segment lock poisoned");
+            if !core_seg.port_state().station_arrays().is_valid(sid) {
+                return Err(DroneError::StationNotFound);
+            }
+        }
+        let Some(m) = self.segment_spatial.get(&segment) else {
+            return Err(DroneError::StationNotFound);
+        };
+        let mut s = m.lock().expect("spatial lock poisoned");
+        s.station_index_mut().set_power_source(sid, source);
         Ok(())
     }
 
@@ -8066,6 +8224,12 @@ impl crate::composition::Addon for SpatialSim {
         //     decider — lets the both-peers advance append its commits before
         //     the server-only decider runs.)
         self.last_construction_outputs = ConstructionOutputs::default();
+        // (b′) Retire strictly-past logistics trip-energy ledger
+        //      entries (GH #191) BEFORE Section 2's `enqueue_outputs`
+        //      reads the ledger in its commit gates — a drain that
+        //      applied at its own tick's wave head is now reflected in
+        //      the live charge. Mirror no-op (empty ledger).
+        self.sweep_power_drain_ledger(core.current_tick());
         // (c) Advance flights (both peers, ungated): flip Outbound→Returning at
         //     arrival (the server emits the born-config commit-request) and
         //     complete + free the pool at return. Runs BEFORE dispatch so a

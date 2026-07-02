@@ -27,8 +27,8 @@ use factory_drone::{DemandExpired, FlightDirection, FlightDisposition, FlightInf
 use factory_drone::{FlightStatus, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    StationId, StationRef, StationSlotId, TransportMode,
 };
 
 fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) -> FlightInfo {
@@ -56,6 +56,8 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         dispatch_tick: 5,
         dst_arrival_tick: 10,
         return_tick: 20,
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     }
 }
 

@@ -660,7 +660,27 @@ impl SpatialTick {
 ///   `GhostArrays` spec column + the flight `material_lines` column +
 ///   the depot row reshape); `factory_protocol::PROTOCOL_VERSION` stays
 ///   41 (the only core touches are comment/doc updates).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 37;
+///
+/// **37 → 38 (GH #191 P1b — logistics trip energy on segment power
+///   buffers):** `FlightInfo` gains the committed drain-target stamp
+///   `(power_source: PowerBufferId, power_source_generation)` — stamped
+///   once at the server's flight commit from the live station
+///   `power_source` link, consumed carried (never re-derived) by both
+///   enqueue paths; `SpatialSegmentOp` gains `SetStationPowerSource`
+///   (+ the external-only `PowerSourceWireRef`), the co-segment
+///   trip-energy link op; `CapacityUpdate.available_energy` /
+///   `DemandRequest.available_energy` swap semantic to **physical
+///   buffer charge** (reservations left core — the server-only commit
+///   ledger gates overcommit; the supplier cache's commit debit stamps
+///   the drain's APPLY tick); `CoreEffect::PortEnergyWithdraw` is
+///   replaced by the double-generation-gated `PowerBufferDrain` in the
+///   hashed effect queue, and the wire-riding `SegmentSpatialState` /
+///   `DroneNetwork` archives reshape (`SegmentStationSpatialIndex`
+///   `power_source_*` columns; `FlightArrays` commit-stamp columns;
+///   `PendingRequest` loses `consumer_id`).
+///   `factory_core::world::SAVE_VERSION 36 → 37` and
+///   `factory_protocol::PROTOCOL_VERSION 42 → 43` bump in parallel.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 38;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -690,8 +710,8 @@ mod tests {
         use factory_drone::{FlightDirection, FlightInfo};
         use factory_spatial::GlobalPosition;
         use factory_types::{
-            DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-            TransportMode,
+            DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+            StationId, StationRef, StationSlotId, TransportMode,
         };
 
         let src = StationRef::new(SegmentId::new(7, 3), StationId(11));
@@ -714,6 +734,8 @@ mod tests {
             dispatch_tick: 5,
             dst_arrival_tick: 10,
             return_tick: 20,
+            power_source: PowerBufferId::new(3),
+            power_source_generation: PowerBufferGeneration::from_raw(1),
         };
         let outputs = DroneSegmentOutputs {
             flights: vec![flight],

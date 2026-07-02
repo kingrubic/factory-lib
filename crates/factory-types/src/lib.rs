@@ -596,7 +596,6 @@ define_ref_type!(RouterRef, RouterId);
 define_ref_type!(ConnectionBufferRef, ConnectionBufferId);
 define_ref_type!(FluidTankRef, FluidTankId);
 define_ref_type!(PassiveFluidSourceRef, PassiveFluidSourceId);
-define_ref_type!(PowerConsumerRef, PowerConsumerId);
 define_ref_type!(PowerBufferRef, PowerBufferId);
 
 // =============================================================================
@@ -688,16 +687,6 @@ define_generation!(
     /// wrapper over `ArchivedU16`), so it is byte-identical on the wire to a
     /// bare `u16`.
     StationGeneration
-);
-
-define_generation!(
-    /// ABA-defense generation for `StationPowerBuffers` (`PowerConsumerId`).
-    ///
-    /// Sibling of [`StationGeneration`] — keeping the two as distinct
-    /// newtypes prevents cross-wiring a station stamp into a
-    /// power-consumer check (and vice versa). Wire-ingress
-    /// only (`validate_power_consumer_ref`) — never rides a deferred carrier.
-    PowerConsumerGeneration
 );
 
 define_generation!(
@@ -931,27 +920,6 @@ impl PowerNetworkRef {
     #[inline]
     pub const fn new(world: WorldId, local: PowerNetworkId) -> Self {
         Self { world, local }
-    }
-}
-
-define_simple_id!(PowerConsumerId, u16);
-
-impl PowerConsumerId {
-    /// Creates a new power consumer ID at the given slot index.
-    ///
-    /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// at wire ingress: `Universe::validate_power_consumer_ref`
-    /// (factory-core) compares a claimed generation against the per-slot
-    /// sidecar inside `StationPowerBuffers`.
-    #[inline]
-    pub const fn new(idx: u16) -> Self {
-        Self(idx)
-    }
-
-    /// Returns the slot index as `usize` for array indexing.
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.0 as usize
     }
 }
 

@@ -441,7 +441,6 @@ fn backfill_skips_station_removed_before_network() {
         config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::at_origin(7, 0),
         network_id: net,
-        power_network_id: None,
         local_drones: DroneModeConfig::new(1),
         global_drones: DroneModeConfig::default(),
     });

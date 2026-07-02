@@ -66,8 +66,8 @@ use factory_core::world::mutation::{
 use factory_drone::{SpatialSim, TransportCostConfig};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNetworkRef, PowerNodeRef, SegmentId,
-    SlotLimitConfigId, StationId, StationSlotId, StorageId, StorageRef,
+    BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId,
+    StationId, StationSlotId, StorageId, StorageRef,
 };
 
 // =============================================================================
@@ -96,8 +96,6 @@ const SUPPLY_BELT_LEN: BeltDistance = 1280; // 10-slot buffer for supply/demand 
 // Station configuration
 const STATION_CAPACITY: u16 = 2000;
 const STATION_DRONES: u16 = 10;
-const STATION_ENERGY: u32 = 50_000;
-const STATION_CHARGE: u32 = 2_000;
 
 // Factories per segment at full scale (scale_divisor=1).
 // All 8 segments have exactly this many factories.
@@ -348,21 +346,16 @@ fn add_supply_station(
     item: ItemType,
     collection_storage_id: StorageId,
     drone_net: DroneNetworkId,
-    power_net: Option<PowerNetworkRef>,
     coords: GlobalPosition,
 ) -> StationId {
-    let power_local = power_net.map(|r| r.local);
     let mut batch = SegmentMutationBatch::new();
     let station = batch.add_station(StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::supply(item, STATION_CAPACITY, true)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(STATION_ENERGY)
-        .with_charge_rate(STATION_CHARGE),
+        ),
         coordinates: coords,
         network_id: drone_net,
-        power_network_id: power_local,
         local_drones: DroneModeConfig::new(STATION_DRONES),
         global_drones: DroneModeConfig::default(),
     });
@@ -397,21 +390,16 @@ fn add_demand_station(
     item: ItemType,
     demand_storage_id: StorageId,
     drone_net: DroneNetworkId,
-    power_net: Option<PowerNetworkRef>,
     coords: GlobalPosition,
 ) -> StationId {
-    let power_local = power_net.map(|r| r.local);
     let mut batch = SegmentMutationBatch::new();
     let station = batch.add_station(StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::demand(item, STATION_CAPACITY)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(STATION_ENERGY)
-        .with_charge_rate(STATION_CHARGE),
+        ),
         coordinates: coords,
         network_id: drone_net,
-        power_network_id: power_local,
         local_drones: DroneModeConfig::new(STATION_DRONES),
         global_drones: DroneModeConfig::default(),
     });
@@ -549,13 +537,11 @@ fn main() {
 
     // Power networks (one per segment)
     let mut power_nodes: Vec<PowerNodeRef> = Vec::new();
-    let mut power_nets: Vec<PowerNetworkRef> = Vec::new();
     for _ in 0..8 {
         let node = factory_types::PowerNodeRef::new(
             world,
             universe.world_mut(world).unwrap().add_power_node(),
         );
-        let net = universe.network_for_node(node).unwrap();
         // Generous power budget (factories run at full speed)
         let pg = universe
             .world_mut(world)
@@ -567,7 +553,6 @@ fn main() {
             .attach_passive_generator(pg, node)
             .unwrap();
         power_nodes.push(node);
-        power_nets.push(net);
     }
 
     // =========================================================================
@@ -638,7 +623,6 @@ fn main() {
         ITEM_1,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[0]),
         GlobalPosition::at_origin(0, 0),
     );
 
@@ -650,7 +634,6 @@ fn main() {
         ITEM_1,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[1]),
         GlobalPosition::at_origin(300, 0),
     );
     let _seg1_supply = add_supply_station(
@@ -660,7 +643,6 @@ fn main() {
         ITEM_2,
         StorageId::new(1),
         drone_net,
-        Some(power_nets[1]),
         GlobalPosition::at_origin(310, 0),
     );
 
@@ -672,7 +654,6 @@ fn main() {
         ITEM_2,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[2]),
         GlobalPosition::at_origin(600, 0),
     );
     let _seg2_supply = add_supply_station(
@@ -682,7 +663,6 @@ fn main() {
         ITEM_3,
         StorageId::new(1),
         drone_net,
-        Some(power_nets[2]),
         GlobalPosition::at_origin(610, 0),
     );
 
@@ -694,7 +674,6 @@ fn main() {
         ITEM_3,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[3]),
         GlobalPosition::at_origin(900, 0),
     );
     let _seg3_supply = add_supply_station(
@@ -704,7 +683,6 @@ fn main() {
         ITEM_4,
         StorageId::new(1),
         drone_net,
-        Some(power_nets[3]),
         GlobalPosition::at_origin(910, 0),
     );
 
@@ -716,7 +694,6 @@ fn main() {
         ITEM_4,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[4]),
         GlobalPosition::at_origin(1200, 0),
     );
     let _seg4_supply = add_supply_station(
@@ -726,7 +703,6 @@ fn main() {
         ITEM_5,
         StorageId::new(1),
         drone_net,
-        Some(power_nets[4]),
         GlobalPosition::at_origin(1210, 0),
     );
 
@@ -738,7 +714,6 @@ fn main() {
         ITEM_5,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[5]),
         GlobalPosition::at_origin(1500, 0),
     );
     let _seg5_supply = add_supply_station(
@@ -748,7 +723,6 @@ fn main() {
         ITEM_6,
         StorageId::new(1),
         drone_net,
-        Some(power_nets[5]),
         GlobalPosition::at_origin(1510, 0),
     );
 
@@ -760,7 +734,6 @@ fn main() {
         ITEM_6,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[6]),
         GlobalPosition::at_origin(1800, 0),
     );
     let _seg6_supply = add_supply_station(
@@ -770,7 +743,6 @@ fn main() {
         ITEM_7,
         StorageId::new(1),
         drone_net,
-        Some(power_nets[6]),
         GlobalPosition::at_origin(1810, 0),
     );
 
@@ -782,7 +754,6 @@ fn main() {
         ITEM_7,
         StorageId::new(0),
         drone_net,
-        Some(power_nets[7]),
         GlobalPosition::at_origin(2100, 0),
     );
 

@@ -626,7 +626,20 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION 35 → 36` bumps in parallel;
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged (no
 ///   spatial payload — the drone-side cutover is P1b).
-pub const PROTOCOL_VERSION: u32 = 42;
+/// - `43`: GH #191 P1b — drone logistics trip energy cut over to the
+///   segment power buffers; the station-bound core energy machinery is
+///   deleted. `StationSpec` reshapes: `power_network_id` is deleted
+///   (it only fed the deleted `StationPowerBuffers` auto-registration)
+///   and its embedded `StationConfig` loses `energy_buffer_capacity` /
+///   `energy_charge_rate` — which also reshapes every payload
+///   embedding `StationSpec` (the `AddStation` op and the construction
+///   `FactorySpecKind::Station` ghost specs). The segment archive
+///   riding the resync `WorldSnapshotBundle` reshapes
+///   (`Segment.power_buffers` deleted; `SegmentStationArrays` loses
+///   `power_consumer_ids`). `factory_core::world::SAVE_VERSION
+///   36 → 37` and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION
+///   37 → 38` bump in parallel.
+pub const PROTOCOL_VERSION: u32 = 43;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

@@ -61,11 +61,9 @@ fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
                 StationSlotConfig::supply(ITEM_A, 100, true),
             ],
             cfg,
-        )
-        .with_energy_buffer_capacity(1000),
+        ),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: None,
         local_drones: DroneModeConfig::new(1),
         global_drones: DroneModeConfig::default(),
     });

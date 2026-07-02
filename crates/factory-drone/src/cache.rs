@@ -64,11 +64,17 @@ pub struct StationMeta {
     /// `dispatch_tick` (the reservoir decrement lands at the Dispatch
     /// apply, `enqueue_tick + drone_pipeline_delay`).
     pub drones_modified_tick: Ticks,
-    /// Energy available at this station (shared between modes).
+    /// Energy available at this station: the linked power buffer's
+    /// **physical charge** (GH #191 — reservations left core; the
+    /// server-only commit ledger gates overcommit).
     pub available_energy: CompactEnergy,
     /// Anticipation clock for `available_energy`: snapshot ingests stamp
-    /// the generation tick; `decrement_energy_reserve` raises it to
-    /// `enqueue_tick` (the energy reserve lands at enqueue).
+    /// the generation tick; `decrement_energy_reserve` raises it to the
+    /// drain's **apply tick** (`dispatch_tick`) — broadcasts between
+    /// commit and apply carry still-undrained physical charge and must
+    /// not resurrect the committed debit (#191: pre-cutover the
+    /// enqueue-tick stamp sufficed only because the in-place core
+    /// reserve made post-enqueue broadcasts already-net).
     pub energy_modified_tick: Ticks,
 }
 
@@ -671,10 +677,12 @@ impl SupplierCache {
         }
     }
 
-    /// Decrements the supplier station's cached energy reserve in its meta
-    /// and raises the meta's energy stamp to `stamp` (the `enqueue_tick` —
-    /// the energy reserve lands at enqueue). Same rationale as
-    /// [`Self::decrement_drone_availability`]; PUSH-only.
+    /// Decrements the supplier station's cached energy in its meta
+    /// and raises the meta's energy stamp to `stamp` (the flight's
+    /// `dispatch_tick` — the physical `PowerBufferDrain` lands at the
+    /// dispatch apply, and earlier broadcasts must not resurrect the
+    /// debit; see `StationMeta::energy_modified_tick`). Same rationale
+    /// as [`Self::decrement_drone_availability`]; PUSH-only.
     pub fn decrement_energy_reserve(
         &mut self,
         supplier: StationRef,

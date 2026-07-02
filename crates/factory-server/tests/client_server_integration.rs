@@ -4901,9 +4901,7 @@ mod overlay_abort {
     use factory_core::world::mutation::StationSpec;
     use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{
-        DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, StationId, StationSlotId, WorldId,
-    };
+    use factory_types::{DroneNetworkId, FactoryId, ItemType, StationId, StationSlotId, WorldId};
 
     const ITEM_X: ItemType = 7;
     const WORLD: WorldId = WorldId(0);
@@ -4928,7 +4926,6 @@ mod overlay_abort {
             world,
             universe.world_mut(world).unwrap().add_power_node(),
         );
-        let power_net = universe.network_for_node(power_node).unwrap();
         let pg = universe
             .world_mut(world)
             .unwrap()
@@ -4979,7 +4976,7 @@ mod overlay_abort {
         let segment_id = {
             let (u, s) = server.universe_and_spatial_both_mut();
             let segment_id = s.add_segment(u, world, segment).unwrap();
-            add_station(u, s, segment_id, drone_net, power_net, cfg);
+            add_station(u, s, segment_id, drone_net, cfg);
             segment_id
         };
 
@@ -4991,14 +4988,13 @@ mod overlay_abort {
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
             client.set_client_id(factory_protocol::ClientId(handle.0));
-            let (client_drone_net, client_power_net) = {
+            let client_drone_net = {
                 let universe = client.host_mut().universe_mut();
                 // `new_standalone()` already pre-allocated WORLD.
                 let pn = factory_types::PowerNodeRef::new(
                     WORLD,
                     universe.world_mut(WORLD).unwrap().add_power_node(),
                 );
-                let power_net = universe.network_for_node(pn).unwrap();
                 let pg = universe
                     .world_mut(WORLD)
                     .unwrap()
@@ -5013,8 +5009,7 @@ mod overlay_abort {
                 // client's owned `SpatialSim` below (same id/config,
                 // scheduler resolves by id — and the client mirror's
                 // scheduler never runs anyway).
-                let drone_net = DroneNetworkId(0);
-                (drone_net, power_net)
+                DroneNetworkId(0)
             };
             // Add the drone network to the client's owned (mirror)
             // `SpatialSim` first — frees the `host_mut()` borrow.
@@ -5045,11 +5040,9 @@ mod overlay_abort {
                 config: StationConfig::new(
                     vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                     cfg,
-                )
-                .with_energy_buffer_capacity(1000),
+                ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: client_drone_net,
-                power_network_id: Some(client_power_net.local),
                 local_drones: DroneModeConfig::new(2),
                 global_drones: DroneModeConfig::default(),
             });
@@ -5083,7 +5076,6 @@ mod overlay_abort {
         spatial: &mut factory_drone::SpatialSim,
         segment: SegmentId,
         drone_net: DroneNetworkId,
-        power_net: PowerNetworkRef,
         cfg: SlotLimitConfigId,
     ) {
         let mut batch = SegmentMutationBatch::new();
@@ -5091,11 +5083,9 @@ mod overlay_abort {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                 cfg,
-            )
-            .with_energy_buffer_capacity(1000),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
-            power_network_id: Some(power_net.local),
             local_drones: DroneModeConfig::new(2),
             global_drones: DroneModeConfig::default(),
         });
@@ -6241,6 +6231,10 @@ mod world_removal_cascade_wire_routing {
     const SUPPLIER_DRONES: u16 = 2;
     pub(super) const SUPPLIER_INITIAL_ITEMS: u16 = 50;
     pub(super) const POWER_GEN: CompactPower = 5_000;
+    /// Capacity + seeded charge of the flight owner's linked segment
+    /// power buffer (GH #191) — covers every round trip these fixtures
+    /// fly (~320 J per 80-distance Local round trip).
+    pub(super) const TRIP_BUFFER_ENERGY: u32 = 10_000;
 
     pub(super) fn add_power_network(
         universe: &mut Universe,
@@ -6336,7 +6330,6 @@ mod world_removal_cascade_wire_routing {
         spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
-        power_net: PowerNetworkRef,
         coords: GlobalPosition,
     ) -> StationId {
         let mut batch = SegmentMutationBatch::new();
@@ -6344,19 +6337,36 @@ mod world_removal_cascade_wire_routing {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(10_000),
+            ),
             coordinates: coords,
             network_id: drone_network,
-            power_network_id: Some(power_net.local),
             local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
             global_drones: DroneModeConfig::default(),
         });
+        // GH #191: trip energy lives on a segment-local power buffer
+        // linked as the station's `power_source` (charge seeded
+        // directly; charge_rate 0 — no network charging in the fixture).
+        batch.add_power_buffer(TRIP_BUFFER_ENERGY, 0);
         let result = spatial
             .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
         let station_local = result.added_stations[0].as_ref().unwrap().0;
+        let (buffer, generation) = result.added_power_buffers[0].expect("power-buffer add");
+        {
+            let seg_arc = universe.segment(segment_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            seg.power_buffer_arrays_mut()
+                .add_charge(buffer, TRIP_BUFFER_ENERGY);
+        }
+        spatial
+            .apply_station_power_source_change(
+                universe,
+                segment_id,
+                station_local,
+                Some((buffer, generation)),
+            )
+            .expect("station live for power-source link");
 
         // Pre-stage items — a station-free batch; routed through the
         // paired path too (it handles non-station batches as a plain
@@ -6380,7 +6390,6 @@ mod world_removal_cascade_wire_routing {
         spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
-        power_net: PowerNetworkRef,
         coords: GlobalPosition,
     ) {
         let mut batch = SegmentMutationBatch::new();
@@ -6388,11 +6397,9 @@ mod world_removal_cascade_wire_routing {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_X, 100)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(10_000),
+            ),
             coordinates: coords,
             network_id: drone_network,
-            power_network_id: Some(power_net.local),
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
@@ -6413,11 +6420,6 @@ mod world_removal_cascade_wire_routing {
     /// therefore constructed here (with its fresh `SpatialSim`), the
     /// drone network allocated on it, and the segments + stations
     /// installed through it.
-    ///
-    /// The trailing `PowerNetworkRef` is the demander world's power
-    /// network — needed by the scheduler-pipeline wire-lockstep test's
-    /// mid-stream station re-add, which must replicate
-    /// [`add_demander_station`]'s spec over the wire.
     pub(super) fn build_two_world_drone_server(
         // Restart-only drone pipeline delay (replaces the removed
         // `set_drone_pipeline_delay`); the server is paired at the
@@ -6430,7 +6432,6 @@ mod world_removal_cascade_wire_routing {
         SegmentId,
         SegmentId,
         DroneNetworkId,
-        PowerNetworkRef,
     ) {
         let mut universe = Universe::new_sequential();
         let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -6439,8 +6440,10 @@ mod world_removal_cascade_wire_routing {
         let world_a = universe.add_world(WorldCoords::default());
         let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
 
-        let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
-        let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+        // The world-A power network feeds the supplier segment's factory;
+        // the stations themselves no longer charge from a power network
+        // (GH #191 — trip energy is a linked segment power buffer).
+        let (sup_node, _sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
 
         // Build the segment shells (station-empty); they are installed
         // through the server's `SpatialSim` below.
@@ -6482,7 +6485,6 @@ mod world_removal_cascade_wire_routing {
                 s,
                 supplier_seg_id,
                 drone_network,
-                sup_net,
                 GlobalPosition::at_origin(0, 0),
             );
             let demander_seg_id = s.add_segment(u, world_b, demander_seg).unwrap();
@@ -6491,7 +6493,6 @@ mod world_removal_cascade_wire_routing {
                 s,
                 demander_seg_id,
                 drone_network,
-                dem_net,
                 GlobalPosition::at_origin(80, 0),
             );
             (supplier_seg_id, demander_seg_id)
@@ -6504,7 +6505,6 @@ mod world_removal_cascade_wire_routing {
             supplier_seg_id,
             demander_seg_id,
             drone_network,
-            dem_net,
         )
     }
 
@@ -6547,7 +6547,7 @@ mod world_removal_cascade_wire_routing {
         // installed through its owned `SpatialSim` (the drone scheduler
         // needs the spatial-side `station_index` correctly seeded for
         // the supplier/demander coordinate split).
-        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server(factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY);
 
         let client_a_only = ClientHandle(1);
@@ -6643,8 +6643,8 @@ mod world_removal_cascade_wire_routing {
 #[cfg(test)]
 mod scheduler_pipeline_wire_lockstep {
     use super::world_removal_cascade_wire_routing::{
-        ITEM_X, POWER_GEN, SUPPLIER_INITIAL_ITEMS, add_power_network, build_push_supplier_segment,
-        build_two_world_drone_server,
+        ITEM_X, POWER_GEN, SUPPLIER_INITIAL_ITEMS, TRIP_BUFFER_ENERGY, add_power_network,
+        build_push_supplier_segment, build_two_world_drone_server,
     };
     use super::*;
     use factory_core::drone::{StationConfig, StationSlotConfig};
@@ -6656,8 +6656,7 @@ mod scheduler_pipeline_wire_lockstep {
     use factory_drone_protocol::SpatialTick;
     use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
     use factory_types::{
-        DroneNetworkId, PowerNetworkRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
-        Ticks, WorldId,
+        DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationSlotId, Ticks, WorldId,
     };
 
     /// Wire-delivery counters for the non-vacuity asserts.
@@ -6853,7 +6852,7 @@ mod scheduler_pipeline_wire_lockstep {
         // enqueue+delay. The delay is restart-only config, set at server
         // construction so the resync context ships the same delay to the
         // mirrors.
-        let (mut server, world_a, world_b, sup_seg, dem_seg, drone_net, dem_net) =
+        let (mut server, world_a, world_b, sup_seg, dem_seg, drone_net) =
             build_two_world_drone_server(3);
 
         // FULL subscribes to both worlds (full lockstep oracle); SUB
@@ -6937,11 +6936,9 @@ mod scheduler_pipeline_wire_lockstep {
                             config: StationConfig::new(
                                 vec![StationSlotConfig::demand(ITEM_X, 100)],
                                 SlotLimitConfigId(0),
-                            )
-                            .with_energy_buffer_capacity(10_000),
+                            ),
                             coordinates: GlobalPosition::at_origin(80, 0),
                             network_id: drone_net,
-                            power_network_id: Some(dem_net.local),
                             local_drones: DroneModeConfig::default(),
                             global_drones: DroneModeConfig::default(),
                         },
@@ -7071,7 +7068,6 @@ mod scheduler_pipeline_wire_lockstep {
         spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
-        power_net: PowerNetworkRef,
         coords: GlobalPosition,
     ) -> StationId {
         let mut batch = SegmentMutationBatch::new();
@@ -7079,11 +7075,9 @@ mod scheduler_pipeline_wire_lockstep {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_X, 100, false)], // push_enabled=false
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(10_000),
+            ),
             coordinates: coords,
             network_id: drone_network,
-            power_network_id: Some(power_net.local),
             // 0 drones — the supplier is NOT the PULL owner.
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
@@ -7108,15 +7102,14 @@ mod scheduler_pipeline_wire_lockstep {
     }
 
     /// Adds a demander station that **owns `drones` local drones** → the
-    /// PULL owner (it dispatches its own drone to fetch cargo). The energy
-    /// buffer + power network let it charge for the round-trip energy cost
-    /// the PULL owner pays at dispatch.
+    /// PULL owner (it dispatches its own drone to fetch cargo). A charged
+    /// segment power buffer linked as its `power_source` (GH #191) backs
+    /// the round-trip energy cost the PULL owner pays at dispatch.
     fn add_pull_demander_station(
         universe: &mut Universe,
         spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
-        power_net: PowerNetworkRef,
         coords: GlobalPosition,
         drones: u16,
     ) {
@@ -7125,19 +7118,34 @@ mod scheduler_pipeline_wire_lockstep {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_X, 100)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(10_000),
+            ),
             coordinates: coords,
             network_id: drone_network,
-            power_network_id: Some(power_net.local),
             // N drones — the demander OWNS the drones ⇒ PULL owner.
             local_drones: DroneModeConfig::new(drones),
             global_drones: DroneModeConfig::default(),
         });
-        spatial
+        batch.add_power_buffer(TRIP_BUFFER_ENERGY, 0);
+        let result = spatial
             .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
+        let station_local = result.added_stations[0].as_ref().unwrap().0;
+        let (buffer, generation) = result.added_power_buffers[0].expect("power-buffer add");
+        {
+            let seg_arc = universe.segment(segment_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            seg.power_buffer_arrays_mut()
+                .add_charge(buffer, TRIP_BUFFER_ENERGY);
+        }
+        spatial
+            .apply_station_power_source_change(
+                universe,
+                segment_id,
+                station_local,
+                Some((buffer, generation)),
+            )
+            .expect("station live for power-source link");
     }
 
     /// PULL flip of [`build_two_world_drone_server`]: the supplier
@@ -7159,7 +7167,6 @@ mod scheduler_pipeline_wire_lockstep {
         SegmentId,
         SegmentId,
         DroneNetworkId,
-        PowerNetworkRef,
     ) {
         let mut universe = Universe::new_sequential();
         let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -7168,8 +7175,9 @@ mod scheduler_pipeline_wire_lockstep {
         let world_a = universe.add_world(WorldCoords::default());
         let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
 
-        let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
-        let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+        // World-A power feeds the supplier factory; station trip energy is
+        // a linked segment power buffer (GH #191), not a power network.
+        let (sup_node, _sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
 
         // Supplier segment shell (factory + storage + belt) — reused from
         // the PUSH fixture; the PULL flip is entirely in the station specs.
@@ -7204,7 +7212,6 @@ mod scheduler_pipeline_wire_lockstep {
                 s,
                 supplier_seg_id,
                 drone_network,
-                sup_net,
                 GlobalPosition::at_origin(0, 0),
             );
             let demander_seg_id = s.add_segment(u, world_b, demander_seg).unwrap();
@@ -7213,7 +7220,6 @@ mod scheduler_pipeline_wire_lockstep {
                 s,
                 demander_seg_id,
                 drone_network,
-                dem_net,
                 GlobalPosition::at_origin(80, 0),
                 demander_drones,
             );
@@ -7227,7 +7233,6 @@ mod scheduler_pipeline_wire_lockstep {
             supplier_seg_id,
             demander_seg_id,
             drone_network,
-            dem_net,
         )
     }
 
@@ -7256,7 +7261,7 @@ mod scheduler_pipeline_wire_lockstep {
     #[test]
     fn pipeline_wire_lockstep_pull_supplier_only_converges() {
         // A real pipeline window (delay = 3). Demander owns 4 drones ⇒ PULL.
-        let (mut server, world_a, _world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, world_a, _world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server_pull(3, 4);
 
         let sub_handle = ClientHandle(2);
@@ -7352,7 +7357,7 @@ mod scheduler_pipeline_wire_lockstep {
     #[test]
     fn pipeline_wire_lockstep_demander_only_converges() {
         // PUSH fixture: world_a = supplier (= owner), world_b = demander.
-        let (mut server, _world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, _world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server(3);
 
         let sub_handle = ClientHandle(2);
@@ -7438,7 +7443,7 @@ mod scheduler_pipeline_wire_lockstep {
     /// no-over-ship property the per-tick convergence asserts can't isolate.
     #[test]
     fn pipeline_wire_lockstep_full_subscriber_empty_capacity_carrier() {
-        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server(3);
 
         let full_handle = ClientHandle(1);
@@ -7535,7 +7540,7 @@ mod scheduler_pipeline_wire_lockstep {
     fn pull_owner_in_flight_spatial_hash_converges_via_wire() {
         // PULL fixture: demander (world_b) owns 4 drones ⇒ it is the flight
         // owner; the supplier (world_a) is the non-owner endpoint.
-        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server_pull(3, 4);
 
         let full_handle = ClientHandle(1);
@@ -7644,7 +7649,7 @@ mod scheduler_pipeline_wire_lockstep {
     #[test]
     fn pipeline_wire_lockstep_demander_only_midstream_resync_converges() {
         // PUSH fixture: world_a = supplier (= owner), world_b = demander.
-        let (mut server, _world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, _world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server(3);
 
         let sub_handle = ClientHandle(2);
@@ -7762,7 +7767,7 @@ mod scheduler_pipeline_wire_lockstep {
     #[test]
     fn pipeline_wire_lockstep_subscribe_driven_materializing_window_converges() {
         // PUSH fixture: world_a = supplier (unheld at first), world_b = demander.
-        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server(3);
 
         let sub_handle = ClientHandle(2);
@@ -7925,7 +7930,7 @@ mod scheduler_pipeline_wire_lockstep {
     #[test]
     fn pipeline_wire_lockstep_unheld_supplier_release_converges() {
         // PUSH fixture: world_a = supplier (= owner, UNHELD), world_b = demander.
-        let (mut server, world_a, world_b, sup_seg, _dem_seg, _drone_net, _dem_net) =
+        let (mut server, world_a, world_b, sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_server(3);
 
         let sub_handle = ClientHandle(2);
@@ -10965,7 +10970,6 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
             ),
             coordinates: factory_spatial::GlobalPosition::at_origin(0, 0),
             network_id: net,
-            power_network_id: None,
             local_drones: factory_spatial::DroneModeConfig::default(),
             global_drones: factory_spatial::DroneModeConfig::default(),
         });

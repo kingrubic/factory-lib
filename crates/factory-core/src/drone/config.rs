@@ -9,7 +9,7 @@
 //! `TransportCostConfigRegistry`) lives in the `factory-drone`
 //! crate's `transport_cost` module.
 
-use factory_types::{CompactEnergy, CompactPower, ItemType, SlotLimitConfigId};
+use factory_types::{ItemType, SlotLimitConfigId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
@@ -215,10 +215,11 @@ impl StationSlotConfig {
 /// The drone-count slice
 /// (`local_drones` / `global_drones`, both `DroneModeConfig`) lives on
 /// `factory-drone`'s `SegmentStationSpatialIndex` (closed-core
-/// boundary). `StationConfig`
+/// boundary), and so does the trip-energy `power_source` link
+/// (GH #191 — a station carries no core energy state; trip energy is a
+/// segment `PowerBufferArrays` row the spatial addon links). `StationConfig`
 /// carries only the substrate fields that core's per-tick simulation
-/// reads (slots — port logic; energy buffer / charge rate — power
-/// tick; slot-limit config id — port logic).
+/// reads (slots — port logic; slot-limit config id — port logic).
 ///
 /// `Default` is derived so that `SegmentStationArrays::remove_station`
 /// can swap in `StationConfig::default()` on tombstone, freeing the
@@ -228,10 +229,6 @@ impl StationSlotConfig {
 pub struct StationConfig {
     /// Slot configurations for this station.
     pub slots: Vec<StationSlotConfig>,
-    /// Energy buffer capacity (shared between local and global drones).
-    pub energy_buffer_capacity: CompactEnergy,
-    /// Power draw rate for charging the energy buffer (J/tick at 100% satisfaction).
-    pub energy_charge_rate: CompactPower,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
 }
@@ -241,8 +238,6 @@ impl StationConfig {
     pub fn new(slots: Vec<StationSlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             slots,
-            energy_buffer_capacity: 1000,
-            energy_charge_rate: 100,
             slot_limit_config_id,
         }
     }
@@ -252,18 +247,7 @@ impl StationConfig {
     // builders here (closed-core boundary). Set drone counts via
     // `StationSpec::with_drones` / `with_local_drones` /
     // `with_global_drones` instead — the wire-spec carries the
-    // spatial-side drone-count fields directly.
-
-    /// Sets the energy buffer capacity.
-    pub fn with_energy_buffer_capacity(mut self, capacity: CompactEnergy) -> Self {
-        self.energy_buffer_capacity = capacity;
-        self
-    }
-
-    /// Sets the power draw rate for charging the energy buffer (J/tick at 100%
-    /// satisfaction).
-    pub fn with_charge_rate(mut self, rate: CompactPower) -> Self {
-        self.energy_charge_rate = rate;
-        self
-    }
+    // spatial-side drone-count fields directly. Likewise no energy
+    // builders: link a segment power buffer via the spatial
+    // `SetStationPowerSource` op instead (GH #191).
 }

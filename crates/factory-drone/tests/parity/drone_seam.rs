@@ -25,9 +25,9 @@ use factory_drone::{
 use factory_spatial::DroneModeConfig;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    ActivePowerBufferId, DroneNetworkId, FlightId, ItemType, Power, RequestId,
-    ScheduledMutationHandle, SegmentId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
-    WorldId,
+    ActivePowerBufferId, DroneNetworkId, FlightId, ItemType, Power, PowerBufferGeneration,
+    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, StationId, StationRef,
+    StationSlotId, Ticks, TransportMode, WorldId,
 };
 
 const ITEM: ItemType = 1;
@@ -383,6 +383,8 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         dispatch_tick: 5,
         dst_arrival_tick: 10,
         return_tick: 20,
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     }
 }
 
@@ -758,7 +760,6 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
         ),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: None,
         local_drones: DroneModeConfig::default(),
         global_drones: DroneModeConfig::default(),
     });

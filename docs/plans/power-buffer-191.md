@@ -9,8 +9,8 @@ docs** (`closed-core-boundary.md` litmus + state partition,
 `docs/plans/README.md`.
 
 **Status (2026-07-02):** design **reviewed → GO** (4 Codex rounds, constrained
-mandate per `docs/claude/design-review.md`; history in §9). **P1a landed**
-(see the landing order in §7); P1b next. The
+mandate per `docs/claude/design-review.md`; history in §9). **P1a + P1b
+landed** (see the landing order in §7); P2a next. The
 [#191 issue comment](https://github.com/richkcho/factory-lib/issues/191#issuecomment-4862890934)
 is the review-artifact snapshot; **this file is the living plan** during
 implementation. The #191 issue body carries the deletion checklist (the
@@ -297,13 +297,25 @@ placement map at land.
    topology-rewrite loops (+ the #209 regression pair). Additive; no
    consumer yet. `SAVE 35→36` / `PROTOCOL 41→42`; parity state re-recorded,
    wake_traj byte-identical ×25. As-landed deviations in the header above.
-2. **P1b — NEXT** (see the §10 handoff) — drone logistics cutover (link +
+2. **P1b ✅ LANDED** — drone logistics cutover (link +
    co-segment validation + commit stamp + carried payload + ledger + drain
    effect + cache clock swap) and the core deletion sweep
    (`StationPowerBuffers`, `PortEnergyReserve`/`PortEnergyWithdraw`,
-   `StationConfig` energy fields, `PortObservable.available_energy`).
-   `SPATIAL_PROTOCOL`/spatial-section `SAVE` bumps; parity state re-record;
-   wake_traj must hold.
+   `StationConfig` energy fields + `StationSpec.power_network_id`,
+   `PortObservable.available_energy`, `PowerConsumerId`-family types).
+   `SAVE 36→37` / `PROTOCOL 42→43` / `SPATIAL_PROTOCOL 37→38`.
+   As-landed deviations from the §10 sketch: the ledger is
+   entry-keyed `(segment, buffer) → correlation → (apply_at, amount)`
+   (rebuild = re-insert all `Outbound` stamps; the always-first
+   `pre_core` strictly-past sweep retires stale ones — no tick param at
+   restore); the commit-gate failure is a QUIET reject, not a
+   debug-assert (the `Immediate`-lane `DrainPowerBuffer` op + a second
+   network sharing the buffer make mid-window decreases legal);
+   unpowered trips (`energy_cost == 0` — e.g. co-located local under
+   the default cost config) enqueue **no** drain and carry the NONE
+   stamp; `SetStationPowerSource` wire-carries a full
+   `PowerSourceWireRef { segment, buffer, generation }` (co-segment
+   REJECTED at apply, wire shape ready for a #205 relaxation).
 3. **P2a** — combat battery + depot foot lowering (op retarget, entity-cache
    row, depot link + drain call sites).
 4. **P2b** — world-tier retirement + the world-`Immediate`-lane disposition +
@@ -367,11 +379,12 @@ high): **4 rounds → GO** (2026-07-02).
   *re*-derivation at ingest/restore, not the commit's own read.
 - **r4 GO** — r3 closed; no new fatal flaws.
 
-## §10 P1b handoff (fresh-session entry point)
+## §10 P1b handoff (fresh-session entry point) — ✅ CONSUMED
 
-Start here. Read §4 (the reviewed drone-logistics design — every mechanism
-below is specified there), §5, and the P1a as-landed deviations in the
-header. Anchors are as of `a36bb76`.
+**P1b landed; this section is retained as the what-was-built record**
+(the as-landed deviations live in the §7 landing-order entry). A fresh
+P2 session enters via §6 + the landing order. Anchors below are as of
+`a36bb76` (pre-P1b) and have shifted.
 
 **State**: P1a landed (`a36bb76`); the new entity + ops exist end-to-end
 with tests (`crates/factory-core/tests/power/power_buffer.rs`) but nothing

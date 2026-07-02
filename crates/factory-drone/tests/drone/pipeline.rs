@@ -21,14 +21,14 @@ use factory_drone::policy::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo, PendingRequest, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerConsumerId, RequestId, SegmentId, SlotLimitConfigId, StationId,
-    StationRef, StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotLimitConfigId, StationId, StationRef, StationSlotId, TransportMode,
 };
 
 const ITEM: factory_types::ItemType = 1;
 
-/// Appends a demander-station segment (its own power network) to an
-/// existing pipeline fixture.
+/// Appends a demander-station segment (with its own pre-charged linked
+/// power buffer) to an existing pipeline fixture.
 fn add_demander_segment(
     universe: &mut Universe,
     spatial: &mut SpatialSim,
@@ -38,7 +38,6 @@ fn add_demander_segment(
     coords: GlobalPosition,
     drones: u16,
 ) -> SegmentId {
-    let (_node, net) = crate::common::add_power_network_in(universe, world, 50_000);
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(universe, world);
@@ -48,12 +47,9 @@ fn add_demander_segment(
         config: StationConfig::new(
             vec![StationSlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10_000)
-        .with_charge_rate(1000),
+        ),
         coordinates: coords,
         network_id: drone_net,
-        power_network_id: Some(net.local),
         local_drones: DroneModeConfig::new(drones),
         global_drones: DroneModeConfig::default(),
     });
@@ -61,11 +57,22 @@ fn add_demander_segment(
         .commit_segment_batch_paired(universe, id, batch)
         .unwrap()
         .unwrap();
+    // Linked pre-charged buffer: trip energy never throttles the cycle
+    // (the role the old generously-powered charging network played).
+    let _ = crate::common::add_linked_power_buffer(
+        universe,
+        spatial,
+        id,
+        StationId::new(0),
+        10_000,
+        10_000,
+    );
     id
 }
 
-/// One supplier-station segment + one demander-station segment on a
-/// powered world, wired to one drone network — the minimal real
+/// One supplier-station segment + one demander-station segment (each
+/// backed by a pre-charged linked power buffer, GH #191), wired to one
+/// drone network — the minimal real
 /// demand→decide→enqueue→dispatch cycle. `mirror` builds the
 /// scheduler-off client variant of the SAME construction sequence
 /// (identical ids / seeds ⇒ lockstep-comparable). `supplier_drones` /
@@ -102,12 +109,6 @@ fn build_pipeline_pair_with_delay(
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    // A generously-powered network per segment so station charging
-    // never throttles the cycle.
-    let (supplier_node, supplier_net) =
-        crate::common::add_power_network_in(&mut universe, world, 50_000);
-    let _ = supplier_node;
-
     let drone_net = spatial.add_drone_network();
     assert_eq!(drone_net, DroneNetworkId(0));
 
@@ -121,12 +122,9 @@ fn build_pipeline_pair_with_delay(
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM, 200, true)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(10_000)
-            .with_charge_rate(1000),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
-            power_network_id: Some(supplier_net.local),
             local_drones: DroneModeConfig::new(supplier_drones),
             global_drones: DroneModeConfig::default(),
         });
@@ -135,6 +133,16 @@ fn build_pipeline_pair_with_delay(
             .commit_segment_batch_paired(&mut universe, id, batch)
             .unwrap()
             .unwrap();
+        // Linked pre-charged buffer: trip energy never throttles the
+        // cycle (the role the old charging network played).
+        let _ = crate::common::add_linked_power_buffer(
+            &mut universe,
+            &mut spatial,
+            id,
+            StationId::new(0),
+            10_000,
+            10_000,
+        );
         id
     };
 
@@ -458,7 +466,7 @@ fn duplicate_aged_out_cancel_is_idempotent() {
     // pending entry sits untouched until our synthetic cancels land.
     // Seed supplier items so the demander's potential-supplier check
     // passes and demand-gen issues the request at all.
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         crate::common::setup_two_segment_pair(2000, 0);
     crate::common::station_slot_add_items_via_queue(
         &mut universe,
@@ -648,7 +656,6 @@ fn seed_pending(
             correlation,
             PendingRequest {
                 station_id: StationId::new(0),
-                consumer_id: PowerConsumerId::NONE,
                 submitted_at: submitted,
                 deadline: base_deadline,
                 slot_id: StationSlotId(0),
@@ -691,6 +698,10 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
         dispatch_tick: 5,
         dst_arrival_tick: 405,
         return_tick: 805,
+        // Unpowered NONE stamp: zero-cost synthetic flight — the
+        // deadline extension, not the energy drain, is under test.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     seed_pending(&ss, s_dem, push.request_id, 0);
     seed_pending(&cs, c_dem, push.request_id, 0);
@@ -730,6 +741,10 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
         dispatch_tick: 5,
         dst_arrival_tick: 405,
         return_tick: 805,
+        // Unpowered NONE stamp: zero-cost synthetic flight — the
+        // deadline extension, not the energy drain, is under test.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     seed_pending(&ss, s_dem, pull.request_id, 0);
     seed_pending(&cs, c_dem, pull.request_id, 0);
@@ -928,13 +943,13 @@ fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip
 
 /// Outgoing-cargo reservation failure (the EXPECTED quiet belt-race
 /// class — live `available_to_supply < quantity`): the batch path must
-/// reject the flight, roll back its energy, compose the flagged
-/// AgedOut rejection cancel, filter the flight from the wire, and
-/// return it for row retirement. (The validity and energy-reserve
-/// classes share this exact composition path but are debug-FATAL
-/// tripwires under the sanity-check gate — their dev-loud
-/// `debug_assert!`s fire before composition — so the quiet class is
-/// the one assertable here.)
+/// reject the flight, roll back its energy-ledger entry, compose the
+/// flagged AgedOut rejection cancel, filter the flight from the wire,
+/// and return it for row retirement. (The validity class shares this
+/// exact composition path but is a debug-FATAL tripwire under the
+/// sanity-check gate — its dev-loud `debug_assert!` fires before
+/// composition. The #191 power-source commit gate also rejects
+/// quietly; its coverage lives in `tests/power/energy_reservation.rs`.)
 #[test]
 fn outgoing_cargo_rejection_composes_flagged_cancel() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_pipeline_pair(false, 4, 0);
@@ -960,6 +975,10 @@ fn outgoing_cargo_rejection_composes_flagged_cancel() {
         dispatch_tick: enqueue_tick + 5,
         dst_arrival_tick: enqueue_tick + 10,
         return_tick: enqueue_tick + 15,
+        // Unpowered NONE stamp: the outgoing-cargo rejection class is
+        // under test, not the energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     let mut outputs = NetworkOutputs {
         flights: vec![flight],

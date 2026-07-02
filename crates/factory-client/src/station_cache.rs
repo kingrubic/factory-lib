@@ -17,7 +17,7 @@ use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::segment::Segment;
 use factory_drone::SegmentSpatialState;
 use factory_spatial::GlobalPosition;
-use factory_types::{CompactEnergy, CompactPower, DroneNetworkId, StationId, Ticks};
+use factory_types::{DroneNetworkId, StationId, Ticks};
 
 use crate::entity_cache::SyncFromSegmentAndSpatial;
 
@@ -55,17 +55,10 @@ impl StationCacheEntry {
         &self.info.config
     }
 
-    pub fn energy_level(&self) -> CompactEnergy {
-        self.info.energy_level
-    }
-
-    pub fn energy_capacity(&self) -> CompactEnergy {
-        self.info.energy_capacity
-    }
-
-    pub fn energy_charge_rate(&self) -> CompactPower {
-        self.info.energy_charge_rate
-    }
+    // There are no energy accessors (GH #191): a station carries no
+    // core energy state — trip energy lives on the linked segment
+    // `PowerBufferArrays` row (render surfaces for buffer charge are
+    // the #191 P2 entity-cache work, combat's battery).
 
     pub fn slots(&self) -> &[StationSlotInfo] {
         &self.info.slots
@@ -93,7 +86,7 @@ impl SyncFromSegmentAndSpatial for StationCacheEntry {
 
     /// Rebuilds the cached
     /// [`StationInfo`] by joining core's `station_info_core_fields`
-    /// (config / energy / slots) with the spatial-owned `coordinates` /
+    /// (config / slots) with the spatial-owned `coordinates` /
     /// `network_id` from the segment's `station_index`.
     /// The 4 drone count fields
     /// also join spatial-side — they live with the reservoir on
@@ -115,9 +108,6 @@ impl SyncFromSegmentAndSpatial for StationCacheEntry {
             coordinates: idx.coordinates(id),
             network_id: idx.network_id(id),
             config: core.config,
-            energy_level: core.energy_level,
-            energy_capacity: core.energy_capacity,
-            energy_charge_rate: core.energy_charge_rate,
             slots: core.slots,
             available_local_drones: idx
                 .available_drones_for_mode(id, factory_types::TransportMode::Local),

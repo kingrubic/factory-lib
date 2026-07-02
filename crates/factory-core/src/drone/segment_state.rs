@@ -17,10 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::power::StationPowerBuffers;
-use factory_types::{
-    CompactEnergy, PortId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks,
-};
+use factory_types::{PortId, SegmentId, StationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::StationConfig;
@@ -280,7 +277,7 @@ impl SegmentPortState {
     /// all of its queued effects (see [`CoreCorrelationId`]).
     #[must_use = "silently dropping the swept entries leaks reservations: the \
                   cancel-lane caller must iterate and release reserved_energy \
-                  for each unfired PortEnergyWithdraw"]
+                  for each unfired PowerBufferDrain"]
     pub fn sweep_effects(
         &mut self,
         correlation: CoreCorrelationId,
@@ -289,7 +286,7 @@ impl SegmentPortState {
         // Returns the swept entries so the cancel-lane caller
         // (`SpatialSim::cancel`'s sweep loop) can iterate them and
         // release any reservations they hold (specifically the
-        // `reserved_energy` for unfired `PortEnergyWithdraw` entries).
+        // ledger entries for unfired `PowerBufferDrain`s).
         // For all other variants this list is informational and ignored.
         let mut swept = Vec::new();
         for effects in self.effect_apply_queue.values_mut() {
@@ -415,36 +412,13 @@ impl SegmentPortState {
             .slot_reserve_incoming(port.port.station, port.port.slot, qty)
     }
 
-    /// `PortEnergyReserve` primitive: `+= reserved_energy` on the
-    /// node's power buffer. **No wake.** Returns `false` iff the
-    /// supplier slot is dead OR `available_energy < qty` — the
-    /// flight-commit caller `debug_assert!`s the bool, since the
-    /// scheduler pre-check at `factory_drone::network::*::schedule_*_trips`'
-    /// transport-mode arm guarantees `true` in practice.
-    ///
-    /// Applied **in place at flight commit** (never enqueued onto
-    /// `effect_apply_queue`; symmetric to [`Self::apply_port_reserve`]).
-    /// The disjoint `&mut StationPowerBuffers` argument reflects that
-    /// the energy substrate lives in `power_buffers`, not
-    /// `station_arrays`; the caller obtains the pair via
-    /// `Segment::port_power_parts_mut()`.
-    #[must_use = "silently dropping the bool opens an energy-overcommit window: \
-                  a failed reservation must abort the flight commit"]
-    pub fn apply_port_energy_reserve(
-        &mut self,
-        node: CorePort,
-        qty: CompactEnergy,
-        power_buffers: &mut StationPowerBuffers,
-    ) -> bool {
-        let consumer_id = self.station_arrays.power_consumer_id(node.port.station);
-        power_buffers.slot_reserve_energy(consumer_id, qty)
-    }
-
     /// Snapshots the **pure-core**
     /// [`PortObservable`] projection for a station slot —
     /// substrate-only fields, no agent vocab. The spatial-domain
     /// fields (`coordinates`, `network_id`, `available_local_drones`,
-    /// `available_global_drones`) are composed consumer-side by the
+    /// `available_global_drones`, and — since GH #191 — the station's
+    /// trip energy, joined from the spatial `power_source` link) are
+    /// composed consumer-side by the
     /// spatial addon from its per-station index when it builds a
     /// `CapacityUpdate`.
     ///
@@ -470,7 +444,6 @@ impl SegmentPortState {
         segment: SegmentId,
         station_id: StationId,
         slot_id: StationSlotId,
-        power_buffers: &StationPowerBuffers,
     ) -> PortObservable {
         let port = CorePort {
             segment,
@@ -490,7 +463,6 @@ impl SegmentPortState {
                 station_present: false,
                 available: 0,
                 push_enabled: false,
-                available_energy: 0,
                 became_non_full: false,
                 became_non_empty: false,
             };
@@ -500,15 +472,6 @@ impl SegmentPortState {
             .slots
             .get(slot_id.0 as usize)
             .is_some_and(|s| s.is_push_enabled());
-
-        let consumer_id = self.station_arrays.power_consumer_id(station_id);
-        // `available_energy` reads post-reservation availability (not raw
-        // `buffer_level`): exposing pre-reservation energy here would
-        // misrepresent the slot's spendable energy. This observable now
-        // feeds only the wake channels; the capacity rebroadcast computes
-        // its own post-reservation energy independently in
-        // `factory_drone::segment_spatial_state::broadcast_station_capacity`.
-        let available_energy = power_buffers.available_energy(consumer_id);
 
         let (became_non_empty, became_non_full) = self
             .station_arrays
@@ -524,7 +487,6 @@ impl SegmentPortState {
             station_present: true,
             available,
             push_enabled,
-            available_energy,
             became_non_full,
             became_non_empty,
         }
@@ -536,22 +498,12 @@ impl SegmentPortState {
 
     /// Adds a station to this port state and returns its local ID.
     ///
-    /// This method:
-    /// 1. Registers a power consumer for the station with segment power buffers
-    /// 2. Adds the station to segment-local station arrays
-    /// 3. Returns the StationId
-    ///
     /// The caller (Segment) is responsible for constructing the StationRef.
-    pub fn add_station(
-        &mut self,
-        segment: SegmentId,
-        config: StationConfig,
-        consumer_id: PowerConsumerId,
-    ) -> StationId {
+    pub fn add_station(&mut self, segment: SegmentId, config: StationConfig) -> StationId {
         // `coordinates` / `network_id` do not ride the
         // core station SoA — they are mirrored into the spatial-owned
         // `SegmentStationSpatialIndex` by `SpatialSim::commit_segment_batch_paired`.
-        self.station_arrays.add(segment, config, consumer_id)
+        self.station_arrays.add(segment, config)
     }
 
     /// Collects demand slot information including min_batch and max_batch for each slot.

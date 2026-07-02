@@ -2107,15 +2107,15 @@ pub struct RouterSpec {
 /// drone-count fields into its `add_seeds` before driving core's commit.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationSpec {
-    /// Station configuration (slots, energy buffer, charge rate, slot-limit-config-id).
+    /// Station configuration (slots, slot-limit-config-id). No energy
+    /// fields (GH #191): trip energy is a segment `PowerBufferArrays`
+    /// row the embedder composes (`AddPowerBuffer` + world-tier attach)
+    /// and links via the spatial `SetStationPowerSource` op.
     pub config: StationConfig,
     /// 2D coordinates for distance-based drone matching.
     pub coordinates: GlobalPosition,
     /// Drone network this station belongs to.
     pub network_id: DroneNetworkId,
-    /// Power network for energy buffer charging.
-    /// `None` means the station has no power source (buffer won't charge).
-    pub power_network_id: Option<PowerNetworkId>,
     /// Local drone configuration (same global position transport).
     /// Spatial-side storage; rides on `StationSpec` so the
     /// wire `AddStation` op carries the data.
@@ -5590,7 +5590,7 @@ fn add_station_to_segment(
     // into the spatial-owned `SegmentStationSpatialIndex` by
     // `SpatialSim::commit_segment_batch_paired`; core's `add_station`
     // does not take them.
-    let station_ref = segment.add_station(spec.config, spec.power_network_id);
+    let station_ref = segment.add_station(spec.config);
     let generation = segment
         .port_state
         .station_arrays()
@@ -6859,8 +6859,7 @@ fn apply_station_slot_add_items(
     let observable = {
         let segment_id = segment.id();
         let port = &segment.port_state;
-        let power = &segment.power_buffers;
-        port.snapshot_port_observable(segment_id, station_id, slot, power)
+        port.snapshot_port_observable(segment_id, station_id, slot)
     };
     result.port_observables.push(observable);
     // Saturating mirrors `StationSlots::add_items` and the overlay
@@ -6907,8 +6906,7 @@ fn apply_station_slot_remove_items(
     let observable = {
         let segment_id = segment.id();
         let port = &segment.port_state;
-        let power = &segment.power_buffers;
-        port.snapshot_port_observable(segment_id, station_id, slot, power)
+        port.snapshot_port_observable(segment_id, station_id, slot)
     };
     result.port_observables.push(observable);
     result.op_results[op_index] = Some(OpResult::StationSlotRemoveItems(removed));
@@ -7545,22 +7543,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            // Report the consumer offline if it is currently reporting
-            // charging demand, then tombstone its power-buffer slot. The
-            // station never registers theoretical capacity via
-            // `register_consumer(charge_rate)`, so there is nothing to
-            // push into `power_consumers_removed` — only the dynamic
-            // online/offline transition needs to be mirrored here.
-            {
-                let power_consumer_id = segment.port_state.station_arrays().power_consumer_id(id);
-                if segment.power_buffers.is_charging_online(power_consumer_id)
-                    && let Some(network_id) = segment.power_buffers.network_id(power_consumer_id)
-                {
-                    let rate = segment.power_buffers.charge_rate(power_consumer_id) as Power;
-                    result.power_consumers_offline.push((network_id, rate));
-                }
-                segment.power_buffers.remove_consumer(power_consumer_id);
-            }
+            // No power bookkeeping (GH #191): a station carries no core
+            // energy state — its trip-energy buffer is an independent
+            // segment `PowerBufferArrays` row with its own lifecycle
+            // (the spatial `power_source` link generation-decays).
 
             // Emit a carrier-clean `StructuralEvent::PortRemoved` for
             // the removed station's port identity.
@@ -9408,7 +9394,6 @@ mod tests {
                 ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });
@@ -9473,7 +9458,6 @@ mod tests {
                 ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });
@@ -9523,7 +9507,6 @@ mod tests {
                 ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });
@@ -10245,7 +10228,6 @@ mod tests {
                 ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });

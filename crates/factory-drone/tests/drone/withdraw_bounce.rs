@@ -25,8 +25,8 @@ use factory_drone::mutation::{SpatialSegmentOp, StationWireRef, apply_wire_spati
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    StationId, StationRef, StationSlotId, TransportMode,
 };
 
 use super::super::common::{
@@ -60,16 +60,6 @@ fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
         StationSlotId(0),
         items,
     );
-}
-
-/// Bump a station's energy buffer directly (bypassing charging) so a PULL
-/// flight — whose owner is the demander — can take its up-front energy reserve
-/// at enqueue. Mirrors the supplier energy bump in `setup_two_segment_pair`.
-fn bump_station_energy(universe: &Universe, seg: SegmentId, station: StationId, energy: u32) {
-    let seg_arc = universe.segment(seg).unwrap();
-    let mut s = seg_arc.lock().unwrap();
-    let cid = s.port_state().station_arrays().power_consumer_id(station);
-    s.power_buffers_mut().add_energy(cid, energy);
 }
 
 /// Give a station `n` local drones (via the spatial wire op) so a PULL flight —
@@ -137,6 +127,10 @@ fn synthetic_pull_flight(
         dispatch_tick,
         dst_arrival_tick: dispatch_tick + travel,
         return_tick: dispatch_tick + 2 * travel,
+        // Unpowered NONE stamp: pickup timing / bounce sweep under test,
+        // not the trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     }
 }
 
@@ -145,10 +139,9 @@ fn synthetic_pull_flight(
 /// would decrement the supplier before the drone had flown there.
 #[test]
 fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     seed_supply(&mut universe, supplier_seg, 50);
-    bump_station_energy(&universe, demander_seg, StationId::new(0), 10_000);
     give_station_drones(&universe, &mut spatial, demander_seg, StationId::new(0), 4);
 
     let dispatch_tick = universe.current_tick() + 3;
@@ -192,10 +185,9 @@ fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
 /// phantom lands; the supplier is untouched and the total is conserved.
 #[test]
 fn pull_withdraw_bounce_sweeps_home_deposit_conserved() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     seed_supply(&mut universe, supplier_seg, 50);
-    bump_station_energy(&universe, demander_seg, StationId::new(0), 10_000);
     give_station_drones(&universe, &mut spatial, demander_seg, StationId::new(0), 4);
 
     let supplier_pre = station_item_count(&universe, supplier_seg, StationId::new(0));

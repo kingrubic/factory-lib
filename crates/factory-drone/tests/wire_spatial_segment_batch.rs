@@ -64,11 +64,9 @@ fn supply_station_spec() -> StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(1000),
+        ),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     }

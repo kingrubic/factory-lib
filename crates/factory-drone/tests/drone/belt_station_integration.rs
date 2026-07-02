@@ -11,9 +11,9 @@ use factory_drone::{CAPACITY_BROADCAST_INTERVAL, SpatialSim, TransportCostConfig
 use factory_drone::{CancelFlightRef, CancelOp, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FactoryId, FlightId, ItemType, PowerNetworkRef, PowerNodeRef, RequestId,
-    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef,
-    TICK_NEVER, TransportMode, WorldId,
+    DroneNetworkId, FactoryId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
+    PowerNetworkRef, PowerNodeRef, RequestId, SegmentId, SlotLimitConfigId, StationId, StationRef,
+    StationSlotId, StorageId, StorageRef, TICK_NEVER, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -122,29 +122,32 @@ fn station_wake_at_tick(
         .wake_at_tick(StationId::new(station_idx))
 }
 
-/// Supply station spec with configurable push, drones, energy.
+/// Supply station spec with configurable push and drones. The
+/// `power_network` param is vestigial (#191: stations no longer name a
+/// power network — trip energy comes from a linked segment power
+/// buffer, see [`link_charged_buffer`]); kept so call sites read
+/// unchanged.
 fn supply_station_spec(
     item: ItemType,
     capacity: u16,
     drones: u16,
     power_network: Option<PowerNetworkRef>,
 ) -> StationSpec {
+    let _ = power_network;
     StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::supply(item, capacity, true)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10_000)
-        .with_charge_rate(1000),
+        ),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: power_network.map(|r| r.local),
         local_drones: DroneModeConfig::new(drones),
         global_drones: DroneModeConfig::default(),
     }
 }
 
-/// Demand station spec with configurable min_batch, drones, energy.
+/// Demand station spec with configurable min_batch and drones. The
+/// `power_network` param is vestigial (#191, see [`supply_station_spec`]).
 fn demand_station_spec(
     item: ItemType,
     capacity: u16,
@@ -152,19 +155,38 @@ fn demand_station_spec(
     drones: u16,
     power_network: Option<PowerNetworkRef>,
 ) -> StationSpec {
+    let _ = power_network;
     StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10_000)
-        .with_charge_rate(1000),
+        ),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: power_network.map(|r| r.local),
         local_drones: DroneModeConfig::new(drones),
         global_drones: DroneModeConfig::default(),
     }
+}
+
+/// Links a fresh pre-charged (10 kJ) segment power buffer to `station`
+/// on `seg` — the #191 trip-energy backing every station in the old
+/// fixture got from its 10 kJ / 1 kW-charging station buffer. Real
+/// scheduled flights gate on the linked buffer's charge at commit, so
+/// tests that need the scheduler to dispatch must link one.
+fn link_charged_buffer(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    seg: SegmentId,
+    station: u16,
+) {
+    let _ = super::super::common::add_linked_power_buffer(
+        universe,
+        spatial,
+        seg,
+        StationId::new(station),
+        10_000,
+        10_000,
+    );
 }
 
 // =========================================================================
@@ -196,6 +218,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -236,6 +259,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_b_id, 0);
 
     // Run enough ticks for: capacity broadcast + scheduling + flight + belt travel
     for _ in 0..300 {
@@ -301,6 +325,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
     // Segment B: demand station (min_batch=10)
     let segment_b = SegmentBuilder::new()
@@ -317,6 +342,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_b_id, 0);
 
     // Run enough ticks: factory produces, belt fills supply, drone delivers
     for _ in 0..400 {
@@ -365,11 +391,9 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 20)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
@@ -448,11 +472,9 @@ fn station_timed_wake_retries_demand() {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 50)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(1000),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::new(2),
             global_drones: DroneModeConfig::default(),
         });
@@ -542,11 +564,9 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 5)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
@@ -698,6 +718,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -733,6 +754,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_b_id, 0);
 
     // Let belts settle — output belt should go to sleep (no items in station slot)
     for _ in 0..20 {
@@ -793,6 +815,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -829,6 +852,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_b_id, 0);
 
     // Pre-fill storage with items (belt source).
     // PR4 dropped the immediate Universe::storage_push_stacks shim;
@@ -917,6 +941,7 @@ fn delivery_onto_boundary_blocked_sleeping_belt_stays_capacity_safe() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
     super::super::common::station_slot_add_items_via_queue(
         &mut universe,
         StationRef {
@@ -946,6 +971,7 @@ fn delivery_onto_boundary_blocked_sleeping_belt_stays_capacity_safe() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_b_id, 0);
     {
         let mut batch = SegmentMutationBatch::new();
         batch.storage_push_stacks(
@@ -1033,6 +1059,8 @@ fn concurrent_drone_deliveries_respect_capacity() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
+    link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 1);
 
     // Pre-fill both supply stations
     for station_local in 0..2 {
@@ -1063,6 +1091,7 @@ fn concurrent_drone_deliveries_respect_capacity() {
     }
     .unwrap()
     .unwrap();
+    link_charged_buffer(&mut universe, &mut spatial, seg_b_id, 0);
 
     let demand_capacity: u16 = 100;
     // With bounded overshoot, items can exceed capacity by at most one delivery batch
@@ -1112,10 +1141,12 @@ fn station_slot_reserved_outgoing(
 }
 
 /// Builds a SUPPLY station (slot 0) on a fresh segment with an OUTPUT belt
-/// draining slot 0 → storage 0, pre-seeded with `items` and `energy` J.
-/// `local_drones = 0` so the scheduler never dispatches a competing flight
-/// (the contended tests below inject synthetic flights via
-/// `enqueue_flight_events`). Energy is bumped directly to bypass charging.
+/// draining slot 0 → storage 0, pre-seeded with `items`, plus a linked
+/// segment power buffer seeded with `energy` J (charge set directly —
+/// no charging network). The scheduler never dispatches a competing
+/// flight (push disabled, demander drone-less); the contended tests
+/// below inject synthetic NONE-stamped flights via
+/// `enqueue_flight_events`, which enqueue no energy drain.
 fn build_supply_with_output_belt(
     universe: &mut Universe,
     spatial: &mut SpatialSim,
@@ -1140,11 +1171,9 @@ fn build_supply_with_output_belt(
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 200, false)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(10_000),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: Some(power_net.local),
             local_drones: DroneModeConfig::new(2),
             global_drones: DroneModeConfig::default(),
         });
@@ -1164,15 +1193,15 @@ fn build_supply_with_output_belt(
         StationSlotId(0),
         items,
     );
-    {
-        let seg_arc = universe.segment(seg_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let cid = seg
-            .port_state()
-            .station_arrays()
-            .power_consumer_id(StationId::new(0));
-        seg.power_buffers_mut().add_energy(cid, energy);
-    }
+    let _ = power_net;
+    let _ = super::super::common::add_linked_power_buffer(
+        universe,
+        spatial,
+        seg_id,
+        StationId::new(0),
+        energy,
+        energy,
+    );
     seg_id
 }
 
@@ -1203,6 +1232,10 @@ fn synthetic_push(
         dispatch_tick,
         dst_arrival_tick: dispatch_tick + 2,
         return_tick: dispatch_tick + 4,
+        // Unpowered NONE stamp: cargo reservation behavior under test,
+        // not the trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     }
 }
 

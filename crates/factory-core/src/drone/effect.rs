@@ -12,25 +12,24 @@
 //! Seam types:
 //!
 //! * [`CorePort`] — the belt-coupled port endpoint identity: a
-//!   cross-segment `(SegmentId, PortId)` pair. Reused as the energy-node
-//!   identity for [`CoreEffect::PortEnergyWithdraw`].
+//!   cross-segment `(SegmentId, PortId)` pair.
 //! * [`CoreEffect`] — what the spatial layer pushes into core
 //!   (substrate-effect lane). Exactly the three queueable effects
-//!   `{PortWithdraw, PortDeposit, PortEnergyWithdraw}`; the seam's two
-//!   `*Reserve` ops are in-place calls (`apply_port_reserve` /
-//!   `apply_port_energy_reserve`) with no queued variant. One enqueued
+//!   `{PortWithdraw, PortDeposit, PowerBufferDrain}`; the seam's one
+//!   reservation op is an in-place call (`apply_port_reserve`) with no
+//!   queued variant. One enqueued
 //!   entry = [`EnqueuedEffect`] (correlation + effect; the sweep tag is
 //!   derived).
 //! * [`EffectKind`] — substrate-only kind tag for cancel-lane sweeps.
 //!   Exhaustive: `{EnergyWithdraw, Withdraw, Deposit}`. One discriminant
-//!   per cancellable substrate-effect variant (the in-place `*Reserve`
-//!   variants have no kind tag). Agent-side scheduler events use a
+//!   per cancellable substrate-effect variant (the in-place reservation
+//!   has no kind tag). Agent-side scheduler events use a
 //!   separate kind enum
 //!   (`factory_drone::segment_spatial_state::SchedulerEventKindTag`).
 //! * [`PortObservable`] — the pure-core port-supply
 //!   observable projection. Carries substrate-only fields
 //!   (`{port, station_present, available, push_enabled,
-//!   available_energy, became_non_full, became_non_empty}`). Consumed
+//!   became_non_full, became_non_empty}`). Consumed
 //!   by the `Segment.port_observables` wake channel (drained by
 //!   `factory_drone::SpatialSim`'s commit-time + tick-time paths).
 //! * The per-tick applied-withdraw log core appends — one
@@ -49,8 +48,8 @@
 //! cancel sweeps here take a bare correlation + kind mask).
 
 use factory_types::{
-    CompactEnergy, ItemType, PortId, RequestId, SegmentId, StationGeneration, StationId,
-    StationSlotId,
+    CompactEnergy, ItemType, PortId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    StationGeneration, StationId, StationSlotId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -88,10 +87,7 @@ pub type CoreCorrelationId = RequestId;
 
 /// The belt-coupled port endpoint identity: a cross-segment reference
 /// pairing a [`SegmentId`] with the segment-local [`PortId`]
-/// `(station, slot)` (the `*Id` vs `*Ref` convention). Used as the
-/// energy-buffer endpoint for [`CoreEffect::PortEnergyWithdraw`] too —
-/// the energy buffer is station-level, so its `port.slot` is
-/// conventionally `StationSlotId(0)`.
+/// `(station, slot)` (the `*Id` vs `*Ref` convention).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CorePort {
     pub segment: SegmentId,
@@ -101,37 +97,40 @@ pub struct CorePort {
 /// A generic, agent-agnostic **queued** effect the spatial layer pushes
 /// into core's per-segment `effect_apply_queue`. Every parameter the
 /// apply needs is inline. Names ONLY substrate concepts — `{port,
-/// node, item, energy, qty}`.
+/// buffer, item, energy, qty}`.
 ///
 /// Holds exactly the three queueable substrate effects — one per
 /// [`EffectKind`] discriminant (the cancel-lane sweep masks), with
 /// [`EnqueuedEffect::kind`] derived from the variant, so a
 /// kind/payload mismatch and a queued reservation are both
-/// unrepresentable. The reservation half of the seam
-/// vocabulary (`PortReserve` / `PortEnergyReserve`) is applied **in
+/// unrepresentable. The item-side reservation half of the seam
+/// vocabulary (`PortReserve`) is applied **in
 /// place** under the live segment lock —
-/// [`crate::drone::SegmentPortState::apply_port_reserve`] /
-/// [`crate::drone::SegmentPortState::apply_port_energy_reserve`] —
+/// [`crate::drone::SegmentPortState::apply_port_reserve`] —
 /// never queued, so it has no variant here and (with no
-/// enqueue→apply window) no ABA stamp.
+/// enqueue→apply window) no ABA stamp. The energy side has **no
+/// reservation at all** (GH #191): consumers hold their own
+/// reservation ledgers and the queued [`Self::PowerBufferDrain`] is
+/// generation-gated best-effort at apply.
 ///
-/// **Station-slot ABA defense.** The three enqueued variants
-/// (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) each carry a
+/// **Station-slot ABA defense.** The two port variants
+/// (`PortWithdraw`, `PortDeposit`) each carry a
 /// `station_generation: StationGeneration` captured at enqueue time from the target
 /// station's [`crate::utils::TombstonedArrays::generation`] sidecar on
 /// `SegmentStationArrays`. Apply / cancel-release sites validate the
 /// stamp against the current slot's generation and silently skip on
-/// mismatch — the slot was reused between enqueue and apply, and the
-/// OLD reservation/buffer state was zeroed at tombstone
-/// ([`crate::power::StationPowerBuffers::remove_consumer`] zeros
-/// `reserved_energy[idx]`; [`crate::drone::station::SegmentStationArrays::remove_station`]
-/// resets `slot_states[idx] = StationSlots::default()`), so the NEW
-/// occupant's accounting must not be touched. Stamping is symmetric across
-/// the three variants — `station_generation` is the owner station for
-/// `PortEnergyWithdraw`, the supplier station for `PortWithdraw`, the
-/// demander station for `PortDeposit`. The two in-place reservation
-/// variants are applied under the live segment lock, so they have no
-/// ABA window and need no stamp.
+/// mismatch — the slot was reused between enqueue and apply
+/// ([`crate::drone::station::SegmentStationArrays::remove_station`]
+/// resets `slot_states[idx] = StationSlots::default()` at tombstone),
+/// so the NEW
+/// occupant's accounting must not be touched. `station_generation` is
+/// the supplier station for `PortWithdraw`, the
+/// demander station for `PortDeposit`. [`Self::PowerBufferDrain`] is
+/// **double**-generation-gated: the owner-station stamp
+/// (`owner_generation`, the same #119 discipline) AND the buffer's own
+/// [`PowerBufferGeneration`] claim — see the variant doc. The in-place
+/// reservation is applied under the live segment lock, so it has no
+/// ABA window and needs no stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum CoreEffect {
     /// `-= item_count` (clears outgoing reservation; sets
@@ -166,47 +165,61 @@ pub enum CoreEffect {
         item: ItemType,
         qty: u16,
     },
-    /// Debit `qty` from the node's power buffer. **Infallible
-    /// bookkeeping** — precondition is a prior in-place
-    /// [`crate::drone::SegmentPortState::apply_port_energy_reserve`]
-    /// for ≥ `qty` on this node (applied at
-    /// flight commit in `factory_drone::SpatialSim::enqueue_outputs`
-    /// or `enqueue_flight_events`). Decrements both
-    /// `energy_buffers[consumer]` and `reserved_energy[consumer]`.
-    /// No wake. Carried with [`EffectKind::EnergyWithdraw`].
+    /// Drain `amount` from a segment-local consumer-agnostic power
+    /// buffer ([`crate::power::PowerBufferArrays`], GH #191) — the
+    /// flight-tied trip-energy debit. **Generation-gated best-effort**:
+    /// the wave-head apply
+    /// ([`crate::world::Segment::apply_due_port_effects`]) no-ops
+    /// unless BOTH gates pass, then clamps to the available charge
+    /// (`PowerBufferArrays::drain_checked`). No wake, no dirty mark.
+    /// Carried with [`EffectKind::EnergyWithdraw`].
     ///
-    /// `station_generation` is the owner station's generation at enqueue
-    /// time (== `flight.src.local` on `flight.src.segment`).
-    /// Apply / cancel-release sites validate the stamp
-    /// against the current station-slot generation before resolving
-    /// `power_consumer_id` — a mismatch means the owner was tombstoned
-    /// (and possibly the slot reused) between enqueue and apply, so the
-    /// release / consume silently skips. Stamping the OWNER station's
-    /// generation (not the `PowerConsumerId` generation) is the
-    /// load-bearing guard: a reused station gets a fresh
-    /// `PowerConsumerId` via the power-buffers freelist, so the NEW
-    /// `PowerConsumerId` generation has no relationship to the OLD's
-    /// and cannot be compared meaningfully.
+    /// The double gate (#119 discipline, #191 review r2):
+    /// * `(owner, owner_generation)` — the flight's owner station
+    ///   (`flight.src.local` on `flight.src.segment`, where this
+    ///   effect is bucketed under the co-segment constraint), stamped
+    ///   at enqueue. Removed-owner cancels are future-stamped
+    ///   (`removal + drone_pipeline_delay`), so an owner removed after
+    ///   enqueue can have its dispatch-tick drain fire before the
+    ///   cancel sweep arrives — the owner gate no-ops that drain so a
+    ///   killed flight never spends charge.
+    /// * `(buffer, buffer_generation)` — the committed drain target,
+    ///   stamped ONCE at the server's flight commit from the live
+    ///   station `power_source` link and carried (never re-derived at
+    ///   ingest/restore — the link is mutable). A buffer removed (or
+    ///   removed-and-reused) since commit deterministically no-ops on
+    ///   every peer.
+    ///
+    /// There is no core-side energy reservation backing this drain
+    /// (`PortEnergyReserve` was deleted with no successor): the
+    /// server's commit gate + server-only per-buffer ledger own
+    /// overcommit prevention, and the clamp keeps a marginal race
+    /// best-effort rather than negative.
     ///
     /// The agent-side dispatch bookkeeping (e.g. the drone reservoir
     /// decrement) is a separate spatial-side event on the consumer's
     /// `scheduler_apply_queue`, NOT this substrate effect.
-    PortEnergyWithdraw {
-        node: CorePort,
-        station_generation: StationGeneration,
-        qty: CompactEnergy,
+    PowerBufferDrain {
+        buffer: PowerBufferId,
+        buffer_generation: PowerBufferGeneration,
+        owner: StationId,
+        owner_generation: StationGeneration,
+        amount: CompactEnergy,
     },
 }
 
 /// Substrate-effect kind tag for cancel-lane sweeps. Bijective with
 /// [`CoreEffect`]'s variants ([`EnqueuedEffect::kind`] is the derived
-/// witness); the in-place reservations (`apply_port_reserve` /
-/// `apply_port_energy_reserve`) have no tag — and no queued variant
+/// witness); the in-place reservation (`apply_port_reserve`) has no
+/// tag — and no queued variant
 /// to tag. Agent-side kind tags (e.g. drone
 /// Dispatch/Return) live on the consumer's scheduler queue, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum EffectKind {
-    /// Tag for [`CoreEffect::PortEnergyWithdraw`].
+    /// Tag for [`CoreEffect::PowerBufferDrain`] (the flight-tied
+    /// trip-energy debit; the tag name predates the #191 buffer swap
+    /// and stays — the semantic is unchanged: energy leaves at
+    /// dispatch).
     EnergyWithdraw,
     /// Tag for [`CoreEffect::PortWithdraw`].
     Withdraw,
@@ -232,15 +245,19 @@ impl EnqueuedEffect {
         match self.effect {
             CoreEffect::PortWithdraw { .. } => EffectKind::Withdraw,
             CoreEffect::PortDeposit { .. } => EffectKind::Deposit,
-            CoreEffect::PortEnergyWithdraw { .. } => EffectKind::EnergyWithdraw,
+            CoreEffect::PowerBufferDrain { .. } => EffectKind::EnergyWithdraw,
         }
     }
 }
 
 /// The pure-core port observable projection: names
 /// only substrate concepts — `{port, station_present, available,
-/// push_enabled, available_energy, became_non_*}`. **No agent vocab**
-/// (no coordinates, no network_id, no drone counts).
+/// push_enabled, became_non_*}`. **No agent vocab**
+/// (no coordinates, no network_id, no drone counts, and — since
+/// GH #191 — no energy: station trip energy is a consumer-composed
+/// join of the spatial `power_source` link with the segment
+/// `PowerBufferArrays` charge, made at `CapacityUpdate`/demand-gen
+/// build, not a substrate observable).
 ///
 /// Captured **immediately after** the underlying substrate mutation
 /// (e.g. a `PortDeposit` item-count increment) so any same-tick
@@ -260,7 +277,6 @@ pub struct PortObservable {
     pub station_present: bool,
     pub available: u16,
     pub push_enabled: bool,
-    pub available_energy: CompactEnergy,
     /// `true` iff the slot went from `item_count >= capacity` to
     /// `item_count < capacity` since the last per-slot consume.
     /// Today's intra-core belt-wake reads the per-slot bool storage

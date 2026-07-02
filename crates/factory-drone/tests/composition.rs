@@ -1287,7 +1287,6 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
                 ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(0),
                 global_drones: DroneModeConfig::default(),
             });

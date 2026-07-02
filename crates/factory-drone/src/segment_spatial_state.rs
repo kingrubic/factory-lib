@@ -15,10 +15,10 @@
 
 use std::collections::BTreeMap;
 
-use factory_core::power::StationPowerBuffers;
+use factory_core::power::PowerBufferArrays;
 use factory_types::{
-    DroneNetworkId, RequestId, SegmentId, StationGeneration, StationId, StationRef, StationSlotId,
-    Ticks, TransportCostConfigId, TransportMode,
+    CompactEnergy, DroneNetworkId, RequestId, SegmentId, StationGeneration, StationId, StationRef,
+    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -69,7 +69,7 @@ pub struct SchedulerApplyEvent {
 /// `apply_scheduler_event` validates `is_valid(owner) && generation ==
 /// stamp` before any reservoir mutation / wake; mismatch silently
 /// skips. Mirrors the substrate defense on `CoreEffect::{PortWithdraw,
-/// PortDeposit, PortEnergyWithdraw}`. `DeliveryCleanup` is
+/// PortDeposit, PowerBufferDrain}`. `DeliveryCleanup` is
 /// NOT stamped — the `SpatialSim::consume_structural` retain on
 /// station removal clears the demander's `pending_requests` before any
 /// queued `DeliveryCleanup` can fire, so the
@@ -79,7 +79,7 @@ pub struct SchedulerApplyEvent {
 pub enum SchedulerEventKind {
     /// Dispatch-tick reservoir decrement
     /// (`dispatch_drone_for_mode`). The energy debit rides the
-    /// substrate `CoreEffect::PortEnergyWithdraw`; this event handles
+    /// substrate `CoreEffect::PowerBufferDrain`; this event handles
     /// only the agent-side reservoir bookkeeping. No wake.
     ///
     /// `station_generation` is the owner station's generation at
@@ -198,7 +198,7 @@ pub struct SegmentSpatialState {
     /// and return-tick reservoir increment + scheduler wake. The
     /// substrate queue (`SegmentPortState::effect_apply_queue`) names
     /// exactly the three queueable effects `{PortWithdraw, PortDeposit,
-    /// PortEnergyWithdraw}`. Drained each tick by `SpatialSim::pre_core`'s
+    /// PowerBufferDrain}`. Drained each tick by `SpatialSim::pre_core`'s
     /// pre-phase drain — BEFORE the substrate effects, which core
     /// applies later at the wave head
     /// (`Segment::apply_due_port_effects`; the spatial-before-substrate
@@ -602,7 +602,7 @@ pub fn apply_scheduler_event(
             // Contract gate: the scheduler must not commit a
             // match against a supplier with no available drone. A
             // `false` here means a phantom flight — the corresponding
-            // `PortWithdraw` + `PortEnergyWithdraw` substrate effects
+            // `PortWithdraw` + `PowerBufferDrain` substrate effects
             // already drained items + energy without a drone actually
             // departing, and the matching `Return` will later
             // increment the reservoir for a drone that never left.
@@ -716,7 +716,7 @@ pub fn generate_demand_requests(
     spatial: &mut SegmentSpatialState,
     segment: SegmentId,
     current_tick: Ticks,
-    power_buffers: &StationPowerBuffers,
+    power_buffer_arrays: &PowerBufferArrays,
     cost_registry: &transport_cost::TransportCostConfigRegistry,
     network_config_ids: &factory_core::utils::dense_map::DenseMap<
         DroneNetworkId,
@@ -819,7 +819,7 @@ pub fn generate_demand_requests(
             station_id,
             segment,
             current_tick,
-            power_buffers,
+            power_buffer_arrays,
             max_drone_capacity,
         );
 
@@ -838,6 +838,32 @@ pub fn generate_demand_requests(
     }
 }
 
+/// The station's advertised trip energy (GH #191): the linked
+/// co-segment power buffer's **physical charge** — the #191 semantic
+/// swap from the old post-reservation availability. Reservations left
+/// core entirely: the server-only commit ledger gates overcommit at
+/// flight commit, and the supplier cache's apply-tick anticipation
+/// clock keeps committed debits from being resurrected by
+/// between-commit-and-apply broadcasts (which carry still-undrained
+/// physical charge by design). An unlinked or generation-stale link
+/// advertises 0 — the old never-charging `None`-network parity; a
+/// stale link decays quietly rather than reading the slot's new
+/// occupant.
+fn station_advertised_energy(
+    station_index: &SegmentStationSpatialIndex,
+    power_buffer_arrays: &PowerBufferArrays,
+    station_id: StationId,
+) -> CompactEnergy {
+    match station_index.power_source(station_id) {
+        Some((buffer, generation))
+            if power_buffer_arrays.generation_of(buffer) == Some(generation) =>
+        {
+            power_buffer_arrays.charge(buffer).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
 /// Processes demand slots for a single station, generating DemandRequests.
 ///
 /// Returns `true` if at least one `DemandRequest` was pushed.
@@ -847,16 +873,16 @@ fn process_station_demand_requests(
     station_id: StationId,
     segment: SegmentId,
     tick: Ticks,
-    power_buffers: &StationPowerBuffers,
+    power_buffer_arrays: &PowerBufferArrays,
     max_drone_capacity: u16,
 ) -> bool {
-    // `network_id` and the drone-reservoir reads come from the
-    // spatial-owned `station_index` column-mirror; `power_consumer_id`
-    // stays core (substrate). The demander's coordinates are no longer
+    // `network_id`, the drone-reservoir reads, and the trip-energy
+    // `power_source` link all come from the
+    // spatial-owned `station_index` column-mirror. The demander's
+    // coordinates are no longer
     // read here — they ride the per-network registry, and the
     // existence filter below is coord-free.
     let network_id = spatial.station_index.network_id(station_id);
-    let consumer_id = port.station_arrays.power_consumer_id(station_id);
 
     // Drone availability for both modes. Counts (not flags) so the
     // network's `schedule_pull_trips` can reserve drones across
@@ -892,11 +918,10 @@ fn process_station_demand_requests(
             > 0;
     let skip_for_pull_recovery = !can_pull && owns_drones;
 
-    // Scheduler-facing reads use post-reservation
-    // `available_energy`, not raw `buffer_level`. This ensures the
-    // demander's per-pass budget reflects what's actually schedulable
-    // (raw buffer minus outstanding `reserved_energy`).
-    let available_energy = power_buffers.available_energy(consumer_id);
+    // The advertised energy is the linked buffer's physical charge
+    // (see `station_advertised_energy` — the #191 semantic swap).
+    let available_energy =
+        station_advertised_energy(&spatial.station_index, power_buffer_arrays, station_id);
 
     // Get demand slots needing items (with min_batch from slot config)
     let demand_info = port.collect_demand_slots_with_min_batch(station_id);
@@ -1001,7 +1026,6 @@ fn process_station_demand_requests(
                 request_id,
                 PendingRequest {
                     station_id,
-                    consumer_id,
                     submitted_at: tick,
                     deadline: tick.wrapping_add(DEMAND_REQUEST_TIMEOUT),
                     slot_id: info.slot_id,
@@ -1057,7 +1081,7 @@ pub fn rebuild_pickup_broadcasts(
     spatial: &mut SegmentSpatialState,
     segment: SegmentId,
     tick: Ticks,
-    power_buffers: &StationPowerBuffers,
+    power_buffer_arrays: &PowerBufferArrays,
     log: &[(StationId, StationGeneration)],
 ) {
     if spatial.drone_queues.will_broadcast_this_tick() {
@@ -1075,7 +1099,7 @@ pub fn rebuild_pickup_broadcasts(
         if !port.station_arrays.station_aba_ok(station, generation) {
             continue;
         }
-        broadcast_station_capacity(port, spatial, station, segment, tick, power_buffers);
+        broadcast_station_capacity(port, spatial, station, segment, tick, power_buffer_arrays);
     }
 }
 
@@ -1087,7 +1111,7 @@ pub fn maybe_broadcast_capacity_updates(
     spatial: &mut SegmentSpatialState,
     segment: SegmentId,
     current_tick: Ticks,
-    power_buffers: &StationPowerBuffers,
+    power_buffer_arrays: &PowerBufferArrays,
 ) {
     // Tick down the countdown each call
     spatial.drone_queues.tick_broadcast_countdown();
@@ -1105,7 +1129,7 @@ pub fn maybe_broadcast_capacity_updates(
             station_id,
             segment,
             current_tick,
-            power_buffers,
+            power_buffer_arrays,
         );
     }
 }
@@ -1121,7 +1145,7 @@ fn broadcast_station_capacity(
     station_id: StationId,
     segment: SegmentId,
     tick: Ticks,
-    power_buffers: &StationPowerBuffers,
+    power_buffer_arrays: &PowerBufferArrays,
 ) {
     let Some(config) = port.station_arrays.config(station_id) else {
         return;
@@ -1144,11 +1168,11 @@ fn broadcast_station_capacity(
     let available_global_drones = spatial
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
-    let consumer_id = port.station_arrays.power_consumer_id(station_id);
-    // The capacity broadcast advertises post-reservation
-    // available energy so demanders don't overcommit against
-    // already-reserved supplier energy.
-    let available_energy = power_buffers.available_energy(consumer_id);
+    // The capacity broadcast advertises the linked buffer's physical
+    // charge (see `station_advertised_energy` — the #191 semantic
+    // swap; overcommit is gated server-side at flight commit).
+    let available_energy =
+        station_advertised_energy(&spatial.station_index, power_buffer_arrays, station_id);
 
     for (slot_idx, slot_config) in config.slots.iter().enumerate() {
         // Skip unconfigured or non-supply slots
@@ -1186,9 +1210,9 @@ fn broadcast_station_capacity(
 mod tests {
     use super::*;
     use factory_core::drone::config::{StationConfig, StationSlotConfig};
-    use factory_core::power::StationPowerBuffers;
+    use factory_core::power::PowerBufferArrays;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{DroneNetworkId, PowerNetworkId, SegmentId, SlotLimitConfigId, StationId};
+    use factory_types::{DroneNetworkId, SegmentId, SlotLimitConfigId, StationId};
 
     fn segment_id() -> SegmentId {
         SegmentId::new(0, 0)
@@ -1199,7 +1223,7 @@ mod tests {
     fn setup_demand_generation_test(
         demand_capacity: u16,
         max_batch_size: u16,
-    ) -> (SegmentPortState, SegmentSpatialState, StationPowerBuffers) {
+    ) -> (SegmentPortState, SegmentSpatialState, PowerBufferArrays) {
         setup_demand_generation_test_with_min_batch(demand_capacity, max_batch_size, 1)
     }
 
@@ -1209,10 +1233,10 @@ mod tests {
         demand_capacity: u16,
         max_batch_size: u16,
         min_batch_size: u16,
-    ) -> (SegmentPortState, SegmentSpatialState, StationPowerBuffers) {
+    ) -> (SegmentPortState, SegmentSpatialState, PowerBufferArrays) {
         let mut port = SegmentPortState::new();
         let mut spatial = SegmentSpatialState::new();
-        let mut power_buffers = StationPowerBuffers::new();
+        let mut power_buffer_arrays = PowerBufferArrays::new();
 
         let mut slot_config =
             StationSlotConfig::demand(42, demand_capacity).with_min_batch_size(min_batch_size);
@@ -1220,23 +1244,16 @@ mod tests {
             slot_config = slot_config.with_max_batch_size(max_batch_size);
         }
 
-        let config = StationConfig::new(vec![slot_config], SlotLimitConfigId(0))
-            .with_energy_buffer_capacity(10000)
-            .with_charge_rate(1000);
+        let config = StationConfig::new(vec![slot_config], SlotLimitConfigId(0));
 
-        let consumer_id = power_buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            config.energy_buffer_capacity,
-            config.energy_charge_rate,
-            StationId::new(0),
-        );
         // Core's `add_station` takes no coordinates /
         // network_id; the spatial `station_index` mirrors them so the
         // demand-gen reads (`network_id` / `coordinates`) resolve.
         // Drone-count config also rides on the spatial
         // index (`local_drones` / `global_drones` columns), not
-        // `StationConfig`.
-        let station_id = port.add_station(segment_id(), config, consumer_id);
+        // `StationConfig`; the trip-energy `power_source` link (#191)
+        // does too.
+        let station_id = port.add_station(segment_id(), config);
         spatial.station_index.add(
             station_id,
             GlobalPosition::at_origin(0, 0),
@@ -1245,7 +1262,16 @@ mod tests {
             DroneModeConfig::default(),
         );
 
-        power_buffers.add_energy(consumer_id, 10000);
+        // #191: a linked, charged segment power buffer backs the
+        // station's advertised trip energy.
+        let buffer = power_buffer_arrays.add(10000, 1000);
+        power_buffer_arrays.add_charge(buffer, 10000);
+        let generation = power_buffer_arrays
+            .generation_of(buffer)
+            .expect("live buffer");
+        spatial
+            .station_index
+            .set_power_source(station_id, Some((buffer, generation)));
 
         let supplier = StationRef {
             segment: SegmentId::new(1, 0),
@@ -1268,12 +1294,12 @@ mod tests {
             .supplier_cache_mut(DroneNetworkId(0))
             .apply_updates(&[update]);
 
-        (port, spatial, power_buffers)
+        (port, spatial, power_buffer_arrays)
     }
 
     #[test]
     fn generate_demand_requests_splits_by_max_batch_size() {
-        let (mut port, mut spatial, power_buffers) = setup_demand_generation_test(100, 25);
+        let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 25);
         let (reg, ids) = empty_registry();
 
         generate_demand_requests(
@@ -1281,7 +1307,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1316,7 +1342,7 @@ mod tests {
     /// regression proof.
     #[test]
     fn generate_demand_requests_min_batch_zero_terminates_with_positive_quantities() {
-        let (mut port, mut spatial, power_buffers) =
+        let (mut port, mut spatial, power_buffer_arrays) =
             setup_demand_generation_test_with_min_batch(100, 25, 0);
         let (reg, ids) = empty_registry();
 
@@ -1325,7 +1351,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1349,7 +1375,7 @@ mod tests {
 
     #[test]
     fn generate_demand_requests_no_max_batch_emits_single_request() {
-        let (mut port, mut spatial, power_buffers) = setup_demand_generation_test(100, 0);
+        let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 0);
         let (reg, ids) = empty_registry();
 
         generate_demand_requests(
@@ -1357,7 +1383,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1399,7 +1425,7 @@ mod tests {
 
     #[test]
     fn generate_demand_requests_global_cap_splits_requests() {
-        let (mut port, mut spatial, power_buffers) = setup_demand_generation_test(100, 0);
+        let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 0);
         let (reg, ids) = registry_with_cap(20);
 
         generate_demand_requests(
@@ -1407,7 +1433,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1425,7 +1451,7 @@ mod tests {
 
     #[test]
     fn generate_demand_requests_global_cap_tighter_than_slot_max() {
-        let (mut port, mut spatial, power_buffers) = setup_demand_generation_test(100, 25);
+        let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 25);
         let (reg, ids) = registry_with_cap(10);
 
         generate_demand_requests(
@@ -1433,7 +1459,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1451,7 +1477,7 @@ mod tests {
 
     #[test]
     fn generate_demand_requests_slot_max_tighter_than_global_cap() {
-        let (mut port, mut spatial, power_buffers) = setup_demand_generation_test(100, 25);
+        let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 25);
         let (reg, ids) = registry_with_cap(30);
 
         generate_demand_requests(
@@ -1459,7 +1485,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1477,7 +1503,7 @@ mod tests {
 
     #[test]
     fn generate_demand_requests_zero_global_cap_means_no_limit() {
-        let (mut port, mut spatial, power_buffers) = setup_demand_generation_test(100, 0);
+        let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 0);
         let (reg, ids) = registry_with_cap(0);
 
         generate_demand_requests(
@@ -1485,7 +1511,7 @@ mod tests {
             &mut spatial,
             segment_id(),
             0,
-            &power_buffers,
+            &power_buffer_arrays,
             &reg,
             &ids,
         );
@@ -1509,12 +1535,12 @@ mod tests {
     fn setup_supply_for_rebuild() -> (
         SegmentPortState,
         SegmentSpatialState,
-        StationPowerBuffers,
+        PowerBufferArrays,
         StationId,
     ) {
         let mut port = SegmentPortState::new();
         let mut spatial = SegmentSpatialState::new();
-        let mut power_buffers = StationPowerBuffers::new();
+        let mut power_buffer_arrays = PowerBufferArrays::new();
 
         let config = StationConfig::new(
             vec![
@@ -1522,17 +1548,9 @@ mod tests {
                 StationSlotConfig::supply(43, 1000, false),
             ],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10000)
-        .with_charge_rate(1000);
-
-        let consumer_id = power_buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            config.energy_buffer_capacity,
-            config.energy_charge_rate,
-            StationId::new(0),
         );
-        let station_id = port.add_station(segment_id(), config, consumer_id);
+
+        let station_id = port.add_station(segment_id(), config);
         spatial.station_index.add(
             station_id,
             GlobalPosition::at_origin(7, 0),
@@ -1540,7 +1558,15 @@ mod tests {
             DroneModeConfig::new(4),
             DroneModeConfig::default(),
         );
-        power_buffers.add_energy(consumer_id, 10000);
+        // #191: linked, charged segment power buffer.
+        let buffer = power_buffer_arrays.add(10000, 1000);
+        power_buffer_arrays.add_charge(buffer, 10000);
+        let generation = power_buffer_arrays
+            .generation_of(buffer)
+            .expect("live buffer");
+        spatial
+            .station_index
+            .set_power_source(station_id, Some((buffer, generation)));
 
         // Seed both supply slots so `available_to_supply` is positive.
         port.station_arrays
@@ -1548,7 +1574,7 @@ mod tests {
         port.station_arrays
             .add_items(station_id, StationSlotId(1), 600);
 
-        (port, spatial, power_buffers, station_id)
+        (port, spatial, power_buffer_arrays, station_id)
     }
 
     /// Multiple withdraws from the same station this tick dedup to a

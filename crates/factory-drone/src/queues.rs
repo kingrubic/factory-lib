@@ -18,8 +18,7 @@ use std::collections::BTreeMap;
 use crate::cache::SupplierCache;
 use crate::messages::{CapacityUpdate, DemandRequest, DispatchFailure};
 use factory_types::{
-    DroneNetworkId, PowerConsumerId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    Ticks,
+    DroneNetworkId, RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -31,8 +30,6 @@ pub const CAPACITY_BROADCAST_INTERVAL: Ticks = 10;
 pub struct PendingRequest {
     /// The station that made this request.
     pub station_id: StationId,
-    /// The power consumer ID for energy refunds.
-    pub consumer_id: PowerConsumerId,
     /// When the request was submitted.
     pub submitted_at: Ticks,
     /// Message-loss sweep deadline (wrapping; compare with

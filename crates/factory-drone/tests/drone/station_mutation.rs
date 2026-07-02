@@ -2,6 +2,7 @@
 
 use factory_core::drone::{SlotMode, StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
@@ -9,6 +10,9 @@ use factory_core::world::mutation::{
     SegmentMutationBatch, StationSpec,
 };
 use factory_drone::SpatialSim;
+use factory_drone::mutation::{
+    PowerSourceWireRef, SpatialSegmentOp, StationWireRef, apply_wire_spatial_segment_batch,
+};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationRef,
@@ -68,11 +72,9 @@ fn supply_station_spec(item: ItemType) -> StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(1000),
+        ),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     }
@@ -84,11 +86,9 @@ fn demand_station_spec(item: ItemType) -> StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::demand(item, 100)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(1000),
+        ),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     }
@@ -194,12 +194,9 @@ fn station_info_returns_correct_data() {
                     StationSlotConfig::demand(ITEM_B, 80),
                 ],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(500)
-            .with_charge_rate(25),
+            ),
             coordinates: GlobalPosition::at_origin(5, 10),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::new(3),
             global_drones: DroneModeConfig::default(),
         });
@@ -221,10 +218,9 @@ fn station_info_returns_correct_data() {
 
     let info = spatial.station_info(&universe, station_ref).unwrap();
 
-    // Config fields
+    // Config fields (#191: the station carries no energy fields — trip
+    // energy lives on the linked segment power buffer)
     assert_eq!(info.config.slots.len(), 2);
-    assert_eq!(info.energy_capacity, 500);
-    assert_eq!(info.energy_charge_rate, 25);
 
     // Drone counts (3 local, 0 global, none in flight)
     assert_eq!(info.available_local_drones, 3);
@@ -240,11 +236,20 @@ fn station_info_returns_correct_data() {
 }
 
 // =========================================================================
-// Query: station_energy_level
+// Mutation: SetStationPowerSource — the #191 trip-energy link. A
+// station holds no energy of its own; it links a co-segment power
+// buffer, and an unlinked station advertises 0.
 // =========================================================================
 
+/// The `SetStationPowerSource` wire op end-to-end through
+/// `apply_wire_spatial_segment_batch`: a fresh station starts UNLINKED
+/// (advertises no trip energy); linking a co-segment buffer stores the
+/// validated `(id, generation)` claim; a stale buffer-generation claim
+/// is a per-op `StalePowerBufferRef` failure and a buffer from another
+/// segment a per-op `PowerSourceNotCoSegment` failure — both leaving
+/// the existing link untouched; `source: None` clears the link.
 #[test]
-fn station_energy_level_starts_at_zero() {
+fn set_station_power_source_link_clear_and_failures() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -256,13 +261,167 @@ fn station_energy_level_starts_at_zero() {
     }
     .unwrap()
     .unwrap();
-
-    let station_ref = StationRef {
-        segment: segment_id,
-        local: StationId::new(0),
+    let station = StationId::new(0);
+    let station_gen = universe
+        .segment_arc(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .station_arrays()
+        .generation(station.idx())
+        .unwrap()
+        .raw();
+    let read_link = |spatial: &SpatialSim| {
+        spatial
+            .with_segment_spatial(segment_id, |s| s.station_index().power_source(station))
+            .unwrap()
     };
-    let energy = universe.station_energy_level(station_ref).unwrap();
-    assert_eq!(energy, 0);
+
+    // Fresh station: unlinked — advertises 0 trip energy.
+    assert_eq!(read_link(&spatial), None, "fresh station starts unlinked");
+
+    // A co-segment buffer to link (charge is irrelevant to the link op).
+    let (buffer, generation) = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_power_buffer(1000, 0);
+        let cr = spatial
+            .commit_segment_batch_paired(&mut universe, segment_id, batch)
+            .unwrap()
+            .unwrap();
+        cr.added_power_buffers[0].unwrap()
+    };
+
+    // Link: applies cleanly, stores the validated claim.
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationPowerSource {
+            station: StationWireRef {
+                id: station,
+                generation: station_gen,
+            },
+            source: Some(PowerSourceWireRef {
+                segment: segment_id,
+                buffer,
+                generation: generation.raw(),
+            }),
+        }],
+    )
+    .expect("segment present");
+    assert!(
+        outcome.operation_failures.is_empty(),
+        "link must apply: {:?}",
+        outcome.operation_failures
+    );
+    assert_eq!(
+        read_link(&spatial),
+        Some((buffer, generation)),
+        "link stores the validated claim"
+    );
+
+    // Stale buffer-generation claim: per-op failure, link untouched.
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationPowerSource {
+            station: StationWireRef {
+                id: station,
+                generation: station_gen,
+            },
+            source: Some(PowerSourceWireRef {
+                segment: segment_id,
+                buffer,
+                generation: generation.raw().wrapping_add(1),
+            }),
+        }],
+    )
+    .expect("segment present");
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("StalePowerBufferRef"),
+        "stale generation surfaces as StalePowerBufferRef, got {:?}",
+        outcome.operation_failures[0].1.reason
+    );
+    assert_eq!(
+        read_link(&spatial),
+        Some((buffer, generation)),
+        "failed op leaves the link untouched"
+    );
+
+    // Cross-segment buffer: per-op co-segment failure, link untouched.
+    let other_segment = {
+        let seg = SegmentBuilder::new()
+            .storage(1000, cfg)
+            .build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, seg).unwrap()
+    };
+    let (other_buffer, other_generation) = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_power_buffer(1000, 0);
+        let cr = spatial
+            .commit_segment_batch_paired(&mut universe, other_segment, batch)
+            .unwrap()
+            .unwrap();
+        cr.added_power_buffers[0].unwrap()
+    };
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationPowerSource {
+            station: StationWireRef {
+                id: station,
+                generation: station_gen,
+            },
+            source: Some(PowerSourceWireRef {
+                segment: other_segment,
+                buffer: other_buffer,
+                generation: other_generation.raw(),
+            }),
+        }],
+    )
+    .expect("segment present");
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("PowerSourceNotCoSegment"),
+        "cross-segment buffer surfaces as PowerSourceNotCoSegment, got {:?}",
+        outcome.operation_failures[0].1.reason
+    );
+    assert_eq!(
+        read_link(&spatial),
+        Some((buffer, generation)),
+        "failed co-segment op leaves the link untouched"
+    );
+
+    // Clear: `source: None` unlinks (back to advertising 0).
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationPowerSource {
+            station: StationWireRef {
+                id: station,
+                generation: station_gen,
+            },
+            source: None,
+        }],
+    )
+    .expect("segment present");
+    assert!(
+        outcome.operation_failures.is_empty(),
+        "clear must apply: {:?}",
+        outcome.operation_failures
+    );
+    assert_eq!(read_link(&spatial), None, "clear unlinks the station");
 }
 
 // =========================================================================
@@ -775,11 +934,9 @@ fn belt_to_station_slot_transfers_items() {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
@@ -835,11 +992,9 @@ fn station_slot_to_belt_to_storage_transfers_items() {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
@@ -911,11 +1066,9 @@ fn manual_add_items_wakes_downstream_belt() {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });

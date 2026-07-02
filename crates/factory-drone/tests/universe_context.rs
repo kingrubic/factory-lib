@@ -64,6 +64,8 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
         dispatch_tick: 0,
         dst_arrival_tick: 4,
         return_tick: 8,
+        power_source: factory_types::PowerBufferId::NONE,
+        power_source_generation: factory_types::PowerBufferGeneration::ZERO,
     };
     // `upsert_active_flight` inserts `ActiveFlight { flight, status:
     // FlightStatus::Active }` keyed by `(network_id, flight_id)` —

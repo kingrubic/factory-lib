@@ -47,11 +47,8 @@ impl Segment {
         // 6. Station arrays (drone logistics)
         self.port_state.station_arrays().sanity_check();
 
-        // 6a. Station power buffers — `reserved_energy` invariant.
-        self.power_buffers.sanity_check();
-
-        // 6a-i. Consumer-agnostic power buffers — `charge <= capacity`
-        //       invariant + tombstone bookkeeping.
+        // 6a. Consumer-agnostic power buffers — `charge <= capacity`
+        //     invariant + tombstone bookkeeping.
         self.power_buffer_arrays.sanity_check();
 
         // 6a-ii. Fluid node graph: reverse-index consistency + the node-ID

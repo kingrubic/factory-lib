@@ -2,7 +2,7 @@
 //!
 //! [`SegmentStationSpatialIndex`] is the **spatial-owned per-station
 //! index** — the closed-core boundary's full per-station
-//! consumer-domain projection. It holds 10 SoA columns:
+//! consumer-domain projection. It holds 12 SoA columns:
 //!
 //! * `coordinates` (drone distance matching), `network_ids`
 //!   (drone-network membership) — **mirrored** from core's
@@ -31,8 +31,13 @@
 //!   invariant holds). The conservation invariant
 //!   `available + in_flight == drone_count` is the spatial-side
 //!   `sanity_check_against_is_alive` assertion.
+//! * `power_source_buffers` / `power_source_generations` (the GH #191
+//!   trip-energy link: a co-segment core `PowerBufferId` + its ABA
+//!   generation claim) — **spatial-owned-mutable**; written by
+//!   `set_power_source` (the `SetStationPowerSource` wire op),
+//!   initialized unlinked (`NONE`) at `add`.
 //!
-//! All 10 columns fail the closed-core litmus by part 1 — only the
+//! All 12 columns fail the closed-core litmus by part 1 — only the
 //! spatial scheduler reads them; `factory-core`'s deterministic tick
 //! never does (see `docs/claude/closed-core-boundary.md`).
 //!
@@ -56,12 +61,15 @@ use std::collections::BTreeSet;
 use factory_core::drone::DroneError;
 use factory_core::utils::PackedBitmap;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
-use factory_types::{DroneNetworkId, StationId, TICK_NEVER, Ticks, TransportMode};
+use factory_types::{
+    DroneNetworkId, PowerBufferGeneration, PowerBufferId, StationId, TICK_NEVER, Ticks,
+    TransportMode,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Spatial-owned per-station index — see the module docs.
 ///
-/// Ten columns:
+/// Twelve columns:
 /// * `coordinates` / `network_ids` — mirrored from core.
 /// * `is_awake` / `wake_at_tick` — spatial-owned-mutable.
 /// * `available_local_drones` / `in_flight_local_drones` /
@@ -70,6 +78,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// * `local_drones_config` / `global_drones_config` — per-mode
 ///   drone-count config; spatial-owned-mutable; the
 ///   conservation invariant's RHS.
+/// * `power_source_buffers` / `power_source_generations` — the GH #191
+///   co-segment trip-energy link; spatial-owned-mutable.
 ///
 /// Lockstep invariant: `len() == port_state.station_arrays().len()`.
 /// Core's `SegmentStationArrays` is the authoritative `StationId`
@@ -107,6 +117,22 @@ pub struct SegmentStationSpatialIndex {
     /// Global drone-count config (the conservation invariant's RHS for
     /// the Global mode). Mirrored by `set_drone_count`.
     global_drones_config: Vec<DroneModeConfig>,
+    /// The station's linked trip-energy source (GH #191): a
+    /// [`PowerBufferId`] in the station's OWN segment — the co-segment
+    /// constraint is validated at `SetStationPowerSource` apply, so the
+    /// segment half of the ref is implicit (the station's segment).
+    /// `PowerBufferId::NONE` = unlinked ⇒ the station advertises 0
+    /// energy and powered dispatches gate-fail (parity with the old
+    /// never-charging `None`-network station). Spatial-owned-mutable;
+    /// written by `set_power_source` (the `SetStationPowerSource` wire
+    /// op) and initialized unlinked at `add`.
+    power_source_buffers: Vec<PowerBufferId>,
+    /// The linked buffer's ABA generation claim, captured at link time
+    /// and re-gated at every read (a removed/reused buffer decays the
+    /// link to "no energy" instead of reading the new occupant).
+    /// Parallel to `power_source_buffers`; meaningful only where that
+    /// column is non-`NONE`.
+    power_source_generations: Vec<PowerBufferGeneration>,
 }
 
 impl SegmentStationSpatialIndex {
@@ -264,6 +290,8 @@ impl SegmentStationSpatialIndex {
             self.in_flight_global_drones[idx] = 0;
             self.local_drones_config[idx] = local_drones;
             self.global_drones_config[idx] = global_drones;
+            self.power_source_buffers[idx] = PowerBufferId::NONE;
+            self.power_source_generations[idx] = PowerBufferGeneration::ZERO;
         } else {
             debug_assert_eq!(
                 idx,
@@ -280,6 +308,9 @@ impl SegmentStationSpatialIndex {
             self.in_flight_global_drones.push(0);
             self.local_drones_config.push(local_drones);
             self.global_drones_config.push(global_drones);
+            self.power_source_buffers.push(PowerBufferId::NONE);
+            self.power_source_generations
+                .push(PowerBufferGeneration::ZERO);
         }
     }
 
@@ -296,6 +327,42 @@ impl SegmentStationSpatialIndex {
         if let Some(slot) = self.network_ids.get_mut(id.idx()) {
             *slot = DroneNetworkId::NONE;
         }
+    }
+
+    /// The station's linked trip-energy source: `Some((buffer,
+    /// generation_claim))` when linked, `None` for an unlinked station
+    /// (or an out-of-range id). The buffer lives in the station's OWN
+    /// segment (the co-segment constraint, validated at
+    /// `SetStationPowerSource` apply); readers re-gate the generation
+    /// claim against the live `PowerBufferArrays` sidecar so a
+    /// removed/reused buffer decays to "no energy".
+    #[inline]
+    pub fn power_source(&self, id: StationId) -> Option<(PowerBufferId, PowerBufferGeneration)> {
+        let buffer = self.power_source_buffers.get(id.idx()).copied()?;
+        if buffer.is_none() {
+            return None;
+        }
+        Some((buffer, self.power_source_generations[id.idx()]))
+    }
+
+    /// Writes the station's trip-energy link (`None` clears it). Sole
+    /// production caller:
+    /// [`crate::SpatialSim::apply_station_power_source_change`] — the
+    /// pub seam used by the `SetStationPowerSource` wire op, after
+    /// station-ref + co-segment + buffer-ref validation.
+    pub(crate) fn set_power_source(
+        &mut self,
+        id: StationId,
+        source: Option<(PowerBufferId, PowerBufferGeneration)>,
+    ) {
+        let idx = id.idx();
+        if idx >= self.power_source_buffers.len() {
+            return;
+        }
+        let (buffer, generation) =
+            source.unwrap_or((PowerBufferId::NONE, PowerBufferGeneration::ZERO));
+        self.power_source_buffers[idx] = buffer;
+        self.power_source_generations[idx] = generation;
     }
 
     /// Returns the number of available local drones (Local-mode
@@ -462,6 +529,8 @@ impl SegmentStationSpatialIndex {
         debug_assert_eq!(self.coordinates.len(), self.in_flight_global_drones.len());
         debug_assert_eq!(self.coordinates.len(), self.local_drones_config.len());
         debug_assert_eq!(self.coordinates.len(), self.global_drones_config.len());
+        debug_assert_eq!(self.coordinates.len(), self.power_source_buffers.len());
+        debug_assert_eq!(self.coordinates.len(), self.power_source_generations.len());
         self.coordinates.len()
     }
 

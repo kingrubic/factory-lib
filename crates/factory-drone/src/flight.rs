@@ -3,8 +3,8 @@
 //! Tracks drones currently in transit between stations, including their cargo.
 
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
-    TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
+    RequestId, SegmentId, StationRef, StationSlotId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -248,6 +248,21 @@ pub struct FlightArrays {
     network_ids: Vec<DroneNetworkId>,
     /// Transport mode used for this flight (Local or Global).
     transport_modes: Vec<TransportMode>,
+    /// The committed trip-energy drain target (GH #191): the power
+    /// buffer in the owner's segment this flight's `reserved_energy`
+    /// drains from at dispatch. `PowerBufferId::NONE` = unpowered trip.
+    /// Written by the server's flight commit
+    /// (`stamp_power_source`, after the gate passes) — `start_flight`
+    /// initializes it `NONE`; read (with the two columns below) by the
+    /// server-only power-drain-ledger restore rebuild. Rides the
+    /// hashed/saved `DroneNetwork` archive like every column here.
+    power_sources: Vec<PowerBufferId>,
+    /// The drain target's ABA generation claim, stamped with
+    /// `power_sources`.
+    power_source_generations: Vec<PowerBufferGeneration>,
+    /// The stamped trip energy (`FlightInfo.energy_cost` at commit) —
+    /// the ledger rebuild's per-flight amount. `0` for unpowered trips.
+    reserved_energies: Vec<CompactEnergy>,
 
     // === FREE LIST ===
     /// Reusable flight slot indices.
@@ -288,6 +303,9 @@ impl FlightArrays {
             self.owner_slots[idx] = req.owner_slot;
             self.network_ids[idx] = req.network_id;
             self.transport_modes[idx] = req.transport_mode;
+            self.power_sources[idx] = PowerBufferId::NONE;
+            self.power_source_generations[idx] = PowerBufferGeneration::ZERO;
+            self.reserved_energies[idx] = 0;
             return id;
         }
 
@@ -306,6 +324,10 @@ impl FlightArrays {
         self.owner_slots.push(req.owner_slot);
         self.network_ids.push(req.network_id);
         self.transport_modes.push(req.transport_mode);
+        self.power_sources.push(PowerBufferId::NONE);
+        self.power_source_generations
+            .push(PowerBufferGeneration::ZERO);
+        self.reserved_energies.push(0);
         id
     }
 
@@ -350,6 +372,58 @@ impl FlightArrays {
             return None;
         }
         self.travel_ticks.get(id.0 as usize).copied()
+    }
+
+    /// Stamps the committed trip-energy drain target onto a flight row
+    /// (GH #191). Sole caller: the server's flight commit
+    /// (`SpatialSim::enqueue_outputs` Pass 1), after the power gate
+    /// passes — one authoritative read of the live `power_source` link
+    /// at the commit position, never re-derived later.
+    pub(crate) fn stamp_power_source(
+        &mut self,
+        id: FlightId,
+        buffer: PowerBufferId,
+        generation: PowerBufferGeneration,
+        reserved_energy: CompactEnergy,
+    ) {
+        let idx = id.0 as usize;
+        if !self.is_active(id) || idx >= self.power_sources.len() {
+            return;
+        }
+        self.power_sources[idx] = buffer;
+        self.power_source_generations[idx] = generation;
+        self.reserved_energies[idx] = reserved_energy;
+    }
+
+    /// Ledger-rebuild projection (GH #191): every active,
+    /// still-`Outbound` flight with a stamped (non-`NONE`) drain
+    /// target, as `(request_id, owner_segment, buffer, amount,
+    /// dispatch_tick)` — `dispatch_tick` is derived as
+    /// `arrival_tick − travel_ticks` (an `Outbound` row's arrival is
+    /// the far-endpoint arrival, one leg after dispatch). The
+    /// server-only power-drain ledger rebuilds from these stamps at
+    /// restore, **never** from the live (mutable) `power_source` link.
+    /// `Returning` rows are skipped — their drain already fired.
+    pub(crate) fn power_ledger_entries(
+        &self,
+    ) -> impl Iterator<Item = (RequestId, SegmentId, PowerBufferId, CompactEnergy, Ticks)> + '_
+    {
+        (0..self.is_active.len()).filter_map(move |idx| {
+            if !self.is_active[idx]
+                || self.states[idx] != DroneFlightState::Outbound
+                || self.power_sources[idx].is_none()
+            {
+                return None;
+            }
+            let dispatch_tick = self.arrival_ticks[idx].wrapping_sub(self.travel_ticks[idx]);
+            Some((
+                self.request_ids[idx],
+                self.owner_stations[idx].segment,
+                self.power_sources[idx],
+                self.reserved_energies[idx],
+                dispatch_tick,
+            ))
+        })
     }
 
     /// Internal: segment of the demander endpoint (where cargo is

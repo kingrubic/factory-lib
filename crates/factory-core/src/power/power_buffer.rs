@@ -7,8 +7,8 @@
 //! reservation state** for these buffers — reserve/consume/release protocols
 //! live consumer-side (the #192 ledger + stamped-drain pattern).
 //!
-//! Unlike [`StationPowerBuffers`](super::buffers::StationPowerBuffers) (the
-//! station-bound mechanism this type eventually replaces), a row carries no
+//! Unlike the deleted station-bound `StationPowerBuffers` (which this
+//! type replaced in #191 P1b), a row carries no
 //! consumer identity and no wake machinery: charging is self-contained, and
 //! liveness questions belong to the consumer that owns the drain schedule.
 //!
@@ -73,6 +73,11 @@ pub struct DisplacedNetwork {
 /// bitmap and parallel `Vec` columns. See the module doc block for the slot
 /// lifecycle invariants and the atomicity contract in
 /// `crates/factory-core/src/utils/soa_lifecycle.rs`.
+///
+/// The station fill (`fill_station_buffers`) this fill inherited its
+/// formula + wave-head position from was deleted with the station
+/// mechanism in #191 P1b — this is now the only per-tick buffer charge
+/// path.
 #[derive(Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PowerBufferArrays {
     // === HOT PATH (fill_power_buffers — every tick) ===
@@ -255,8 +260,9 @@ impl PowerBufferArrays {
     }
 
     /// Fills buffers based on network satisfaction ratios and reports
-    /// charging-demand transitions on the power networks — the
-    /// `fill_station_buffers` formula without the (dead) wake arm.
+    /// charging-demand transitions on the power networks (the fractional
+    /// accumulator prevents truncation dead zones for small charge rates
+    /// or partial satisfaction; demand is decided on pre-charge fullness).
     pub fn fill_power_buffers(&mut self, satisfactions: &[u64], networks: &[&PowerNetwork]) {
         for i in 0..self.network_ids.len() {
             if !self.is_alive.get(i) {
@@ -345,6 +351,21 @@ impl PowerBufferArrays {
         let drained = amount.min(self.charge[idx]);
         self.charge[idx] -= drained;
         drained
+    }
+
+    /// Adds charge directly, clamped to capacity (no-op for a dead id).
+    /// Test/setup convenience — production charging is exclusively the
+    /// per-tick network fill ([`Self::fill_power_buffers`]); callers in
+    /// lockstep contexts must apply it identically on every peer (it
+    /// mutates hashed segment state).
+    pub fn add_charge(&mut self, id: PowerBufferId, amount: CompactEnergy) {
+        if !self.is_valid(id) {
+            return;
+        }
+        let idx = id.idx();
+        self.charge[idx] = self.charge[idx]
+            .saturating_add(amount)
+            .min(self.capacity[idx]);
     }
 
     /// Current charge (`None` for a dead id).

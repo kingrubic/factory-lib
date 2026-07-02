@@ -16,12 +16,7 @@ use factory_types::{DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, Wor
 
 const ITEM_A: ItemType = 1;
 
-fn setup_world_with_drone_network() -> (
-    Universe,
-    SpatialSim,
-    WorldId,
-    factory_types::PowerNetworkRef,
-) {
+fn setup_world_with_drone_network() -> (Universe, SpatialSim, WorldId) {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial::WorldCoords::default());
@@ -29,7 +24,6 @@ fn setup_world_with_drone_network() -> (
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
-    let network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
         .world_mut(world)
         .unwrap()
@@ -41,23 +35,17 @@ fn setup_world_with_drone_network() -> (
         .unwrap();
     spatial.add_drone_network();
     universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    (universe, spatial, world, network)
+    (universe, spatial, world)
 }
 
-fn supply_station(
-    item: ItemType,
-    coords: GlobalPosition,
-    power: Option<factory_types::PowerNetworkRef>,
-) -> StationSpec {
+fn supply_station(item: ItemType, coords: GlobalPosition) -> StationSpec {
     StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10_000),
+        ),
         coordinates: coords,
         network_id: DroneNetworkId(0),
-        power_network_id: power.map(|r| r.local),
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     }
@@ -71,7 +59,7 @@ fn supply_station(
 /// via `StationSpec.coordinates`.
 #[test]
 fn station_coords_returns_construction_position() {
-    let (mut universe, mut spatial, world, power_net) = setup_world_with_drone_network();
+    let (mut universe, mut spatial, world) = setup_world_with_drone_network();
 
     let segment = factory_core::world::Segment::with_id(
         factory_types::SegmentId::new(0, 0),
@@ -86,11 +74,7 @@ fn station_coords_returns_construction_position() {
 
     // Add station at (10, 20)
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(supply_station(
-        ITEM_A,
-        GlobalPosition::at_origin(10, 20),
-        Some(power_net),
-    ));
+    batch.add_station(supply_station(ITEM_A, GlobalPosition::at_origin(10, 20)));
     let result = spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)
         .unwrap()

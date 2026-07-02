@@ -33,7 +33,7 @@ use factory_types::{
     StorageId, Ticks, TransportMode, WorldId,
 };
 
-use super::super::common::TEST_CFG;
+use super::super::common::{TEST_CFG, add_linked_power_buffer};
 
 const ITEM_X: ItemType = 1;
 const CYCLE_TICKS: u16 = 5;
@@ -74,7 +74,6 @@ fn build_push_supplier_segment(
     world: WorldId,
     segment_id: SegmentId,
     power_node: PowerNodeRef,
-    power_net: PowerNetworkRef,
     drone_network: DroneNetworkId,
     coords: GlobalPosition,
     initial_items: u16,
@@ -141,14 +140,12 @@ fn build_push_supplier_segment(
     let supplier_config = StationConfig::new(
         vec![StationSlotConfig::supply(ITEM_X, 100, true)],
         SlotLimitConfigId(0),
-    )
-    .with_energy_buffer_capacity(10_000);
+    );
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
-        power_network_id: Some(power_net.local),
         local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
         global_drones: DroneModeConfig::default(),
     });
@@ -160,19 +157,21 @@ fn build_push_supplier_segment(
         .expect("supplier segment present")
         .expect("supplier station add should commit");
 
+    // #191: the PUSH owner pays the trip energy — back the supplier with
+    // a charged linked segment power buffer.
+    add_linked_power_buffer(core, spatial, seg_id, StationId::new(0), 10_000, 10_000);
+
     seg_id
 }
 
 /// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
-#[allow(clippy::too_many_arguments)]
 fn build_demander_segment(
     spatial: &mut SpatialSim,
     core: &mut Universe,
     world: WorldId,
     segment_id: SegmentId,
-    power_net: PowerNetworkRef,
     drone_network: DroneNetworkId,
     coords: GlobalPosition,
     cfg: SlotLimitConfigId,
@@ -191,17 +190,17 @@ fn build_demander_segment(
         .add_segment(core, world, segment)
         .expect("demander segment add should succeed");
 
+    // #191: no linked power buffer — the demander owns no drones (PUSH
+    // receiver only; the supplier pays the trip energy).
     let demander_config = StationConfig::new(
         vec![StationSlotConfig::demand(ITEM_X, 100)],
         SlotLimitConfigId(0),
-    )
-    .with_energy_buffer_capacity(10_000);
+    );
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
-        power_network_id: Some(power_net.local),
         local_drones: DroneModeConfig::default(),
         global_drones: DroneModeConfig::default(),
     });
@@ -286,8 +285,8 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let world_a = universe.add_world(WorldCoords::default());
     let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
 
-    let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
-    let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+    let (sup_node, _sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
+    let (_dem_node, _dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
 
     let drone_network = spatial.add_drone_network();
 
@@ -297,7 +296,6 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
         world_a,
         SegmentId::new(0, 0),
         sup_node,
-        sup_net,
         drone_network,
         GlobalPosition::at_origin(0, 0),
         SUPPLIER_INITIAL_ITEMS,
@@ -309,7 +307,6 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
         &mut universe,
         world_b,
         SegmentId::new(1, 0),
-        dem_net,
         drone_network,
         GlobalPosition::at_origin(80, 0),
         cfg,
@@ -466,8 +463,8 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, SpatialSim, WorldId
     let world_a = universe.add_world(WorldCoords::default());
     let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
 
-    let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
-    let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+    let (sup_node, _sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
+    let (_dem_node, _dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
 
     let drone_network = spatial.add_drone_network();
 
@@ -477,7 +474,6 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, SpatialSim, WorldId
         world_a,
         SegmentId::new(0, 0),
         sup_node,
-        sup_net,
         drone_network,
         GlobalPosition::at_origin(0, 0),
         SUPPLIER_INITIAL_ITEMS,
@@ -489,7 +485,6 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, SpatialSim, WorldId
         &mut universe,
         world_b,
         SegmentId::new(1, 0),
-        dem_net,
         drone_network,
         GlobalPosition::at_origin(80, 0),
         cfg,

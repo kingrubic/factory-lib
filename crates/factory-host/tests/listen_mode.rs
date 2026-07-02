@@ -1114,11 +1114,9 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
         config: StationConfig::new(
             vec![StationSlotConfig::supply(ItemType::from(1u16), 100, true)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(1000),
+        ),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
-        power_network_id: None,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     };

@@ -13,7 +13,7 @@ use crate::logistics::{
     Belt, BeltClassificationResult, BeltRunResult, BeltSleepArrays, RouterArrays, RouterInfo,
     SlotLimitConfigRegistry, StackSizeConfig, Storage, StorageArrays,
 };
-use crate::power::{PowerBufferArrays, PowerNetwork, StationPowerBuffers};
+use crate::power::{PowerBufferArrays, PowerNetwork};
 use crate::production::FactoryArrays;
 use crate::utils::FlatVecMap;
 use crate::utils::cache_tracking::ArenaLens;
@@ -23,8 +23,8 @@ use crate::utils::{CacheTracking, TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, DenseId, FactoryId, FluidNetworkId, PowerNetworkId, ResearchTypeId,
-    RouterId, SegmentId, StationGeneration, StationId, StationRef, StationSlotId, StorageId, Ticks,
+    BeltId, DenseId, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId,
+    StationGeneration, StationId, StationRef, StationSlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -134,8 +134,6 @@ pub struct Segment {
     pub(super) storages: StorageArrays,
     /// SoA router execution state (parallel arrays for hot-path performance).
     pub(super) router_arrays: RouterArrays,
-    /// Segment-local power buffers for all power consumers.
-    pub(super) power_buffers: StationPowerBuffers,
     /// Segment-local **consumer-agnostic** power buffers (GH #191): placeable
     /// energy stores charged ∝ satisfaction, drained by out-of-core consumers
     /// through generation-gated best-effort drains. No consumer identity, no
@@ -580,9 +578,6 @@ impl Segment {
         if self.connection_buffers != other.connection_buffers {
             diffs.push("connection_buffers");
         }
-        if self.power_buffers != other.power_buffers {
-            diffs.push("power_buffers");
-        }
         if self.power_buffer_arrays != other.power_buffer_arrays {
             diffs.push("power_buffer_arrays");
         }
@@ -625,7 +620,6 @@ impl PartialEq for Segment {
             && self.connection_buffers == other.connection_buffers
 
             // Power state
-            && self.power_buffers == other.power_buffers
             && self.power_buffer_arrays == other.power_buffer_arrays
             && self.network_satisfactions == other.network_satisfactions
             && self.network_power_delivered == other.network_power_delivered
@@ -678,9 +672,6 @@ impl Segment {
             }
         }
 
-        // Power buffers are used for stations only (factories use network satisfaction directly)
-        let power_buffers = StationPowerBuffers::new();
-
         let belt_count = belts.len();
         let factory_count = factory_arrays.len();
         let router_count = router_arrays.len();
@@ -702,7 +693,6 @@ impl Segment {
             belts,
             storages: storage_arrays,
             router_arrays,
-            power_buffers,
             power_buffer_arrays: PowerBufferArrays::new(),
             fluid_buffers: FluidBuffers::new(),
             fluid_networks: DenseMap::new(),
@@ -1070,7 +1060,8 @@ impl Segment {
         &mut self.port_state
     }
 
-    /// Disjoint field-borrow of the port state plus the power buffers,
+    /// Disjoint field-borrow of the port state plus the segment-local
+    /// consumer-agnostic power buffers (GH #191),
     /// segment id, and current tick — the inputs the `segment_state`
     /// drone free fns take simultaneously. A single accessor performs
     /// the disjoint borrow core-side so a cross-crate caller can drive
@@ -1079,13 +1070,13 @@ impl Segment {
         &mut self,
     ) -> (
         &mut SegmentPortState,
-        &mut StationPowerBuffers,
+        &mut PowerBufferArrays,
         SegmentId,
         Ticks,
     ) {
         (
             &mut self.port_state,
-            &mut self.power_buffers,
+            &mut self.power_buffer_arrays,
             self.id,
             self.current_tick,
         )
@@ -1381,29 +1372,17 @@ impl Segment {
 
     /// Adds a station to this segment and returns its global ID.
     ///
-    /// This method:
-    /// 1. Registers a power consumer for the station with segment power buffers
-    /// 2. Adds the station to segment-local station arrays
-    /// 3. Returns the StationRef for network communication
-    pub(in crate::world) fn add_station(
-        &mut self,
-        config: StationConfig,
-        power_network_id: Option<PowerNetworkId>,
-    ) -> StationRef {
-        // Register station as power consumer using the segment-local index
-        let local_idx = self.port_state.station_arrays().len() as u16;
-        let consumer_id = self.power_buffers.add_station_consumer(
-            power_network_id,
-            config.energy_buffer_capacity,
-            config.energy_charge_rate,
-            StationId::new(local_idx),
-        );
-
+    /// Pure port-endpoint add: since GH #191 a station carries no core
+    /// energy state — trip energy lives on a segment-local
+    /// [`PowerBufferArrays`] row the spatial addon links via its
+    /// per-station `power_source` config (`SetStationPowerSource`), so
+    /// there is no power-consumer registration here.
+    pub(in crate::world) fn add_station(&mut self, config: StationConfig) -> StationRef {
         // Add to station arrays with segment ID for StationRef construction.
         // `coordinates` / `network_id` do not flow through core —
         // `SpatialSim::commit_segment_batch_paired` mirrors them
         // into the spatial-owned `SegmentStationSpatialIndex`.
-        let local = self.port_state.add_station(self.id, config, consumer_id);
+        let local = self.port_state.add_station(self.id, config);
 
         StationRef {
             segment: self.id,
@@ -1420,7 +1399,7 @@ impl Segment {
     // scheduler (`factory_drone::segment_spatial_state` free fns,
     // driven by `SpatialSim`) reaches this segment's port endpoint
     // through the `Segment::port_power_parts_mut()` disjoint-tuple
-    // accessor (`port_state`/`power_buffers`/`id`/`current_tick`).
+    // accessor (`port_state`/`power_buffer_arrays`/`id`/`current_tick`).
 
     /// Runs this segment for a single tick using batched execution.
     ///
@@ -2003,8 +1982,7 @@ impl Segment {
             let observable = {
                 let segment_id = self.id();
                 let port = &self.port_state;
-                let power = &self.power_buffers;
-                let mut obs = port.snapshot_port_observable(segment_id, station_id, slot_id, power);
+                let mut obs = port.snapshot_port_observable(segment_id, station_id, slot_id);
                 obs.became_non_full = wake_upstream;
                 obs.became_non_empty = wake_downstream;
                 obs
@@ -2072,8 +2050,7 @@ impl Segment {
     /// the `Segment.port_observables` channel. The observable
     /// targets `StationSlotId(0)` — station-level wake (matches
     /// [`crate::drone::CorePort`]'s `StationSlotId(0)` convention for
-    /// station-level identity, e.g. the energy-buffer endpoint of
-    /// [`crate::drone::CoreEffect::PortEnergyWithdraw`]). Transition
+    /// station-level identity). Transition
     /// bits are `false` (this is an unconditional wake, not a
     /// transition-driven one) — the consumer wakes per observable
     /// regardless of bits. The cache dirty mark is made explicitly
@@ -2083,8 +2060,7 @@ impl Segment {
         let observable = {
             let segment_id = self.id();
             let port = &self.port_state;
-            let power = &self.power_buffers;
-            port.snapshot_port_observable(segment_id, station_id, StationSlotId(0), power)
+            port.snapshot_port_observable(segment_id, station_id, StationSlotId(0))
         };
         self.port_observables.push(observable);
     }
@@ -2130,17 +2106,19 @@ impl Segment {
     ///   cleanup and this deposit touch disjoint saturating fields
     ///   (`reserved_incoming` vs `item_count`), so the
     ///   spatial-before-substrate order is state-equivalent.
-    /// * `PortEnergyWithdraw` — owner-station ABA gate **before** the
-    ///   `power_consumer_id` resolution (a stale-then-reused owner
-    ///   never reaches `consume_amount`) → infallible
-    ///   `consume_amount` debit (precondition: the flight-commit
-    ///   `PortEnergyReserve`). **No wake, no dirty mark**
-    ///   (`energy_level` is eventually-consistent). Within-Vec order
+    /// * `PowerBufferDrain` — **double**-generation-gated best-effort
+    ///   trip-energy debit (GH #191): the owner-station ABA gate
+    ///   (`station_aba_ok`, the #119 removed-owner discipline — a
+    ///   killed flight's future-stamped cancel can lose the race to
+    ///   the dispatch-tick drain, and the owner gate no-ops it), then
+    ///   the buffer's own generation gate + clamp
+    ///   ([`crate::power::PowerBufferArrays::drain_checked`]). **No
+    ///   wake, no dirty mark**. Within-Vec order
     ///   keeps EnergyWithdraw-before-Withdraw exactly as enqueued.
     ///
-    /// The reservations (`apply_port_reserve` /
-    /// `apply_port_energy_reserve`) are in-place calls under the live
-    /// segment lock — [`CoreEffect`] has no queued variant for them,
+    /// The item reservation (`apply_port_reserve`) is an in-place call
+    /// under the live
+    /// segment lock — [`CoreEffect`] has no queued variant for it,
     /// so this match is exhaustive over exactly the
     /// three queueable effects.
     ///
@@ -2307,45 +2285,42 @@ impl Segment {
                     // observable drain, before demand-gen reads it.
                     self.wake_station(st);
                 }
-                CoreEffect::PortEnergyWithdraw {
-                    node,
-                    station_generation,
-                    qty,
+                CoreEffect::PowerBufferDrain {
+                    buffer,
+                    buffer_generation,
+                    owner,
+                    owner_generation,
+                    amount,
                 } => {
-                    debug_assert_eq!(
-                        node.segment, self.id,
-                        "misrouted PortEnergyWithdraw drained on segment {:?} (correlation {:?})",
-                        self.id, ee.correlation
-                    );
-                    if node.segment != self.id {
-                        continue;
-                    }
-                    // Station-slot ABA defense: validate the OWNER
-                    // station's liveness + generation BEFORE resolving
-                    // `power_consumer_id`. If the owner was
-                    // tombstoned/reused since enqueue, OLD's
-                    // `reserved_energy` was zeroed at tombstone AND its
-                    // `PowerConsumerId` slot is dead — the lookup would
-                    // return either the NEW occupant (slot reused) or a
-                    // stale dangling id. Either way, `consume_amount`
-                    // must not run.
-                    let st = node.port.station;
+                    // Owner-station ABA gate FIRST (the #119
+                    // removed-owner discipline): removed-owner cancels
+                    // are future-stamped (`removal +
+                    // drone_pipeline_delay`), so an owner removed after
+                    // enqueue can have its dispatch-tick drain fire
+                    // before the cancel sweep arrives — without this
+                    // gate a killed flight would spend buffer charge.
+                    // `is_valid && generation match` both required (a
+                    // tombstoned-not-yet-reused slot keeps its
+                    // pre-tombstone generation).
                     if !self
                         .port_state
                         .station_arrays
-                        .station_aba_ok(st, station_generation)
+                        .station_aba_ok(owner, owner_generation)
                     {
                         continue;
                     }
-                    // `consume_amount` is infallible
-                    // bookkeeping: its precondition is the prior
-                    // flight-commit `PortEnergyReserve`, so
-                    // `reserved_energy[consumer] >= qty` is guaranteed.
-                    // The agent-side reservoir decrement rides the
-                    // spatial `SchedulerEventKind::Dispatch` event,
-                    // applied by the addon's `pre_core` drain.
-                    let consumer_id = self.port_state.station_arrays.power_consumer_id(st);
-                    self.power_buffers.consume_amount(consumer_id, qty);
+                    // Buffer gate + clamp: `drain_checked` no-ops on a
+                    // stale buffer generation (removed / removed-and-
+                    // reused since the commit stamped it) and clamps to
+                    // the available charge — best-effort by design; the
+                    // server's commit gate + ledger own overcommit
+                    // prevention, and a marginal race under-drains
+                    // rather than going negative. The agent-side
+                    // reservoir decrement rides the spatial
+                    // `SchedulerEventKind::Dispatch` event, applied by
+                    // the addon's `pre_core` drain.
+                    self.power_buffer_arrays
+                        .drain_checked(buffer, buffer_generation, amount);
                 }
             }
         }
@@ -2564,7 +2539,6 @@ impl Segment {
             return None;
         }
         let config = arrays.config(id)?.clone();
-        let consumer_id = arrays.power_consumer_id(id);
 
         let station_slots = arrays.station_slots(id);
         let slots: Vec<StationSlotInfo> = (0..config.slots.len())
@@ -2580,23 +2554,7 @@ impl Segment {
             })
             .collect();
 
-        Some(StationInfoCoreFields {
-            energy_level: self.power_buffers.buffer_level(consumer_id),
-            energy_capacity: config.energy_buffer_capacity,
-            energy_charge_rate: config.energy_charge_rate,
-            config,
-            slots,
-        })
-    }
-
-    /// Returns the current energy buffer level for a station.
-    pub fn station_energy_level(&self, id: StationId) -> Option<CompactEnergy> {
-        let arrays = self.port_state.station_arrays();
-        if (id.0 as usize) >= arrays.len() {
-            return None;
-        }
-        let consumer_id = arrays.power_consumer_id(id);
-        Some(self.power_buffers.buffer_level(consumer_id))
+        Some(StationInfoCoreFields { config, slots })
     }
 
     // There is no `Segment::station_drone_counts` — the drone reservoir

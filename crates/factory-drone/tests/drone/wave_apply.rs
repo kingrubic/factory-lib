@@ -43,8 +43,8 @@ use factory_types::{
 };
 
 use super::super::common::{
-    ITEM_A, setup_two_segment_pair, station_slot_add_items_via_queue, supplier_buffer_pair,
-    synthetic_flight,
+    ITEM_A, buffer_charge, setup_two_segment_pair, station_slot_add_items_via_queue,
+    synthetic_flight, synthetic_powered_flight,
 };
 
 // =========================================================================
@@ -205,7 +205,6 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
             ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::new(0),
             global_drones: DroneModeConfig::default(),
         });
@@ -273,7 +272,7 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
 /// skipped with NO record and NO item mutation.
 #[test]
 fn aba_skipped_withdraw_records_no_applied_entry() {
-    let (mut universe, _spatial, supplier_seg, _demander_seg, _cid) =
+    let (mut universe, _spatial, supplier_seg, _demander_seg, _power_source) =
         setup_two_segment_pair(2000, 2);
     station_slot_add_items_via_queue(
         &mut universe,
@@ -327,7 +326,8 @@ fn aba_skipped_withdraw_records_no_applied_entry() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "channel-ownership contract violated")]
 fn double_take_applied_port_withdraws_trips_assert() {
-    let (universe, _spatial, supplier_seg, _demander_seg, _cid) = setup_two_segment_pair(2000, 2);
+    let (universe, _spatial, supplier_seg, _demander_seg, _power_source) =
+        setup_two_segment_pair(2000, 2);
     let seg_arc = universe.segment(supplier_seg).unwrap();
     let mut seg = seg_arc.lock().unwrap();
     seg.reset_per_tick_drain_counters();
@@ -342,12 +342,15 @@ fn double_take_applied_port_withdraws_trips_assert() {
 /// A `CancelOp` due at exactly the flight's `dispatch_tick` fully
 /// applies before the spatial drain and before the wave drains the
 /// same tick's substrate effects: the `PortWithdraw` /
-/// `PortEnergyWithdraw` / `PortDeposit` AND the scheduler `Dispatch` /
-/// `Return` are all swept — neither queue applies anything, and every
-/// reservation (outgoing items, energy) is released.
+/// `PowerBufferDrain` / `PortDeposit` AND the scheduler `Dispatch` /
+/// `Return` are all swept — neither queue applies anything, the
+/// outgoing item reservation is released, and the still-queued energy
+/// drain never debits the buffer (#191: energy holds no core
+/// reservation, so "release" = the swept drain leaving charge
+/// untouched).
 #[test]
 fn exact_tick_cancel_sweeps_both_queues_before_apply() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, power_source) =
         setup_two_segment_pair(2000, 4);
     station_slot_add_items_via_queue(
         &mut universe,
@@ -358,17 +361,29 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
 
     let t0 = universe.current_tick();
     let dispatch_tick = t0 + 1;
-    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 10, 400, 5, 1);
+    // Powered stamp: the ingress enqueues the 400 J `PowerBufferDrain`
+    // at `dispatch_tick`, so the cancel has an energy effect to sweep.
+    let flight = synthetic_powered_flight(
+        supplier_seg,
+        demander_seg,
+        dispatch_tick,
+        10,
+        400,
+        5,
+        1,
+        power_source,
+    );
     spatial.enqueue_flight_events(&universe, &flight);
     assert_eq!(
         station_slot_reserved_outgoing(&universe, supplier_seg, 0),
         5,
         "flight commit reserved the outgoing cargo"
     );
-    let (_, available_after_reserve) = supplier_buffer_pair(&universe, supplier_seg, cid);
     assert_eq!(
-        available_after_reserve, 1600,
-        "flight commit reserved 400 J of energy"
+        buffer_charge(&universe, supplier_seg, power_source.0),
+        2000,
+        "commit enqueues the drain but moves no charge (#191: no core energy \
+         reservation — charge moves only at drain-apply)"
     );
 
     // Process t0 (nothing due), then queue the cancel due exactly at
@@ -404,11 +419,12 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
         0,
         "cancel released the outgoing reservation"
     );
-    // Energy: withdraw never applied, reservation released.
-    let (buffer, available) = supplier_buffer_pair(&universe, supplier_seg, cid);
+    // Energy: the still-queued `PowerBufferDrain` was swept before the
+    // wave drained tick-N effects — the buffer keeps its full charge.
     assert_eq!(
-        available, buffer,
-        "cancel released the energy reservation without debiting the buffer"
+        buffer_charge(&universe, supplier_seg, power_source.0),
+        2000,
+        "cancel swept the queued PowerBufferDrain without debiting the buffer"
     );
     // Spatial: the Dispatch was swept — no reservoir decrement.
     assert_eq!(
@@ -426,7 +442,7 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "stale pending_demand_expired_applies entry")]
 fn past_stamped_cancel_trips_stale_key_assert() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 2);
     // Advance one tick so current_tick - 1 is a tick whose cancel drain
     // already ran.
@@ -458,7 +474,7 @@ fn past_stamped_cancel_trips_stale_key_assert() {
 /// trip.
 #[test]
 fn same_tick_converted_requeue_applies_this_tick() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 2);
     station_slot_add_items_via_queue(
         &mut universe,
@@ -559,7 +575,6 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
             ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: None,
             local_drones: DroneModeConfig::new(0),
             global_drones: DroneModeConfig::default(),
         });
@@ -647,7 +662,8 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
 /// and the entry drains normally at its own (wrapped) tick.
 #[test]
 fn future_stamped_effect_across_tick_wrap_is_not_stale() {
-    let (universe, _spatial, supplier_seg, _demander_seg, _cid) = setup_two_segment_pair(2000, 2);
+    let (universe, _spatial, supplier_seg, _demander_seg, _power_source) =
+        setup_two_segment_pair(2000, 2);
     let near_max: u32 = u32::MAX - 10;
     let wrapped: u32 = near_max.wrapping_add(16); // == 5, serially AFTER near_max
     let live_gen = live_generation(&universe, supplier_seg, 0);
@@ -679,7 +695,8 @@ fn future_stamped_effect_across_tick_wrap_is_not_stale() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "stale effect_apply_queue entry before drain tick")]
 fn pre_wrap_stale_key_detected_by_post_wrap_drain() {
-    let (universe, _spatial, supplier_seg, _demander_seg, _cid) = setup_two_segment_pair(2000, 2);
+    let (universe, _spatial, supplier_seg, _demander_seg, _power_source) =
+        setup_two_segment_pair(2000, 2);
     let near_max: u32 = u32::MAX - 10;
     let live_gen = live_generation(&universe, supplier_seg, 0);
 

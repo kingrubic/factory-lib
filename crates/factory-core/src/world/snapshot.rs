@@ -722,7 +722,26 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   rides the resync `WorldSnapshotBundle`);
 //   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged (no
 //   spatial payload — the drone-side cutover is P1b).
-pub const SAVE_VERSION: u32 = 36;
+// - `37`: GH #191 P1b — drone logistics trip energy cut over to the
+//   segment power buffers; the station-bound core energy machinery is
+//   deleted. The segment archive reshapes twice over: `Segment` loses
+//   `power_buffers: StationPowerBuffers` (the whole type is gone, with
+//   `PowerConsumerId`/`PowerConsumerGeneration`/`PowerConsumerRef`),
+//   `SegmentStationArrays` loses its `power_consumer_ids` column, and
+//   `StationConfig` loses `energy_buffer_capacity`/`energy_charge_rate`
+//   (which also reshapes the ghost `ConstructionSpec` payloads that
+//   embed `StationSpec`). The spatial section reshapes in parallel:
+//   `SegmentStationSpatialIndex` gains the `power_source_buffers` /
+//   `power_source_generations` link columns, `FlightArrays` gains the
+//   `power_sources`/`power_source_generations`/`reserved_energies`
+//   commit-stamp columns, and `PendingRequest` loses `consumer_id`.
+//   `factory_protocol::PROTOCOL_VERSION 42 → 43` (the `StationSpec`
+//   wire reshape: `power_network_id` + the config energy fields
+//   deleted) and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION
+//   37 → 38` (`FlightInfo` drain-stamp payload, `SetStationPowerSource`,
+//   the `CapacityUpdate`/`DemandRequest` physical-charge semantic) bump
+//   in parallel.
+pub const SAVE_VERSION: u32 = 37;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

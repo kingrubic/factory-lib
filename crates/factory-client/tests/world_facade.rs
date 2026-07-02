@@ -35,7 +35,7 @@ use factory_spatial::WorldCoords;
 use factory_types::{
     FactoryId, FactoryRef, FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PoweredEntityId, RouterId,
-    RouterRef, SegmentId, StationId, StationRef, StorageId, StorageRef, WorldId,
+    RouterRef, SegmentId, StorageId, StorageRef, WorldId,
 };
 
 /// Builds a standalone client with two worlds, each holding one empty
@@ -98,18 +98,16 @@ fn storage_ref_from_other_world_returns_none() {
 #[test]
 fn station_ref_from_other_world_returns_none() {
     let (client, _world_a, world_b, seg_a, _seg_b) = two_world_client();
-    let st_a = StationRef::new(seg_a, StationId::new(0));
     // `WorldRef` has no `station_info` /
     // `station_coords` (`coordinates`/`network_id`
-    // live in `factory_drone`). `station_energy_level` is the
-    // per-world station accessor — it carries the
-    // cross-world `contains_segment` guard, so a `StationRef` into
-    // world A's segment resolves to `None` through world B's facade,
+    // live in `factory_drone`), and no station energy accessor since
+    // GH #191 (a station carries no core energy state).
+    // `station_count` is the surviving per-world station-scoped
+    // accessor — it carries the
+    // cross-world `contains_segment` guard, so world A's segment
+    // resolves to `None` through world B's facade,
     // exactly like the sibling factory/router/storage tests above.
-    assert_eq!(
-        client.world(world_b).unwrap().station_energy_level(st_a),
-        None
-    );
+    assert_eq!(client.world(world_b).unwrap().station_count(seg_a), None);
 }
 
 #[test]

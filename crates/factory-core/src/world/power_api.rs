@@ -394,7 +394,7 @@ pub(crate) struct ActivePowerBufferArrays {
     pub(crate) charge_rate: Vec<CompactPower>,
     /// Current local charge (Joules).
     pub(crate) charge: Vec<CompactEnergy>,
-    /// Fractional energy accumulator (same pattern as StationPowerBuffers).
+    /// Fractional energy accumulator (same pattern as `PowerBufferArrays`).
     pub(crate) energy_remainder: Vec<PowerRemainder>,
     /// Whether this buffer's charge demand is currently reported as online.
     pub(crate) is_charging_online: Vec<bool>,
@@ -575,10 +575,6 @@ impl World {
             }
 
             // Station charging demand (drone stations consume power while charging)
-            for (network_id, demand) in seg.power_buffers().online_charging_demand() {
-                *expected_online_consumption.entry(network_id).or_default() += demand;
-            }
-
             // Consumer-agnostic power-buffer charging demand (GH #191)
             for (network_id, demand) in seg.power_buffer_arrays().online_charging_demand() {
                 *expected_online_consumption.entry(network_id).or_default() += demand;
@@ -2787,7 +2783,7 @@ impl World {
 
     /// Fills active power buffers based on network satisfaction ratios.
     ///
-    /// Uses the same fractional accumulator pattern as `StationPowerBuffers`.
+    /// Uses the same fractional accumulator pattern as `PowerBufferArrays`.
     /// Reports charging demand online/offline on the power network.
     ///
     /// Called once per tick during PHASE 1a of the core tick (see
@@ -2831,7 +2827,7 @@ impl World {
             // load the network ("free" charge), under-accounting consumption.
             let was_full = arrays.charge[idx] >= arrays.capacity[idx];
 
-            // Charge based on satisfaction (same formula as StationPowerBuffers)
+            // Charge based on satisfaction (same formula as PowerBufferArrays)
             if satisfaction > 0 {
                 let energy_scaled = arrays.charge_rate[idx] as u64 * satisfaction;
                 let accum = arrays.energy_remainder[idx] as u64 + energy_scaled;

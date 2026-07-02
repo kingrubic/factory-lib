@@ -4,8 +4,10 @@
 //!
 //! Exercises reserve-at-commit (both ingress paths), the happy-path clear
 //! at `Withdraw`, cancel-lane release, the stale-cache over-commit
-//! skip + energy rollback, the external-removal guard, and the
-//! partial-subscription (absent supplier segment) distinction.
+//! wholesale drop (charge untouched — #191 replaced the commit-time
+//! energy reserve/rollback with drain-at-dispatch), the external-removal
+//! guard, and the partial-subscription (absent supplier segment)
+//! distinction.
 //!
 //! The belt-contended end-to-end case (the over-delivery race itself,
 //! plus the cancel-resumes-belt wake) lives in
@@ -53,9 +55,10 @@ fn demander_item_count(universe: &Universe, demander_seg: SegmentId, slot_idx: u
 }
 
 /// Two-segment pair (supplier slot 0 = supply, demander slot 0 = demand),
-/// supplier pre-seeded with `items` in slot 0 and 1000 J energy.
+/// supplier pre-seeded with `items` in slot 0 and a linked power buffer
+/// charged to 1000 J (#191).
 fn setup_with_items(items: u16) -> (Universe, SpatialSim, SegmentId, SegmentId) {
-    let (mut universe, spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, spatial, supplier_seg, demander_seg, _power_source) =
         common::setup_two_segment_pair(1000, 8);
     if items > 0 {
         station_slot_add_items_via_queue(
@@ -318,14 +321,18 @@ fn enqueue_outputs_reserves_in_batched_path() {
 }
 
 /// A stale supplier cache can commit a flight against availability a
-/// belt has since drained. The checked reserve must SKIP such a flight
-/// (no Withdraw/Deposit) and ROLL BACK the energy reserve, so neither
-/// item duplication nor an orphaned energy reservation results. Modeled
-/// by seeding the supplier with FEWER items than the flight quantity.
+/// belt has since drained. The checked reserve must DROP such a flight
+/// wholesale — no Withdraw/Deposit AND no queued `PowerBufferDrain`
+/// (#191: energy holds no core reservation; the drop happens before any
+/// substrate enqueue, so the buffer's charge is never touched — the
+/// new-model equivalent of the old "roll back the energy reserve").
+/// Modeled by seeding the supplier with FEWER items than the flight
+/// quantity, on a POWERED flight so a leaked drain would be visible as
+/// a charge drop at dispatch.
 #[test]
-fn stale_cache_overcommit_skips_and_rolls_back_energy() {
+fn stale_cache_overcommit_skips_and_leaves_charge_untouched() {
     // Only 5 items, but the flight wants 10 (the belt "drained" the rest).
-    let (mut universe, mut spatial, supplier_seg, demander_seg, cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, power_source) =
         common::setup_two_segment_pair(1000, 8);
     station_slot_add_items_via_queue(
         &mut universe,
@@ -333,33 +340,51 @@ fn stale_cache_overcommit_skips_and_rolls_back_energy() {
         StationSlotId(0),
         5,
     );
-    let energy_before = common::supplier_buffer_pair(&universe, supplier_seg, cid);
-    assert_eq!(energy_before, (1000, 1000));
+    assert_eq!(
+        common::buffer_charge(&universe, supplier_seg, power_source.0),
+        1000
+    );
 
     let dispatch_tick = universe.current_tick() + 2;
-    let flight = push_flight(supplier_seg, demander_seg, dispatch_tick, 10, 1);
+    let flight = common::synthetic_powered_flight(
+        supplier_seg,
+        demander_seg,
+        dispatch_tick,
+        2,
+        50,
+        10,
+        1,
+        power_source,
+    );
     spatial.enqueue_flight_events(&universe, &flight);
 
-    // No reservation taken (insufficient items), and the energy reserve was
-    // rolled back → available_energy restored to full.
+    // No reservation taken (insufficient items), and the charge is
+    // untouched (charge only ever moves at drain-apply; a dropped flight
+    // enqueues no drain).
     assert_eq!(
         supplier_item_pair(&universe, supplier_seg, 0),
         (5, 0),
         "no outgoing reservation taken for an under-backed flight"
     );
     assert_eq!(
-        common::supplier_buffer_pair(&universe, supplier_seg, cid),
-        (1000, 1000),
-        "energy reserve must be rolled back when the item reserve fails"
+        common::buffer_charge(&universe, supplier_seg, power_source.0),
+        1000,
+        "a dropped flight must not touch the buffer's charge"
     );
 
-    // No Withdraw/Deposit enqueued → ticking past dispatch changes nothing
-    // (supplier keeps its 5, demander receives nothing — no duplication).
+    // No Withdraw/Deposit/Drain enqueued → ticking past dispatch changes
+    // nothing (supplier keeps its 5, demander receives nothing, charge
+    // stays full — no duplication, no stray drain).
     while universe.current_tick() < dispatch_tick + 2 {
         spatial.tick(&mut universe);
     }
     assert_eq!(supplier_item_pair(&universe, supplier_seg, 0).0, 5);
     assert_eq!(demander_item_count(&universe, demander_seg, 0), 0);
+    assert_eq!(
+        common::buffer_charge(&universe, supplier_seg, power_source.0),
+        1000,
+        "no queued drain may fire at dispatch for a dropped flight"
+    );
 }
 
 /// An external `StationSlotRemoveItems` must respect a live outgoing
@@ -403,17 +428,20 @@ fn external_remove_respects_reservation() {
 /// partially-subscribed client) must NOT reserve or reject on its account
 /// — it applies only its local projection. Modeled with a PULL flight
 /// whose owner/demander (`src`) is present but whose supplier (`dst`) is
-/// absent: the energy reserve on the present owner succeeds and the flight
-/// is NOT dropped by the (skipped) outgoing reserve.
+/// absent: the outgoing reserve on the absent supplier is SKIPPED (not a
+/// rejection), so the flight's queued effects on the PRESENT owner — its
+/// trip-energy `PowerBufferDrain` (#191) — proceed and fire at dispatch.
 #[test]
 fn partial_subscription_absent_supplier_no_reserve_no_reject() {
-    // setup_two_segment_pair builds a POWERED supplier (seg0, energy=1000)
-    // and an unpowered demander (seg1). Use the powered seg0 as the PULL
-    // owner (`src`), and an unsubscribed/absent segment as the cargo
-    // supplier (`dst`). The owner energy reserve succeeds; the outgoing
-    // reserve on the absent supplier is SKIPPED (not a rejection), so the
-    // flight proceeds and the owner's energy is NOT rolled back.
-    let (mut universe, mut spatial, supplier_seg, _demander_seg, owner_cid) =
+    // setup_two_segment_pair builds a buffer-backed supplier (seg0,
+    // charge=1000) and an unpowered demander (seg1). Use the powered seg0
+    // as the PULL owner (`src`), and an unsubscribed/absent segment as the
+    // cargo supplier (`dst`). The outgoing reserve on the absent supplier
+    // is SKIPPED (not a rejection), so the powered flight's drain stays
+    // queued — visible as the charge debit at the dispatch wave head. Had
+    // the absent supplier been treated as a rejection, the flight would
+    // have been dropped wholesale and no drain would ever fire.
+    let (mut universe, mut spatial, supplier_seg, _demander_seg, owner_power_source) =
         common::setup_two_segment_pair(1000, 8);
     let absent_supplier = SegmentId::new(99, 0);
 
@@ -438,26 +466,33 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
         dispatch_tick,
         dst_arrival_tick: dispatch_tick + 2,
         return_tick: dispatch_tick + 4,
+        power_source: owner_power_source.0,
+        power_source_generation: owner_power_source.1,
     };
 
-    let before = common::supplier_buffer_pair(&universe, supplier_seg, owner_cid);
+    let before = common::buffer_charge(&universe, supplier_seg, owner_power_source.0);
     spatial.enqueue_flight_events(&universe, &flight);
-    let after = common::supplier_buffer_pair(&universe, supplier_seg, owner_cid);
+    let after = common::buffer_charge(&universe, supplier_seg, owner_power_source.0);
 
-    // The owner energy reserve succeeded and was NOT rolled back: the flight
-    // proceeded (the absent supplier's outgoing reserve was skipped, not
-    // treated as a rejection). available_energy dropped by energy_cost.
-    assert_eq!(before, (1000, 1000));
+    // No commit-time charge movement (#191: charge moves only at
+    // drain-apply; there is no reservation column to observe).
+    assert_eq!(before, 1000);
     assert_eq!(
-        after,
-        (1000, 950),
-        "absent supplier must not reject/roll-back: owner energy stays reserved"
+        after, 1000,
+        "enqueue must not move charge — the drain fires at dispatch-apply"
     );
 
-    // Tick past dispatch — no panic; the present owner advances cleanly.
+    // Tick past dispatch — no panic; the present owner advances cleanly
+    // and the queued drain debits the full cost at the dispatch wave head,
+    // proving the absent-supplier skip did NOT drop the flight.
     while universe.current_tick() < dispatch_tick + 1 {
         spatial.tick(&mut universe);
     }
+    assert_eq!(
+        common::buffer_charge(&universe, supplier_seg, owner_power_source.0),
+        950,
+        "absent supplier must not reject: the owner's queued drain fired"
+    );
 }
 
 /// A station committed BEFORE its drone
@@ -471,7 +506,7 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
 /// backfill populates that same registry.)
 #[test]
 fn deferred_network_backfills_committed_station_coords() {
-    let (_universe, spatial, supplier_seg, demander_seg, _cid) =
+    let (_universe, spatial, supplier_seg, demander_seg, _power_source) =
         common::setup_two_segment_pair_network_last(1000, 8);
 
     let (_id, net_arc) = spatial

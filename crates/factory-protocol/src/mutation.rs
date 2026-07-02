@@ -1485,11 +1485,9 @@ mod tests {
         {
             let mut batch = SegmentMutationBatch::new();
             batch.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg)
-                    .with_energy_buffer_capacity(1000),
+                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });
@@ -1575,11 +1573,9 @@ mod tests {
         {
             let mut batch = SegmentMutationBatch::new();
             batch.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg)
-                    .with_energy_buffer_capacity(1000),
+                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
-                power_network_id: None,
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });

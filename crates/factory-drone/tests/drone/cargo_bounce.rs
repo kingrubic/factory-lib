@@ -24,8 +24,8 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    TransportMode,
+    DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    StationId, StationRef, StationSlotId, TransportMode,
 };
 
 use super::super::common::{
@@ -78,7 +78,7 @@ fn tick_through(universe: &mut Universe, spatial: &mut SpatialSim, target: u32) 
 /// `return_tick`. Total conserved end-to-end.
 #[test]
 fn push_demander_retype_redirects_cargo_home_conserved() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     // Supplier (owner for PUSH) seeded with 50 ITEM_A.
     station_slot_add_items_via_queue(
@@ -111,6 +111,10 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
         dispatch_tick,
         dst_arrival_tick: delivery_tick,
         return_tick,
+        // Unpowered NONE stamp: cargo conservation under test, not the
+        // trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     spatial.enqueue_flight_events(&universe, &flight);
 
@@ -183,7 +187,7 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
 /// cargo home — verifying §6's "save is free" claim for the redirect.
 #[test]
 fn push_redirect_survives_save_restore_in_window() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     station_slot_add_items_via_queue(
         &mut universe,
@@ -213,6 +217,10 @@ fn push_redirect_survives_save_restore_in_window() {
         dispatch_tick,
         dst_arrival_tick: delivery_tick,
         return_tick,
+        // Unpowered NONE stamp: cargo conservation under test, not the
+        // trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     spatial.enqueue_flight_events(&universe, &flight);
     retype_slot0(&mut universe, &mut spatial, demander_seg, ITEM_B);
@@ -253,7 +261,7 @@ fn push_redirect_survives_save_restore_in_window() {
 fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
     // Reuse the two-segment pair: seg0 has the drones/energy, so it is the
     // PULL OWNER (home/demander); seg1 is the far supplier (cargo pickup).
-    let (mut universe, mut spatial, owner_seg, supplier_seg, _cid) =
+    let (mut universe, mut spatial, owner_seg, supplier_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     // Seed the far supplier (PULL pickup endpoint) with 50 ITEM_A.
     station_slot_add_items_via_queue(
@@ -286,6 +294,10 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
         dispatch_tick,
         dst_arrival_tick: delivery_tick,
         return_tick,
+        // Unpowered NONE stamp: cargo conservation under test, not the
+        // trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     spatial.enqueue_flight_events(&universe, &flight);
 
@@ -328,7 +340,7 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
 /// in an unbounded loop.
 #[test]
 fn push_redirect_rebounce_when_owner_also_retyped_drops() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     station_slot_add_items_via_queue(
         &mut universe,
@@ -359,6 +371,10 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
         dispatch_tick,
         dst_arrival_tick: delivery_tick,
         return_tick,
+        // Unpowered NONE stamp: cargo conservation under test, not the
+        // trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     spatial.enqueue_flight_events(&universe, &flight);
 
@@ -423,7 +439,7 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
 /// before idx 1) and asserts the emitted redirects come out correlation-sorted.
 #[test]
 fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
-    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     // Supplier seeded with 50 ITEM_A; two flights of 7 each pick up 14.
     station_slot_add_items_via_queue(
@@ -455,6 +471,10 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
         dispatch_tick,
         dst_arrival_tick: delivery_tick,
         return_tick,
+        // Unpowered NONE stamp: cargo conservation under test, not the
+        // trip-energy drain.
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     // Enqueue idx 2 BEFORE idx 1 — the deposits land in that (reverse-
     // correlation) order in the shared `(demander, delivery_tick)` bucket, so

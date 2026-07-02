@@ -3,9 +3,10 @@
 //! [`SpatialSim::enqueue_flight_events`] is the client/mirror per-flight
 //! wire-ingress for drone flights. When the flight's OWNER segment
 //! (`flight.src.segment`) is absent on a partially-subscribed mirror, the
-//! owner-absent branch skips only OWNER-RESIDENT work (the energy reserve +
-//! the `Dispatch`/`Return` spatial scheduler events, both guarded by
-//! owner-segment presence) and FALLS THROUGH to the per-target held-segment
+//! owner-absent branch skips only OWNER-RESIDENT work (the trip-energy
+//! `PowerBufferDrain` enqueue + the `Dispatch`/`Return` spatial scheduler
+//! events, all guarded by owner-segment presence) and FALLS THROUGH to the
+//! per-target held-segment
 //! effects (the demander `Deposit` / supplier `Withdraw`). These two tests pin
 //! that fall-through for each direction whose held endpoint is the NON-owner:
 //!
@@ -27,8 +28,8 @@ use factory_core::world::{StationSpec, Universe};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim, WithdrawBounceSweep};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, RequestId, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    StationSlotId, Ticks, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotLimitConfigId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
 };
 
 /// Reads a station's scheduled `wake_at_tick` off the spatial station index
@@ -72,7 +73,6 @@ fn build_demander_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
     );
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let (_node, net) = crate::common::add_power_network_in(&mut universe, world, 50_000);
     let drone_net = spatial.add_drone_network();
 
     let segment = SegmentBuilder::new()
@@ -84,12 +84,9 @@ fn build_demander_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
         config: StationConfig::new(
             vec![StationSlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10_000)
-        .with_charge_rate(1000),
+        ),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: drone_net,
-        power_network_id: Some(net.local),
         local_drones: DroneModeConfig::new(0),
         global_drones: DroneModeConfig::default(),
     });
@@ -112,7 +109,6 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
     );
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let (_node, net) = crate::common::add_power_network_in(&mut universe, world, 50_000);
     let drone_net = spatial.add_drone_network();
 
     let segment = SegmentBuilder::new()
@@ -127,12 +123,9 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
         config: StationConfig::new(
             vec![StationSlotConfig::supply(ITEM, 200, false)],
             SlotLimitConfigId(0),
-        )
-        .with_energy_buffer_capacity(10_000)
-        .with_charge_rate(1000),
+        ),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: drone_net,
-        power_network_id: Some(net.local),
         local_drones: DroneModeConfig::new(0),
         global_drones: DroneModeConfig::default(),
     });
@@ -149,9 +142,10 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
 /// A PUSH flight whose owner (= supplier = `src`) lives on an
 /// UNSUBSCRIBED segment (`SegmentId::new(99, 0)`, absent) but whose demander
 /// (= `dst`) is HELD must still enqueue + apply the held demander `Deposit`.
-/// The owner-side work (energy reserve + Dispatch/Return) is skipped and the
-/// demander `Deposit` + `DeliveryCleanup` fall through. Also pins the render
-/// registry upsert (`active_flights`) despite the absent owner.
+/// The owner-side work (trip-energy drain enqueue + Dispatch/Return) is
+/// skipped and the demander `Deposit` + `DeliveryCleanup` fall through. Also
+/// pins the render registry upsert (`active_flights`) despite the absent
+/// owner.
 ///
 /// Completing under `--features sanity-check` without panicking proves the
 /// owner-side skip is clean: the owner-absent path leaves
@@ -184,6 +178,12 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
         dispatch_tick: dispatch,
         dst_arrival_tick: dispatch + 2,
         return_tick: dispatch + 4,
+        // Committed powered-flight stamp naming a buffer on the ABSENT
+        // owner segment (#191): the mirror can't dereference it, so the
+        // owner-absent path skips the `PowerBufferDrain` enqueue — the
+        // new-model analog of the skipped energy reserve.
+        power_source: PowerBufferId::new(0),
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
 
     spatial.enqueue_flight_events(&universe, &flight);
@@ -248,6 +248,10 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         dispatch_tick: dispatch,
         dst_arrival_tick: dispatch + 2,
         return_tick: dispatch + 4,
+        // Committed powered-flight stamp on the ABSENT owner segment
+        // (#191) — the drain enqueue is skipped there (see 6a).
+        power_source: PowerBufferId::new(0),
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
 
     spatial.enqueue_flight_events(&universe, &flight);
@@ -303,6 +307,10 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         dispatch_tick: dispatch,
         dst_arrival_tick: dispatch + 2,
         return_tick: dispatch + 4,
+        // Committed powered-flight stamp on the ABSENT owner segment
+        // (#191) — the drain enqueue is skipped there (see 6a).
+        power_source: PowerBufferId::new(0),
+        power_source_generation: PowerBufferGeneration::ZERO,
     };
     spatial.enqueue_flight_events(&universe, &flight);
 

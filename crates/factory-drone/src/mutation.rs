@@ -48,8 +48,9 @@
 use factory_core::world::{DroneCountChange, Universe};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ActivePowerBufferId, ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId,
-    StationRef, Ticks, TransportMode, WorldId,
+    ActivePowerBufferId, PowerBufferGeneration, PowerBufferId, PowerBufferRef,
+    ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks,
+    TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -64,8 +65,9 @@ use crate::{ConstructionDepot, ConstructionDronePool, GhostId, GhostSpec, GhostS
 /// Spatial-tier player mutation wire op family. **External-only refs**
 /// — no Pending / cross-batch ref variant.
 ///
-/// First (and only) variant is [`Self::SetStationDroneCount`]. Future
-/// spatial wire ops (e.g. if construction drones gain a player
+/// Variants: [`Self::SetStationDroneCount`] (the #108 original) and
+/// [`Self::SetStationPowerSource`] (the GH #191 trip-energy link).
+/// Future spatial wire ops (e.g. if construction drones gain a player
 /// command flow) would join this enum.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum SpatialSegmentOp {
@@ -81,6 +83,48 @@ pub enum SpatialSegmentOp {
         mode: TransportMode,
         change: DroneCountChange,
     },
+    /// Link (or clear, via `source: None`) a station's trip-energy
+    /// source: a segment-local core power buffer (GH #191). The link is
+    /// spatial-owned per-station config
+    /// (`SegmentStationSpatialIndex.power_source_*`), consumed by the
+    /// dispatch energy gate, the capacity/demand energy advertisement,
+    /// and the flight-commit drain stamp. An unlinked station
+    /// advertises 0 energy and powered dispatches gate-fail — parity
+    /// with the old never-charging `None`-network station.
+    ///
+    /// **Co-segment constraint** (#191 §4, review-forced): the buffer
+    /// must live in the station's OWN segment — the request's
+    /// `segment_id`. A `source.segment` naming any other segment is a
+    /// per-op `PowerSourceNotCoSegment` failure. Buffer liveness + ABA
+    /// generation are validated at apply via
+    /// [`Universe::validate_power_buffer_ref`] (a stale ref is a
+    /// per-op `StalePowerBufferRef` failure); the validated claim is
+    /// then stored on the link and re-gated at every downstream read,
+    /// so a buffer removed after linking decays the link to "no
+    /// energy" rather than failing loudly.
+    SetStationPowerSource {
+        station: StationWireRef,
+        /// `None` clears the link.
+        source: Option<PowerSourceWireRef>,
+    },
+}
+
+/// External-only reference to the power buffer a
+/// [`SpatialSegmentOp::SetStationPowerSource`] links. Carries the full
+/// `(segment, buffer, generation)` triple — the segment is validated
+/// against the request's own segment (the co-segment constraint)
+/// rather than left implicit, so the wire shape already names a
+/// segment if a future remote power foot (#205-class) relaxes the
+/// constraint.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerSourceWireRef {
+    /// The buffer's owning segment (must equal the station's segment).
+    pub segment: SegmentId,
+    /// The buffer's slot id within that segment's `PowerBufferArrays`.
+    pub buffer: PowerBufferId,
+    /// The buffer's ABA generation claim (validated at apply; the
+    /// stored link re-gates it at every read).
+    pub generation: u16,
 }
 
 /// External-only validated station reference for spatial wire ops.
@@ -364,6 +408,78 @@ pub fn apply_wire_spatial_segment_batch(
                         SpatialOperationFailureInfo {
                             reason: format!(
                                 "StationDroneOperationFailed({:?}): {:?}",
+                                station.id, e
+                            ),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                }
+            }
+            SpatialSegmentOp::SetStationPowerSource { station, source } => {
+                // Station ABA validation — same primitive as the
+                // drone-count arm.
+                let station_ref = StationRef::new(segment_id, station.id);
+                if let Err(e) = universe.validate_station_ref(station_ref, station.generation) {
+                    failures.push((
+                        op_index as u32,
+                        SpatialOperationFailureInfo {
+                            reason: format!("StaleStationRef: {:?}", e),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                let validated_source = match source {
+                    None => None,
+                    Some(src) => {
+                        // Co-segment constraint (#191 §4): the linked
+                        // buffer must live in the station's own segment
+                        // — it keeps the drain bucketed to
+                        // `flight.src.segment`, inside the existing
+                        // `CancelFlightRef` src/dst sweep coverage, and
+                        // derivable from the flight's owner column.
+                        if src.segment != segment_id {
+                            failures.push((
+                                op_index as u32,
+                                SpatialOperationFailureInfo {
+                                    reason: format!(
+                                        "PowerSourceNotCoSegment(buffer segment {:?}, \
+                                         station segment {:?})",
+                                        src.segment, segment_id
+                                    ),
+                                    is_dependency_failure: false,
+                                },
+                            ));
+                            continue;
+                        }
+                        // Buffer liveness + ABA generation at apply.
+                        if let Err(e) = universe.validate_power_buffer_ref(
+                            PowerBufferRef::new(src.segment, src.buffer),
+                            src.generation,
+                        ) {
+                            failures.push((
+                                op_index as u32,
+                                SpatialOperationFailureInfo {
+                                    reason: format!("StalePowerBufferRef: {:?}", e),
+                                    is_dependency_failure: false,
+                                },
+                            ));
+                            continue;
+                        }
+                        Some((src.buffer, PowerBufferGeneration::from_raw(src.generation)))
+                    }
+                };
+                if let Err(e) = spatial.apply_station_power_source_change(
+                    universe,
+                    segment_id,
+                    station.id,
+                    validated_source,
+                ) {
+                    failures.push((
+                        op_index as u32,
+                        SpatialOperationFailureInfo {
+                            reason: format!(
+                                "StationPowerSourceOperationFailed({:?}): {:?}",
                                 station.id, e
                             ),
                             is_dependency_failure: false,

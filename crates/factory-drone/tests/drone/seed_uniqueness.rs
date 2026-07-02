@@ -35,16 +35,16 @@ use factory_core::world::mutation::{
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    BeltDistance, BeltSpeed, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationSlotId,
-    StorageId,
+    BeltDistance, BeltSpeed, ItemType, SlotLimitConfigId, StationId, StationSlotId, StorageId,
 };
+
+use super::super::common::add_linked_power_buffer;
 
 const ITEM_X: ItemType = 7;
 const BELT_LEN: BeltDistance = 256;
 const BELT_SPEED: BeltSpeed = 128;
 const STATION_CAPACITY: u16 = 200;
 const ENERGY_BUFFER: u32 = 10_000;
-const CHARGE_RATE: u32 = 1_000;
 
 /// Direct invariant check: two segments built via `SegmentBuilder`
 /// must end up with distinct `DroneQueues` seeds matching their
@@ -118,11 +118,6 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    // One power node per segment, with a generous passive generator
-    // so factories run at full power throughout the run.
-    let pn0 = make_power(&mut universe, world);
-    let pn1 = make_power(&mut universe, world);
-    let pn2 = make_power(&mut universe, world);
     let drone_net = spatial.add_drone_network();
 
     // Segment 0 = supplier (preseeded supply station, no demand). Plenty
@@ -141,7 +136,6 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
         StorageId::new(0),
         /* belt_storage_to_slot */ true,
         drone_net,
-        pn0,
         GlobalPosition::at_origin(0, 0),
         /* drones */ 8,
     );
@@ -164,7 +158,6 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
         StorageId::new(0),
         /* belt_storage_to_slot */ false,
         drone_net,
-        pn1,
         GlobalPosition::at_origin(50, 0),
         /* drones */ 2,
     );
@@ -183,7 +176,6 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
         StorageId::new(0),
         /* belt_storage_to_slot */ false,
         drone_net,
-        pn2,
         GlobalPosition::at_origin(100, 0),
         /* drones */ 2,
     );
@@ -225,21 +217,6 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
 // Helpers
 // =============================================================================
 
-fn make_power(universe: &mut Universe, world: factory_types::WorldId) -> PowerNodeRef {
-    let node = PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
-    let _ = universe.network_for_node(node);
-    let pg = universe
-        .world_mut(world)
-        .unwrap()
-        .add_passive_generator(50_000);
-    universe
-        .world_mut(world)
-        .unwrap()
-        .attach_passive_generator(pg, node)
-        .unwrap();
-    node
-}
-
 #[allow(clippy::too_many_arguments)]
 fn add_station_with_drones(
     spatial: &mut SpatialSim,
@@ -249,19 +226,14 @@ fn add_station_with_drones(
     storage_id: StorageId,
     belt_storage_to_slot: bool,
     drone_net: factory_types::DroneNetworkId,
-    power_node: PowerNodeRef,
     coords: GlobalPosition,
     drones: u16,
 ) {
-    let power_local = universe.network_for_node(power_node).unwrap().local;
     let mut batch = SegmentMutationBatch::new();
     let station = batch.add_station(StationSpec {
-        config: StationConfig::new(vec![slot_config], SlotLimitConfigId(0))
-            .with_energy_buffer_capacity(ENERGY_BUFFER)
-            .with_charge_rate(CHARGE_RATE),
+        config: StationConfig::new(vec![slot_config], SlotLimitConfigId(0)),
         coordinates: coords,
         network_id: drone_net,
-        power_network_id: Some(power_local),
         local_drones: DroneModeConfig::new(drones),
         global_drones: DroneModeConfig::default(),
     });
@@ -286,6 +258,16 @@ fn add_station_with_drones(
         .commit_segment_batch_paired(universe, seg_id, batch)
         .expect("segment exists")
         .expect("station commit");
+    // #191: charged linked trip-energy buffer (the station is the
+    // segment's only one, so its id is 0).
+    add_linked_power_buffer(
+        universe,
+        spatial,
+        seg_id,
+        StationId::new(0),
+        ENERGY_BUFFER,
+        ENERGY_BUFFER,
+    );
 }
 
 fn seed_supply_station_items(

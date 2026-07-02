@@ -38,8 +38,8 @@ use factory_core::drone::effect::EffectKind;
 use factory_drone::{FlightDirection, FlightInfo};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    Ticks, TransportMode,
+    DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    StationId, StationRef, StationSlotId, Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -145,6 +145,8 @@ fn make_flights(k: usize, segments: usize) -> Vec<FlightInfo> {
                 dispatch_tick,
                 dst_arrival_tick: dispatch_tick + 4,
                 return_tick: dispatch_tick + 6,
+                power_source: PowerBufferId::NONE,
+                power_source_generation: PowerBufferGeneration::ZERO,
             }
         })
         .collect()

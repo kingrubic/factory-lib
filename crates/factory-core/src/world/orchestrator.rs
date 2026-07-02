@@ -22,11 +22,11 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_spatial::{WorldCoords, WorldGeometry};
 use factory_types::{
-    ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
-    PassiveConsumerId, PassiveGeneratorId, PowerBufferRef, PowerConsumerRef, PowerNetworkId,
-    PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId,
-    RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, WorldId,
+    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
+    FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId,
+    PassiveGeneratorId, PowerBufferRef, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
+    PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StorageRef, Ticks, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -1219,8 +1219,14 @@ impl Universe {
     /// Validates an external `PowerBufferRef` (a consumer-agnostic segment
     /// power buffer, GH #191) against the per-slot generation sidecar in
     /// the segment's `PowerBufferArrays`. Same contract as
-    /// [`Self::validate_storage_ref`].
-    pub(super) fn validate_power_buffer_ref(
+    /// `Self::validate_storage_ref` (private sibling).
+    ///
+    /// `pub` (not `pub(super)`): the spatial wire pipeline's
+    /// `SetStationPowerSource` arm
+    /// (`factory_drone::mutation::apply_wire_spatial_segment_batch`)
+    /// validates the linked buffer cross-crate — the same posture as
+    /// [`Self::validate_station_ref`].
+    pub fn validate_power_buffer_ref(
         &self,
         r: PowerBufferRef,
         claimed_generation: u16,
@@ -1336,34 +1342,6 @@ impl Universe {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         check_tombstoned_generation(segment.factory_arrays(), r, r.local, claimed_generation)
-    }
-
-    /// Validates an external `PowerConsumerRef` against the server's
-    /// current per-slot generation sidecar inside
-    /// `StationPowerBuffers`.
-    ///
-    /// See [`Self::validate_factory_ref`] for the general shape and error
-    /// semantics. Clients today address stations via `StationRef`, not via
-    /// direct power-buffer slot handles, so wire callers of this validate
-    /// are limited to internal cross-segment lookups.
-    //
-    // Test-only consumer today — see comment on `validate_connection_buffer_ref`
-    // for the same shape of "addressed via parent ref" rationale.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn validate_power_consumer_ref(
-        &self,
-        r: PowerConsumerRef,
-        claimed_generation: u16,
-    ) -> Result<(), super::ref_validation::StaleRefError<PowerConsumerRef>> {
-        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
-        let Some(segment_arc) = self.segment_arc(r.segment) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.power_buffers(), r, r.local, claimed_generation)
     }
 
     /// Validates an external `StationRef` against the server's current
@@ -1727,13 +1705,9 @@ impl Universe {
         )
     }
 
-    /// Returns the current energy buffer level for a station.
-    pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
-        self.segment_arc(station.segment)?
-            .lock()
-            .unwrap()
-            .station_energy_level(station.local)
-    }
+    // There is no `Universe::station_energy_level` — a station carries
+    // no core energy state (GH #191); trip energy lives on the linked
+    // segment `PowerBufferArrays` row (`Segment::power_buffer_arrays`).
 
     // There is no `Universe::station_drone_counts` — the drone
     // reservoir is spatial-owned. The joined accessor lives on
@@ -2383,12 +2357,6 @@ impl Universe {
                 }
             }
 
-            for (network_id, charge_rate) in seg.power_buffers().online_charging_demand() {
-                if let Some(net) = world.power_networks.get(network_id) {
-                    net.report_consumer_offline(charge_rate);
-                }
-            }
-
             for (network_id, charge_rate) in seg.power_buffer_arrays().online_charging_demand() {
                 if let Some(net) = world.power_networks.get(network_id) {
                     net.report_consumer_offline(charge_rate);
@@ -2683,7 +2651,7 @@ impl Universe {
     /// the per-segment `effect_apply_queue` drain at the wave head),
     /// caches per-network satisfaction and `power_delivered` from the
     /// shared `&PowerNetwork` refs (no orchestrator-side `Vec<u64>`
-    /// scratch), fills station power buffers, emits wake events, and runs
+    /// scratch), fills the segment power buffers, and runs
     /// the segment's execution step — all under one lock hold on the
     /// segment's pinned wave worker, so the per-segment order
     /// effects → charging → `run()` is fixed and this tick's effects are
@@ -2696,7 +2664,7 @@ impl Universe {
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         // Wave-head apply: drain + apply the substrate effects
-        // due this tick (PortWithdraw / PortDeposit / PortEnergyWithdraw)
+        // due this tick (PortWithdraw / PortDeposit / PowerBufferDrain)
         // before any power caching or the run — see
         // `Segment::apply_due_port_effects` for the per-arm contract.
         // Addon `pre_core` enqueues (same-tick included) always precede
@@ -2708,20 +2676,14 @@ impl Universe {
         // segment.network_power_delivered from `networks`.
         segment.cache_network_state_from_refs(networks, current_tick);
 
-        // Disjoint borrows so `fill_station_buffers` can read the freshly
-        // cached satisfactions while also writing to `power_buffers`.
-        let satisfactions = &segment.network_satisfactions;
-        let woken = segment
-            .power_buffers
-            .fill_station_buffers(satisfactions, networks);
-        for consumer in woken {
-            let crate::power::PowerConsumerType::Station(station_id) = consumer;
-            segment.wake_station(station_id);
-        }
-
-        // Consumer-agnostic power buffers (GH #191) charge at the same
-        // wave-head position — after the substrate-effect apply (drains
-        // observable to the same-tick fill), before `run()`. No wake arm.
+        // Consumer-agnostic power buffers (GH #191) charge at the wave
+        // head — after the substrate-effect apply (drains observable to
+        // the same-tick fill), before `run()`. No wake arm. Disjoint
+        // borrows: the fill reads the freshly cached satisfactions
+        // while writing to `power_buffer_arrays`. This is the exact
+        // position (and formula) the deleted `fill_station_buffers`
+        // held, so charge trajectories are tick-identical across the
+        // #191 cutover.
         let satisfactions = &segment.network_satisfactions;
         segment
             .power_buffer_arrays
@@ -4132,179 +4094,6 @@ mod factory_sidecar_tests {
 }
 
 #[cfg(test)]
-mod power_consumer_sidecar_tests {
-    //! Tests for the `StationPowerBuffers` per-slot generation sidecar
-    //! and `Universe::validate_power_consumer_ref`. `PowerConsumerId`
-    //! is a segment-local buffer-slot handle for stations; clients
-    //! don't hold `PowerConsumerRef` directly today, so this module
-    //! exercises the container via the segment API rather than a
-    //! mutation path. Includes a `live_mutation_does_not_bump_sidecar`
-    //! case (using `consume_amount` as the live mutator). No
-    //! `WakeableArrays` impl, so the `reused_slot_gets_fresh_wake_at_tick`
-    //! case from prior migrations is omitted.
-    use super::*;
-    use crate::utils::builders::SegmentBuilder;
-    use crate::world::ref_validation::StaleRefError;
-    use factory_types::{PowerConsumerId, PowerConsumerRef, PowerNetworkId, SegmentId, StationId};
-
-    fn make_world_with_segment() -> (Universe, SegmentId) {
-        let mut universe = Universe::new();
-        let world = universe.add_world(factory_spatial::WorldCoords::default());
-        let seg_id = universe
-            .add_segment(
-                world,
-                SegmentBuilder::new().build_for_world(&universe, world),
-            )
-            .unwrap();
-        (universe, seg_id)
-    }
-
-    fn alloc_consumer(universe: &Universe, seg_id: SegmentId) -> PowerConsumerRef {
-        let seg_arc = universe.segment(seg_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let id = seg.power_buffers_mut().add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1_000,
-            100,
-            StationId::new(0),
-        );
-        drop(seg);
-        PowerConsumerRef::new(seg_id, id)
-    }
-
-    fn remove_consumer(universe: &Universe, r: PowerConsumerRef) {
-        let seg_arc = universe.segment(r.segment).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        seg.power_buffers_mut().remove_consumer(r.local);
-    }
-
-    fn current_generation(universe: &Universe, r: PowerConsumerRef) -> Option<u16> {
-        let seg_arc = universe.segment(r.segment)?;
-        let seg = seg_arc.lock().unwrap();
-        seg.power_buffers()
-            .generation(r.local.idx())
-            .map(Into::into)
-    }
-
-    #[test]
-    fn fresh_allocate_starts_at_generation_zero() {
-        let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&universe, seg_id);
-        assert_eq!(current_generation(&universe, r), Some(0));
-    }
-
-    #[test]
-    fn slot_reuse_bumps_generation() {
-        let (universe, seg_id) = make_world_with_segment();
-        let r0 = alloc_consumer(&universe, seg_id);
-        remove_consumer(&universe, r0);
-        let r1 = alloc_consumer(&universe, seg_id);
-        assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&universe, r1), Some(1));
-    }
-
-    #[test]
-    fn repeated_reuse_bumps_monotonically() {
-        let (universe, seg_id) = make_world_with_segment();
-        let mut last = alloc_consumer(&universe, seg_id);
-        for expected in 1u16..=4 {
-            remove_consumer(&universe, last);
-            last = alloc_consumer(&universe, seg_id);
-            assert_eq!(current_generation(&universe, last), Some(expected));
-        }
-    }
-
-    #[test]
-    fn live_mutation_does_not_bump_sidecar() {
-        // Per the sidecar bump policy, the sidecar is a pure ABA
-        // detector — it tracks slot identity, not entity state.
-        // Mutating a live consumer's data columns (add_energy /
-        // consume_amount) must not bump the sidecar; bumps happen only
-        // on free+reuse of a slot.
-        let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&universe, seg_id);
-        assert_eq!(current_generation(&universe, r), Some(0));
-
-        {
-            let seg_arc = universe.segment(seg_id).unwrap();
-            let mut seg = seg_arc.lock().unwrap();
-            let buffers = seg.power_buffers_mut();
-            buffers.add_energy(r.local, 500);
-            // `consume_amount` is infallible bookkeeping —
-            // reserve first.
-            assert!(buffers.slot_reserve_energy(r.local, 200));
-            buffers.consume_amount(r.local, 200);
-            assert_eq!(buffers.buffer_level(r.local), 300);
-        }
-
-        assert_eq!(
-            current_generation(&universe, r),
-            Some(0),
-            "live mutation on a power consumer must not bump the sidecar",
-        );
-    }
-
-    #[test]
-    fn validate_accepts_current_generation() {
-        let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&universe, seg_id);
-        universe.validate_power_consumer_ref(r, 0).unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_stale_generation_with_mismatch() {
-        let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&universe, seg_id);
-        remove_consumer(&universe, r);
-        let r_new = alloc_consumer(&universe, seg_id);
-        assert_eq!(r_new.local, r.local);
-        let err = universe.validate_power_consumer_ref(r, 0).unwrap_err();
-        match err {
-            StaleRefError::Mismatch {
-                r: got_r,
-                claimed_generation,
-                current_generation,
-            } => {
-                assert_eq!(got_r, r);
-                assert_eq!(claimed_generation, 0);
-                assert_eq!(current_generation, 1);
-            }
-            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
-        }
-    }
-
-    #[test]
-    fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&universe, seg_id);
-        remove_consumer(&universe, r);
-        let err = universe.validate_power_consumer_ref(r, 0).unwrap_err();
-        assert!(matches!(err, StaleRefError::NotFound { .. }));
-    }
-
-    #[test]
-    fn validate_rejects_unknown_segment_with_not_found() {
-        let (universe, _) = make_world_with_segment();
-        let bogus = PowerConsumerRef::new(SegmentId::new(999, 0), PowerConsumerId::new(0));
-        let err = universe.validate_power_consumer_ref(bogus, 0).unwrap_err();
-        assert!(matches!(err, StaleRefError::NotFound { .. }));
-    }
-
-    #[test]
-    fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (universe, seg_id) = make_world_with_segment();
-        let bogus = PowerConsumerRef::new(seg_id, PowerConsumerId::new(42));
-        let err = universe.validate_power_consumer_ref(bogus, 0).unwrap_err();
-        assert!(matches!(err, StaleRefError::NotFound { .. }));
-    }
-
-    #[test]
-    fn size_of_power_consumer_id_is_two_bytes() {
-        assert_eq!(core::mem::size_of::<PowerConsumerId>(), 2);
-    }
-}
-
-#[cfg(test)]
 mod station_sidecar_tests {
     //! Tests for the `SegmentStationArrays` per-slot generation sidecar
     //! and `Universe::validate_station_ref`. `StationId` is a narrow `u16`
@@ -4341,14 +4130,12 @@ mod station_sidecar_tests {
             ],
             SlotLimitConfigId(0),
         )
-        .with_energy_buffer_capacity(1_000)
-        .with_charge_rate(10)
     }
 
     fn alloc_station(universe: &Universe, seg_id: SegmentId) -> StationRef {
         let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.add_station(test_station_config(), None)
+        seg.add_station(test_station_config())
     }
 
     fn remove_station(universe: &Universe, r: StationRef) -> bool {

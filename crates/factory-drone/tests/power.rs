@@ -5,6 +5,7 @@
 mod common;
 
 mod power {
+    mod commit_gate;
     mod energy_reservation;
     mod station_demand;
 }

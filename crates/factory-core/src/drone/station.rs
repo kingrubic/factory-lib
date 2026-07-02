@@ -11,8 +11,8 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, ItemType, PowerConsumerId,
-    SegmentId, SlotLimitConfigId, StationGeneration, StationId, StationRef, StationSlotId,
+    ConnectionBufferId, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationGeneration,
+    StationId, StationRef, StationSlotId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -22,6 +22,10 @@ use std::collections::BTreeSet;
 // =============================================================================
 
 /// Observed state of a station for query APIs.
+///
+/// Carries no energy fields (GH #191): station trip energy lives on
+/// the linked segment `PowerBufferArrays` row, read through the
+/// spatial `power_source` link, not on the station.
 #[derive(Debug, Clone, Default)]
 pub struct StationInfo {
     /// Station configuration.
@@ -30,12 +34,6 @@ pub struct StationInfo {
     pub coordinates: GlobalPosition,
     /// Drone network ID.
     pub network_id: DroneNetworkId,
-    /// Current energy buffer level (Joules).
-    pub energy_level: CompactEnergy,
-    /// Energy buffer capacity (Joules).
-    pub energy_capacity: CompactEnergy,
-    /// Energy charge rate (J/tick at 100% satisfaction).
-    pub energy_charge_rate: CompactPower,
     /// Per-slot state.
     pub slots: Vec<StationSlotInfo>,
     /// Available local drones.
@@ -77,12 +75,6 @@ pub struct StationSlotInfo {
 pub struct StationInfoCoreFields {
     /// Station configuration.
     pub config: StationConfig,
-    /// Current energy buffer level (Joules).
-    pub energy_level: CompactEnergy,
-    /// Energy buffer capacity (Joules).
-    pub energy_capacity: CompactEnergy,
-    /// Energy charge rate (J/tick at 100% satisfaction).
-    pub energy_charge_rate: CompactPower,
     /// Per-slot state.
     pub slots: Vec<StationSlotInfo>,
 }
@@ -815,9 +807,9 @@ pub struct SegmentStationArrays {
     // and `network_ids` columns live on
     // `factory_drone::SegmentStationSpatialIndex` (closed-core
     // boundary) — only the spatial
-    // scheduler reads them; core's deterministic tick never does.
-    /// Segment-local power consumer ID.
-    power_consumer_ids: Vec<PowerConsumerId>,
+    // scheduler reads them; core's deterministic tick never does. The
+    // per-station trip-energy link (`power_source_*`, GH #191) lives
+    // there too — a station carries no core energy state.
 
     // === COLD PATH (configuration) ===
     /// Station configurations.
@@ -838,7 +830,7 @@ pub struct SegmentStationArrays {
     dead_count: usize,
 }
 
-// NOTE: `SegmentStationArrays::add` is hand-rolled (it takes 3 arguments), so
+// NOTE: `SegmentStationArrays::add` is hand-rolled, so
 // every column named below must also appear in BOTH branches of `add` (reuse
 // and append) to keep the parallel arrays in lockstep. Column drift is caught
 // centrally by `TombstonedArrays::check_column_lens_against` under the
@@ -849,7 +841,7 @@ impl_tombstoned_arrays!(
     narrow,
     u16,
     generation = StationGeneration,
-    columns = [slot_states, power_consumer_ids, configs, global_ids]
+    columns = [slot_states, configs, global_ids]
 );
 
 impl SegmentStationArrays {
@@ -902,12 +894,7 @@ impl SegmentStationArrays {
     /// appends a new slot at the tail. All parallel columns are written
     /// atomically in one function body per the lifecycle contract in
     /// [`crate::utils::soa_lifecycle`].
-    pub fn add(
-        &mut self,
-        segment: SegmentId,
-        config: StationConfig,
-        power_consumer_id: PowerConsumerId,
-    ) -> StationId {
+    pub fn add(&mut self, segment: SegmentId, config: StationConfig) -> StationId {
         let slot_count = config.slots.len();
         let station_slots = StationSlots::new(slot_count);
 
@@ -928,7 +915,6 @@ impl SegmentStationArrays {
             // from the `StationSpec` (via `commit_segment_batch_paired`'s
             // `add_seeds` extraction).
             self.slot_states[idx] = station_slots;
-            self.power_consumer_ids[idx] = power_consumer_id;
             self.configs[idx] = config;
             self.global_ids[idx] = StationRef { segment, local };
             self.dead_count -= 1;
@@ -943,7 +929,6 @@ impl SegmentStationArrays {
             // happen in `SegmentStationSpatialIndex::add`
             // (spatial-owned).
             self.slot_states.push(station_slots);
-            self.power_consumer_ids.push(power_consumer_id);
             self.configs.push(config);
             self.global_ids.push(StationRef { segment, local });
             local
@@ -1060,16 +1045,8 @@ impl SegmentStationArrays {
     // `return_drone[_for_mode]`) live on
     // `factory_drone::SegmentStationSpatialIndex`.
     // The reservoir is consumer-domain; only the spatial
-    // scheduler touches it.
-
-    /// Returns the power consumer ID for a station.
-    #[inline]
-    pub fn power_consumer_id(&self, id: StationId) -> PowerConsumerId {
-        self.power_consumer_ids
-            .get(id.idx())
-            .copied()
-            .unwrap_or(PowerConsumerId::new(0))
-    }
+    // scheduler touches it. The per-station trip-energy link
+    // (`power_source_*`, GH #191) lives there too.
 
     /// Returns the global station ID.
     #[inline]
@@ -1612,8 +1589,8 @@ impl SegmentStationArrays {
 
     /// Validates parallel array consistency and slot-state sanity.
     ///
-    /// Substrate-only checks: length parity (`power_consumer_ids` /
-    /// `configs` / `global_ids` / `slot_states`) + the per-slot
+    /// Substrate-only checks: length parity (`configs` / `global_ids`
+    /// / `slot_states`) + the per-slot
     /// slot_count parity + the inner `StationSlots::sanity_check`.
     /// The canonical length is `generations.len()` (matches `len()`).
     /// The spatial-side columns (`is_awake` / `wake_at_tick` / the 4
@@ -1624,11 +1601,6 @@ impl SegmentStationArrays {
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
         let len = self.generations.len();
-        debug_assert_eq!(
-            self.power_consumer_ids.len(),
-            len,
-            "power_consumer_ids length mismatch"
-        );
         debug_assert_eq!(self.configs.len(), len, "configs length mismatch");
         debug_assert_eq!(self.global_ids.len(), len, "global_ids length mismatch");
         debug_assert_eq!(self.slot_states.len(), len, "slot_states length mismatch");
@@ -1833,7 +1805,7 @@ mod tests {
     // =========================================================================
 
     use super::super::config::StationSlotConfig;
-    use factory_types::{PowerConsumerId, SegmentId, SlotLimitConfigId};
+    use factory_types::{SegmentId, SlotLimitConfigId};
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots.
     /// No drone-count parameter — drone-count config
@@ -1856,12 +1828,12 @@ mod tests {
     // drone-count tests live with the columns they exercise in
     // `crates/factory-drone/src/segment_station_spatial_index.rs`.
     // What lives here: tests that exercise the substrate-only
-    // state (slot_states / configs / power_consumer_ids).
+    // state (slot_states / configs).
 
     #[test]
     fn segment_station_add_initializes_slots() {
         let mut arrays = SegmentStationArrays::new();
-        let id = arrays.add(test_segment_id(), simple_config(3), PowerConsumerId::new(0));
+        let id = arrays.add(test_segment_id(), simple_config(3));
 
         // Slot states should have 3 slots for this station, all zero.
         let slots = arrays.station_slots(id).expect("station slots exist");
@@ -1874,8 +1846,8 @@ mod tests {
     #[test]
     fn segment_station_add_returns_sequential_ids() {
         let mut arrays = SegmentStationArrays::new();
-        let id0 = arrays.add(test_segment_id(), simple_config(1), PowerConsumerId::new(0));
-        let id1 = arrays.add(test_segment_id(), simple_config(1), PowerConsumerId::new(0));
+        let id0 = arrays.add(test_segment_id(), simple_config(1));
+        let id1 = arrays.add(test_segment_id(), simple_config(1));
 
         assert_eq!(id0.0, 0);
         assert_eq!(id1.0, 1);

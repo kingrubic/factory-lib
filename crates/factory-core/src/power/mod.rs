@@ -12,13 +12,11 @@
 //! online/offline status atomically when starting/ending cycles. The network
 //! tracks their theoretical supply separately from current online capacity.
 
-pub mod buffers;
 pub mod cycle;
 pub mod network;
 pub mod node_graph;
 pub mod power_buffer;
 
-pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use cycle::{PowerCycle, PowerCycleId};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 pub use node_graph::{

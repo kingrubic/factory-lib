@@ -5,8 +5,9 @@
 
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationGeneration,
-    StationId, StationRef, StationSlotId, Ticks, TransportMode, WorldId,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
+    RequestId, SegmentId, StationGeneration, StationId, StationRef, StationSlotId, Ticks,
+    TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -143,6 +144,23 @@ pub struct FlightInfo {
     pub dst_arrival_tick: Ticks,
     /// Tick at which the drone arrives back at `src`.
     pub return_tick: Ticks,
+    /// The committed trip-energy drain target (GH #191): the power
+    /// buffer in the owner's segment (`src.segment` — the co-segment
+    /// constraint) that `energy_cost` drains from at `dispatch_tick`.
+    /// Stamped ONCE by the server's flight commit from ONE
+    /// authoritative read of the live station `power_source` link;
+    /// every downstream consumer (both enqueue paths, the restore
+    /// ledger rebuild) uses this **carried** stamp and never re-derives
+    /// from the link — the link is mutable (`SetStationPowerSource`),
+    /// so a post-commit re-derivation would skew across peers.
+    /// `PowerBufferId::NONE` = unpowered trip (`energy_cost == 0`; no
+    /// drain is enqueued).
+    pub power_source: PowerBufferId,
+    /// The drain target's ABA generation claim, stamped at commit
+    /// alongside `power_source`; the wave-head apply's
+    /// `drain_checked` gate no-ops on a mismatch (buffer removed /
+    /// slot reused since commit) deterministically on every peer.
+    pub power_source_generation: PowerBufferGeneration,
 }
 
 // =============================================================================
@@ -177,7 +195,9 @@ pub struct CapacityUpdate {
     pub available_local_drones: u16,
     /// Number of global drones available at this station.
     pub available_global_drones: u16,
-    /// Energy available in this station's buffer (shared across all modes).
+    /// Trip energy available to this station: the linked segment power
+    /// buffer's **physical charge** (GH #191 — an unlinked/stale link
+    /// advertises 0; overcommit is gated server-side at flight commit).
     pub available_energy: CompactEnergy,
 }
 
@@ -229,7 +249,8 @@ pub struct DemandRequest {
     /// Number of global drones available at the demander at submit time.
     /// Mirrors `available_local_drones` for the global-drone channel.
     pub available_global_drones: u16,
-    /// Available energy in demander's power buffer.
+    /// Trip energy available to the demander: its linked segment power
+    /// buffer's **physical charge** (GH #191).
     pub available_energy: CompactEnergy,
 }
 
@@ -239,11 +260,11 @@ pub struct DemandRequest {
 
 /// Segment reports it cannot execute a dispatch.
 ///
-/// **Inert.** The reservation-based scheduler (`fulfill_demand`)
+/// **Inert.** The scheduler (`fulfill_demand`)
 /// pre-decrements supplier drones+energy in the `SupplierCache` and tracks
 /// PULL-side demander drones in a per-pass map, so the dispatch-tick
-/// substrate `PortEnergyWithdraw` + spatial `SchedulerEventKind::Dispatch`
-/// pair is infallible. No callsite emits
+/// substrate `PowerBufferDrain` + spatial `SchedulerEventKind::Dispatch`
+/// pair is infallible-at-apply. No callsite emits
 /// `DispatchFailure` today; the type and the
 /// `DroneNetwork::handle_dispatch_failures` path are kept to preserve the IPC
 /// channel shape and ease re-introduction if a runtime recovery loop is ever
@@ -381,6 +402,8 @@ mod tests {
             dispatch_tick: 100,
             dst_arrival_tick: 135,
             return_tick: 170,
+            power_source: PowerBufferId::new(4),
+            power_source_generation: PowerBufferGeneration::from_raw(2),
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&flight)

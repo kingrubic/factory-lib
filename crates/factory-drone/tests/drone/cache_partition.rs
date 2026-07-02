@@ -105,11 +105,9 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_Y, 100)],
                 SlotLimitConfigId(0),
-            )
-            .with_energy_buffer_capacity(1000),
+            ),
             coordinates: GlobalPosition::at_origin(10, 0),
             network_id: net_b,
-            power_network_id: Some(dem_net.local),
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });

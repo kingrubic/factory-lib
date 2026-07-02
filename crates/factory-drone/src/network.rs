@@ -23,8 +23,9 @@ use factory_core::power::node_graph::bump_generation_on_allocate;
 use factory_core::utils::DenseMap;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef,
-    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
+    RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -931,6 +932,15 @@ impl DroneNetwork {
             dispatch_tick,
             dst_arrival_tick,
             return_tick,
+            // The scheduler/cache path carries energy as a VALUE only —
+            // buffer identity never enters the cache (#191 §4). The
+            // drain target is stamped at the server's flight commit
+            // (`enqueue_outputs` Pass 1) from ONE authoritative read of
+            // the live `power_source` link, replacing these
+            // placeholders before the batch reaches the wire or any
+            // enqueue path.
+            power_source: PowerBufferId::NONE,
+            power_source_generation: PowerBufferGeneration::ZERO,
         });
 
         // Stamp the cargo decrement with the enqueue clock (`current_tick`
@@ -952,15 +962,22 @@ impl DroneNetwork {
         // per-pass demander budgets locally and does not touch the
         // cache.
         if direction == FlightDirection::Push {
-            // The supplier reservoir decrement lands at the Dispatch apply
-            // (`dispatch_tick`); the energy reserve at enqueue
-            // (`current_tick`). Stamp each on its own anticipation clock.
+            // The supplier reservoir decrement lands at the Dispatch
+            // apply (`dispatch_tick`), and — since #191 — so does the
+            // energy debit: the physical `PowerBufferDrain` fires at
+            // the dispatch-apply tick, and broadcasts between commit
+            // and apply carry still-undrained physical charge, so the
+            // debit's anticipation clock must be raised to the APPLY
+            // tick or those broadcasts would resurrect the debited
+            // energy. (Pre-#191 the enqueue-tick stamp was correct
+            // only because the in-place core reserve made
+            // post-enqueue broadcasts already-net.)
             supplier_cache.decrement_drone_availability(
                 candidate.station,
                 transport_mode,
                 dispatch_tick,
             );
-            supplier_cache.decrement_energy_reserve(candidate.station, energy_cost, current_tick);
+            supplier_cache.decrement_energy_reserve(candidate.station, energy_cost, dispatch_tick);
         }
 
         Some(request.request_id)
@@ -1044,6 +1061,55 @@ impl DroneNetwork {
                 self.pending_dispatches.remove(&request_id);
             }
         }
+    }
+
+    /// Stamps the committed trip-energy drain target onto a flight row
+    /// (GH #191) — the `FlightArrays::stamp_power_source`
+    /// forward. Sole caller: the server's flight commit
+    /// (`SpatialSim::enqueue_outputs` Pass 1); guarded by a
+    /// `request_id` match like [`Self::retire_rejected_flight`] so a
+    /// slot freed-and-reused inside the decide→enqueue window is never
+    /// stamped with the old flight's target.
+    pub fn stamp_flight_power_source(
+        &mut self,
+        flight_id: FlightId,
+        request_id: RequestId,
+        buffer: PowerBufferId,
+        generation: PowerBufferGeneration,
+        reserved_energy: CompactEnergy,
+    ) {
+        match self.flight_arrays.request_id(flight_id) {
+            Some(rid) if rid == request_id => {
+                self.flight_arrays.stamp_power_source(
+                    flight_id,
+                    buffer,
+                    generation,
+                    reserved_energy,
+                );
+            }
+            Some(other) => {
+                debug_assert!(
+                    false,
+                    "stamp_flight_power_source: flight slot {flight_id:?} holds request \
+                     {other:?}, not the committed {request_id:?}",
+                );
+            }
+            // Row absent — idempotent no-op, mirroring
+            // `retire_rejected_flight`'s posture (and letting
+            // synthetic/direct `enqueue_outputs` callers commit flights
+            // with no scheduler-owned row; the restore rebuild reads
+            // active rows only).
+            None => {}
+        }
+    }
+
+    /// Ledger-rebuild projection forward (GH #191) — see
+    /// `FlightArrays::power_ledger_entries`.
+    pub fn power_ledger_entries(
+        &self,
+    ) -> impl Iterator<Item = (RequestId, SegmentId, PowerBufferId, CompactEnergy, Ticks)> + '_
+    {
+        self.flight_arrays.power_ledger_entries()
     }
 
     /// Advances the in-flight drone state machine, processing
@@ -1287,7 +1353,7 @@ mod tests {
     /// refreshes the energy (stamp 1 ≤ 2) but HOLDS the anticipated drone
     /// decrement (stamp 6 > 2).
     #[test]
-    fn push_decrement_stamps_drones_at_dispatch_energy_at_enqueue() {
+    fn push_decrement_stamps_drones_and_energy_at_dispatch() {
         let net_id = DroneNetworkId(0);
         let mut network = DroneNetwork::new(net_id, TransportCostConfigId(0));
         let cost_config = TransportCostConfig::default_config();
@@ -1341,8 +1407,11 @@ mod tests {
             "supplier energy decremented"
         );
 
-        // Snapshot stamped 2: fresh for the energy clock (enqueue 1 ≤ 2) but
-        // stale for the drone clock (dispatch 6 > 2).
+        // Snapshot stamped 2: stale for BOTH clocks since #191 — the
+        // energy debit is stamped at the drain's APPLY tick
+        // (dispatch 6), because a between-commit-and-apply broadcast
+        // carries still-undrained physical charge and must not
+        // resurrect the committed debit.
         network.set_tick(7);
         network.ingest_capacity_updates(&[push_supplier(2, 2, 100_000)]);
         let held = network
@@ -1353,9 +1422,22 @@ mod tests {
             held.available_local_drones, 1,
             "drones HELD — stamped dispatch_tick 6, snapshot tick 2 is stale for the drone clock"
         );
+        assert!(
+            held.available_energy < 100_000,
+            "energy HELD — the #191 commit debit stamps the drain's apply tick (6), \
+             so the tick-2 snapshot must not resurrect it"
+        );
+
+        // A snapshot stamped AT the dispatch tick carries post-drain
+        // physical charge — the clock accepts it.
+        network.ingest_capacity_updates(&[push_supplier(6, 2, 99_600)]);
+        let refreshed = network
+            .supplier_cache
+            .find_supplier(42, 1, supplier_coords, &registry)
+            .expect("supplier present");
         assert_eq!(
-            held.available_energy, 100_000,
-            "energy REFRESHED — stamped enqueue_tick 1, snapshot tick 2 is fresh for the energy clock"
+            refreshed.available_energy, 99_600,
+            "a dispatch-tick-or-later snapshot refreshes the energy clock"
         );
     }
 }

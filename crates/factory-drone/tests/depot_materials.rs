@@ -85,7 +85,6 @@ fn setup(
         config: station_config,
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: network,
-        power_network_id: None,
         local_drones: DroneModeConfig::default(),
         global_drones: DroneModeConfig::default(),
     });
@@ -1227,7 +1226,6 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
             config: station_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: net,
-            power_network_id: None,
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
