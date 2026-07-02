@@ -170,7 +170,7 @@ fn ghost_request_schedules_and_broadcasts() {
         request_id: 1,
         world_id: s.world_id,
         operations: vec![GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::FluidNode),
+            spec: Box::new(ConstructionSpec::FluidNode.into()),
             segment: s.segment_id,
             coords: GlobalPosition::at_origin(0, 0),
         }],
@@ -206,7 +206,7 @@ fn ghost_apply_places_at_apply_tick() {
         request_id: 42,
         world_id: s.world_id,
         operations: vec![GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::FluidNode),
+            spec: Box::new(ConstructionSpec::FluidNode.into()),
             segment: s.segment_id,
             coords: GlobalPosition::at_origin(3, 4),
         }],
@@ -295,12 +295,12 @@ fn ghost_apply_per_op_failure_skips_only_failed_op() {
         world_id: s.world_id,
         operations: vec![
             GhostOp::PlaceGhost {
-                spec: Box::new(ConstructionSpec::FluidNode),
+                spec: Box::new(ConstructionSpec::FluidNode.into()),
                 segment: bogus_segment,
                 coords: GlobalPosition::at_origin(1, 1),
             },
             GhostOp::PlaceGhost {
-                spec: Box::new(ConstructionSpec::FluidNode),
+                spec: Box::new(ConstructionSpec::FluidNode.into()),
                 segment: s.segment_id,
                 coords: GlobalPosition::at_origin(2, 2),
             },
@@ -382,7 +382,7 @@ fn ghost_request_unauthorized_world_rejected() {
         request_id: 5,
         world_id: world_b,
         operations: vec![GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::FluidNode),
+            spec: Box::new(ConstructionSpec::FluidNode.into()),
             segment: s.segment_id,
             coords: GlobalPosition::at_origin(0, 0),
         }],
@@ -442,7 +442,7 @@ fn ghost_apply_world_missing_aborts() {
         request_id: 11,
         world_id: s.world_id,
         operations: vec![GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::FluidNode),
+            spec: Box::new(ConstructionSpec::FluidNode.into()),
             segment: s.segment_id,
             coords: GlobalPosition::at_origin(0, 0),
         }],

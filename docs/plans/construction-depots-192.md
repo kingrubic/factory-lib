@@ -1,8 +1,9 @@
 # Construction depots (#192) — implementation plan
 
-> **Status: P1a LANDED (`9c1e325`, local main, 2026-07-01); P1b (materials)
-> next — see §4-P1b for the work items and §1a for the as-built seams P1b
-> builds on.** Four Codex design-review
+> **Status: P1a LANDED (`9c1e325`, 2026-07-01) + P1b (materials) LANDED
+> (local main, 2026-07-02) — see §1b for P1b's as-built deltas.** Remaining
+> before the workstream closes: the docs/claude distill + this plan's prune
+> (P2 relays / P3 roboport stay deferred, §5). Four Codex design-review
 > rounds: R1/R2 (2026-06-29, against the pre-#200 draft) surfaced the power
 > settle-at-apply gap + the materials free-build hole and the workstream **held**
 > for the upstream logistics fix; that fix landed as **#200 bounce-and-react**
@@ -197,6 +198,96 @@ Landed exactly per D1–D4/D7/D8 with these concrete shapes (all in
   (as D8 predicted); `state_traj` re-recorded via `PARITY_RECORD=1`.
 - **Doc-gate lesson**: a newly-`pub` item must not intra-doc-link private
   siblings (`cargo doc` denies it) — de-link with plain backticks.
+
+## 1b. P1b as-built (2026-07-02) — deltas vs the D5/D6 letter
+
+Landed per D5/D6 with these implementation resolutions (all user-ruled or
+verification-forced during the P1b session; details in the #192 memory
+topic file):
+
+- **Bill home**: `ConstructionSpec` is core-homed (a pure `SegmentOp::Add*`
+  projection shared with the render overlay), so the literal "materials on
+  `ConstructionSpec`" collides with D5/D8's *only-core-touch-is-comments*
+  constraint. **User-ruled**: the bill lives drone-side — `GhostSpec
+  { target: ConstructionSpec, materials: Vec<(ItemType, u16)> }` in
+  `factory-drone` is the ghost's spec payload everywhere (rows, ghost wire
+  ops, `GhostPlaced`); the overlay keeps the bare core type. D6's gate
+  compares `materials` exactly (order-sensitive — line index pairs bill
+  entries with flight lines); `MAX_GHOST_MATERIAL_LINES = 16` + `qty > 0`
+  extend `ghost_spec_well_formed`.
+- **§6.1 resolved by verification**: `DroneQueues.next_sequence` is
+  rkyv-hashed into `world_state_hash` and advances at demand-gen on BOTH
+  peers — so a server-only decider allocation would desync the hash. The
+  per-line correlations are allocated at the **shared post-wave position on
+  both peers** (server `post_core` dispatch-material step, which stamps them
+  into the pending `GhostDispatched` before the bridge broadcasts; client
+  construction ingest re-derives them, debug-asserts equality, and uses the
+  wire values) — the free-list cross-check shape of the
+  `FlightInfo.request_id` pattern.
+- **Event name**: `ConstructionEvent::DispatchAborted` (user-ruled — the
+  *dispatch* aborts; the ghost is untouched and falls back to `Intent`).
+  Self-contained: absolute `return_tick` + the shared deposit-back header
+  `(material_segment/station/generation, deposit_at_tick)` + one
+  `MaterialDepositBack { correlation, slot, item, qty }` per **debited**
+  line. §6.3 resolved: **yes** — the client surfaces
+  `ClientOutput::ConstructionDispatchAborted { ghost_id, world }` (also on
+  the locally-recomputed reserve-failure abort).
+- **Flight routing column**: `ConstructionFlightArrays.material_lines`
+  (`MaterialLine { correlation, slot }` per bill line, hashed + saved) —
+  routing only, **no kit snapshot** (D6 letter intact): a pre-pickup recall
+  releases reservations from the swept `PortWithdraw` entries themselves
+  (`(slot, qty)` ride the effect — the cancel-lane release-from-swept
+  discipline), and the aboard paths read the bill from the live ghost spec.
+  The one unreadable-bill corner (ghost segment dies post-pickup) is
+  **user-ruled out** by the segment-lifecycle contract — debug_assert +
+  deterministic skip, tracked in **GH #204**.
+- **Checked reserve + wire-event-free abort arm** (verification-forced):
+  the post-wave reserve re-checks live availability (the wave between the
+  decider's boundary read and the post-wave step can drain the slot — the
+  logistics `reserve_flight_outgoing` belt-race posture). A short line
+  unwinds the bill's prior reserves and aborts the dispatch in place
+  (turn-around at `dispatch_tick`, ledger release, `Intent` fallback) —
+  computed identically on every peer from replicated state, no event.
+- **Bounce routing**: the withdraw-bounce log partitions by a
+  live-flight-lines scan (`ConstructionSubsystem::find_material_flight` —
+  the "construction-owned map" implemented as the logistics-react-style
+  per-bounce scan; bounces are cold). Deposit-bounce re-bounces need **no**
+  partition: a deposit-back's lines are cleared at compose, so its re-bounce
+  takes the logistics unknown-flight arm — the identical one-hop
+  observational `CargoDropped` keyed on the material station. The logistics
+  unknown-withdraw `debug_assert` message now reads unknown-to-both.
+- **post_core order (lockstep-load-bearing)**: logistics reacts → material
+  step → construction abort react, mirroring the client's
+  pre-run-drone-ingest / post-run-construction-ingest split so shared
+  `(segment, tick)` effect buckets fill identically (redirects before
+  pickups before abort deposit-backs); the bridge broadcasts
+  `outputs.aborts` after the dispatches for the same reason.
+- **Depot link**: `ConstructionDepot.{material_station: StationRef,
+  material_station_generation}` +
+  `ConstructionDepot::NO_MATERIAL_STATION` sentinel (unbacked depot —
+  bill-less ghosts only; the P1a zero-cost-test shape). The generation claim
+  is the kit's owner identity: every gate/compose re-reads live
+  `is_valid && generation == claim` (a removed/reused station → skip
+  dispatch / `CargoDropped`, never donate — the #202 discipline).
+- **Versions/parity**: `SAVE_VERSION` 34→35, `SPATIAL_PROTOCOL_VERSION`
+  36→37, `PROTOCOL_VERSION` 41 (core touches = the `remove_unreserved_items`
+  comment family only). Parity: all 23 pre-existing `wake_traj` goldens
+  **byte-identical** (better than D8's declared re-record — deposit-back
+  wakes only occur in bill-carrying scenarios, and no legacy scenario
+  carries one); `state_traj` re-recorded everywhere (the declared rkyv
+  reshape); new `ghost_material_bounce_cancel_{seq,par4}` goldens
+  (seq == par4 byte-identical).
+- **Tests**: `factory-drone/tests/depot_materials.rs` (16 tests: gate/budget,
+  bounce abort + Intent fallback, partial-line deposit-backs, cancel races
+  pre/post pickup, re-bounce drop, owner-gone notify, D6 gate matrix,
+  malformed bills, depot-op link validation, depot-removal matrix,
+  ghost-segment-death sweep, save/restore, server⇄mirror two-position
+  oracle), the real-wire
+  `construction_material_bounce_recovery_and_late_join_over_wire`
+  (factory-server; wire retype → bounce → client-ingest abort → re-dispatch
+  → mid-flight late-join → client-origin wire cancel → full-bill
+  deposit-back on all peers, per-world checksums every tick), and the
+  parity scenario above.
 
 ## 2. The wave-position rule (the mechanism this plan adds)
 
@@ -431,7 +522,7 @@ legacy-test convention + parity outcome are recorded there too).
    save/restore ledger rebuild, late-join) + golden re-records (state; wake
    expected identical). Existing construction tests updated to place a depot.
 
-### P1b — materials
+### P1b — materials ✅ LANDED (2026-07-02; as-built deltas in §1b)
 
 1. `ConstructionSpec.materials` + well-formedness + the `ConfigureGhost`
    bill-equality gate (`mutation.rs:995` arm); `PlaceConstructionDepot` gains

@@ -103,6 +103,8 @@ fn place_depot(
             },
             power_buffer,
             power_buffer_generation: 0,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
         },
     ));
 }
@@ -168,6 +170,8 @@ fn depot_wire_ops_validate_and_apply() {
             coords: GlobalPosition::at_origin(0, 0),
             power_buffer: buffer,
             power_buffer_generation: 1,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
             capacity: 2,
         }],
     )
@@ -192,6 +196,8 @@ fn depot_wire_ops_validate_and_apply() {
             coords: GlobalPosition::at_origin(0, 0),
             power_buffer: buffer,
             power_buffer_generation: 0,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
             capacity: 2,
         }],
     )
@@ -214,6 +220,8 @@ fn depot_wire_ops_validate_and_apply() {
             coords: GlobalPosition::at_origin(0, 0),
             power_buffer: buffer,
             power_buffer_generation: 0,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
             capacity: 2,
         }],
     )
@@ -239,6 +247,8 @@ fn depot_wire_ops_validate_and_apply() {
             coords: GlobalPosition::at_origin(5, 5),
             power_buffer: buffer,
             power_buffer_generation: 0,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
             capacity: 9,
         }],
     )
@@ -287,7 +297,7 @@ fn no_depot_no_dispatch() {
     spatial.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     for _ in 0..3 {
@@ -339,7 +349,7 @@ fn distance_based_travel_per_ghost() {
         GlobalPosition::at_origin(30, 40),
         GlobalPosition::at_origin(0, 0),
     ] {
-        spatial.request_ghost_placement(world, segment, ConstructionSpec::FluidNode, coords);
+        spatial.request_ghost_placement(world, segment, ConstructionSpec::FluidNode.into(), coords);
     }
     let dispatch_tick = universe.current_tick();
     spatial.tick(&mut universe);
@@ -371,7 +381,7 @@ fn power_gates_dispatch_reserves_and_drains() {
         spatial.request_ghost_placement(
             world,
             segment,
-            ConstructionSpec::FluidNode,
+            ConstructionSpec::FluidNode.into(),
             GlobalPosition::at_origin(0, 0),
         );
     }
@@ -424,7 +434,7 @@ fn cancel_turn_around_frees_pool_at_landing() {
     spatial.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     let dispatch_tick = universe.current_tick();
@@ -436,7 +446,7 @@ fn cancel_turn_around_frees_pool_at_landing() {
     spatial.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
 
@@ -499,7 +509,7 @@ fn depot_removal_requeues_in_flight_ghosts() {
     spatial.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     spatial.tick(&mut universe);
@@ -562,7 +572,7 @@ fn mid_flight_cost_change_drains_the_stamp() {
     spatial.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     // tick 1: boundary charge 0 < 100 → no dispatch; tick 2: boundary 100
@@ -611,7 +621,7 @@ fn save_restore_mid_flight_rebuilds_ledger() {
         spatial.request_ghost_placement(
             world,
             segment,
-            ConstructionSpec::FluidNode,
+            ConstructionSpec::FluidNode.into(),
             GlobalPosition::at_origin(0, 0),
         );
     }
@@ -692,7 +702,7 @@ fn depot_dispatch_server_mirror_lockstep() {
     server.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
 

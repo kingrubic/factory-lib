@@ -1169,7 +1169,10 @@ impl<'a> WorldMutator<'a> {
                             op_index: i as u32,
                         },
                         segment_id: *segment,
-                        spec: (**spec).clone(),
+                        // The overlay placeholder renders the born-config
+                        // target; the material bill is construction-process
+                        // data with no render surface here.
+                        spec: spec.target.clone(),
                         handle: None,
                     });
                 }

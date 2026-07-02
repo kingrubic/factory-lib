@@ -1299,8 +1299,14 @@ impl SegmentStationArrays {
     /// if the slot dropped below capacity (so input belts wake on the
     /// opened space). Returns the actual amount removed.
     ///
-    /// For demand slots (`reserved_outgoing == 0`) this is byte-identical
-    /// to clamping against the raw count.
+    /// Demand slots usually carry no outgoing reservation (so the clamp
+    /// equals the raw count), but not always: a construction depot's
+    /// material station reserves its **demand** slots outgoing for the
+    /// one-boundary reserve→pickup window of each dispatched build kit
+    /// (GH #192 P1b) — and on the cancel/deposit-back path that
+    /// reservation is boundary-visible. The clamp is what keeps a
+    /// player-issued removal in that window from draining a committed
+    /// kit.
     pub fn remove_unreserved_items(
         &mut self,
         station_id: StationId,

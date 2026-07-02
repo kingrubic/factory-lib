@@ -9018,6 +9018,8 @@ fn place_zero_cost_depot(
                     total,
                     in_flight: 0,
                 },
+                material_station: factory_drone::ConstructionDepot::NO_MATERIAL_STATION,
+                material_station_generation: 0,
                 power_buffer: factory_types::ActivePowerBufferId::NONE,
                 power_buffer_generation: 0,
             },
@@ -9123,7 +9125,7 @@ fn construction_ghost_places_builds_and_converges_two_clients() {
     server.spatial_mut().request_ghost_placement(
         world,
         segment_id,
-        spec,
+        spec.into(),
         factory_spatial::GlobalPosition::at_origin(7, 7),
     );
 
@@ -9228,7 +9230,7 @@ fn construction_ghost_late_join_mid_building_tears_down_two_clients() {
     server.spatial_mut().request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into(),
         factory_spatial::GlobalPosition::at_origin(7, 7),
     );
 
@@ -9364,7 +9366,7 @@ fn construction_ghost_cancel_committed_add_two_clients() {
     server.spatial_mut().request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into(),
         factory_spatial::GlobalPosition::at_origin(7, 7),
     );
     let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
@@ -9484,7 +9486,7 @@ fn construction_ghost_cancel_committed_add_locks_when_build_time_below_floor() {
     server.spatial_mut().request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into(),
         factory_spatial::GlobalPosition::at_origin(7, 7),
     );
     let g0 = factory_drone::GhostId::from_segment(segment_id, 0);
@@ -9596,7 +9598,7 @@ fn construction_ghost_placer_disconnects_build_completes_v1() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -9689,7 +9691,7 @@ fn construction_ghost_save_round_trip_mid_building_v3() {
     server.spatial_mut().request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::Storage(StorageSpec::new(50, cfg)),
+        ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into(),
         factory_spatial::GlobalPosition::at_origin(7, 7),
     );
 
@@ -9798,7 +9800,7 @@ fn construction_ghost_failed_add_tears_down_symmetrically_two_clients() {
     server.spatial_mut().request_ghost_placement(
         world,
         segment_id,
-        spec,
+        spec.into(),
         factory_spatial::GlobalPosition::at_origin(9, 9),
     );
 
@@ -9888,7 +9890,7 @@ fn client_origin_ghost_places_builds_and_converges_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10018,7 +10020,7 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10038,10 +10040,16 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
         priority_output_count: 1,
         rr_output_count: 0,
     });
-    // Reads ghost slot 0's replicated spec on any peer's spatial sim.
+    // Reads ghost slot 0's replicated born-config target on any peer's
+    // spatial sim (the bill is empty throughout this scenario).
     let spec_of = |s: &factory_drone::SpatialSim| -> Option<ConstructionSpec> {
-        s.segment_spatial(segment_id)
-            .and_then(|arc| arc.lock().unwrap().ghosts().spec(0).cloned())
+        s.segment_spatial(segment_id).and_then(|arc| {
+            arc.lock()
+                .unwrap()
+                .ghosts()
+                .spec(0)
+                .map(|g| g.target.clone())
+        })
     };
 
     let mut configure_submitted = false;
@@ -10072,7 +10080,7 @@ fn client_origin_ghost_configure_builds_configured_spec_two_clients() {
                         id: g0,
                         generation: 0,
                     },
-                    spec: Box::new(configured.clone()),
+                    spec: Box::new(configured.clone().into()),
                 }],
             };
             let o = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -10196,7 +10204,7 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10250,14 +10258,15 @@ fn client_origin_ghost_configure_locked_out_after_flight_arrives_two_clients() {
                         id: g0,
                         generation: 0,
                     },
-                    spec: Box::new(ConstructionSpec::Router(
-                        factory_core::world::mutation::RouterSpec {
+                    spec: Box::new(
+                        ConstructionSpec::Router(factory_core::world::mutation::RouterSpec {
                             priority_input_count: 1,
                             rr_input_count: 0,
                             priority_output_count: 1,
                             rr_output_count: 0,
-                        },
-                    )),
+                        })
+                        .into(),
+                    ),
                 }],
             };
             let o = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -10342,7 +10351,7 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10389,7 +10398,7 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
                 handle: place_handle,
                 op_index: 0,
             },
-            spec: Box::new(configured.clone()),
+            spec: Box::new(configured.clone().into()),
         }],
     };
     let outs = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -10404,8 +10413,13 @@ fn client_origin_ghost_cross_batch_configure_two_clients() {
     assert_two_client_converge(&server, &a, &b, world, "after cross-batch schedule");
 
     let spec_of = |s: &factory_drone::SpatialSim| -> Option<ConstructionSpec> {
-        s.segment_spatial(segment_id)
-            .and_then(|arc| arc.lock().unwrap().ghosts().spec(0).cloned())
+        s.segment_spatial(segment_id).and_then(|arc| {
+            arc.lock()
+                .unwrap()
+                .ghosts()
+                .spec(0)
+                .map(|g| g.target.clone())
+        })
     };
     let mut replicated_seen = false;
     let mut built_tick = None;
@@ -10490,7 +10504,7 @@ fn client_origin_ghost_cancel_intent_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10604,7 +10618,7 @@ fn client_origin_ghost_cancel_while_outbound_recalls_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10771,7 +10785,7 @@ fn client_origin_ghost_configure_while_outbound_builds_new_spec_two_clients() {
         request_id: 0,
         world_id: world,
         operations: vec![factory_drone::mutation::GhostOp::PlaceGhost {
-            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg))),
+            spec: Box::new(ConstructionSpec::Storage(StorageSpec::new(50, cfg)).into()),
             segment: segment_id,
             coords: factory_spatial::GlobalPosition::at_origin(7, 7),
         }],
@@ -10820,7 +10834,7 @@ fn client_origin_ghost_configure_while_outbound_builds_new_spec_two_clients() {
                         id: g0,
                         generation: 0,
                     },
-                    spec: Box::new(configured.clone()),
+                    spec: Box::new(configured.clone().into()),
                 }],
             };
             let o = server.process(factory_server::ServerInput::ClientAddonMutation {
@@ -10877,6 +10891,371 @@ fn client_origin_ghost_configure_while_outbound_builds_new_spec_two_clients() {
         assert_eq!(
             sc, storage_before,
             "{name} did NOT build the placed Storage"
+        );
+    }
+}
+
+// =============================================================================
+// GH #192 P1b — construction materials over the real wire
+// =============================================================================
+
+/// The construction-material vertical slice over the production wire (the
+/// two-position enqueue lockstep oracle in its real shape): a bill-carrying
+/// ghost dispatches, its pickup is bounced by a wire-scheduled slot retype
+/// (server `post_core` material step + abort react ⊕ each client's post-run
+/// construction ingest — the `DispatchAborted` arm), the ghost falls back to
+/// `Intent` and re-dispatches after the fix, a client **late-joins mid-flight
+/// with the kit aboard** (the flight's material routing rehydrates from the
+/// resync bundle), and a client-origin wire cancel deposits the full bill
+/// back. Core + spatial per-world checksums converge on every tick for every
+/// connected client.
+fn assert_material_client_converged(
+    server: &DedicatedServer,
+    client: &NetworkedClient,
+    world: WorldId,
+    label: &str,
+) {
+    // Per-world core + spatial checksums — the production desync oracle
+    // (`ServerTick.world_checksums` ⊕ `SpatialTick.spatial_world_checksums`).
+    // The combined `state_hash` is deliberately NOT asserted here: this
+    // deployment carries a drone network, whose scheduler-internal state is
+    // server-only by design (mirrors gate the scheduler off), so the
+    // combined fold — a parity/save oracle — never matches server ⇄ mirror.
+    assert_eq!(
+        server.universe().world_state_hash(world),
+        client.universe().world_state_hash(world),
+        "{label}: core world_state_hash diverged"
+    );
+    assert_eq!(
+        server.spatial().world_state_hash(server.universe(), world),
+        client.spatial().world_state_hash(client.universe(), world),
+        "{label}: spatial world_state_hash diverged"
+    );
+    assert_eq!(
+        server.spatial().construction().world_build_queue(world),
+        client.spatial().construction().world_build_queue(world),
+        "{label}: build queue diverged"
+    );
+}
+
+#[test]
+fn construction_material_bounce_recovery_and_late_join_over_wire() {
+    const IRON: u16 = 101;
+    const COPPER: u16 = 102;
+    const BOGUS: u16 = 999;
+    let world = WorldId(0);
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    // Material station (typed demand slots, restock demand suppressed via
+    // min_batch > headroom) + stock, installed through the server's owned
+    // SpatialSim BEFORE any client joins — it rides every resync snapshot.
+    let station = {
+        let (u, s) = server.universe_and_spatial_both_mut();
+        let net = s.add_drone_network();
+        let mut batch = factory_core::world::mutation::SegmentMutationBatch::new();
+        let pending = batch.add_station(factory_core::world::mutation::StationSpec {
+            config: factory_core::drone::StationConfig::new(
+                vec![
+                    factory_core::drone::StationSlotConfig::demand(IRON, 200)
+                        .with_min_batch_size(200),
+                    factory_core::drone::StationSlotConfig::demand(COPPER, 200)
+                        .with_min_batch_size(200),
+                ],
+                SlotLimitConfigId(0),
+            ),
+            coordinates: factory_spatial::GlobalPosition::at_origin(0, 0),
+            network_id: net,
+            power_network_id: None,
+            local_drones: factory_spatial::DroneModeConfig::default(),
+            global_drones: factory_spatial::DroneModeConfig::default(),
+        });
+        batch.station_slot_add_items(pending, factory_types::StationSlotId(0), 20);
+        batch.station_slot_add_items(pending, factory_types::StationSlotId(1), 20);
+        let result = s
+            .commit_segment_batch_paired(u, segment_id, batch)
+            .unwrap()
+            .unwrap();
+        let local = result.added_stations[0].as_ref().unwrap().0;
+        factory_types::StationRef::new(segment_id, local)
+    };
+    let station_generation = server
+        .universe()
+        .segment_arc(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .station_arrays()
+        .generation(station.local.idx())
+        .unwrap()
+        .raw();
+
+    // A zero-cost 10-tick-travel depot LINKED to the material station.
+    server
+        .spatial_mut()
+        .set_construction_transport_cost(world, zero_energy_ten_tick_transport_cost());
+    assert!(server.spatial_mut().place_construction_depot(
+        world,
+        factory_drone::ConstructionDepot {
+            segment: segment_id,
+            coords: factory_spatial::GlobalPosition::at_origin(0, 0),
+            pool: factory_drone::ConstructionDronePool {
+                total: 1,
+                in_flight: 0,
+            },
+            power_buffer: factory_types::ActivePowerBufferId::NONE,
+            power_buffer_generation: 0,
+            material_station: station,
+            material_station_generation: station_generation,
+        },
+    ));
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    assert_material_client_converged(&server, &a, world, "baseline (A)");
+    assert_material_client_converged(&server, &b, world, "baseline (B)");
+
+    let slot_items = |u: &Universe, slot: usize| -> u16 {
+        u.segment_arc(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .port_state()
+            .station_arrays()
+            .station_slots(station.local)
+            .map(|s| s.item_count_unchecked(slot))
+            .unwrap_or(0)
+    };
+
+    // Schedule the bounce-inducing retype over the wire (server-origin
+    // scheduled op — broadcast + applied at the identical pre-tick slot on
+    // every peer). A scheduled op with `apply_at_tick = A` lands in the
+    // pre-tick slot of the call processing tick `A - 1` (the G5
+    // `current == arrival` convention), so the aim is: dispatch at
+    // `A - 2` ⇒ the pickup (dispatch + 1, at the wave head of the `A - 1`
+    // call) runs just after the retype's pre-tick apply — the one-boundary
+    // reserve→pickup window the bounce machinery covers.
+    let (_h, outs) = server
+        .schedule_server_mutation(
+            world,
+            segment_id,
+            vec![SegmentOp::SetStationSlotItemType {
+                station: factory_core::world::StationIdRef::existing(
+                    station.local,
+                    factory_types::StationGeneration::ZERO,
+                ),
+                slot: factory_types::StationSlotId(0),
+                item_type: Some(BOGUS),
+            }],
+            0,
+        )
+        .expect("retype schedules");
+    let retype_apply = outs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
+                Some(scheduled.apply_at_tick)
+            }
+            _ => None,
+        })
+        .expect("scheduled broadcast carries the apply tick");
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+
+    while server.universe().current_tick() < retype_apply - 2 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_material_client_converged(&server, &a, world, "pre-dispatch (A)");
+        assert_material_client_converged(&server, &b, world, "pre-dispatch (B)");
+    }
+    server.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        factory_drone::GhostSpec::with_materials(
+            ConstructionSpec::FluidNode,
+            vec![(IRON, 4), (COPPER, 2)],
+        ),
+        factory_spatial::GlobalPosition::at_origin(7, 7),
+    );
+    let ghost = factory_drone::GhostId::from_segment(segment_id, 0);
+    // Dispatch tick (= retype_apply - 2): reserve + pickup enqueue post-wave.
+    let outs = server.force_tick();
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+    assert_material_client_converged(&server, &a, world, "dispatch tick (A)");
+    assert_material_client_converged(&server, &b, world, "dispatch tick (B)");
+    assert_eq!(
+        server
+            .spatial()
+            .construction_depot(world)
+            .unwrap()
+            .pool
+            .in_flight,
+        1,
+        "dispatched"
+    );
+
+    // Pickup tick: the retype applied pre-tick, the IRON pickup bounces, the
+    // abort react fires and DispatchAborted rides this tick's events into
+    // both clients' construction ingest.
+    let outs = server.force_tick();
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+    assert_material_client_converged(&server, &a, world, "pickup-bounce tick (A)");
+    assert_material_client_converged(&server, &b, world, "pickup-bounce tick (B)");
+    assert_eq!(
+        server.spatial().construction().world_build_queue(world),
+        &[ghost],
+        "the ghost fell back to Intent + the queue on the server"
+    );
+    for (name, c) in [("A", &a), ("B", &b)] {
+        assert_eq!(
+            c.spatial().construction().world_build_queue(world),
+            &[ghost],
+            "client {name} replayed the Intent fallback"
+        );
+    }
+    assert_eq!(
+        slot_items(server.universe(), 0),
+        20,
+        "IRON never left (its pickup bounced)"
+    );
+    assert_eq!(
+        slot_items(server.universe(), 1),
+        18,
+        "COPPER debited at pickup (the surviving line) — it flies home"
+    );
+
+    // The debited line's deposit-back lands at the abort's return tick
+    // (pickup + 1 — the drone barely left).
+    let outs = server.force_tick();
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+    assert_material_client_converged(&server, &a, world, "deposit-back tick (A)");
+    assert_material_client_converged(&server, &b, world, "deposit-back tick (B)");
+    assert_eq!(
+        slot_items(server.universe(), 1),
+        20,
+        "COPPER deposited back on the abort"
+    );
+
+    // Fix the slot over the wire; after it applies the decider re-dispatches
+    // (the drone lands from its aborted trip first).
+    let (_h2, outs) = server
+        .schedule_server_mutation(
+            world,
+            segment_id,
+            vec![SegmentOp::SetStationSlotItemType {
+                station: factory_core::world::StationIdRef::existing(
+                    station.local,
+                    factory_types::StationGeneration::ZERO,
+                ),
+                slot: factory_types::StationSlotId(0),
+                item_type: Some(IRON),
+            }],
+            0,
+        )
+        .expect("fix schedules");
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+
+    // Drive until the re-dispatched flight has its kit aboard (pickup done:
+    // the stock dropped by the 4+2 kit).
+    let mut kit_aboard_at = None;
+    for i in 0..20 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        assert_material_client_converged(&server, &a, world, &format!("re-dispatch {i} (A)"));
+        assert_material_client_converged(&server, &b, world, &format!("re-dispatch {i} (B)"));
+        if slot_items(server.universe(), 0) == 16 && slot_items(server.universe(), 1) == 18 {
+            kit_aboard_at = Some(i);
+            break;
+        }
+    }
+    assert!(
+        kit_aboard_at.is_some(),
+        "the re-dispatched pickup never debited"
+    );
+
+    // Late-join client C mid-flight, kit aboard: the flight row (incl. the
+    // material routing lines) + the depot link rehydrate from the resync
+    // bundle byte-identically.
+    let handle_c = ClientHandle(3);
+    let mut c = join_client_via_snapshot(&mut server, handle_c, segment_id);
+    assert_material_client_converged(&server, &c, world, "late-join baseline");
+
+    // Client-origin wire cancel: the recall's aboard-gate deposits the full
+    // bill back at the return tick, replicated to A, B, and the late-joiner.
+    let ghost_generation = server
+        .spatial()
+        .segment_spatial(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .ghosts()
+        .generation(ghost.sequence)
+        .unwrap();
+    let cancel = factory_drone::mutation::GhostMutationRequest {
+        request_id: 9,
+        world_id: world,
+        operations: vec![factory_drone::mutation::GhostOp::CancelGhost {
+            ghost: factory_drone::mutation::GhostIdRef::External {
+                id: ghost,
+                generation: ghost_generation,
+            },
+        }],
+    };
+    let outs = server.process(ServerInput::ClientAddonMutation {
+        client: handle_a,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&factory_drone::mutation::SpatialAddonRequest::Ghost(cancel)),
+    });
+    dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+    dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+    dispatch_to_client(&mut server, &outs, handle_c, &mut c);
+
+    // Drive until the deposit-backs land (stock fully restored) — checksums
+    // converge on every tick for all three clients.
+    let mut restored_at = None;
+    for i in 0..40 {
+        let outs = server.force_tick();
+        dispatch_to_client(&mut server, &outs, handle_a, &mut a);
+        dispatch_to_client(&mut server, &outs, handle_b, &mut b);
+        dispatch_to_client(&mut server, &outs, handle_c, &mut c);
+        assert_material_client_converged(&server, &a, world, &format!("cancel {i} (A)"));
+        assert_material_client_converged(&server, &b, world, &format!("cancel {i} (B)"));
+        assert_material_client_converged(&server, &c, world, &format!("cancel {i} (late-joiner)"));
+        if slot_items(server.universe(), 0) == 20 && slot_items(server.universe(), 1) == 20 {
+            restored_at = Some(i);
+            break;
+        }
+    }
+    assert!(
+        restored_at.is_some(),
+        "the cancelled kit never deposited back"
+    );
+    for (name, client) in [("A", &a), ("B", &b), ("C", &c)] {
+        assert_eq!(
+            slot_items(client.host().universe(), 0),
+            20,
+            "client {name} restored IRON"
+        );
+        assert_eq!(
+            slot_items(client.host().universe(), 1),
+            20,
+            "client {name} restored COPPER"
+        );
+        assert!(
+            client
+                .spatial()
+                .construction()
+                .world_build_queue(world)
+                .is_empty(),
+            "client {name}: the cancelled ghost is gone"
         );
     }
 }

@@ -45,7 +45,7 @@
 //!   [`SpatialMutationRejectionReason`] (whole-request reject; routes
 //!   to the originating client only).
 
-use factory_core::world::{ConstructionSpec, DroneCountChange, Universe};
+use factory_core::world::{DroneCountChange, Universe};
 use factory_spatial::GlobalPosition;
 use factory_types::{
     ActivePowerBufferId, ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId,
@@ -53,8 +53,9 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
+use crate::construction::MAX_GHOST_MATERIAL_LINES;
 use crate::transport_cost::TransportCostConfig;
-use crate::{ConstructionDepot, ConstructionDronePool, GhostId, GhostState, SpatialSim};
+use crate::{ConstructionDepot, ConstructionDronePool, GhostId, GhostSpec, GhostState, SpatialSim};
 
 // =============================================================================
 // SpatialSegmentOp — the wire IR
@@ -434,8 +435,9 @@ pub enum GhostIdRef {
 /// (copy-paste = a batch of these); `CancelGhost`.
 /// `GhostIdRef::PendingInScheduled` carries the cross-batch refs.
 ///
-/// The `spec` fields are **boxed**: a `ConstructionSpec` wraps the ~240-byte
-/// core entity specs, and the tiny `CancelGhost` variant would otherwise
+/// The `spec` fields are **boxed**: a [`GhostSpec`] wraps the ~240-byte
+/// core entity specs (via its `ConstructionSpec` target), and the tiny
+/// `CancelGhost` variant would otherwise
 /// make every `GhostOp` in a (potentially large copy-paste) batch carry that
 /// footprint — the same `large_enum_variant` rationale as
 /// [`ConstructionEvent::GhostPlaced`](crate::ConstructionEvent::GhostPlaced).
@@ -443,20 +445,28 @@ pub enum GhostIdRef {
 pub enum GhostOp {
     /// Place a construction ghost: store its [`GhostArrays`](crate::GhostArrays)
     /// row on `segment` (where the born-config `Add` also commits) at `coords`
-    /// (the build destination), carrying the born-config `spec`.
+    /// (the build destination), carrying the born-config `spec` (target +
+    /// material bill).
     PlaceGhost {
-        spec: Box<ConstructionSpec>,
+        spec: Box<GhostSpec>,
         segment: SegmentId,
         coords: GlobalPosition,
     },
-    /// Whole-spec replace of a placed ghost's born-config target
-    /// (**config-class** — no `OpResult`). Applied iff the ghost is still
-    /// `Intent` (the config-lockout: a build-started `Construction` ghost
-    /// fails this op — the ghost-tier analog of the reconfiguration lockout). Copy-paste is a
-    /// batch of these. Accepts both `External` + `PendingInScheduled` refs.
+    /// Whole-spec replace of a placed ghost's born-config payload —
+    /// target **and** material bill atomically (**config-class** — no
+    /// `OpResult`). Allowed while the ghost is `Intent` (unrestricted) or
+    /// while its construction drone is still `Outbound`; once dispatched
+    /// the apply additionally requires `materials(new) == materials(old)`
+    /// — the **D6 bill-equality gate** (a per-op `BillMismatch` failure
+    /// otherwise), so the kit the drone picked up always equals
+    /// `bill(current spec)` ("reconfigure = recipe change"; a
+    /// building/cost swap requires cancel + re-place). Locked once the
+    /// flight arrives (`Building` — the spec was baked into the commit).
+    /// Copy-paste is a batch of these. Accepts both `External` +
+    /// `PendingInScheduled` refs.
     ConfigureGhost {
         ghost: GhostIdRef,
-        spec: Box<ConstructionSpec>,
+        spec: Box<GhostSpec>,
     },
     /// Remove a placed ghost (drop its `GhostArrays` row + build-queue entry),
     /// **External ref only** (a `PendingInScheduled` cancel is a per-op
@@ -509,6 +519,17 @@ pub enum GhostOp {
         /// The buffer's ABA generation claim (validated at apply; every
         /// later drain re-checks it via the `_checked` gate).
         power_buffer_generation: u16,
+        /// The depot's material station (embedder-created; its typed
+        /// demand slots hold the build kits — GH #192 P1b). Validated at
+        /// apply like the buffer ref (segment-in-world + liveness + ABA
+        /// generation) unless it is the
+        /// [`ConstructionDepot::NO_MATERIAL_STATION`] sentinel — an
+        /// unbacked depot dispatches bill-less ghosts only.
+        material_station: StationRef,
+        /// The material station's ABA generation claim (validated at
+        /// apply; recall/abort compose paths re-gate against it — the
+        /// kit's owner identity).
+        material_station_generation: u16,
         /// Initial construction-drone fleet size.
         capacity: u16,
     },
@@ -871,18 +892,25 @@ pub fn collect_ghost_referenced_handles(ops: &[GhostOp], out: &mut Vec<Scheduled
 // apply_wire_ghost_batch — the ghost apply pipeline
 // =============================================================================
 
-/// Conservative v1 spec well-formedness predicate.
+/// Spec well-formedness predicate.
 ///
 /// The library validates **well-formedness only** — not footprint / collision /
 /// placement-legality (those are upper-layer, `docs/claude/scope-boundaries.md`).
-/// For v1 no cheap pure predicate is justified for the current
-/// [`ConstructionSpec`] variants, so every structurally-decodable spec is
-/// accepted: the born-config `Add`'s own apply-time validation is the real
-/// backstop (a bad spec surfaces as the `Add`'s `operation_failures`, routed by
-/// the server bridge). The `MalformedSpec` per-op failure path in
-/// `apply_wire_ghost_batch` is the seam future validation tightens without a wire change.
-fn ghost_spec_well_formed(_spec: &ConstructionSpec) -> bool {
-    true
+/// The `target` half stays conservatively unvalidated (no cheap pure
+/// predicate is justified for the current `ConstructionSpec` variants;
+/// the born-config `Add`'s own apply-time validation is the real
+/// backstop — a bad target surfaces as the `Add`'s `operation_failures`,
+/// routed by the server bridge). The **material bill** is validated
+/// structurally: at most [`MAX_GHOST_MATERIAL_LINES`] lines (a
+/// wire-carried spec must not smuggle an unbounded allocation into the
+/// hashed ghost row) and every line's `qty > 0` (a zero-quantity line
+/// would enqueue a no-op withdraw and a zero-item deposit-back — noise
+/// with no meaning). The `MalformedSpec` per-op failure path in
+/// `apply_wire_ghost_batch` is the seam future validation tightens
+/// without a wire change.
+fn ghost_spec_well_formed(spec: &GhostSpec) -> bool {
+    spec.materials.len() <= MAX_GHOST_MATERIAL_LINES
+        && spec.materials.iter().all(|&(_, qty)| qty > 0)
 }
 
 /// Single source of truth for the ghost-wire-mutation apply pipeline. Called by
@@ -1027,7 +1055,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     failures.push((
                         op_index,
                         GhostOperationFailureInfo {
-                            reason: format!("MalformedSpec({})", spec.variant_name()),
+                            reason: format!("MalformedSpec({})", spec.target.variant_name()),
                             is_dependency_failure: false,
                         },
                     ));
@@ -1087,24 +1115,25 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     continue;
                 }
                 // (4) Config-lockout (relaxed) — a configure is
-                // allowed while the ghost is `Intent`, OR while its construction
-                // drone is still `Outbound` (the spec the drone builds is read at
-                // arrival, so the configure rewrites the build payload for free).
-                // Once the flight arrives (flips `Returning` — the born-config
-                // `Add` is committed) the ghost locks out (the ghost-tier analog of
-                // the reconfiguration lockout). The predicate reads the replicated flight + ghost
-                // state, identical on every peer.
-                let configurable = match state {
-                    GhostState::Intent => true,
-                    GhostState::Construction { flight } => {
-                        spatial.ghost_flight_is_outbound(universe, *id, flight)
-                    }
+                // allowed while the ghost is `Intent` (unrestricted), OR while its
+                // construction drone is still `Outbound` (the spec the drone builds
+                // is read at arrival, so the configure rewrites the build payload
+                // for free). Once the flight arrives (flips `Returning` — the
+                // born-config `Add` is committed) the ghost locks out (the
+                // ghost-tier analog of the reconfiguration lockout). The predicate
+                // reads the replicated flight + ghost state, identical on every peer.
+                let (configurable, dispatched) = match state {
+                    GhostState::Intent => (true, false),
+                    GhostState::Construction { flight } => (
+                        spatial.ghost_flight_is_outbound(universe, *id, flight),
+                        true,
+                    ),
                     // Building (drone arrived, born-config `Add` scheduled): the
                     // spec was captured into the commit at arrival, so a configure
                     // can no longer change what the `Add` builds — always locked.
                     // Only a whole-build cancel is meaningful once
                     // committed.
-                    GhostState::Building { .. } => false,
+                    GhostState::Building { .. } => (false, false),
                 };
                 if !configurable {
                     failures.push((
@@ -1116,13 +1145,38 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
+                // (4b) The D6 bill-equality gate: once dispatched (a
+                // `Construction` ghost — its drone reserved/picked the kit
+                // against the OLD bill), the whole-spec replace must keep
+                // the bill byte-identical (`Vec` equality — line order is
+                // load-bearing: line index pairs each bill entry with its
+                // flight `MaterialLine`), so kit == bill(current spec) at
+                // every point after dispatch and pickup / deposit-back /
+                // abort all derive from the same replicated spec. Recipe
+                // (target) changes pass; a bill change requires cancel +
+                // re-place. Both operands are replicated → every peer
+                // decides identically. While `Intent`: unrestricted
+                // (nothing reserved or picked yet).
+                if dispatched
+                    && let Some(old_bill) = spatial.ghost_materials(*id)
+                    && old_bill != spec.materials
+                {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!("BillMismatch({:?})", id),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
                 // (5) Spec well-formedness (the same conservative v1 bar as
                 // `PlaceGhost`; the born-config `Add` apply is the real backstop).
                 if !ghost_spec_well_formed(spec) {
                     failures.push((
                         op_index,
                         GhostOperationFailureInfo {
-                            reason: format!("MalformedSpec({})", spec.variant_name()),
+                            reason: format!("MalformedSpec({})", spec.target.variant_name()),
                             is_dependency_failure: false,
                         },
                     ));
@@ -1261,13 +1315,18 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                 coords,
                 power_buffer,
                 power_buffer_generation,
+                material_station,
+                material_station_generation,
                 capacity,
             } => {
-                // Depot placement: LINK an embedder-created core buffer by
-                // generation-stamped ref; create no core entity. Three per-op
-                // gates, each over replicated state (identical verdict on
-                // every peer): segment live + in this world; buffer ref live
-                // + ABA generation match; one depot per world.
+                // Depot placement: LINK embedder-created core entities (the
+                // power buffer + the material station) by generation-stamped
+                // ref; create no core entity. Per-op gates, each over
+                // replicated state (identical verdict on every peer):
+                // segment live + in this world; buffer ref live + ABA
+                // generation match; material-station ref (unless the
+                // unbacked sentinel) segment-in-world + live + ABA
+                // generation match; one depot per world.
                 if universe.world_for_segment(*segment) != Some(world_id) {
                     failures.push((
                         op_index,
@@ -1292,6 +1351,33 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
+                if !material_station.local.is_none() {
+                    if universe.world_for_segment(material_station.segment) != Some(world_id) {
+                        failures.push((
+                            op_index,
+                            GhostOperationFailureInfo {
+                                reason: format!(
+                                    "MaterialStationSegmentUnknown({:?})",
+                                    material_station.segment
+                                ),
+                                is_dependency_failure: false,
+                            },
+                        ));
+                        continue;
+                    }
+                    if let Err(e) = universe
+                        .validate_station_ref(*material_station, *material_station_generation)
+                    {
+                        failures.push((
+                            op_index,
+                            GhostOperationFailureInfo {
+                                reason: format!("StaleMaterialStationRef: {:?}", e),
+                                is_dependency_failure: false,
+                            },
+                        ));
+                        continue;
+                    }
+                }
                 let placed = spatial.place_construction_depot(
                     world_id,
                     ConstructionDepot {
@@ -1303,6 +1389,8 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                         },
                         power_buffer: *power_buffer,
                         power_buffer_generation: *power_buffer_generation,
+                        material_station: *material_station,
+                        material_station_generation: *material_station_generation,
                     },
                 );
                 if !placed {

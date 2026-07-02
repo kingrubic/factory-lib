@@ -4877,11 +4877,25 @@ fn run_construction_bridge(
     }
 
     // Dispatches broadcast as-is: the client replays the
-    // `Intent → Construction { flight }` build-start transition + mirror flight.
+    // `Intent → Construction { flight }` build-start transition + mirror flight
+    // + the shared post-wave material step (the wire carries the
+    // server-allocated per-line correlations, stamped by the `post_core`
+    // dispatch-material step before this drain).
     // The transition is now set at **dispatch** (in the decider), not here —
     // `GhostCommitting` (below) becomes handle-link-only.
     for ev in outputs.dispatches {
         if let factory_drone::ConstructionEvent::GhostDispatched { world, .. } = &ev {
+            buckets.entry(*world).or_default().push(ev);
+        }
+    }
+
+    // Pickup-bounce aborts broadcast as-is, AFTER the dispatches: the
+    // client's ingest walks the bucket in order, so a same-tick dispatch's
+    // pickups enqueue before a same-tick abort's deposit-backs — the exact
+    // shared-bucket order the server's post_core produced locally
+    // (material step, then abort react).
+    for ev in outputs.aborts {
+        if let factory_drone::ConstructionEvent::DispatchAborted { world, .. } = &ev {
             buckets.entry(*world).or_default().push(ev);
         }
     }

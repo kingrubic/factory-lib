@@ -60,8 +60,10 @@ pub use composition::{Addon, CompositionDriver};
 pub use construction::{
     ConstructionArrival, ConstructionCommitRequest, ConstructionDepot, ConstructionDronePool,
     ConstructionEvent, ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs,
-    ConstructionPowerDrain, ConstructionSubsystem, GhostArrays, GhostBuildFailureReason, GhostId,
-    GhostState, MIN_CONSTRUCTION_TRAVEL_TICKS, OrphanedConstructionFlight, PendingGhostPlacement,
+    ConstructionPowerDrain, ConstructionSubsystem, DispatchMaterialOutcome, GhostArrays,
+    GhostBuildFailureReason, GhostId, GhostSpec, GhostState, MAX_GHOST_MATERIAL_LINES,
+    MIN_CONSTRUCTION_TRAVEL_TICKS, MaterialDepositBack, MaterialLine, OrphanTurnAround,
+    OrphanedConstructionFlight, PendingGhostPlacement,
 };
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{

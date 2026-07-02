@@ -487,6 +487,19 @@ pub enum ClientOutput {
         ghost_id: factory_drone::GhostId,
         reason: factory_drone::GhostBuildFailureReason,
     },
+    /// A construction drone's dispatch aborted at the material pickup —
+    /// **observational** (GH #192 P1b). The ghost itself is untouched: it
+    /// fell back to `Intent` and rejoins the build queue for a later
+    /// re-dispatch (a pickup line bounced on a re-typed depot slot, or
+    /// the post-wave checked reserve lost the belt race); the drone turns
+    /// around and any debited lines fly home as deposit-backs. The state
+    /// changes are replicated/recomputed on every peer regardless — this
+    /// only notifies the embedder (toast/log) without diffing ghost
+    /// states. Never a hashed effect.
+    ConstructionDispatchAborted {
+        ghost_id: factory_drone::GhostId,
+        world: factory_types::WorldId,
+    },
     /// In-flight drone cargo left the simulation deterministically —
     /// **observational**. A PULL delivery bounced (the demander/home slot was
     /// retyped mid-flight) or a PUSH carry-home redirect re-bounced (the owner
@@ -2379,6 +2392,7 @@ pub fn tick_sim_inner(
                     dispatch_tick,
                     arrival_tick,
                     return_tick,
+                    material_correlations,
                 } => {
                     // Mirror the server's depot dispatch:
                     // push the identical `Outbound` flight (free-list lockstep ⇒
@@ -2402,6 +2416,44 @@ pub fn tick_sim_inner(
                         *arrival_tick,
                         *return_tick,
                     );
+                    // The client half of the shared post-wave
+                    // dispatch-material position (the server half is its
+                    // `post_core` step): reserve each bill line + enqueue
+                    // its pickup withdraw keyed `dispatch + 1`, advancing
+                    // the hashed request-id counter in lockstep. The wire
+                    // correlations are authoritative (asserted equal to the
+                    // local allocation). An `Err` is the belt-race abort —
+                    // recomputed here from the same replicated state the
+                    // server aborted on (the ghost already fell back to
+                    // `Intent` on both peers) — surfaced as the advisory.
+                    if spatial.apply_dispatch_material_effects(
+                        host.universe(),
+                        *world,
+                        *ghost_id,
+                        *flight,
+                        *dispatch_tick,
+                        Some(material_correlations),
+                    ) == factory_drone::DispatchMaterialOutcome::Aborted
+                    {
+                        build_failures.push(ClientOutput::ConstructionDispatchAborted {
+                            ghost_id: *ghost_id,
+                            world: *world,
+                        });
+                    }
+                }
+                ConstructionEvent::DispatchAborted {
+                    ghost_id, world, ..
+                } => {
+                    // The replicated pickup-bounce abort: apply through the
+                    // same path the server used at compose (flight →
+                    // Returning at the wire tick, ghost → Intent + queue,
+                    // debited lines' deposit-backs enqueued), then surface
+                    // the embedder advisory.
+                    spatial.apply_dispatch_aborted(host.universe(), event);
+                    build_failures.push(ClientOutput::ConstructionDispatchAborted {
+                        ghost_id: *ghost_id,
+                        world: *world,
+                    });
                 }
                 ConstructionEvent::GhostCommitting {
                     ghost_id,
@@ -3790,7 +3842,9 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                                     op_index: op_index as u32,
                                 },
                                 segment_id: *segment,
-                                spec: (**spec).clone(),
+                                // Render placeholder = the born-config target
+                                // (the bill has no render surface here).
+                                spec: spec.target.clone(),
                                 handle: Some(s.handle),
                             },
                         );

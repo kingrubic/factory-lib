@@ -34,11 +34,12 @@
 use std::collections::BTreeMap;
 
 use crate::transport_cost::TransportCostConfig;
+use factory_core::drone::CoreCorrelationId;
 use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, FlightId, ScheduledMutationHandle, SegmentId, Ticks,
-    WorldId, tick_is_after,
+    ActivePowerBufferId, CompactEnergy, FlightId, ItemType, ScheduledMutationHandle, SegmentId,
+    StationGeneration, StationId, StationRef, StationSlotId, Ticks, WorldId, tick_is_after,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -50,6 +51,95 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// the arrival commit (`pre_core` of a strictly later tick). Uniform from P1a
 /// so the timing model doesn't shift when materials land.
 pub const MIN_CONSTRUCTION_TRAVEL_TICKS: Ticks = 2;
+
+/// Upper bound on a ghost's material-bill line count
+/// ([`GhostSpec::materials`]), enforced by the wire-apply well-formedness
+/// predicate (`ghost_spec_well_formed`). Generous for a per-entity build
+/// kit while keeping a wire-carried spec from smuggling an unbounded
+/// allocation into the hashed ghost row.
+pub const MAX_GHOST_MATERIAL_LINES: usize = 16;
+
+/// A ghost's full born-config payload: the core `Add*` target spec plus
+/// the construction **material bill** (GH #192 P1b, D5/D6).
+///
+/// The two halves live in their natural owners: `target` is a pure
+/// projection of core's own `SegmentOp::Add*` payload (core-homed
+/// [`ConstructionSpec`], shared with the render overlay); `materials` is
+/// construction-*process* data — what the drone must fetch from the
+/// depot's material station before the `Add` happens — and so lives here,
+/// spatial-tier (the closed core never sees a bill;
+/// `factory_protocol::PROTOCOL_VERSION` is untouched).
+///
+/// `ConfigureGhost` replaces the whole `GhostSpec` atomically, so target
+/// and bill can never tear. Once dispatched (`Construction` state) the
+/// apply additionally requires `materials(new) == materials(old)` — the
+/// **D6 bill-equality gate** — so the kit a flight picked up always
+/// equals `bill(current spec)` and pickup, deposit-back, and abort all
+/// derive from the same replicated spec. Bill lines are order-sensitive
+/// (line index pairs each entry with its flight
+/// [`MaterialLine`]), which is exactly why the gate compares the `Vec`s
+/// exactly rather than as multisets.
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct GhostSpec {
+    /// The born-config `Add*` target (core vocabulary, unchanged by P1b).
+    pub target: ConstructionSpec,
+    /// The material bill: per line `(item, qty)`, resolved against the
+    /// depot material station's typed demand slots by item type (first
+    /// matching slot index) at dispatch. Empty ⇒ a bill-less build (the
+    /// P1a behavior; no pickup leg side effects). Duplicate item types
+    /// are allowed (they resolve to the same slot; reservations and
+    /// withdraws stack).
+    pub materials: Vec<(ItemType, u16)>,
+}
+
+impl GhostSpec {
+    /// A bill-less spec (the P1a shape): build `target` with no material
+    /// pickup.
+    pub fn new(target: ConstructionSpec) -> Self {
+        Self {
+            target,
+            materials: Vec::new(),
+        }
+    }
+
+    /// A spec with a material bill.
+    pub fn with_materials(target: ConstructionSpec, materials: Vec<(ItemType, u16)>) -> Self {
+        Self { target, materials }
+    }
+}
+
+impl From<ConstructionSpec> for GhostSpec {
+    fn from(target: ConstructionSpec) -> Self {
+        Self::new(target)
+    }
+}
+
+/// One material-bill line's per-flight routing data, stamped by the
+/// shared post-wave dispatch-material helper on **both** peers (server
+/// `post_core` step ⊕ client construction-event ingest) and carried on
+/// the hashed [`ConstructionFlightArrays`] row.
+///
+/// Deliberately routing-only — `(correlation, slot)`, **no `(item, qty)`
+/// kit snapshot** (the D6 bill-equality gate keeps the bill readable from
+/// the ghost's replicated spec at every in-scope recall): `correlation`
+/// keys the line's queued `PortWithdraw` / deposit-back effects (the
+/// cancel sweep + the bounce-react partition), `slot` pins the
+/// deposit-back to the exact slot the pickup debited (a since-retyped
+/// slot then re-bounces the deposit-back into the one-hop `CargoDropped`
+/// drop, mirroring the #200 redirect discipline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct MaterialLine {
+    /// The line's substrate correlation — allocated from the material
+    /// station segment's `DroneQueues` request-id counter at the shared
+    /// post-wave position on both peers (the counter is hashed state, so
+    /// allocation must advance it in lockstep), carried on
+    /// [`ConstructionEvent::GhostDispatched`] as the authoritative
+    /// cross-check the mirror consumes.
+    pub correlation: CoreCorrelationId,
+    /// The material station slot the line resolved to at dispatch (first
+    /// demand slot matching the bill line's item type).
+    pub slot: StationSlotId,
+}
 
 /// Globally-unique construction-ghost identifier.
 ///
@@ -203,9 +293,10 @@ pub struct GhostArrays {
     coords: Vec<GlobalPosition>,
     /// Target segment where the born-configured `Add` will commit.
     target_segments: Vec<SegmentId>,
-    /// Born-configured target spec the build commits as a
-    /// `SegmentOp::Add*`. Parallel-indexed by slot.
-    specs: Vec<ConstructionSpec>,
+    /// The ghost's full born-config payload — the `Add*` target spec the
+    /// build commits plus the material bill ([`GhostSpec`]).
+    /// Parallel-indexed by slot.
+    specs: Vec<GhostSpec>,
     /// Per-slot generation, bumped on slot reuse — the ABA stamp
     /// `GhostIdRef::External` validates against (a stale ref to a reused
     /// slot fails at apply).
@@ -247,7 +338,7 @@ impl GhostArrays {
     /// contract.
     pub fn push(
         &mut self,
-        spec: ConstructionSpec,
+        spec: GhostSpec,
         coords: GlobalPosition,
         target_segment: SegmentId,
     ) -> u32 {
@@ -305,7 +396,7 @@ impl GhostArrays {
     /// no-op returning `false` on an out-of-range / tombstoned slot (the
     /// caller has already validated liveness + the ABA generation + the
     /// `Intent` config-lockout at the apply seam).
-    pub fn reconfigure(&mut self, sequence: u32, spec: ConstructionSpec) -> bool {
+    pub fn reconfigure(&mut self, sequence: u32, spec: GhostSpec) -> bool {
         if !self.is_active_slot(sequence) {
             return false;
         }
@@ -328,9 +419,9 @@ impl GhostArrays {
         true
     }
 
-    /// The born-config spec for a live ghost slot, or `None` if the slot is
-    /// out of range / tombstoned.
-    pub fn spec(&self, sequence: u32) -> Option<&ConstructionSpec> {
+    /// The born-config spec (target + bill) for a live ghost slot, or
+    /// `None` if the slot is out of range / tombstoned.
+    pub fn spec(&self, sequence: u32) -> Option<&GhostSpec> {
         self.is_active_slot(sequence)
             .then(|| &self.specs[sequence as usize])
     }
@@ -385,12 +476,13 @@ pub enum ConstructionEvent {
         ghost_id: GhostId,
         /// Owning world (the build-queue bucket key).
         world: WorldId,
-        /// Born-config target spec. **Boxed** to keep this variant from
-        /// dwarfing the small [`Self::GhostCommitting`] one (a
-        /// `ConstructionSpec` wraps the ~240-byte core entity specs):
-        /// without the box, every `ConstructionEvent` — including the
-        /// frequent `GhostCommitting` — would carry that footprint.
-        spec: Box<ConstructionSpec>,
+        /// Born-config spec (target + material bill). **Boxed** to keep
+        /// this variant from dwarfing the small [`Self::GhostCommitting`]
+        /// one (the inner `ConstructionSpec` wraps the ~240-byte core
+        /// entity specs): without the box, every `ConstructionEvent` —
+        /// including the frequent `GhostCommitting` — would carry that
+        /// footprint.
+        spec: Box<GhostSpec>,
         /// Build-destination coords.
         coords: GlobalPosition,
         /// Target segment where the born-config `Add` commits.
@@ -429,6 +521,65 @@ pub enum ConstructionEvent {
         arrival_tick: Ticks,
         /// Tick the drone returns to the depot (the pool slot frees).
         return_tick: Ticks,
+        /// Per-bill-line substrate correlations (index-paired with the
+        /// spec's `materials`; empty for a bill-less ghost). **Allocated
+        /// at the shared post-wave position on both peers** (the
+        /// request-id counter is hashed state — see
+        /// [`MaterialLine::correlation`]): the server's `post_core`
+        /// dispatch-material step allocates and stamps them here before
+        /// the bridge broadcasts; the mirror's construction ingest
+        /// re-derives the identical values (debug-asserted) and **uses
+        /// the wire values** — the logistics `FlightInfo.request_id`
+        /// server-allocates / wire-carries / mirror-consumes pattern.
+        material_correlations: Vec<CoreCorrelationId>,
+    },
+    /// A construction drone's **dispatch aborted at pickup** (GH #192
+    /// P1b): one or more of the flight's material-pickup `PortWithdraw`s
+    /// **bounced** at the wave head (the resolved depot slot was re-typed
+    /// inside the one-tick reserve→pickup window), so the trip cannot
+    /// carry a full kit. The **ghost itself is untouched** — it falls
+    /// back to `Intent` and rejoins the build queue (ascending order) to
+    /// be re-dispatched once the gate passes again; the flight flips
+    /// `Returning` (the Option C turn-around shape) and any **debited**
+    /// lines fly home as deposit-back `PortDeposit`s keyed at
+    /// `deposit_at_tick` (a since-retyped home slot re-bounces them into
+    /// the one-hop observational `CargoDropped` drop).
+    ///
+    /// **Self-contained + replicated with hashed effects** (the #200
+    /// `BouncedRedeposit` style): every peer applies the identical flip +
+    /// Intent-fallback + deposit-back enqueues from this event alone —
+    /// mirrors never observe the bounce (they drain-and-discard their
+    /// bounce logs). All tick fields are absolute (the server's react
+    /// computed them), so the apply is clock-free on every peer.
+    DispatchAborted {
+        ghost_id: GhostId,
+        /// Owning world (the build-queue / flight bucket key).
+        world: WorldId,
+        /// The aborted construction flight (flips `Returning`).
+        flight: FlightId,
+        /// Absolute tick the turned-around drone lands (the pool slot
+        /// frees there via the ungated flight advance).
+        return_tick: Ticks,
+        /// The depot material station's segment (where the deposit-backs
+        /// enqueue).
+        material_segment: SegmentId,
+        /// The depot material station (the deposit-backs' target).
+        material_station: StationId,
+        /// The material station's generation — the deposit-backs' ABA
+        /// stamp (== the depot's place-time claim, re-read + gated live
+        /// at compose).
+        material_station_generation: StationGeneration,
+        /// Absolute future-stamped tick every deposit-back applies at
+        /// (`tick_later(return_tick, react_tick + 1)`), shared by the
+        /// server's local enqueue and every mirror's ingest enqueue so
+        /// the hashed effect queue converges.
+        deposit_at_tick: Ticks,
+        /// One entry per **debited** line (bounced lines consumed
+        /// nothing). Empty when no line was debited, or when the
+        /// material station died in the pickup window — the server then
+        /// notifies via the observational `CargoDropped` instead (the
+        /// #202 aboard-gate discipline).
+        deposit_backs: Vec<MaterialDepositBack>,
     },
     /// A ghost's build started: the server scheduled the born-config
     /// `Add` under `add_handle`, applying at `add_apply_tick`.
@@ -459,6 +610,25 @@ pub enum ConstructionEvent {
         world: WorldId,
         reason: GhostBuildFailureReason,
     },
+}
+
+/// One **debited** material line's deposit-back, carried on
+/// [`ConstructionEvent::DispatchAborted`] (and composed identically by
+/// the cancel-lane recall when the kit is aboard). Self-contained per
+/// line; the shared `(segment, station, generation, at_tick)` header
+/// lives on the event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct MaterialDepositBack {
+    /// The line's correlation (shared with its debited `PortWithdraw`,
+    /// so a re-bounce routes back to construction's one-hop drop).
+    pub correlation: CoreCorrelationId,
+    /// The exact slot the pickup debited (original-slot targeting — a
+    /// since-retyped slot re-bounces into the drop, never mis-deposits).
+    pub slot: StationSlotId,
+    /// The line's item (from the bill; == the debited withdraw's item).
+    pub item: ItemType,
+    /// The line's quantity (from the bill; == the debited amount).
+    pub qty: u16,
 }
 
 /// Why a construction ghost's born-config build failed.
@@ -508,16 +678,31 @@ pub struct ConstructionOutputs {
     /// [`ConstructionEvent::GhostPlaced`] events.
     pub placements: Vec<ConstructionEvent>,
     /// Construction-drone dispatches this tick, as ready-to-broadcast
-    /// [`ConstructionEvent::GhostDispatched`] events.
+    /// [`ConstructionEvent::GhostDispatched`] events. The decider pushes
+    /// them with empty `material_correlations`; the server's `post_core`
+    /// dispatch-material step stamps the allocated correlations in place
+    /// before the bridge drains (the bridge broadcasts the stamped
+    /// events).
     pub dispatches: Vec<ConstructionEvent>,
     /// Build-completions this tick — each drives one born-config `Add`.
     pub commits: Vec<ConstructionCommitRequest>,
+    /// Pickup-bounce aborts this tick, as ready-to-broadcast
+    /// [`ConstructionEvent::DispatchAborted`] events — composed (and
+    /// applied locally through the shared apply path) by the server's
+    /// `post_core` construction bounce react, after the dispatch-material
+    /// step (so same-bucket deposit-backs enqueue after pickups, the
+    /// order every mirror's ingest replays).
+    pub aborts: Vec<ConstructionEvent>,
 }
 
 impl ConstructionOutputs {
-    /// `true` iff no placements, dispatches, or commits were decided this tick.
+    /// `true` iff no placements, dispatches, commits, or aborts were
+    /// decided this tick.
     pub fn is_empty(&self) -> bool {
-        self.placements.is_empty() && self.dispatches.is_empty() && self.commits.is_empty()
+        self.placements.is_empty()
+            && self.dispatches.is_empty()
+            && self.commits.is_empty()
+            && self.aborts.is_empty()
     }
 }
 
@@ -535,8 +720,8 @@ pub struct PendingGhostPlacement {
     /// Segment that stores the ghost row and where the born-config `Add`
     /// commits.
     pub segment: SegmentId,
-    /// Born-config target spec.
-    pub spec: ConstructionSpec,
+    /// Born-config spec (target + material bill).
+    pub spec: GhostSpec,
     /// Build-destination coords.
     pub coords: GlobalPosition,
 }
@@ -603,6 +788,40 @@ pub struct ConstructionDepot {
     pub power_buffer: ActivePowerBufferId,
     /// The buffer's ABA generation stamp claimed at place time.
     pub power_buffer_generation: u16,
+    /// The depot's **material station** (GH #192 P1b): an embedder-created
+    /// core station whose typed demand slots hold the build kits
+    /// logistics/belts keep stocked — every bill line's pickup withdraw
+    /// and deposit-back targets one of its slots. Linked by
+    /// generation-stamped ref like the power buffer (validated at place;
+    /// re-gated live at every compose). [`Self::NO_MATERIAL_STATION`] ⇒
+    /// an unbacked depot — only bill-less ghosts can dispatch (the
+    /// material gate skips every ghost with a non-empty bill), the P1a
+    /// zero-cost-test shape.
+    pub material_station: StationRef,
+    /// The material station's ABA generation stamp claimed at place time.
+    /// The kit's owner identity: a removed-and-reused station slot fails
+    /// the stamp and recall paths notify (`CargoDropped`) instead of
+    /// donating the kit to an unrelated occupant.
+    pub material_station_generation: u16,
+}
+
+impl ConstructionDepot {
+    /// The "no material station" sentinel ref (an unbacked depot — see
+    /// [`Self::material_station`]).
+    pub const NO_MATERIAL_STATION: StationRef = StationRef {
+        segment: SegmentId {
+            index: u16::MAX,
+            generation: u16::MAX,
+        },
+        local: StationId::NONE,
+    };
+
+    /// `true` iff this depot links a material station (bill-carrying
+    /// ghosts are dispatchable).
+    #[inline]
+    pub fn has_material_station(&self) -> bool {
+        !self.material_station.local.is_none()
+    }
 }
 
 /// A due construction power drain — one arrived flight's stamped trip energy,
@@ -635,7 +854,7 @@ pub struct ConstructionPowerDrain {
 /// flights themselves are tombstoned — with the depot gone there is no home
 /// to return to, so no `Returning` stub is left behind (a stale stub would
 /// spuriously decrement a *future* depot's pool at completion).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanedConstructionFlight {
     /// The ghost the dropped flight was building.
     pub ghost: GhostId,
@@ -646,6 +865,15 @@ pub struct OrphanedConstructionFlight {
     pub state: ConstructionFlightState,
     /// The flight's stamped trip energy.
     pub reserved_energy: CompactEnergy,
+    /// Tick the flight left the depot — the recall-shaped material
+    /// resolution derives the would-be return
+    /// (`now + (now − dispatch_tick)`) from it for an `Outbound` orphan's
+    /// deposit-back key.
+    pub dispatch_tick: Ticks,
+    /// The flight's material-pickup routing lines at the drop (empty for
+    /// bill-less / already-resolved flights). An `Outbound` orphan's
+    /// lines route the same sweep-or-deposit-back shape a cancel runs.
+    pub material_lines: Vec<MaterialLine>,
 }
 
 /// Lifecycle state of an in-flight construction drone.
@@ -699,6 +927,15 @@ pub struct ConstructionFlightArrays {
     /// on restore is Σ of this column over `Outbound` flights. Hashed +
     /// saved with the rest of the row.
     reserved_energy: Vec<CompactEnergy>,
+    /// Per-flight material-pickup routing lines ([`MaterialLine`] —
+    /// `(correlation, slot)` per bill line, index-paired with the ghost
+    /// spec's `materials`). Pushed empty at dispatch; stamped by the
+    /// shared post-wave dispatch-material helper on **both** peers the
+    /// same tick (so the hashed row converges at the boundary); cleared
+    /// when the lines resolve (abort / recall sweep). Cold per-flight
+    /// data — a nested `Vec` is fine here (no hot-loop cache pressure;
+    /// the SoA sentinel rule concerns hot columns).
+    material_lines: Vec<Vec<MaterialLine>>,
     /// Outbound / Returning. Parallel-indexed.
     states: Vec<ConstructionFlightState>,
     /// Slot liveness sentinel (a completed flight reads `false`).
@@ -752,6 +989,7 @@ impl ConstructionFlightArrays {
             self.arrival_ticks[i] = arrival_tick;
             self.return_ticks[i] = return_tick;
             self.reserved_energy[i] = reserved_energy;
+            self.material_lines[i] = Vec::new();
             self.states[i] = state;
             self.is_active[i] = true;
             slot
@@ -762,6 +1000,7 @@ impl ConstructionFlightArrays {
             self.arrival_ticks.push(arrival_tick);
             self.return_ticks.push(return_tick);
             self.reserved_energy.push(reserved_energy);
+            self.material_lines.push(Vec::new());
             self.states.push(state);
             self.is_active.push(true);
             slot
@@ -836,6 +1075,55 @@ impl ConstructionFlightArrays {
     pub fn reserved_energy(&self, flight: FlightId) -> Option<CompactEnergy> {
         self.is_active_slot(flight)
             .then(|| self.reserved_energy[flight.0 as usize])
+    }
+
+    /// A live flight's material-pickup routing lines, or `None` for an
+    /// out-of-range / completed slot. Empty for a bill-less flight, a
+    /// not-yet-stamped flight (the post-wave helper runs later the same
+    /// tick), or a flight whose lines already resolved (abort / sweep).
+    pub fn material_lines(&self, flight: FlightId) -> Option<&[MaterialLine]> {
+        self.is_active_slot(flight)
+            .then(|| self.material_lines[flight.0 as usize].as_slice())
+    }
+
+    /// Stamps a live flight's material-pickup routing lines (the shared
+    /// post-wave dispatch-material helper, on **both** peers the same
+    /// tick — the hashed row converges at the boundary). No-op returning
+    /// `false` on an out-of-range / completed slot.
+    pub fn set_material_lines(&mut self, flight: FlightId, lines: Vec<MaterialLine>) -> bool {
+        if !self.is_active_slot(flight) {
+            return false;
+        }
+        self.material_lines[flight.0 as usize] = lines;
+        true
+    }
+
+    /// Clears a live flight's material lines (they resolved: aborted at
+    /// pickup or swept/deposit-backed by a recall) — inert residue would
+    /// otherwise let a later pass misread stale routing. Both peers clear
+    /// at the same replicated position. No-op returning `false` on an
+    /// out-of-range / completed slot.
+    pub fn clear_material_lines(&mut self, flight: FlightId) -> bool {
+        if !self.is_active_slot(flight) {
+            return false;
+        }
+        self.material_lines[flight.0 as usize] = Vec::new();
+        true
+    }
+
+    /// Flips a live `Outbound` flight to `Returning` at an **absolute**
+    /// wire-carried `return_tick` — the [`ConstructionEvent::DispatchAborted`]
+    /// apply seam (clock-free: the server's react computed the tick; every
+    /// peer applies the same value regardless of local drain position).
+    /// `false` (no mutation) unless the slot is live and `Outbound`.
+    pub fn set_returning(&mut self, flight: FlightId, return_tick: Ticks) -> bool {
+        if self.state(flight) != Some(ConstructionFlightState::Outbound) {
+            return false;
+        }
+        let i = flight.0 as usize;
+        self.return_ticks[i] = return_tick;
+        self.states[i] = ConstructionFlightState::Returning;
+        true
     }
 
     /// Turns a live `Outbound` flight around at `now` (cancel /
@@ -999,18 +1287,25 @@ impl ConstructionSubsystem {
         if let Some(flights) = self.construction_flights.get_mut(&world) {
             for slot in 0..flights.capacity() as u32 {
                 let flight = FlightId(slot);
-                let (Some(ghost), Some(state), Some(reserved_energy)) = (
+                let (Some(ghost), Some(state), Some(reserved_energy), Some(dispatch_tick)) = (
                     flights.ghost_id(flight),
                     flights.state(flight),
                     flights.reserved_energy(flight),
+                    flights.dispatch_tick(flight),
                 ) else {
                     continue;
                 };
+                let material_lines = flights
+                    .material_lines(flight)
+                    .map(<[MaterialLine]>::to_vec)
+                    .unwrap_or_default();
                 flights.remove(flight);
                 orphans.push(OrphanedConstructionFlight {
                     ghost,
                     state,
                     reserved_energy,
+                    dispatch_tick,
+                    material_lines,
                 });
             }
         }
@@ -1328,6 +1623,106 @@ impl ConstructionSubsystem {
             .turn_around(flight, now)
     }
 
+    /// A live flight's material-pickup routing lines (cloned; empty for
+    /// bill-less / not-yet-stamped / resolved flights or an absent world).
+    pub fn flight_material_lines(&self, world: WorldId, flight: FlightId) -> Vec<MaterialLine> {
+        self.construction_flights
+            .get(&world)
+            .and_then(|f| f.material_lines(flight))
+            .map(<[MaterialLine]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// Stamps a live flight's material lines (the shared post-wave
+    /// dispatch-material helper, both peers). `false` on an absent world /
+    /// dead slot.
+    pub fn set_flight_material_lines(
+        &mut self,
+        world: WorldId,
+        flight: FlightId,
+        lines: Vec<MaterialLine>,
+    ) -> bool {
+        self.construction_flights
+            .get_mut(&world)
+            .is_some_and(|f| f.set_material_lines(flight, lines))
+    }
+
+    /// Clears a live flight's material lines (they resolved — abort /
+    /// recall sweep / deposit-back composed), on **both** peers at the
+    /// same replicated position. `false` on an absent world / dead slot.
+    pub fn clear_flight_material_lines(&mut self, world: WorldId, flight: FlightId) -> bool {
+        self.construction_flights
+            .get_mut(&world)
+            .is_some_and(|f| f.clear_material_lines(flight))
+    }
+
+    /// Flips a live `Outbound` flight to `Returning` at an absolute
+    /// wire-carried `return_tick` — the [`ConstructionEvent::DispatchAborted`]
+    /// apply seam (see [`ConstructionFlightArrays::set_returning`]).
+    pub fn set_flight_returning(
+        &mut self,
+        world: WorldId,
+        flight: FlightId,
+        return_tick: Ticks,
+    ) -> bool {
+        self.construction_flights
+            .get_mut(&world)
+            .is_some_and(|f| f.set_returning(flight, return_tick))
+    }
+
+    /// A live flight's ghost back-reference, or `None`.
+    pub fn flight_ghost(&self, world: WorldId, flight: FlightId) -> Option<GhostId> {
+        self.construction_flights.get(&world)?.ghost_id(flight)
+    }
+
+    /// A live flight's dispatch tick, or `None`.
+    pub fn flight_dispatch_tick(&self, world: WorldId, flight: FlightId) -> Option<Ticks> {
+        self.construction_flights.get(&world)?.dispatch_tick(flight)
+    }
+
+    /// A live flight's return tick, or `None`.
+    pub fn flight_return_tick(&self, world: WorldId, flight: FlightId) -> Option<Ticks> {
+        self.construction_flights.get(&world)?.return_tick(flight)
+    }
+
+    /// A live flight's stamped trip energy, or `None`.
+    pub fn flight_reserved_energy(
+        &self,
+        world: WorldId,
+        flight: FlightId,
+    ) -> Option<CompactEnergy> {
+        self.construction_flights
+            .get(&world)?
+            .reserved_energy(flight)
+    }
+
+    /// Resolves a substrate correlation to the live construction flight
+    /// whose material lines own it — the construction half of the
+    /// bounce-log routing partition (misses fall through to the
+    /// logistics `active_flights` lookup). A linear scan over live
+    /// flights' lines, mirroring the logistics react's per-bounce
+    /// `active_flights.values().find(..)` (bounces only occur on a
+    /// mid-window retype, so the scan is cold). A correlation whose
+    /// flight already completed (e.g. a deposit-back re-bouncing at the
+    /// landed flight's return tick) misses here and takes the logistics
+    /// unknown-flight drop — the identical observational `CargoDropped`,
+    /// keyed on the same bounce site.
+    pub fn find_material_flight(
+        &self,
+        correlation: CoreCorrelationId,
+    ) -> Option<(WorldId, FlightId)> {
+        for (world, flights) in self.construction_flights.iter() {
+            for flight in flights.active_flight_ids() {
+                if let Some(lines) = flights.material_lines(flight)
+                    && lines.iter().any(|l| l.correlation == correlation)
+                {
+                    return Some((*world, flight));
+                }
+            }
+        }
+        None
+    }
+
     /// Advances every world's in-flight construction flights against `current`,
     /// run on **both** peers (ungated): flips an `Outbound`
     /// flight to `Returning` once it reaches the ghost
@@ -1400,11 +1795,12 @@ impl ConstructionSubsystem {
     /// * **An `Outbound` flight's ghost segment died** — the drone **turns
     ///   around** ([`ConstructionFlightArrays::turn_around`]; the pool slot
     ///   frees at landing), exactly like a cancel: the destination is gone,
-    ///   the trip resolves by flying home. The turned flights' stamped
-    ///   energies are returned as `(world, energy)` for the **server's**
-    ///   ledger release (mirrors ignore the return value). `Returning`
-    ///   flights with a dead ghost fly on unchanged — completion never reads
-    ///   the ghost.
+    ///   the trip resolves by flying home. Each turned flight is returned
+    ///   as an [`OrphanTurnAround`] so the caller releases the **server**
+    ///   ledger (mirrors' release is a no-op) and resolves the flight's
+    ///   material lines (sweep-or-deposit-back — the recall shape).
+    ///   `Returning` flights with a dead ghost fly on unchanged —
+    ///   completion never reads the ghost.
     /// * **A depot's segment died** — handled by the caller
     ///   (`SpatialSim::reconcile_construction_orphans`) via
     ///   [`Self::remove_depot`], which needs ghost-row access this
@@ -1413,14 +1809,14 @@ impl ConstructionSubsystem {
         &mut self,
         now: Ticks,
         mut segment_live: impl FnMut(SegmentId) -> bool,
-    ) -> Vec<(WorldId, CompactEnergy)> {
+    ) -> Vec<OrphanTurnAround> {
         // Intent orphans: drop dead-segment ghosts from each world's queue.
         for queue in self.build_queue.values_mut() {
             queue.retain(|g| segment_live(g.originating_segment()));
         }
         self.build_queue.retain(|_, q| !q.is_empty());
         // Construction orphans: turn dead-ghost Outbound flights around.
-        let mut released: Vec<(WorldId, CompactEnergy)> = Vec::new();
+        let mut turned: Vec<OrphanTurnAround> = Vec::new();
         for (world, flights) in self.construction_flights.iter_mut() {
             // Index walk (see `advance_flights`): zero-alloc, borrow-conflict-free;
             // `ghost_id()` is `None` for a tombstoned slot.
@@ -1433,12 +1829,47 @@ impl ConstructionSubsystem {
                     && !segment_live(ghost.originating_segment())
                     && let Some(energy) = flights.turn_around(flight, now)
                 {
-                    released.push((*world, energy));
+                    turned.push(OrphanTurnAround {
+                        world: *world,
+                        flight,
+                        energy,
+                    });
                 }
             }
         }
-        released
+        turned
     }
+}
+
+/// Outcome of `SpatialSim::apply_dispatch_material_effects` — the shared
+/// post-wave dispatch-material helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchMaterialOutcome {
+    /// Every bill line reserved + its pickup enqueued; carries the
+    /// per-line correlations (the wire values on a mirror — asserted equal
+    /// to the local lockstep allocation). Empty for a bill-less ghost.
+    Applied(Vec<CoreCorrelationId>),
+    /// The dispatch aborted in place (a checked reserve lost the
+    /// belt race, or the material link/resolution degraded inside the
+    /// dispatch tick): the flight turned around, the ghost fell back to
+    /// `Intent` + the build queue — identically on every peer (the same
+    /// replicated inputs produce the same failure).
+    Aborted,
+}
+
+/// One dead-ghost `Outbound` flight [`ConstructionSubsystem::reconcile_orphans`]
+/// turned around this tick. The flight row stays live (`Returning`; the
+/// pool frees at landing) — the caller reads its `material_lines` off the
+/// arrays to run the recall-shaped material resolution, and releases the
+/// server power ledger by `energy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanTurnAround {
+    /// The flight's world.
+    pub world: WorldId,
+    /// The turned-around flight (still live, now `Returning`).
+    pub flight: FlightId,
+    /// The flight's stamped trip energy (server ledger release).
+    pub energy: CompactEnergy,
 }
 
 /// One construction-flight **arrival** this tick (an `Outbound → Returning`

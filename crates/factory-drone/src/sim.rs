@@ -21,17 +21,17 @@ use factory_core::drone::effect::{
     CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
 };
 use factory_core::drone::station::StationSlotOps;
-use factory_core::drone::{DepositBounce, DroneError, StationInfo};
+use factory_core::drone::{DepositBounce, DroneError, StationConfig, StationInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
-    CommitFailures, CommitResult, ConstructionSpec, DroneCountChange, PendingStationId, Segment,
+    CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
     SegmentMutationBatch, Universe,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
-    StationGeneration, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
-    TransportMode, WorldId, tick_later,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, ScheduledMutationHandle,
+    SegmentId, StationGeneration, StationId, StationRef, StationSlotId, Ticks,
+    TransportCostConfigId, TransportMode, WorldId, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -40,8 +40,8 @@ use crate::cache::SupplierCache;
 use crate::construction::{
     ConstructionArrival, ConstructionCommitRequest, ConstructionDepot, ConstructionEvent,
     ConstructionFlightArrays, ConstructionFlightState, ConstructionOutputs, ConstructionPowerDrain,
-    ConstructionSubsystem, GhostId, GhostState, MIN_CONSTRUCTION_TRAVEL_TICKS,
-    PendingGhostPlacement,
+    ConstructionSubsystem, DispatchMaterialOutcome, GhostId, GhostSpec, GhostState,
+    MIN_CONSTRUCTION_TRAVEL_TICKS, MaterialDepositBack, MaterialLine, PendingGhostPlacement,
 };
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::{CarryHomeRedeposit, DroneNetwork};
@@ -356,6 +356,178 @@ fn compose_delivery_cleanup(flight: &FlightInfo) -> (SegmentId, Ticks, Scheduler
         },
     };
     (segment, delivery_tick, event)
+}
+
+/// Resolves a construction material bill against the depot material
+/// station's typed **demand** slots: line i → the first (lowest-index)
+/// demand slot whose item-type filter equals the line's item, or `None`
+/// if any line has no matching slot. A pure function of the replicated
+/// station config — and config only changes in the pre-tick apply slot,
+/// so the decider's `pre_core` gate and the post-wave material helper
+/// resolve identically within a tick, on every peer. Duplicate bill
+/// items resolve to the same slot (their reservations and withdraws
+/// stack).
+fn resolve_bill_slots(
+    config: &StationConfig,
+    bill: &[(ItemType, u16)],
+) -> Option<Vec<StationSlotId>> {
+    let mut slots = Vec::with_capacity(bill.len());
+    for &(item, _) in bill {
+        let idx = config
+            .slots
+            .iter()
+            .position(|sc| sc.is_demand() && sc.item_type == Some(item))?;
+        slots.push(StationSlotId(idx as u32));
+    }
+    Some(slots)
+}
+
+/// The construction decider's per-ghost **material gate** (server,
+/// `pre_core`, GH #192 P1b): every bill line's resolved demand slot must
+/// cover its `qty` out of boundary `available_to_supply` minus this
+/// scan's `running` same-tick debits (two same-tick dispatches cannot
+/// double-count one slot — the materials analog of the power budget).
+/// Reads boundary state only; the real `reserved_outgoing` lands at the
+/// shared post-wave helper. `false` ⇒ skip the ghost this tick (the
+/// skip-scan never head-of-line-blocks): the depot has no live material
+/// link (dead/reused per the place-time generation claim), a line has no
+/// matching typed demand slot, or a line is short. A passing bill folds
+/// its trial debits into `running`.
+fn construction_material_gate(
+    core: &Universe,
+    depot: &ConstructionDepot,
+    bill: &[(ItemType, u16)],
+    running: &mut BTreeMap<StationSlotId, u32>,
+) -> bool {
+    if bill.is_empty() {
+        return true;
+    }
+    if !depot.has_material_station() {
+        return false;
+    }
+    let station = depot.material_station.local;
+    let Some(seg_arc) = core.segment_arc(depot.material_station.segment) else {
+        return false;
+    };
+    let seg = seg_arc.lock().expect("segment lock poisoned");
+    let arrays = seg.port_state().station_arrays();
+    // Owner identity: live + the depot's place-time generation claim (a
+    // removed/reused link never dispatches a bill-carrying ghost).
+    if !arrays.is_valid(station)
+        || arrays.generation(station.idx()).map(u16::from)
+            != Some(depot.material_station_generation)
+    {
+        return false;
+    }
+    let Some(slots) = arrays
+        .config(station)
+        .and_then(|c| resolve_bill_slots(c, bill))
+    else {
+        return false;
+    };
+    let Some(slot_states) = arrays.station_slots(station) else {
+        return false;
+    };
+    // Trial debits so duplicate items WITHIN one bill stack correctly;
+    // folded into the scan's `running` only when the whole bill passes.
+    let mut trial: BTreeMap<StationSlotId, u32> = BTreeMap::new();
+    for (&(_, qty), &slot) in bill.iter().zip(&slots) {
+        let available = u32::from(slot_states.available_to_supply(slot.idx()).unwrap_or(0));
+        let claimed =
+            running.get(&slot).copied().unwrap_or(0) + trial.get(&slot).copied().unwrap_or(0);
+        if available < claimed + u32::from(qty) {
+            return false;
+        }
+        *trial.entry(slot).or_insert(0) += u32::from(qty);
+    }
+    for (slot, qty) in trial {
+        *running.entry(slot).or_insert(0) += qty;
+    }
+    true
+}
+
+/// The reserve + pickup-enqueue half of the shared post-wave
+/// dispatch-material helper, under **one** material-segment lock:
+/// re-gates the owner identity, re-resolves the bill's slots (config is
+/// tick-stable, so this equals the decider's resolution), applies a
+/// **checked** `reserve_outgoing` per line (live re-check — the wave
+/// between the decider's boundary read and this post-wave step may have
+/// drained the slot; the logistics `reserve_flight_outgoing` belt-race
+/// posture: expected, silent, rolled back), and on success enqueues each
+/// line's pickup `PortWithdraw` keyed `pickup_tick` and returns the
+/// stamped [`MaterialLine`]s. `None` ⇒ nothing was mutated (any partial
+/// reserves were unwound) and the caller aborts the dispatch in place.
+fn reserve_and_enqueue_pickups(
+    core: &Universe,
+    depot: &ConstructionDepot,
+    bill: &[(ItemType, u16)],
+    correlations: &[CoreCorrelationId],
+    pickup_tick: Ticks,
+) -> Option<Vec<MaterialLine>> {
+    let station = depot.material_station.local;
+    let mseg = depot.material_station.segment;
+    let seg_arc = core.segment_arc(mseg)?;
+    let mut seg = seg_arc.lock().expect("segment lock poisoned");
+    let port = seg.port_state_mut();
+    // Owner identity + resolution (immutable reads, scoped).
+    let (generation, slots) = {
+        let arrays = port.station_arrays();
+        let generation = if arrays.is_valid(station) {
+            arrays
+                .generation(station.idx())
+                .filter(|g| u16::from(*g) == depot.material_station_generation)
+        } else {
+            None
+        }?;
+        let slots = arrays
+            .config(station)
+            .and_then(|c| resolve_bill_slots(c, bill))?;
+        (generation, slots)
+    };
+    // Checked reserves, unwound as a unit on the first short line.
+    let mut reserved: Vec<(StationSlotId, u16)> = Vec::with_capacity(bill.len());
+    let arrays = port.station_arrays_mut();
+    for (&(_, qty), &slot) in bill.iter().zip(&slots) {
+        let ok = arrays
+            .station_slots(station)
+            .and_then(|s| s.available_to_supply(slot.idx()))
+            .unwrap_or(0)
+            >= qty
+            && arrays
+                .station_slots_mut(station)
+                .is_some_and(|s| s.reserve_outgoing(slot.idx(), qty));
+        if !ok {
+            for &(pslot, pqty) in &reserved {
+                arrays.release_outgoing_reservation(station, pslot, pqty);
+            }
+            return None;
+        }
+        reserved.push((slot, qty));
+    }
+    // All reserved — enqueue the pickups and stamp the routing lines.
+    let mut lines = Vec::with_capacity(bill.len());
+    for ((&(item, qty), &slot), &correlation) in bill.iter().zip(&slots).zip(correlations) {
+        port.enqueue_effect(
+            pickup_tick,
+            EnqueuedEffect {
+                correlation,
+                effect: CoreEffect::PortWithdraw {
+                    port: CorePort {
+                        segment: mseg,
+                        port: PortId { station, slot },
+                    },
+                    station_generation: generation,
+                    item,
+                    qty,
+                },
+            },
+        );
+        lines.push(MaterialLine { correlation, slot });
+    }
+    // `reserved_outgoing` is client-visible (`StationSlotInfo`) — the
+    // logistics reserve marks the station dirty, so this one does too.
+    seg.mark_stations_dirty_batch(&[station]);
+    Some(lines)
 }
 
 /// Ensures `gens[idx]` is a valid slot by zero-extending the Vec if needed.
@@ -1304,7 +1476,7 @@ impl SpatialSim {
         &mut self,
         world: WorldId,
         segment: SegmentId,
-        spec: ConstructionSpec,
+        spec: GhostSpec,
         coords: GlobalPosition,
     ) {
         if self.is_client_mirror {
@@ -1409,22 +1581,29 @@ impl SpatialSim {
                 .and_then(|w| w.active_power_buffer_charge(depot.power_buffer))
                 .unwrap_or(0);
             let mut power_budget = charge.saturating_sub(reserved);
+            // The material gate's in-scan running debits, per resolved slot:
+            // two same-tick dispatches must not double-count one slot's
+            // boundary availability (the materials analog of `power_budget`).
+            let mut material_running: BTreeMap<StationSlotId, u32> = BTreeMap::new();
             for ghost in self.construction.world_build_queue(world).to_vec() {
                 if available_drones == 0 {
                     break;
                 }
-                // The ghost's build destination — the trip's far endpoint.
-                // Reconcile guarantees a live row for every queued ghost.
-                let coords = self
+                // The ghost's build destination (the trip's far endpoint) +
+                // its material bill. Reconcile guarantees a live row for
+                // every queued ghost.
+                let row = self
                     .segment_spatial
                     .get(&ghost.originating_segment())
                     .and_then(|arc| {
-                        arc.lock()
-                            .expect("spatial lock poisoned")
-                            .ghosts()
-                            .coords(ghost.sequence)
+                        let guard = arc.lock().expect("spatial lock poisoned");
+                        let ghosts = guard.ghosts();
+                        match (ghosts.coords(ghost.sequence), ghosts.spec(ghost.sequence)) {
+                            (Some(coords), Some(spec)) => Some((coords, spec.materials.clone())),
+                            _ => None,
+                        }
                     });
-                let Some(dest) = coords else {
+                let Some((dest, materials)) = row else {
                     debug_assert!(
                         false,
                         "queued ghost {ghost:?} must have a live row — reconcile drops \
@@ -1443,6 +1622,14 @@ impl SpatialSim {
                 if cost.energy_cost > power_budget {
                     // Not affordable this tick — skip; the buffer keeps
                     // charging, the ghost stays queued in order.
+                    continue;
+                }
+                if !construction_material_gate(core, &depot, &materials, &mut material_running) {
+                    // The bill is not coverable this tick (or the depot has
+                    // no live material link / a line has no matching typed
+                    // demand slot) — skip, never head-of-line-block; the
+                    // ghost stays queued in order and re-gates as the
+                    // station restocks or the link/config changes.
                     continue;
                 }
                 let travel = cost.travel_ticks.max(MIN_CONSTRUCTION_TRAVEL_TICKS);
@@ -1485,6 +1672,12 @@ impl SpatialSim {
                         dispatch_tick: current,
                         arrival_tick: arrival,
                         return_tick,
+                        // Stamped by the post_core dispatch-material step
+                        // (correlations are allocated post-wave, where both
+                        // peers advance the hashed request-id counter at the
+                        // same position) — empty until then, and for a
+                        // bill-less ghost.
+                        material_correlations: Vec::new(),
                     },
                 );
             }
@@ -1572,7 +1765,10 @@ impl SpatialSim {
                     ghost_id: ghost,
                     world,
                     target_segment,
-                    spec,
+                    // The commit carries the born-config Add target only —
+                    // the bill was consumed at pickup (the kit is aboard);
+                    // the Add never touches the depot station.
+                    spec: spec.target,
                 });
         }
     }
@@ -1603,12 +1799,43 @@ impl SpatialSim {
         // Pass 2 — ghost-segment death: queued ghosts drop out of the build
         // queue; a dead ghost's `Outbound` flight turns around (its pool slot
         // frees at landing). Released stamps settle the server ledger
-        // (mirrors carry an empty ledger; the release is a no-op there).
-        let released = self
+        // (mirrors carry an empty ledger; the release is a no-op there), and
+        // each turned flight's material lines resolve through the shared
+        // recall shape: still-pending pickups sweep spec-free (slot + qty
+        // ride the swept withdraw entries); an aboard kit needs the bill —
+        // gone here by definition (the ghost row died with its segment), the
+        // asserted segment-lifecycle corner (GH #204) inside
+        // `resolve_recalled_flight_materials`.
+        let turned = self
             .construction
             .reconcile_orphans(now, |seg| core.world_for_segment(seg).is_some());
-        for (world, energy) in released {
-            self.release_construction_power(world, energy);
+        for t in turned {
+            self.release_construction_power(t.world, t.energy);
+            let lines = self.construction.flight_material_lines(t.world, t.flight);
+            if lines.is_empty() {
+                continue;
+            }
+            let bill = self
+                .construction
+                .flight_ghost(t.world, t.flight)
+                .and_then(|g| self.ghost_materials(g));
+            let return_tick = self
+                .construction
+                .flight_return_tick(t.world, t.flight)
+                .unwrap_or(now);
+            if let Some(depot) = self.construction.world_depot(t.world) {
+                self.resolve_recalled_flight_materials(
+                    core,
+                    t.world,
+                    bill.as_deref(),
+                    &lines,
+                    &depot,
+                    now,
+                    return_tick,
+                );
+            }
+            self.construction
+                .clear_flight_material_lines(t.world, t.flight);
         }
     }
 
@@ -1622,14 +1849,40 @@ impl SpatialSim {
     /// pure function of replicated state ⇒ byte-identical on every peer.
     /// Returns `false` if the world has no depot.
     pub(crate) fn teardown_depot(&mut self, core: &Universe, world: WorldId) -> bool {
-        let Some((_depot, orphans)) = self.construction.remove_depot(world) else {
+        let Some((depot, orphans)) = self.construction.remove_depot(world) else {
             return false;
         };
+        let now = core.current_tick();
         for orphan in orphans {
             if orphan.state != ConstructionFlightState::Outbound {
+                // A `Returning` orphan's trip already resolved (energy
+                // drained or released; material lines cleared at its own
+                // abort/recall — any already-enqueued deposit-backs ride
+                // the effect queue independently of the depot).
                 continue;
             }
             self.release_construction_power(world, orphan.reserved_energy);
+            // Material resolution (the recall shape): sweep still-pending
+            // pickups, or deposit the aboard kit back at the material
+            // station — which outlives the depot (the depot only LINKS an
+            // embedder-created station). The flight row is already dropped
+            // with the depot, so the would-be return is recomputed from the
+            // orphan's dispatch stamp (the same symmetric flip a live
+            // turn-around applies).
+            if !orphan.material_lines.is_empty() {
+                let elapsed = now.wrapping_sub(orphan.dispatch_tick);
+                let return_tick = now.wrapping_add(elapsed);
+                let bill = self.ghost_materials(orphan.ghost);
+                self.resolve_recalled_flight_materials(
+                    core,
+                    world,
+                    bill.as_deref(),
+                    &orphan.material_lines,
+                    &depot,
+                    now,
+                    return_tick,
+                );
+            }
             // Requeue the ghost iff its row is still live (its own segment
             // may have died in the same reconcile window).
             let ghost = orphan.ghost;
@@ -1713,7 +1966,7 @@ impl SpatialSim {
         &mut self,
         ghost_id: GhostId,
         world: WorldId,
-        spec: ConstructionSpec,
+        spec: GhostSpec,
         coords: GlobalPosition,
         target_segment: SegmentId,
     ) {
@@ -1800,7 +2053,7 @@ impl SpatialSim {
         &mut self,
         world: WorldId,
         segment: SegmentId,
-        spec: ConstructionSpec,
+        spec: GhostSpec,
         coords: GlobalPosition,
     ) -> (GhostId, u16) {
         let (sequence, generation) = {
@@ -1879,14 +2132,637 @@ impl SpatialSim {
             self.ghost_flight_is_outbound(core, ghost_id, flight),
             "recall_ghost_flight requires an Outbound flight building this ghost"
         );
-        if let Some(world) = core.world_for_segment(ghost_id.originating_segment())
-            && let Some(energy) = self
-                .construction
-                .turn_around(world, flight, core.current_tick())
-        {
-            self.release_construction_power(world, energy);
+        if let Some(world) = core.world_for_segment(ghost_id.originating_segment()) {
+            let now = core.current_tick();
+            // Read the material routing + the bill BEFORE the ghost row is
+            // torn down below (the bill's home is the row).
+            let lines = self.construction.flight_material_lines(world, flight);
+            if let Some(energy) = self.construction.turn_around(world, flight, now) {
+                self.release_construction_power(world, energy);
+            }
+            if !lines.is_empty() {
+                // The D5 cancel sweep + binary aboard-gate, at the
+                // replicated `CancelGhost` apply slot (identical pre-tick
+                // position on every peer): sweep still-pending pickups +
+                // release their reservations, or deposit the aboard kit
+                // back keyed off the just-flipped return tick.
+                let bill = self.ghost_materials(ghost_id);
+                let return_tick = self
+                    .construction
+                    .flight_return_tick(world, flight)
+                    .unwrap_or(now);
+                if let Some(depot) = self.construction.world_depot(world) {
+                    self.resolve_recalled_flight_materials(
+                        core,
+                        world,
+                        bill.as_deref(),
+                        &lines,
+                        &depot,
+                        now,
+                        return_tick,
+                    );
+                } else {
+                    debug_assert!(
+                        false,
+                        "recalled flight in world {world:?} with no depot — a depot \
+                         teardown drops its flights"
+                    );
+                }
+                self.construction.clear_flight_material_lines(world, flight);
+            }
         }
         self.remove_ghost(core, ghost_id);
+    }
+
+    /// Applies one dispatched flight's **material side effects** at the
+    /// shared post-wave position (GH #192 P1b, the wave-position rule's
+    /// material row): the server in its `post_core` dispatch-material step
+    /// (`run_dispatch_material_effects`, private), every client mirror at
+    /// its construction-event ingest (post-run) — so the core-state
+    /// effects (`reserved_outgoing`, the hashed request-id counter, the
+    /// pickup enqueues) land at the same wave-relative position on every
+    /// peer and the boundary hash converges.
+    ///
+    /// Per bill line (the ghost spec's `materials`, replicated): allocate
+    /// the line's correlation from the material segment's request-id
+    /// counter (hashed state — both peers advance it here, after this
+    /// tick's demand-gen), checked-`reserve_outgoing` the resolved demand
+    /// slot, enqueue the pickup `PortWithdraw` keyed `dispatch_tick + 1`
+    /// (the reservation is boundary-visible for exactly the one boundary
+    /// between this step and the wave-head pickup), and stamp the
+    /// flight row's [`MaterialLine`]s. Bill-less ghosts return
+    /// `Ok(empty)` untouched (the P1a shape).
+    ///
+    /// `wire_correlations` is `None` on the server (allocate + stamp the
+    /// values into the pending `GhostDispatched` broadcast) and
+    /// `Some(event values)` on a mirror — the wire is authoritative and
+    /// the identical local allocation is debug-asserted against it (the
+    /// ghost free-list cross-check pattern; the local allocation itself
+    /// is what keeps the hashed counter in lockstep).
+    ///
+    /// [`DispatchMaterialOutcome::Aborted`] ⇒ the dispatch **aborted in
+    /// place**: a line's checked
+    /// reserve failed (the wave between the decider's boundary read and
+    /// this step drained the slot — the logistics belt-race posture) or
+    /// the material link/resolution degraded inside the dispatch tick.
+    /// Wire-event-free (every peer recomputes the identical failure from
+    /// replicated state at this same position): partial reserves unwind,
+    /// the flight turns around at `dispatch_tick` (elapsed 0 ⇒ it lands
+    /// at the next both-peers advance), the server ledger releases, and
+    /// the ghost falls back to `Intent` + the build queue. Nothing was
+    /// enqueued ⇒ no bounce, no deposit-back.
+    pub fn apply_dispatch_material_effects(
+        &mut self,
+        core: &Universe,
+        world: WorldId,
+        ghost_id: GhostId,
+        flight: FlightId,
+        dispatch_tick: Ticks,
+        wire_correlations: Option<&[CoreCorrelationId]>,
+    ) -> DispatchMaterialOutcome {
+        let materials = self.ghost_materials(ghost_id).unwrap_or_default();
+        if materials.is_empty() {
+            debug_assert!(
+                wire_correlations.is_none_or(<[CoreCorrelationId]>::is_empty),
+                "bill-less dispatch carried wire correlations"
+            );
+            return DispatchMaterialOutcome::Applied(Vec::new());
+        }
+        let Some(depot) = self.construction.world_depot(world) else {
+            debug_assert!(
+                false,
+                "dispatched flight's world {world:?} lost its depot mid-tick"
+            );
+            self.abort_dispatch_at_material_step(world, ghost_id, flight, dispatch_tick);
+            return DispatchMaterialOutcome::Aborted;
+        };
+        // (1) Allocate the per-line correlations — BOTH peers advance the
+        // hashed per-segment counter at this same post-wave position
+        // (after this tick's demand-gen on every peer), so it stays in
+        // lockstep. Allocated before the reserve attempt: an aborting
+        // dispatch wastes its ids identically on every peer (monotonic,
+        // never reused — the RequestId contract).
+        let mseg = depot.material_station.segment;
+        let mut correlations: Vec<CoreCorrelationId> = Vec::with_capacity(materials.len());
+        {
+            let Some(arc) = self.segment_spatial.get(&mseg) else {
+                // `segment_spatial` reconciles lockstep with core's segment
+                // set, and a bill-carrying dispatch passed the gate against
+                // a live material segment this tick.
+                debug_assert!(false, "material segment {mseg:?} has no spatial state");
+                self.abort_dispatch_at_material_step(world, ghost_id, flight, dispatch_tick);
+                return DispatchMaterialOutcome::Aborted;
+            };
+            let mut spatial = arc.lock().expect("spatial lock poisoned");
+            for _ in 0..materials.len() {
+                correlations.push(spatial.next_request_id());
+            }
+        }
+        // (2) Reserve + enqueue under one material-segment lock.
+        let pickup_tick = dispatch_tick.wrapping_add(1);
+        let Some(lines) =
+            reserve_and_enqueue_pickups(core, &depot, &materials, &correlations, pickup_tick)
+        else {
+            self.abort_dispatch_at_material_step(world, ghost_id, flight, dispatch_tick);
+            return DispatchMaterialOutcome::Aborted;
+        };
+        // (3) Adopt the wire values (mirror) — authoritative per the
+        // FlightInfo.request_id pattern; the local allocation above is the
+        // lockstep counter advance and must match them exactly.
+        if let Some(wire) = wire_correlations {
+            debug_assert_eq!(
+                correlations.as_slice(),
+                wire,
+                "mirror-allocated material correlations diverged from the wire — \
+                 the hashed request-id counter desynced"
+            );
+            correlations = wire.to_vec();
+        }
+        // (4) Stamp the flight row (hashed; converges at this boundary on
+        // every peer running this same step).
+        let stamped = self
+            .construction
+            .set_flight_material_lines(world, flight, lines);
+        debug_assert!(
+            stamped,
+            "dispatched flight row must be live at the material step"
+        );
+        DispatchMaterialOutcome::Applied(correlations)
+    }
+
+    /// Aborts a just-dispatched flight at the material step (see
+    /// [`Self::apply_dispatch_material_effects`]'s `Err` contract): the
+    /// flight turns around at `dispatch_tick` (the symmetric Option C
+    /// flip with zero elapsed — it lands at the next both-peers advance),
+    /// the server ledger releases the never-drained trip energy, and the
+    /// ghost falls back to `Intent` + the build queue. Wire-event-free:
+    /// every peer computes the identical abort from replicated state at
+    /// the same post-wave position.
+    fn abort_dispatch_at_material_step(
+        &mut self,
+        world: WorldId,
+        ghost_id: GhostId,
+        flight: FlightId,
+        dispatch_tick: Ticks,
+    ) {
+        if let Some(energy) = self.construction.turn_around(world, flight, dispatch_tick) {
+            self.release_construction_power(world, energy);
+        } else {
+            debug_assert!(
+                false,
+                "material-step abort on a non-Outbound flight {flight:?}"
+            );
+        }
+        let requeued = self
+            .segment_spatial
+            .get(&ghost_id.originating_segment())
+            .map(|arc| {
+                arc.lock()
+                    .expect("spatial lock poisoned")
+                    .ghosts_mut()
+                    .set_state(ghost_id.sequence, GhostState::Intent)
+            })
+            .unwrap_or(false);
+        if requeued {
+            self.construction.enqueue_build(world, ghost_id);
+        } else {
+            debug_assert!(
+                false,
+                "material-step abort on a dead ghost row {ghost_id:?}"
+            );
+        }
+    }
+
+    /// The server's `post_core` **dispatch-material step** — the server
+    /// half of the shared post-wave position (the client half is the
+    /// construction-event ingest): applies the material side effects for
+    /// THIS tick's dispatches and stamps the allocated correlations into
+    /// the pending `GhostDispatched` events the bridge broadcasts.
+    ///
+    /// Position is load-bearing: after the logistics reacts (a
+    /// same-bucket pickup enqueues after a #200 redirect — every mirror
+    /// replays that order via its pre-run drone ingest / post-run
+    /// construction ingest split) and before the construction
+    /// pickup-bounce react (same-bucket deposit-backs land after
+    /// pickups, the client's `GhostDispatched`-then-`DispatchAborted`
+    /// event order).
+    fn run_dispatch_material_effects(&mut self, core: &Universe) {
+        debug_assert!(!self.is_client_mirror, "server-only post_core step");
+        for i in 0..self.last_construction_outputs.dispatches.len() {
+            let (ghost_id, world, flight, dispatch_tick) =
+                match &self.last_construction_outputs.dispatches[i] {
+                    ConstructionEvent::GhostDispatched {
+                        ghost_id,
+                        world,
+                        flight,
+                        dispatch_tick,
+                        ..
+                    } => (*ghost_id, *world, *flight, *dispatch_tick),
+                    _ => {
+                        debug_assert!(false, "dispatches holds only GhostDispatched events");
+                        continue;
+                    }
+                };
+            if let DispatchMaterialOutcome::Applied(correlations) = self
+                .apply_dispatch_material_effects(core, world, ghost_id, flight, dispatch_tick, None)
+                && !correlations.is_empty()
+                && let ConstructionEvent::GhostDispatched {
+                    material_correlations,
+                    ..
+                } = &mut self.last_construction_outputs.dispatches[i]
+            {
+                *material_correlations = correlations;
+            }
+            // On Aborted the event keeps its empty correlations: the abort
+            // was computed from replicated state, and every mirror's ingest
+            // recomputes the identical abort from the same inputs.
+        }
+    }
+
+    /// Server-authoritative reaction to this tick's **construction pickup
+    /// bounces** (the construction-routed partition of the wave-head
+    /// withdraw-bounce log): a bounced pickup means the resolved depot
+    /// slot was re-typed inside the one-tick reserve→pickup window — core
+    /// released the line's reservation and debited nothing. The dispatch
+    /// **aborts**: compose a self-contained
+    /// [`ConstructionEvent::DispatchAborted`] (flip `Returning` at the
+    /// symmetric return, ghost falls back to `Intent`, deposit-backs for
+    /// exactly the **debited** lines keyed
+    /// `tick_later(return, now + 1)`), apply it locally through the SAME
+    /// path every mirror's ingest uses ([`Self::apply_dispatch_aborted`]),
+    /// and stage it for the bridge broadcast.
+    ///
+    /// Bounces arrive in worker-grab order — sorted by correlation before
+    /// any hashed-state touch (the standing determinism rule); a
+    /// multi-line kit bouncing several lines in one drain aborts once
+    /// (lines grouped per flight). Deposit-backs are gated on the owner
+    /// identity (the #202 aboard-gate): material station alive per the
+    /// depot's place-time claim → recover; gone/reused → the
+    /// observational `CargoDropped` (merged + re-sorted into this tick's
+    /// wire vector; the logistics react already assigned it).
+    fn react_to_construction_pickup_bounces(
+        &mut self,
+        core: &Universe,
+        current_tick: Ticks,
+        bounces: Vec<CoreCorrelationId>,
+    ) {
+        if bounces.is_empty() {
+            return;
+        }
+        let mut sorted = bounces;
+        sorted.sort_unstable();
+        // Group by owning flight, preserving first-bounced-correlation
+        // order (deterministic — the vec was just sorted).
+        let mut per_flight: Vec<((WorldId, FlightId), Vec<CoreCorrelationId>)> = Vec::new();
+        for correlation in sorted {
+            let Some(key) = self.construction.find_material_flight(correlation) else {
+                debug_assert!(
+                    false,
+                    "construction-routed pickup bounce {correlation:?} lost its flight — \
+                     the partition matched it this same pass"
+                );
+                continue;
+            };
+            match per_flight.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => v.push(correlation),
+                None => per_flight.push((key, vec![correlation])),
+            }
+        }
+        let mut drops: Vec<CargoDropped> = Vec::new();
+        for ((world, flight), bounced) in per_flight {
+            let (Some(ghost_id), Some(dispatch_tick)) = (
+                self.construction.flight_ghost(world, flight),
+                self.construction.flight_dispatch_tick(world, flight),
+            ) else {
+                debug_assert!(false, "bounced pickup's flight {flight:?} has no live row");
+                continue;
+            };
+            let lines = self.construction.flight_material_lines(world, flight);
+            let materials = self.ghost_materials(ghost_id).unwrap_or_default();
+            debug_assert_eq!(
+                lines.len(),
+                materials.len(),
+                "flight lines out of step with the ghost bill — the D6 gate pins them"
+            );
+            let Some(depot) = self.construction.world_depot(world) else {
+                debug_assert!(false, "bounced pickup in world {world:?} with no depot");
+                continue;
+            };
+            // The abort's turn-around timing (absolute on the wire so the
+            // apply is clock-free on every peer): at the pickup tick,
+            // elapsed == 1 ⇒ return == now + 1 — and the min-2 travel leg
+            // guarantees the flight is still Outbound here (arrival is
+            // strictly after the pickup).
+            let elapsed = current_tick.wrapping_sub(dispatch_tick);
+            let return_tick = current_tick.wrapping_add(elapsed);
+            let deposit_at_tick = tick_later(return_tick, current_tick.wrapping_add(1));
+            let mseg = depot.material_station.segment;
+            let mstation = depot.material_station.local;
+            // Owner-identity gate for the debited lines (the #202
+            // aboard-gate discipline).
+            let live_generation = core
+                .segment_arc(mseg)
+                .and_then(|arc| {
+                    let seg = arc.lock().expect("segment lock poisoned");
+                    let arrays = seg.port_state().station_arrays();
+                    if arrays.is_valid(mstation) {
+                        arrays.generation(mstation.idx())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|g| u16::from(*g) == depot.material_station_generation);
+            let mut deposit_backs: Vec<MaterialDepositBack> = Vec::new();
+            for (line, &(item, qty)) in lines.iter().zip(&materials) {
+                if bounced.contains(&line.correlation) {
+                    continue; // bounced ⇒ consumed nothing to give back
+                }
+                match live_generation {
+                    Some(_) => deposit_backs.push(MaterialDepositBack {
+                        correlation: line.correlation,
+                        slot: line.slot,
+                        item,
+                        qty,
+                    }),
+                    None => drops.push(CargoDropped {
+                        correlation: line.correlation,
+                        world,
+                        station: depot.material_station,
+                        item,
+                        qty,
+                    }),
+                }
+            }
+            let event = ConstructionEvent::DispatchAborted {
+                ghost_id,
+                world,
+                flight,
+                return_tick,
+                material_segment: mseg,
+                material_station: mstation,
+                // Unread at apply when `deposit_backs` is empty (the
+                // owner-gone arm) — carry the zero stamp then.
+                material_station_generation: live_generation.unwrap_or_default(),
+                deposit_at_tick,
+                deposit_backs,
+            };
+            // Apply locally through the SAME path every mirror's ingest
+            // uses, then stage for the bridge broadcast (the #200
+            // sweep-locally-then-broadcast pattern).
+            self.apply_dispatch_aborted(core, &event);
+            self.last_construction_outputs.aborts.push(event);
+        }
+        if !drops.is_empty() {
+            // The logistics deposit-bounce react already assigned this
+            // tick's sorted `last_cargo_dropped` — merge and re-sort
+            // (observational; determinism only needs a reproducible order).
+            self.last_cargo_dropped.append(&mut drops);
+            self.last_cargo_dropped.sort_by_key(|d| d.correlation);
+        }
+    }
+
+    /// Applies a replicated [`ConstructionEvent::DispatchAborted`] — the
+    /// single apply path shared by the server's pickup-bounce react (its
+    /// local apply at compose) and every client mirror's construction
+    /// ingest, so the hashed effects land identically on all peers:
+    /// flight → `Returning` at the absolute wire `return_tick` (pool
+    /// frees at landing), ledger release (mirror no-op), routing lines
+    /// cleared, ghost → `Intent` + build queue, and the debited lines'
+    /// deposit-back `PortDeposit`s enqueued at the wire
+    /// `deposit_at_tick`. Clock-free: every tick field is carried.
+    pub fn apply_dispatch_aborted(&mut self, core: &Universe, event: &ConstructionEvent) {
+        let ConstructionEvent::DispatchAborted {
+            ghost_id,
+            world,
+            flight,
+            return_tick,
+            material_segment,
+            material_station,
+            material_station_generation,
+            deposit_at_tick,
+            deposit_backs,
+        } = event
+        else {
+            debug_assert!(
+                false,
+                "apply_dispatch_aborted requires a DispatchAborted event"
+            );
+            return;
+        };
+        let flipped = self
+            .construction
+            .set_flight_returning(*world, *flight, *return_tick);
+        debug_assert!(
+            flipped,
+            "DispatchAborted on a non-Outbound flight {flight:?}"
+        );
+        // The trip's stamped energy was reserved but never drained (the
+        // drain fires only at a true arrival) — release the server ledger
+        // (a mirror's ledger is empty; uniform no-op).
+        if let Some(energy) = self.construction.flight_reserved_energy(*world, *flight) {
+            self.release_construction_power(*world, energy);
+        }
+        self.construction
+            .clear_flight_material_lines(*world, *flight);
+        // Ghost falls back to Intent + the queue (ascending order via the
+        // binary-search insert). The row is live: an abort fires at the
+        // pickup tick, strictly before arrival (min-2 leg), and a same-tick
+        // ghost teardown (cancel / segment death, both pre-wave) would have
+        // swept the pickups before they could bounce.
+        let requeued = self
+            .segment_spatial
+            .get(&ghost_id.originating_segment())
+            .map(|arc| {
+                arc.lock()
+                    .expect("spatial lock poisoned")
+                    .ghosts_mut()
+                    .set_state(ghost_id.sequence, GhostState::Intent)
+            })
+            .unwrap_or(false);
+        if requeued {
+            self.construction.enqueue_build(*world, *ghost_id);
+        } else {
+            debug_assert!(false, "DispatchAborted ghost {ghost_id:?} has no live row");
+        }
+        if !deposit_backs.is_empty()
+            && let Some(seg_arc) = core.segment_arc(*material_segment)
+        {
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            let port = seg.port_state_mut();
+            for db in deposit_backs {
+                port.enqueue_effect(
+                    *deposit_at_tick,
+                    EnqueuedEffect {
+                        correlation: db.correlation,
+                        effect: CoreEffect::PortDeposit {
+                            port: CorePort {
+                                segment: *material_segment,
+                                port: PortId {
+                                    station: *material_station,
+                                    slot: db.slot,
+                                },
+                            },
+                            station_generation: *material_station_generation,
+                            item: db.item,
+                            qty: db.qty,
+                        },
+                    },
+                );
+            }
+        }
+    }
+
+    /// Resolves a recalled `Outbound` flight's material state — the D5
+    /// **cancel sweep + binary aboard-gate**, shared by all three
+    /// recall-shaped positions (each a replicated, identical-on-every-peer
+    /// slot): the `CancelGhost` apply ([`Self::recall_ghost_flight`]), the
+    /// dead-ghost orphan turn-around
+    /// ([`Self::reconcile_construction_orphans`]), and the depot teardown
+    /// ([`Self::teardown_depot`]).
+    ///
+    /// The gate is **binary** because all of a flight's pickups share the
+    /// single tick `dispatch + 1` and any pickup bounce flipped the
+    /// flight `Returning` at that tick's `post_core` (this path only runs
+    /// for a still-`Outbound` recall): the pickups are **all-pending XOR
+    /// all-debited**, decided by one `has_pending_effect` peek over
+    /// replicated state.
+    ///
+    /// * **All-pending** (the recall beat the pickup — including the
+    ///   cancel-at-pickup-tick race, where the pre-wave apply slot beats
+    ///   the wave-head drain): sweep every line's queued `PortWithdraw`
+    ///   and release its reservation **from the swept entry itself**
+    ///   (`(slot, qty)` ride the effect — the cancel-lane
+    ///   release-from-swept discipline; no bill read). No deposit-back.
+    /// * **All-debited** (the kit is aboard): enqueue the full bill back
+    ///   at the exact slots the pickup debited, keyed
+    ///   `tick_later(return_tick, now + 1)`, gated on the owner identity
+    ///   (the #202 aboard-gate): material station alive per the depot's
+    ///   place-time claim → deposit-backs (a since-retyped slot
+    ///   re-bounces them into the one-hop observational drop); gone /
+    ///   reused → the server stages per-line `CargoDropped` instead
+    ///   (never donate the kit to an unrelated occupant). Reading the
+    ///   bill requires the ghost's spec: `bill: None` (the ghost row died
+    ///   with its segment while the kit is aboard) is ruled out by the
+    ///   segment-lifecycle contract (GH #204) — loud in debug, a
+    ///   deterministic skip in release (conservation holds; the debited
+    ///   items have no readable identity to deposit or report).
+    // The args mirror the recall context one-for-one (world / bill /
+    // routing lines / depot link / the two recall ticks); grouping them
+    // into an ad-hoc struct would obscure the three call sites without
+    // aiding any of them.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_recalled_flight_materials(
+        &mut self,
+        core: &Universe,
+        world: WorldId,
+        bill: Option<&[(ItemType, u16)]>,
+        lines: &[MaterialLine],
+        depot: &ConstructionDepot,
+        now: Ticks,
+        return_tick: Ticks,
+    ) {
+        if lines.is_empty() {
+            return;
+        }
+        let mseg = depot.material_station.segment;
+        let mstation = depot.material_station.local;
+        let Some(seg_arc) = core.segment_arc(mseg) else {
+            // The material segment itself is gone (removed with its world)
+            // — every queued effect died with it; nothing to sweep or
+            // deposit.
+            return;
+        };
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
+        let port = seg.port_state_mut();
+        let pending = port.has_pending_effect(lines[0].correlation, &[EffectKind::Withdraw]);
+        debug_assert!(
+            lines.iter().all(
+                |l| port.has_pending_effect(l.correlation, &[EffectKind::Withdraw]) == pending
+            ),
+            "pickup pendings torn across one flight's lines — the single-pickup-tick \
+             invariant broke"
+        );
+        if pending {
+            let mut swept_reservations: Vec<(StationSlotId, u16)> = Vec::new();
+            for line in lines {
+                for ee in port.sweep_effects(line.correlation, &[EffectKind::Withdraw]) {
+                    if let CoreEffect::PortWithdraw { port: p, qty, .. } = ee.effect {
+                        swept_reservations.push((p.port.slot, qty));
+                    }
+                }
+            }
+            let arrays = port.station_arrays_mut();
+            for &(slot, qty) in &swept_reservations {
+                arrays.release_outgoing_reservation(mstation, slot, qty);
+            }
+            if !swept_reservations.is_empty() {
+                seg.mark_stations_dirty_batch(&[mstation]);
+            }
+            return;
+        }
+        // Kit aboard — all lines debited.
+        let Some(bill) = bill.filter(|b| b.len() == lines.len()) else {
+            debug_assert!(
+                false,
+                "recalled construction kit aboard with an unreadable bill (the ghost row \
+                 died with its segment) — the segment-lifecycle contract (GH #204) rules \
+                 this out; skipping deterministically"
+            );
+            return;
+        };
+        let live_generation = {
+            let arrays = port.station_arrays();
+            if arrays.is_valid(mstation) {
+                arrays.generation(mstation.idx())
+            } else {
+                None
+            }
+        }
+        .filter(|g| u16::from(*g) == depot.material_station_generation);
+        match live_generation {
+            Some(generation) => {
+                let at_tick = tick_later(return_tick, now.wrapping_add(1));
+                for (line, &(item, qty)) in lines.iter().zip(bill) {
+                    port.enqueue_effect(
+                        at_tick,
+                        EnqueuedEffect {
+                            correlation: line.correlation,
+                            effect: CoreEffect::PortDeposit {
+                                port: CorePort {
+                                    segment: mseg,
+                                    port: PortId {
+                                        station: mstation,
+                                        slot: line.slot,
+                                    },
+                                },
+                                station_generation: generation,
+                                item,
+                                qty,
+                            },
+                        },
+                    );
+                }
+            }
+            None => {
+                // Owner gone/reused while the kit is aboard — notify,
+                // never donate (#202). Server-only observational staging;
+                // the react drains + sorts it into this tick's
+                // `cargo_dropped` wire vector (the pre-tick cancel apply
+                // and the pre_core reconcile both precede this tick's
+                // react).
+                if !self.is_client_mirror {
+                    for (line, &(item, qty)) in lines.iter().zip(bill) {
+                        self.pending_cargo_dropped.push(CargoDropped {
+                            correlation: line.correlation,
+                            world,
+                            station: depot.material_station,
+                            item,
+                            qty,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Reads a placed ghost's `(slot generation, lifecycle state)` for apply-
@@ -1915,6 +2791,21 @@ impl SpatialSim {
         ))
     }
 
+    /// A placed ghost's material bill (cloned from the replicated spec),
+    /// or `None` if the originating segment is absent or the slot is
+    /// dead. Read by the D6 bill-equality configure gate
+    /// ([`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch))
+    /// and the recall-shaped material resolution (deposit-back
+    /// composition) — replicated + hashed, so identical on every peer.
+    pub fn ghost_materials(&self, ghost_id: GhostId) -> Option<Vec<(ItemType, u16)>> {
+        let arc = self.segment_spatial.get(&ghost_id.originating_segment())?;
+        let guard = arc.lock().expect("spatial lock poisoned");
+        guard
+            .ghosts()
+            .spec(ghost_id.sequence)
+            .map(|spec| spec.materials.clone())
+    }
+
     /// True iff `ghost_id` is a `Construction { flight }` ghost whose flight is
     /// still `Outbound` and builds exactly this ghost (the `ghost_ids` ABA
     /// back-ref) — the relaxed config-/cancel-lockout predicate, read
@@ -1940,16 +2831,18 @@ impl SpatialSim {
             })
     }
 
-    /// Whole-spec replace of a placed ghost's born-config target
-    /// (`ConfigureGhost`): replaces the `GhostArrays` `specs` column for
+    /// Whole-spec replace of a placed ghost's born-config payload
+    /// (`ConfigureGhost`) — target + material bill atomically: replaces the
+    /// `GhostArrays` `specs` column for
     /// `ghost_id`. Called by the shared
     /// [`apply_wire_ghost_batch`](crate::mutation::apply_wire_ghost_batch) on
     /// **both** server and client at a configure's `apply_at_tick` — the same
     /// op on both sides at the same tick, so the row stays lockstep. The
     /// caller has already validated the ref (live slot + ABA generation +
-    /// segment-in-world) and the `Intent` config-lockout. Returns `true` if a
+    /// segment-in-world), the relaxed config-lockout, and the D6
+    /// bill-equality gate for a dispatched ghost. Returns `true` if a
     /// live row was reconfigured. No-op if the originating segment is absent.
-    pub fn reconfigure_ghost(&mut self, ghost_id: GhostId, spec: ConstructionSpec) -> bool {
+    pub fn reconfigure_ghost(&mut self, ghost_id: GhostId, spec: GhostSpec) -> bool {
         self.segment_spatial
             .get(&ghost_id.originating_segment())
             .map(|arc| {
@@ -3226,11 +4119,16 @@ impl SpatialSim {
             let Some((demander_seg, demander_station, deliver_tick)) = demander else {
                 // A withdraw bounce fires at pickup, well before the flight's
                 // return — so the flight is always live in `active_flights`.
-                // Defensive: if it is somehow gone, the paired deposit would
-                // phantom; loud in debug, skip in release.
+                // The post_core partition already routed construction-owned
+                // correlations to their own react, so reaching here means the
+                // bounce is unknown to BOTH consumers. Defensive: if it is
+                // somehow flightless, the paired deposit would phantom; loud
+                // in debug, skip in release.
                 debug_assert!(
                     false,
-                    "withdraw bounce correlation {correlation:?} has no active flight"
+                    "withdraw bounce correlation {correlation:?} has no active flight \
+                     (unknown to both the logistics registry and the construction \
+                     material lines)"
                 );
                 continue;
             };
@@ -7736,18 +8634,47 @@ impl crate::composition::Addon for SpatialSim {
         // A mirror never reaches here (`collect_bounces == false` left the
         // sink empty); it applies the wire op in its drone-outputs ingest.
         if collect_bounces {
-            // Always call (it ASSIGNS the per-tick scratch buffers, like
-            // `last_construction_outputs`), so they hold only this tick's
-            // decisions — empty on a no-bounce tick — and never cross a
-            // tick boundary even if the server skipped a drain.
+            // Partition the withdraw-bounce log by ownership BEFORE the
+            // logistics `active_flights` lookup (GH #192 P1b): a
+            // correlation owned by a live construction flight's material
+            // lines is a **pickup bounce** (construction react below);
+            // everything else falls through to logistics unchanged, whose
+            // unknown-flight assert therefore now means unknown-to-BOTH
+            // consumers. The deposit-bounce log needs no partition: a
+            // construction deposit-back re-bounce's lines were cleared at
+            // its compose, so it takes the logistics unknown-flight arm —
+            // the identical one-hop observational `CargoDropped`, keyed on
+            // the same (material-station) bounce site.
+            let withdraw_bounces = withdraw_bounce_sink
+                .into_inner()
+                .expect("withdraw bounce sink poisoned");
+            let (construction_pickup_bounces, logistics_withdraw_bounces): (Vec<_>, Vec<_>) =
+                withdraw_bounces
+                    .into_iter()
+                    .partition(|c| self.construction.find_material_flight(*c).is_some());
+            // Always call the reacts (they ASSIGN the per-tick scratch
+            // buffers, like `last_construction_outputs`), so those hold
+            // only this tick's decisions — empty on a no-bounce tick — and
+            // never cross a tick boundary even if the server skipped a
+            // drain.
             let bounces = bounce_sink.into_inner().expect("bounce sink poisoned");
             self.react_to_deposit_bounces(core, current_tick, bounces);
             // Sweep the paired deposit of every supplier-side withdraw
             // bounce (assigns `last_withdraw_sweeps`, empty on a no-bounce tick).
-            let withdraw_bounces = withdraw_bounce_sink
-                .into_inner()
-                .expect("withdraw bounce sink poisoned");
-            self.react_to_withdraw_bounces(core, withdraw_bounces);
+            self.react_to_withdraw_bounces(core, logistics_withdraw_bounces);
+            // The dispatch-material step for THIS tick's construction
+            // dispatches, then the pickup-bounce abort react. Order is
+            // load-bearing three ways (each mirrors the client's
+            // pre-run-drone-ingest / post-run-construction-ingest split so
+            // shared `(segment, tick)` effect buckets fill in the same
+            // order on every peer): logistics redirects before pickups,
+            // pickups before abort deposit-backs.
+            self.run_dispatch_material_effects(core);
+            self.react_to_construction_pickup_bounces(
+                core,
+                current_tick,
+                construction_pickup_bounces,
+            );
         }
     }
 }

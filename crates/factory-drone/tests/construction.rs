@@ -23,7 +23,7 @@ use factory_drone::mutation::{
 use factory_drone::{
     ConstructionArrival, ConstructionDepot, ConstructionDronePool, ConstructionEvent,
     ConstructionFlightArrays, ConstructionFlightState, ConstructionSubsystem, GhostArrays, GhostId,
-    GhostState, SpatialSim, TransportCostConfig,
+    GhostSpec, GhostState, SpatialSim, TransportCostConfig,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{ActivePowerBufferId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
@@ -78,6 +78,8 @@ fn place_test_depot(spatial: &mut SpatialSim, world: WorldId, segment: SegmentId
             },
             power_buffer: ActivePowerBufferId::NONE,
             power_buffer_generation: 0,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
         },
     ));
 }
@@ -89,12 +91,12 @@ fn ghost_arrays_push_remove_freelist() {
 
     let seg = SegmentId::new(2, 0);
     let s0 = g.push(
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(1, 2),
         seg,
     );
     let s1 = g.push(
-        ConstructionSpec::PassiveFluidSource { rate: 5 },
+        ConstructionSpec::PassiveFluidSource { rate: 5 }.into(),
         GlobalPosition::at_origin(3, 4),
         seg,
     );
@@ -106,7 +108,10 @@ fn ghost_arrays_push_remove_freelist() {
     // Row getters.
     assert_eq!(g.coords(s0), Some(GlobalPosition::at_origin(1, 2)));
     assert_eq!(g.target_segment(s1), Some(seg));
-    assert_eq!(g.spec(s0), Some(&ConstructionSpec::FluidNode));
+    assert_eq!(
+        g.spec(s0).map(|s| &s.target),
+        Some(&ConstructionSpec::FluidNode)
+    );
     assert_eq!(g.generation(s0), Some(0));
 
     // Remove slot 0; getters now `None`, free-list reuses it on next push
@@ -119,7 +124,7 @@ fn ghost_arrays_push_remove_freelist() {
     assert!(!g.remove(s0));
 
     let s2 = g.push(
-        ConstructionSpec::PassiveFluidSource { rate: 9 },
+        ConstructionSpec::PassiveFluidSource { rate: 9 }.into(),
         GlobalPosition::at_origin(7, 8),
         seg,
     );
@@ -153,7 +158,7 @@ fn decider_dispatches_flight_arrives_and_returns() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     let dispatch_tick = universe.current_tick();
@@ -179,10 +184,15 @@ fn decider_dispatches_flight_arrives_and_returns() {
             dispatch_tick: d,
             arrival_tick,
             return_tick,
+            material_correlations,
         } => {
             assert_eq!(*g, ghost_id);
             assert_eq!(*w, world);
             assert_eq!(*d, dispatch_tick);
+            assert!(
+                material_correlations.is_empty(),
+                "a bill-less legacy ghost carries no pickup correlations"
+            );
             assert_eq!(
                 *origin,
                 GlobalPosition::at_origin(0, 0),
@@ -287,7 +297,7 @@ fn decider_does_not_dispatch_without_capacity() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     let ghost_id = GhostId::from_segment(segment_id, 0);
@@ -330,7 +340,7 @@ fn server_decide_and_mirror_apply_converge() {
     server.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::PassiveFluidSource { rate: 7 },
+        ConstructionSpec::PassiveFluidSource { rate: 7 }.into(),
         GlobalPosition::at_origin(5, 6),
     );
     server.tick(&mut u_server);
@@ -387,9 +397,9 @@ fn ghost_id_self_locates_segment() {
 // apply_wire_ghost_batch — the shared apply pipeline
 // =============================================================================
 
-fn place(spec: ConstructionSpec, segment: SegmentId, x: i32, y: i32) -> GhostOp {
+fn place(spec: impl Into<GhostSpec>, segment: SegmentId, x: i32, y: i32) -> GhostOp {
     GhostOp::PlaceGhost {
-        spec: Box::new(spec),
+        spec: Box::new(spec.into()),
         segment,
         coords: GlobalPosition::at_origin(x, y),
     }
@@ -433,7 +443,10 @@ fn apply_wire_ghost_batch_places_and_enqueues() {
     let ghosts = guard.ghosts();
     assert_eq!(ghosts.active_count(), 2);
     assert_eq!(ghosts.state(0), Some(GhostState::Intent));
-    assert_eq!(ghosts.spec(0), Some(&ConstructionSpec::FluidNode));
+    assert_eq!(
+        ghosts.spec(0).map(|s| &s.target),
+        Some(&ConstructionSpec::FluidNode)
+    );
     assert_eq!(ghosts.coords(1), Some(GlobalPosition::at_origin(3, 4)));
 }
 
@@ -533,13 +546,13 @@ fn apply_wire_ghost_batch_deterministic_across_peers() {
 // ConfigureGhost — config-class whole-spec replace + config-lockout
 // =============================================================================
 
-fn configure(ghost: GhostId, generation: u16, spec: ConstructionSpec) -> GhostOp {
+fn configure(ghost: GhostId, generation: u16, spec: impl Into<GhostSpec>) -> GhostOp {
     GhostOp::ConfigureGhost {
         ghost: GhostIdRef::External {
             id: ghost,
             generation,
         },
-        spec: Box::new(spec),
+        spec: Box::new(spec.into()),
     }
 }
 
@@ -554,7 +567,7 @@ fn apply_wire_ghost_batch_configure_replaces_spec() {
     apply_wire_ghost_batch(&universe, &mut spatial, &(), world, place_ops).unwrap();
     let g0 = GhostId::from_segment(segment, 0);
 
-    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 42 };
+    let new_spec: GhostSpec = ConstructionSpec::PassiveFluidSource { rate: 42 }.into();
     let cfg_ops = vec![configure(g0, 0, new_spec.clone())];
     let outcome = apply_wire_ghost_batch(&universe, &mut spatial, &(), world, cfg_ops).unwrap();
 
@@ -687,7 +700,7 @@ fn apply_wire_ghost_batch_configure_locked_once_flight_returning() {
         "flight has arrived (Returning) but not yet returned",
     );
 
-    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
+    let new_spec: GhostSpec = ConstructionSpec::PassiveFluidSource { rate: 9 }.into();
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,
@@ -708,7 +721,7 @@ fn apply_wire_ghost_batch_configure_locked_once_flight_returning() {
     // Spec unchanged (the lockout refused the replace).
     let arc = spatial.segment_spatial(segment).unwrap();
     assert_eq!(
-        arc.lock().unwrap().ghosts().spec(0),
+        arc.lock().unwrap().ghosts().spec(0).map(|s| &s.target),
         Some(&ConstructionSpec::FluidNode),
         "locked-out configure left the original spec"
     );
@@ -756,7 +769,7 @@ fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
     );
     let pool_before = spatial.construction().world_depot(world).unwrap().pool;
 
-    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 9 };
+    let new_spec: GhostSpec = ConstructionSpec::PassiveFluidSource { rate: 9 }.into();
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,
@@ -808,7 +821,7 @@ fn apply_wire_ghost_batch_configure_while_outbound_rewrites_spec() {
     }
     assert_eq!(
         built_spec,
-        Some(new_spec),
+        Some(new_spec.target),
         "the drone built the reconfigured spec on arrival",
     );
 }
@@ -868,11 +881,11 @@ const H1: ScheduledMutationHandle = ScheduledMutationHandle(1);
 fn configure_pending(
     handle: ScheduledMutationHandle,
     op_index: u16,
-    spec: ConstructionSpec,
+    spec: impl Into<GhostSpec>,
 ) -> GhostOp {
     GhostOp::ConfigureGhost {
         ghost: GhostIdRef::PendingInScheduled { handle, op_index },
-        spec: Box::new(spec),
+        spec: Box::new(spec.into()),
     }
 }
 
@@ -903,7 +916,7 @@ fn resolve_ghost_cross_batch_refs_rewrites_pending_to_external() {
                 id: g,
                 generation: 7
             },
-            spec: Box::new(ConstructionSpec::FluidNode),
+            spec: Box::new(ConstructionSpec::FluidNode.into()),
         },
         "PendingInScheduled rewritten to External{{g, 7}}"
     );
@@ -987,7 +1000,7 @@ fn apply_wire_ghost_batch_configure_via_pending_in_scheduled() {
         },
     );
 
-    let new_spec = ConstructionSpec::PassiveFluidSource { rate: 11 };
+    let new_spec: GhostSpec = ConstructionSpec::PassiveFluidSource { rate: 11 }.into();
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,
@@ -1757,7 +1770,7 @@ fn lowering_capacity_below_in_flight_saturates_and_drone_still_returns() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     spatial.tick(&mut universe); // place + dispatch (one drone Outbound)
@@ -1828,6 +1841,8 @@ fn recall_and_return_each_free_the_pool_exactly_once() {
             },
             power_buffer: ActivePowerBufferId::NONE,
             power_buffer_generation: 0,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
         },
     ));
     sub.enqueue_build(world, g_a);
@@ -1910,7 +1925,7 @@ fn remove_world_cache_scrubs_construction_buckets() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     spatial.tick(&mut universe); // place + dispatch → depot + flight populated
@@ -2092,7 +2107,7 @@ fn server_dispatch_and_mirror_dispatched_converge() {
     server.request_ghost_placement(
         world,
         segment,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     server.tick(&mut su);
@@ -2178,7 +2193,7 @@ fn reconcile_turns_orphaned_flights_around_and_drops_queue_entries() {
         spatial.request_ghost_placement(
             world,
             segment,
-            ConstructionSpec::FluidNode,
+            ConstructionSpec::FluidNode.into(),
             GlobalPosition::at_origin(0, 0),
         );
         spatial.tick(&mut universe); // dispatch (at tick 0)
@@ -2253,7 +2268,7 @@ fn reconcile_turns_orphaned_flights_around_and_drops_queue_entries() {
         spatial.request_ghost_placement(
             world,
             segment,
-            ConstructionSpec::FluidNode,
+            ConstructionSpec::FluidNode.into(),
             GlobalPosition::at_origin(0, 0),
         );
         spatial.tick(&mut universe); // place (no capacity ⇒ stays queued)
@@ -2307,7 +2322,7 @@ fn mark_ghost_building_sets_state_and_collects_link() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     spatial.tick(&mut universe); // place + dispatch (ghost → Construction { flight })
@@ -2351,7 +2366,7 @@ fn cancel_building_window_open_requests_add_cancel_and_removes() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     spatial.tick(&mut universe); // place + dispatch
@@ -2402,7 +2417,7 @@ fn cancel_building_window_closed_locks() {
     spatial.request_ghost_placement(
         world,
         segment_id,
-        ConstructionSpec::FluidNode,
+        ConstructionSpec::FluidNode.into(),
         GlobalPosition::at_origin(0, 0),
     );
     spatial.tick(&mut universe); // place + dispatch

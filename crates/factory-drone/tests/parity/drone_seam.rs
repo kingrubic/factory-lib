@@ -12,14 +12,17 @@ use super::super::common::{
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
+use factory_core::world::mutation::StationSpec;
 use factory_core::world::{ConstructionSpec, SegmentMutationBatch, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::{
     ConstructionDepot, ConstructionDronePool, DemandExpired, FlightDirection, FlightDisposition,
-    FlightInfo, TransportCostConfig,
+    FlightInfo, GhostSpec, TransportCostConfig,
 };
+use factory_spatial::DroneModeConfig;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     ActivePowerBufferId, DroneNetworkId, FlightId, ItemType, Power, RequestId,
@@ -585,7 +588,7 @@ fn run_ghost_place_build(thread_count: usize, golden: &str) {
             s.request_ghost_placement(
                 WorldId(0),
                 SegmentId::new(0, 0),
-                ConstructionSpec::FluidNode,
+                ConstructionSpec::FluidNode.into(),
                 GlobalPosition::at_origin(0, 0),
             );
             placed = true;
@@ -633,6 +636,8 @@ fn place_zero_cost_depot(s: &mut SpatialSim, total: u16) {
                 },
                 power_buffer: ActivePowerBufferId::NONE,
                 power_buffer_generation: 0,
+                material_station: ConstructionDepot::NO_MATERIAL_STATION,
+                material_station_generation: 0,
             },
         ),
         "world 0 already had a construction depot"
@@ -668,7 +673,7 @@ fn run_ghost_capacity_build(thread_count: usize, golden: &str) {
                 s.request_ghost_placement(
                     WorldId(0),
                     SegmentId::new(0, 0),
-                    ConstructionSpec::FluidNode,
+                    ConstructionSpec::FluidNode.into(),
                     GlobalPosition::at_origin(0, 0),
                 );
             }
@@ -726,6 +731,186 @@ fn ghost_place_build_parallel4() {
     run_ghost_place_build(4, "ghost_place_build_par4");
 }
 
+/// The construction-material bill lifecycle parity (GH #192 P1b): a
+/// bill-carrying ghost dispatches from a material-linked depot, its first
+/// pickup **bounces** on a scheduled slot retype (abort react: flight
+/// turn-around + `Intent` fallback), the slot is fixed and the ghost
+/// re-dispatches, the pickup debits the kit, and a mid-flight cancel
+/// deposits the full bill back at the recall's return tick. Pins the
+/// post-wave material step (hashed request-id counter advance +
+/// `reserved_outgoing` + pickup enqueues), the correlation-sorted abort
+/// react, the cancel sweep / aboard-gate, and the deposit-back wakes —
+/// `wake_traj` is the oracle the material-station wakes ride. All the
+/// construction-side work is sequential `pre_core`/`post_core` state, so
+/// seq and par4 must match byte-for-byte.
+fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
+    const MAT: ItemType = 4242;
+    let (mut u, mut s) = build_drone_universe(thread_count);
+    let seg = SegmentId::new(0, 0);
+    // The depot's material station (station 1 on the supplier segment):
+    // typed MAT demand slot, stocked 20, logistics-inert (min_batch >
+    // headroom suppresses demand-gen so the drone network never touches it).
+    let mut batch = SegmentMutationBatch::new();
+    let pending = batch.add_station(StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::demand(MAT, 200).with_min_batch_size(200)],
+            TEST_CFG,
+        ),
+        coordinates: GlobalPosition::at_origin(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: None,
+        local_drones: DroneModeConfig::default(),
+        global_drones: DroneModeConfig::default(),
+    });
+    batch.station_slot_add_items(pending, StationSlotId(0), 20);
+    s.commit_segment_batch_paired(&mut u, seg, batch)
+        .expect("supplier segment present")
+        .expect("material station add commits");
+    let station = StationId::new(1);
+    // A 5-tick-travel zero-energy depot linked to it.
+    s.set_construction_transport_cost(
+        WorldId(0),
+        TransportCostConfig {
+            local_static_energy: 0,
+            local_energy_per_distance: 0,
+            local_static_ticks: 5,
+            local_distance_per_tick: 0,
+            global_static_energy: 0,
+            global_energy_per_distance: 0,
+            global_static_ticks: 5,
+            global_distance_per_tick: 0,
+            max_drone_capacity: 0,
+        },
+    );
+    assert!(s.place_construction_depot(
+        WorldId(0),
+        ConstructionDepot {
+            segment: seg,
+            coords: GlobalPosition::at_origin(0, 0),
+            pool: ConstructionDronePool {
+                total: 1,
+                in_flight: 0,
+            },
+            power_buffer: ActivePowerBufferId::NONE,
+            power_buffer_generation: 0,
+            material_station: StationRef::new(seg, station),
+            material_station_generation: 0,
+        },
+    ));
+
+    let mat_stock = |u: &Universe| -> u16 {
+        u.segment_arc(seg)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .port_state()
+            .station_arrays()
+            .station_slots(station)
+            .map(|sl| sl.item_count_unchecked(0))
+            .unwrap_or(0)
+    };
+    let retype = |u: &mut Universe, s: &mut SpatialSim, item: ItemType| {
+        let mut b = SegmentMutationBatch::new();
+        b.set_station_slot_item_type(station, StationSlotId(0), Some(item));
+        s.commit_segment_batch_paired_scheduled(u, seg, b)
+            .expect("supplier segment present")
+            .expect("retype commits");
+    };
+
+    let ghost = factory_drone::GhostId::from_segment(seg, 0);
+    let mut bounced_and_requeued = false;
+    let mut kit_debited = false;
+    let mut restored = false;
+    let traj = record(u, s, 24, |u, s, tick| {
+        match tick {
+            // t5: place the bill ghost — dispatch t5, pickup t6.
+            5 => s.request_ghost_placement(
+                WorldId(0),
+                seg,
+                GhostSpec::with_materials(ConstructionSpec::FluidNode, vec![(MAT, 4)]),
+                GlobalPosition::at_origin(0, 0),
+            ),
+            // t6 (pre-tick of the pickup): retype MAT away — the pickup
+            // bounces at t6's wave head, the abort react flips + requeues.
+            6 => retype(u, s, MAT + 1),
+            // t8: fix the slot; the requeued ghost re-dispatches at t8's
+            // decider (the aborted drone landed at t7), pickup t9.
+            8 => retype(u, s, MAT),
+            // t11: cancel mid-flight (Outbound: arrival is t13); the kit is
+            // aboard, so the full bill deposits back at the recall's return
+            // (t11 + elapsed 3 = t14).
+            11 => {
+                let outcome = factory_drone::mutation::apply_wire_ghost_batch(
+                    u,
+                    s,
+                    &(),
+                    WorldId(0),
+                    vec![factory_drone::mutation::GhostOp::CancelGhost {
+                        ghost: factory_drone::mutation::GhostIdRef::External {
+                            id: ghost,
+                            generation: 0,
+                        },
+                    }],
+                )
+                .expect("world present at apply time");
+                assert!(
+                    outcome.operation_failures.is_empty(),
+                    "cancel-while-Outbound applies"
+                );
+            }
+            _ => {}
+        }
+        // Observed before each tick (post-boundary state of tick - 1).
+        if tick == 8 {
+            bounced_and_requeued = s
+                .construction()
+                .world_build_queue(WorldId(0))
+                .contains(&ghost)
+                && mat_stock(u) == 20;
+        }
+        if tick == 11 {
+            kit_debited = mat_stock(u) == 16;
+        }
+        if tick == 16 {
+            restored = mat_stock(u) == 20;
+        }
+    });
+    assert!(
+        bounced_and_requeued,
+        "the retyped pickup never bounced back to Intent with the stock intact"
+    );
+    assert!(
+        kit_debited,
+        "the re-dispatched pickup never debited the kit"
+    );
+    assert!(restored, "the cancelled kit never deposited back");
+    assert_eq!(traj.state_traj.len(), 24, "scenario ran the full window");
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential construction-material bounce/cancel parity.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_material_bounce_cancel_sequential() {
+    run_ghost_material_bounce_cancel(1, "ghost_material_bounce_cancel_seq");
+}
+
+/// Parallel-4 construction-material bounce/cancel parity: the post-wave
+/// material step + the correlation-sorted abort react run against the
+/// parallel core wave; pins that the P1b machinery stays deterministic
+/// under multi-threaded execution.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn ghost_material_bounce_cancel_par4() {
+    run_ghost_material_bounce_cancel(4, "ghost_material_bounce_cancel_par4");
+}
+
 /// Client-origin construction-ghost placement + fixed-timer parity. Unlike
 /// [`run_ghost_place_build`] (which drives the server-origin
 /// decider via `request_ghost_placement`), this applies the ghost through the
@@ -747,7 +932,7 @@ fn run_ghost_client_place_build(thread_count: usize, golden: &str) {
                 &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     segment: SegmentId::new(0, 0),
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -810,7 +995,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
                 &(), // no cross-batch refs in this scenario
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -829,7 +1014,7 @@ fn run_ghost_configure(thread_count: usize, golden: &str) {
                         id: factory_drone::GhostId::from_segment(segment, 0),
                         generation: 0,
                     },
-                    spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }),
+                    spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }.into()),
                 }],
             )
             .expect("world present at apply time");
@@ -888,7 +1073,7 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
                 &(),
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -916,7 +1101,7 @@ fn run_ghost_cross_batch_configure(thread_count: usize, golden: &str) {
                         handle: place_handle,
                         op_index: 0,
                     },
-                    spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }),
+                    spec: Box::new(ConstructionSpec::PassiveFluidSource { rate: 5 }.into()),
                 }],
             )
             .expect("world present at apply time");
@@ -973,7 +1158,7 @@ fn run_ghost_cancel(thread_count: usize, golden: &str) {
                 &(),
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],
@@ -1055,7 +1240,7 @@ fn run_ghost_cancel_outbound(thread_count: usize, golden: &str) {
                 &(),
                 WorldId(0),
                 vec![factory_drone::mutation::GhostOp::PlaceGhost {
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     segment,
                     coords: GlobalPosition::at_origin(0, 0),
                 }],

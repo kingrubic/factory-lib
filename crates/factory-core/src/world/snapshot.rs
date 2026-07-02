@@ -697,7 +697,18 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   parallel; `factory_protocol::PROTOCOL_VERSION` unchanged (no core
 //   wire/save/behavior change — the only core touch is the pub widening of
 //   `validate_active_power_buffer_ref`).
-pub const SAVE_VERSION: u32 = 34;
+//
+// - v35 (GH #192 P1b — construction materials): the spatial section
+//   reshapes again — the ghost rows' spec column becomes the drone-side
+//   `GhostSpec { target, materials }` (the material bill),
+//   `ConstructionFlightArrays` gains the per-flight `material_lines`
+//   routing column (`(correlation, slot)` per bill line), and the
+//   `ConstructionDepot` row gains the `material_station` ref +
+//   generation. `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION
+//   36 → 37` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
+//   unchanged (no core wire/save/behavior change — the only core touches
+//   are comment/doc updates in `drone/station.rs`).
+pub const SAVE_VERSION: u32 = 35;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

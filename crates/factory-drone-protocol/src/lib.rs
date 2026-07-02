@@ -645,7 +645,22 @@ impl SpatialTick {
 ///   `factory_core::world::SAVE_VERSION 33 → 34` bumps in parallel (the
 ///   `ConstructionSubsystem` / flight-array archive reshape);
 ///   `factory_protocol::PROTOCOL_VERSION` stays 41.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 36;
+///
+/// **36 → 37 (GH #192 P1b — construction materials):** the ghost spec
+///   becomes the drone-side `GhostSpec { target, materials }` (the bill
+///   rides `GhostOp::{PlaceGhost, ConfigureGhost}`, `GhostPlaced`, and
+///   the ghost rows in the resync bundle); `GhostDispatched` gains
+///   `material_correlations` (server-allocated per-line pickup
+///   correlations, mirror-consumed); the new replicated
+///   `ConstructionEvent::DispatchAborted` carries the pickup-bounce
+///   abort (absolute `return_tick` + the debited lines' deposit-backs);
+///   `PlaceConstructionDepot` gains the `material_station` ref +
+///   generation (carried on `ConstructionDepot` in the bundle).
+///   `factory_core::world::SAVE_VERSION 34 → 35` bumps in parallel (the
+///   `GhostArrays` spec column + the flight `material_lines` column +
+///   the depot row reshape); `factory_protocol::PROTOCOL_VERSION` stays
+///   41 (the only core touches are comment/doc updates).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 37;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into
@@ -810,7 +825,7 @@ mod tests {
                 ConstructionEvent::GhostPlaced {
                     ghost_id: GhostId::new(3, 0, 7),
                     world: WorldId(0),
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     coords: GlobalPosition::at_origin(12, 34),
                     target_segment: SegmentId::new(3, 0),
                 },
@@ -823,6 +838,24 @@ mod tests {
                     dispatch_tick: 64,
                     arrival_tick: 74,
                     return_tick: 84,
+                    // Non-empty: pins the P1b per-line correlation carrier.
+                    material_correlations: vec![factory_types::RequestId::new(3, 0, 11)],
+                },
+                ConstructionEvent::DispatchAborted {
+                    ghost_id: GhostId::new(3, 0, 7),
+                    world: WorldId(0),
+                    flight: FlightId(4),
+                    return_tick: 66,
+                    material_segment: SegmentId::new(9, 1),
+                    material_station: StationId::new(6),
+                    material_station_generation: factory_types::StationGeneration::ZERO,
+                    deposit_at_tick: 66,
+                    deposit_backs: vec![factory_drone::MaterialDepositBack {
+                        correlation: factory_types::RequestId::new(3, 0, 11),
+                        slot: factory_types::StationSlotId(2),
+                        item: 42,
+                        qty: 5,
+                    }],
                 },
                 ConstructionEvent::GhostCommitting {
                     ghost_id: GhostId::new(3, 0, 7),
@@ -837,7 +870,7 @@ mod tests {
                 handle: ScheduledMutationHandle(7),
                 world_id: WorldId(0),
                 operations: vec![GhostOp::PlaceGhost {
-                    spec: Box::new(ConstructionSpec::FluidNode),
+                    spec: Box::new(ConstructionSpec::FluidNode.into()),
                     segment: SegmentId::new(3, 0),
                     coords: GlobalPosition::at_origin(12, 34),
                 }],
@@ -869,7 +902,7 @@ mod tests {
         assert_eq!(rt.cargo_dropped[0].item, 7);
         assert_eq!(rt.cargo_dropped[0].qty, 5);
         assert_eq!(rt.cargo_dropped[0].world, WorldId(0));
-        assert_eq!(rt.construction_events.len(), 3);
+        assert_eq!(rt.construction_events.len(), 4);
         assert_eq!(rt.ghost_mutations_applied.len(), 1);
         assert_eq!(rt.ghost_mutations_applied[0].request_id, 5);
         assert_eq!(
@@ -888,10 +921,30 @@ mod tests {
                 dispatch_tick: 64,
                 arrival_tick: 74,
                 return_tick: 84,
+                material_correlations: vec![factory_types::RequestId::new(3, 0, 11)],
             }
         );
         assert_eq!(
             rt.construction_events[2],
+            ConstructionEvent::DispatchAborted {
+                ghost_id: GhostId::new(3, 0, 7),
+                world: WorldId(0),
+                flight: FlightId(4),
+                return_tick: 66,
+                material_segment: SegmentId::new(9, 1),
+                material_station: StationId::new(6),
+                material_station_generation: factory_types::StationGeneration::ZERO,
+                deposit_at_tick: 66,
+                deposit_backs: vec![factory_drone::MaterialDepositBack {
+                    correlation: factory_types::RequestId::new(3, 0, 11),
+                    slot: factory_types::StationSlotId(2),
+                    item: 42,
+                    qty: 5,
+                }],
+            }
+        );
+        assert_eq!(
+            rt.construction_events[3],
             ConstructionEvent::GhostCommitting {
                 ghost_id: GhostId::new(3, 0, 7),
                 add_handle: ScheduledMutationHandle(99),
