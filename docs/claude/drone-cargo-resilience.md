@@ -110,6 +110,27 @@ the correctness path. Only the **layer-2 reader** went; the `reconfig_locks` sto
 + install/prune + the **#174 player accept-gate** + the **core `ApplyContext`
 op-gate** stay. See [reconfiguration-lockout.md](reconfiguration-lockout.md).
 
+### A second consumer: construction pickups (GH #192 P1b)
+Construction material pickups ride the same effect seam and bounce machinery
+(the seam's correlation-namespace contract at work — correlations come from
+the same per-segment `RequestId` counter, so they never collide). The
+`post_core` **withdraw-bounce log partitions by construction ownership
+before the logistics `active_flights` lookup** (a live-flight
+`material_lines` scan, `ConstructionSubsystem::find_material_flight`);
+misses fall through to logistics unchanged, so its unknown-withdraw
+`debug_assert` now means unknown-to-**both** consumers. Construction's
+bounce react is its own (`react_to_construction_pickup_bounces` → the
+replicated `DispatchAborted` abort — see
+[construction-subsystem.md](construction-subsystem.md)); its **deposit**
+bounces need no partition: a construction deposit-back's routing lines are
+cleared at compose, so a re-bounce deliberately misses the scan and takes
+this doc's logistics **unknown-flight drop arm** — the identical one-hop
+observational `CargoDropped`, keyed on the same (material-station) bounce
+site. Step order within `post_core` is lockstep-load-bearing: logistics
+reacts → the construction dispatch-material step → the construction abort
+react (shared `(segment, tick)` effect buckets must fill in the same order
+every mirror's pre-run/post-run ingest split produces).
+
 ## Save / restore — free
 Both halves of in-flight cargo survive a save/restore with no orphan-release: the
 pending (or already-redirected) `PortDeposit` rides the **core**
@@ -247,6 +268,10 @@ cleanup_drone_network_for_removed_station, cancel, cancel_sweep_kinds,
 enqueue_flight_events, collect_flight_events}`, the `SegmentPortState::{has_pending_effect,
 pending_effect_tick, peek_deposit_to_station, peek_deposit_qty}` read peeks, and the
 `BouncedRedeposit` / `WithdrawBounceSweep` / `CargoDropped` / `CancelFlightRef`
-wire shapes. Cross-check [reconfiguration-lockout.md](reconfiguration-lockout.md)
+wire shapes — plus the construction partition of the withdraw-bounce log
+(`ConstructionSubsystem::find_material_flight` + the `post_core` step order;
+the consumer side lives in
+[construction-subsystem.md](construction-subsystem.md)'s clause).
+Cross-check [reconfiguration-lockout.md](reconfiguration-lockout.md)
 on any change to the lock layers and [out-of-band-consumers.md](out-of-band-consumers.md)
 on the apply-latency lanes.
