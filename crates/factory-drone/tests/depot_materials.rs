@@ -22,15 +22,15 @@ use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_core::world::{ConstructionSpec, Universe};
-use factory_drone::mutation::{GhostIdRef, GhostOp, apply_wire_ghost_batch};
+use factory_drone::mutation::{GhostIdRef, GhostOp, PowerSourceWireRef, apply_wire_ghost_batch};
 use factory_drone::{
     ConstructionDepot, ConstructionDronePool, ConstructionEvent, GhostId, GhostSpec, GhostState,
     MAX_GHOST_MATERIAL_LINES, SpatialSim, TransportCostConfig,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    ActivePowerBufferId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    Ticks, WorldId,
+    ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId,
+    StationId, StationRef, StationSlotId, Ticks, WorldId,
 };
 
 const IRON: ItemType = 101;
@@ -109,8 +109,8 @@ fn setup(
                 total: 1,
                 in_flight: 0,
             },
-            power_buffer: ActivePowerBufferId::NONE,
-            power_buffer_generation: 0,
+            power_buffer: PowerBufferId::NONE,
+            power_buffer_generation: PowerBufferGeneration::ZERO,
             material_station: station,
             material_station_generation: generation,
         },
@@ -118,10 +118,17 @@ fn setup(
     (universe, world, segment_id, station)
 }
 
-/// A powered `ActivePowerBuffer` (node + ample passive generator +
-/// buffer) for wire-op tests — the wire place op validates the buffer
-/// ref, so the trusted-seam `NONE` convention doesn't apply there.
-fn add_charging_buffer(universe: &mut Universe, world: WorldId) -> ActivePowerBufferId {
+/// A powered segment buffer in `segment` (node + ample passive generator +
+/// an `AddPowerBuffer` batch + world-tier attach) for wire-op tests — the
+/// wire place op validates the buffer ref, so the trusted-seam `NONE`
+/// convention doesn't apply there. Returns the co-segment
+/// [`PowerSourceWireRef`] the place op carries.
+fn add_charging_buffer(
+    spatial: &mut SpatialSim,
+    universe: &mut Universe,
+    world: WorldId,
+    segment: SegmentId,
+) -> PowerSourceWireRef {
     let node = factory_types::PowerNodeRef::new(
         world,
         universe.world_mut(world).unwrap().add_power_node(),
@@ -135,16 +142,23 @@ fn add_charging_buffer(universe: &mut Universe, world: WorldId) -> ActivePowerBu
         .unwrap()
         .attach_passive_generator(generator, node)
         .unwrap();
-    let buffer = universe
-        .world_mut(world)
-        .unwrap()
-        .add_active_power_buffer(10_000, 100);
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_power_buffer(10_000, 100);
+    let cr = spatial
+        .commit_segment_batch_paired(universe, segment, batch)
+        .expect("segment present for charging-buffer add")
+        .expect("charging-buffer add should commit");
+    let (buffer, generation) = cr.added_power_buffers[0].expect("power-buffer adds are infallible");
     universe
         .world_mut(world)
         .unwrap()
-        .attach_active_power_buffer(buffer, node)
+        .attach_power_buffer(PowerBufferRef::new(segment, buffer), generation.raw(), node)
         .unwrap();
-    buffer
+    PowerSourceWireRef {
+        segment,
+        buffer,
+        generation: generation.raw(),
+    }
 }
 
 fn station_generation(universe: &Universe, station: StationRef) -> u16 {
@@ -900,7 +914,7 @@ fn depot_place_validates_material_station_link() {
     // Drop the setup depot so the wire op is the placer, and give it a
     // real (validatable) power buffer.
     assert!(spatial.remove_construction_depot(&universe, world));
-    let buffer = add_charging_buffer(&mut universe, world);
+    let power_source = add_charging_buffer(&mut spatial, &mut universe, world, segment);
 
     // Stale generation.
     let outcome = apply_wire_ghost_batch(
@@ -911,8 +925,7 @@ fn depot_place_validates_material_station_link() {
         vec![GhostOp::PlaceConstructionDepot {
             segment,
             coords: GlobalPosition::at_origin(0, 0),
-            power_buffer: buffer,
-            power_buffer_generation: 0,
+            power_source,
             material_station: station,
             material_station_generation: station_generation(&universe, station) + 1,
             capacity: 1,
@@ -937,8 +950,7 @@ fn depot_place_validates_material_station_link() {
         vec![GhostOp::PlaceConstructionDepot {
             segment,
             coords: GlobalPosition::at_origin(0, 0),
-            power_buffer: buffer,
-            power_buffer_generation: 0,
+            power_source,
             material_station: StationRef::new(SegmentId::new(77, 0), StationId::new(0)),
             material_station_generation: 0,
             capacity: 1,
@@ -963,8 +975,7 @@ fn depot_place_validates_material_station_link() {
         vec![GhostOp::PlaceConstructionDepot {
             segment,
             coords: GlobalPosition::at_origin(0, 0),
-            power_buffer: buffer,
-            power_buffer_generation: 0,
+            power_source,
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
             capacity: 1,
@@ -1246,8 +1257,8 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
                     total: 1,
                     in_flight: 0,
                 },
-                power_buffer: ActivePowerBufferId::NONE,
-                power_buffer_generation: 0,
+                power_buffer: PowerBufferId::NONE,
+                power_buffer_generation: PowerBufferGeneration::ZERO,
                 material_station: station,
                 material_station_generation: generation,
             },

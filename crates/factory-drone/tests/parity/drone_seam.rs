@@ -25,9 +25,9 @@ use factory_drone::{
 use factory_spatial::DroneModeConfig;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    ActivePowerBufferId, DroneNetworkId, FlightId, ItemType, Power, PowerBufferGeneration,
-    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, StationId, StationRef,
-    StationSlotId, Ticks, TransportMode, WorldId,
+    DroneNetworkId, FlightId, ItemType, Power, PowerBufferGeneration, PowerBufferId, RequestId,
+    ScheduledMutationHandle, SegmentId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    WorldId,
 };
 
 const ITEM: ItemType = 1;
@@ -608,7 +608,7 @@ fn run_ghost_place_build(thread_count: usize, golden: &str) {
 /// leg). The config pins the legacy fixed build-travel timing (the removed
 /// `CONSTRUCTION_BUILD_TICKS = 10`) these scenarios' timelines were recorded
 /// against; zero energy means the dispatch power gate passes with no real
-/// power buffer (`ActivePowerBufferId::NONE`). Construction dispatch requires
+/// power buffer (`PowerBufferId::NONE`). Construction dispatch requires
 /// a per-world depot — scenarios that never place one keep their ghosts
 /// `Intent` (exactly like the old zero-capacity pool).
 fn place_zero_cost_depot(s: &mut SpatialSim, total: u16) {
@@ -636,8 +636,8 @@ fn place_zero_cost_depot(s: &mut SpatialSim, total: u16) {
                     total,
                     in_flight: 0,
                 },
-                power_buffer: ActivePowerBufferId::NONE,
-                power_buffer_generation: 0,
+                power_buffer: PowerBufferId::NONE,
+                power_buffer_generation: PowerBufferGeneration::ZERO,
                 material_station: ConstructionDepot::NO_MATERIAL_STATION,
                 material_station_generation: 0,
             },
@@ -792,8 +792,8 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
                 total: 1,
                 in_flight: 0,
             },
-            power_buffer: ActivePowerBufferId::NONE,
-            power_buffer_generation: 0,
+            power_buffer: PowerBufferId::NONE,
+            power_buffer_generation: PowerBufferGeneration::ZERO,
             material_station: StationRef::new(seg, station),
             material_station_generation: 0,
         },

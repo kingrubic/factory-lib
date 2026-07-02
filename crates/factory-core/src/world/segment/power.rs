@@ -32,6 +32,20 @@ impl Segment {
         self.network_satisfactions.extend_from_slice(satisfactions);
     }
 
+    /// The cached satisfaction ratio (0..=`POWER_SCALE`) for one power
+    /// network, as of the last wave-head cache refresh. `0` for a network id
+    /// this segment has no cached entry for (matching the fill's semantics —
+    /// an unknown network charges nothing). Render-surface read: the client
+    /// power-buffer cache derives its interpolation fill rate from this, the
+    /// same value [`PowerBufferArrays::fill_power_buffers`] scaled the
+    /// wave-head charge by.
+    pub fn network_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
+        self.network_satisfactions
+            .get(network_id.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Caches per-network satisfaction and `power_delivered` directly from
     /// shared `&PowerNetwork` references — same job as
     /// [`Self::set_network_satisfactions`] + [`Self::set_network_power_delivered`]

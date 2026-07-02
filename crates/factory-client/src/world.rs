@@ -28,8 +28,8 @@ use factory_core::world::{AddSegmentError, Universe, WorldMut, WorldRef};
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume,
-    PassiveFluidSourceId, RouterId, RouterRef, SegmentId, StationId, StationRef, StorageId,
-    StorageRef, WorldId,
+    PassiveFluidSourceId, PowerBufferId, PowerBufferRef, RouterId, RouterRef, SegmentId, StationId,
+    StationRef, StorageId, StorageRef, WorldId,
 };
 
 use std::collections::HashMap;
@@ -648,7 +648,8 @@ impl<'a> ClientWorldMut<'a> {
 /// **active power buffers** (per-world caches), **fluid tanks** (per-world
 /// caches keyed by tank-resolved network), **stations** (per-segment
 /// observation caches), **routers** (per-segment observation caches), and
-/// **storages** (per-segment observation caches). Fluid nodes have no
+/// **storages** (per-segment observation caches), and **segment power
+/// buffers** (per-segment observation caches, GH #191). Fluid nodes have no
 /// observation cache yet. The struct is `#[non_exhaustive]` so adding new
 /// kinds is backwards compatible — construct via `new()` /
 /// `with_factories()` / `with_belts()` / `with_stations()` /
@@ -696,6 +697,11 @@ pub struct ObservationSet {
     /// observation — segments with an empty observed list are not cached
     /// at all.
     pub storages: Vec<StorageRef>,
+    /// Segment power buffers to observe this frame (GH #191 P2a — a combat
+    /// battery's charge bar). Refs whose segments belong to a different
+    /// world are skipped silently. Sync is gated on observation — segments
+    /// with an empty observed list are not cached at all.
+    pub power_buffers: Vec<PowerBufferRef>,
 }
 
 impl ObservationSet {
@@ -760,6 +766,14 @@ impl ObservationSet {
         }
     }
 
+    /// Creates a set containing only the given segment power buffers.
+    pub fn with_power_buffers(power_buffers: Vec<PowerBufferRef>) -> Self {
+        Self {
+            power_buffers,
+            ..Self::default()
+        }
+    }
+
     /// Clears all entries.
     pub fn clear(&mut self) {
         self.factories.clear();
@@ -769,6 +783,7 @@ impl ObservationSet {
         self.stations.clear();
         self.routers.clear();
         self.storages.clear();
+        self.power_buffers.clear();
     }
 
     /// Returns `true` if every kind in the set is empty.
@@ -780,6 +795,7 @@ impl ObservationSet {
             && self.stations.is_empty()
             && self.routers.is_empty()
             && self.storages.is_empty()
+            && self.power_buffers.is_empty()
     }
 }
 
@@ -1248,6 +1264,58 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
+    // Power-buffer observation (per-segment, GH #191 P2a).
+    //
+    // Segment power buffers (a combat battery, a station/depot trip-energy
+    // foot) charge every tick while attached, so observed entries sync
+    // every tick during `sync_entities` (no dirty bitmap) and interpolate
+    // sub-tick via the satisfaction-scaled fill rate.
+    // -------------------------------------------------------------------------
+
+    /// Replaces the observed power-buffer set for `segment` and immediately
+    /// syncs cache entries for the new set. Silently no-ops if the segment
+    /// doesn't belong to this world.
+    pub fn set_observed_power_buffers(&mut self, segment: SegmentId, ids: &[PowerBufferId]) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.set_observed_power_buffers(segment, ids);
+        self.services
+            .sync_observed_power_buffers(self.universe, segment);
+    }
+
+    /// Adds a single power buffer to the observation set and immediately
+    /// syncs its cache entry from segment state. Silently no-ops if the
+    /// segment doesn't belong to this world.
+    pub fn observe_power_buffer(&mut self, segment: SegmentId, id: PowerBufferId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.observe_power_buffer(segment, id);
+        self.services
+            .sync_observed_power_buffers(self.universe, segment);
+    }
+
+    /// Removes a power buffer from the observation set and drops its cache
+    /// entry. Silently no-ops if the segment doesn't belong to this world.
+    pub fn unobserve_power_buffer(&mut self, segment: SegmentId, id: PowerBufferId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.unobserve_power_buffer(segment, id);
+    }
+
+    /// Cleans up stale power-buffer cache entries for `segment`. Call
+    /// periodically, not every frame. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn cleanup_power_buffer_cache(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.cleanup_power_buffer_cache(segment);
+    }
+
+    // -------------------------------------------------------------------------
     // Active power buffer observation (world-scoped).
     //
     // APB ids are globally unique (`u32`) but the underlying cache partitions
@@ -1504,6 +1572,34 @@ impl<'a> ObservationMut<'a> {
             self.services.sync_observed_storages(self.universe, seg);
         }
 
+        // Segment power buffers — same per-segment diff pattern as storages
+        // with eager sync.
+        let mut power_buffers_by_segment: HashMap<SegmentId, Vec<PowerBufferId>> = HashMap::new();
+        for &pref in &set.power_buffers {
+            if self.contains_segment(pref.segment) {
+                power_buffers_by_segment
+                    .entry(pref.segment)
+                    .or_default()
+                    .push(pref.local);
+            }
+        }
+        let existing_power_buffers: Vec<SegmentId> = self
+            .services
+            .power_buffer_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in existing_power_buffers {
+            let new_ids = power_buffers_by_segment.remove(&seg).unwrap_or_default();
+            self.services.set_observed_power_buffers(seg, &new_ids);
+            self.services
+                .sync_observed_power_buffers(self.universe, seg);
+        }
+        for (seg, ids) in power_buffers_by_segment {
+            self.services.set_observed_power_buffers(seg, &ids);
+            self.services
+                .sync_observed_power_buffers(self.universe, seg);
+        }
+
         // APBs. Skip when the set is empty and no cache exists yet, so a
         // factories-only renderer doesn't materialize an empty APB partition.
         if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
@@ -1537,6 +1633,9 @@ impl<'a> ObservationMut<'a> {
         }
         for &sref in &set.storages {
             self.observe_storage(sref.segment, sref.local);
+        }
+        for &pref in &set.power_buffers {
+            self.observe_power_buffer(pref.segment, pref.local);
         }
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
@@ -1601,6 +1700,14 @@ impl<'a> ObservationMut<'a> {
             .collect();
         for seg in storage_segments {
             self.services.set_observed_storages(seg, &[]);
+        }
+        let power_buffer_segments: Vec<SegmentId> = self
+            .services
+            .power_buffer_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in power_buffer_segments {
+            self.services.set_observed_power_buffers(seg, &[]);
         }
         // Only touch the APB cache if one exists — don't materialize an
         // empty partition for worlds that never observed APBs.

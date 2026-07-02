@@ -9,31 +9,33 @@
 //! The "turret" is modelled as two pieces of ordinary substrate state — and,
 //! crucially, **neither is a drone station**:
 //!   * a STORAGE container = the ammo magazine, and
-//!   * an ACTIVE POWER BUFFER = the battery. Active power buffers charge from
-//!     network satisfaction at the **same priority as factories** and are
-//!     drained by external code via the API — exactly a turret's local battery.
-//!     (Accumulators / energy buffers, which only soak up *surplus*, are the
-//!     backup-power primitive and are deliberately NOT what a turret uses.)
+//!   * a segment POWER BUFFER = the battery (GH #191 — the consumer-agnostic
+//!     segment primitive). Power buffers charge from network satisfaction at
+//!     the **same priority as factories** and are drained by external code
+//!     via the API — exactly a turret's local battery. (Accumulators /
+//!     energy buffers, which only soak up *surplus*, are the backup-power
+//!     primitive and are deliberately NOT what a turret uses.)
 //!
-//! Each shot debits one ammo item (segment `SegmentOp::StoragePull`,
-//! `LatencyClass::Immediate`) and `SHOT_ENERGY` joules from the battery
-//! (world `PowerTopologyOp::DrainActivePowerBuffer`, also `Immediate` via
-//! `factory_server::world_batch_floor`). Both ride the `IMMEDIATE_APPLY_LATENCY`
-//! lane rather than the reconfiguration floor.
+//! Each shot debits one ammo item (`SegmentOp::StoragePull`) and
+//! `SHOT_ENERGY` joules from the battery (`SegmentOp::DrainPowerBuffer` —
+//! the energy analog), both `LatencyClass::Immediate`. With the battery
+//! segment-resident (GH #191 P2a), the turret's two writes ride **one**
+//! segment batch on the `IMMEDIATE_APPLY_LATENCY` lane rather than the
+//! reconfiguration floor.
 //!
 //! NOT shipped code — there is no `ConstructionSubsystem` / production
 //! out-of-band consumer in the library. This is a test that exercises the
 //! seam from the outside, exactly as an upper-layer game rule would.
 
 use factory_core::utils::builders::SegmentBuilder;
-use factory_core::world::mutation::StorageIdRef;
-use factory_core::world::{ActivePowerBufferIdRef, PowerTopologyOp, SegmentOp, Universe};
+use factory_core::world::mutation::{PowerBufferIdRef, SegmentMutationBatch, StorageIdRef};
+use factory_core::world::{PowerTopologyOp, SegmentOp, Universe};
 use factory_drone::SpatialSim;
 use factory_server::{DedicatedServer, IMMEDIATE_APPLY_LATENCY, ServerOutput};
 use factory_spatial::WorldCoords;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, ItemType, PowerNodeRef, SegmentId, StorageGeneration,
-    StorageId, StorageRef, Ticks, WorldId,
+    CompactEnergy, ItemType, PowerBufferGeneration, PowerBufferRef, PowerNodeRef, SegmentId,
+    StorageGeneration, StorageId, StorageRef, Ticks, WorldId,
 };
 
 /// The ammo item type the magazine holds.
@@ -47,51 +49,44 @@ const SHOT_ENERGY: CompactEnergy = 50;
 struct MockTurret {
     /// Energy this turret debits per shot.
     shot_energy: CompactEnergy,
-    /// The world the battery lives in (active power buffers are world-scoped).
+    /// The world the turret lives in (the snapshot read's scope).
     world: WorldId,
     /// The ammo magazine (segment-scoped storage).
     storage: StorageRef,
-    /// The battery (a world-scoped active power buffer).
-    battery: ActivePowerBufferId,
-}
-
-/// One shot's worth of consumption: a segment ammo pull + a world energy drain.
-/// The two ops live on different tiers (the ammo is segment-local; the battery
-/// is world-scoped), so they ride two batches — both on the `Immediate` lane.
-struct FireBatch {
-    ammo_pull: Vec<SegmentOp>,
-    energy_drain: Vec<PowerTopologyOp>,
+    /// The battery (a segment power buffer co-resident with the magazine).
+    battery: PowerBufferRef,
+    /// The battery's generation claim (created once, never removed — the
+    /// drain op re-gates it at apply, the #119-class defense).
+    battery_generation: PowerBufferGeneration,
 }
 
 impl MockTurret {
     /// Reads ammo + battery charge from a *snapshot* of the universe and
-    /// returns the two-op fire batch, or `None` if the turret can't fire (out
-    /// of ammo or out of charge). Pure read — no mutation happens here; the
-    /// caller submits the returned ops.
-    fn fire_batch(&self, universe: &Universe) -> Option<FireBatch> {
+    /// returns the one-batch fire ops, or `None` if the turret can't fire
+    /// (out of ammo or out of charge). Pure read — no mutation happens here;
+    /// the caller submits the returned ops. With the battery
+    /// segment-resident, both writes (the ammo pull + the energy drain)
+    /// compose into **one** segment batch on the `Immediate` lane.
+    fn fire_batch(&self, universe: &Universe) -> Option<Vec<SegmentOp>> {
         let ammo = universe.storage_item_count(self.storage).unwrap_or(0);
         let charge = universe
             .world(self.world)
-            .and_then(|w| w.active_power_buffer_charge(self.battery))
+            .and_then(|w| w.power_buffer_charge(self.battery))
             .unwrap_or(0);
         if ammo >= 1 && charge >= self.shot_energy {
-            Some(FireBatch {
+            Some(vec![
                 // Pull exactly one ammo item: one stack of size one.
-                ammo_pull: vec![SegmentOp::StoragePull {
+                SegmentOp::StoragePull {
                     storage: StorageIdRef::existing(self.storage.local, StorageGeneration::ZERO),
                     max_stacks: 1,
                     stack_size: 1,
-                }],
-                // Debit one shot's worth of energy from the battery. The buffer
-                // is created once and never removed, so its generation is ZERO.
-                energy_drain: vec![PowerTopologyOp::DrainActivePowerBuffer {
-                    id: ActivePowerBufferIdRef::External {
-                        id: self.battery,
-                        generation: 0,
-                    },
+                },
+                // Debit one shot's worth of energy from the battery.
+                SegmentOp::DrainPowerBuffer {
+                    buffer: PowerBufferIdRef::existing(self.battery.local, self.battery_generation),
                     amount: self.shot_energy,
-                }],
-            })
+                },
+            ])
         } else {
             None
         }
@@ -104,18 +99,20 @@ struct TurretWorld {
     world: WorldId,
     segment: SegmentId,
     storage: StorageRef,
-    battery: ActivePowerBufferId,
+    battery: PowerBufferRef,
+    battery_generation: PowerBufferGeneration,
 }
 
 /// Builds a single-segment world holding a storage (the ammo magazine,
-/// `StorageId(0)`) pre-seeded with `ammo` items, and an **active power buffer**
-/// (the battery) charged to exactly `energy`. The battery is created with
-/// `capacity == charge_rate == energy` and attached to a fully-supplied power
-/// node, so a few warm-up ticks fill it to `energy`; it is then **detached**,
-/// freezing it as a fixed reservoir of exactly `energy` (so the per-shot deltas
-/// are exact — a real turret battery stays attached and recharges, but the test
-/// wants a controlled reservoir). The universe is constructed via
-/// `make_universe` so the caller picks sequential vs. parallel execution.
+/// `StorageId(0)`) pre-seeded with `ammo` items, and a **segment power
+/// buffer** (the battery) charged to exactly `energy`. The battery is
+/// created with `capacity == charge_rate == energy` and attached to a
+/// fully-supplied power node, so a few warm-up ticks fill it to `energy`;
+/// it is then **detached**, freezing it as a fixed reservoir of exactly
+/// `energy` (so the per-shot deltas are exact — a real turret battery stays
+/// attached and recharges, but the test wants a controlled reservoir). The
+/// universe is constructed via `make_universe` so the caller picks
+/// sequential vs. parallel execution.
 fn build_turret_world(
     make_universe: impl FnOnce() -> Universe,
     ammo: u16,
@@ -141,27 +138,32 @@ fn build_turret_world(
         .attach_passive_generator(pg, power_node)
         .unwrap();
 
-    // The battery: an active power buffer charging at the same priority as
-    // factories. capacity == charge_rate == energy ⇒ it tops out at exactly
-    // `energy` after one satisfied tick.
-    let battery = universe
-        .world_mut(world)
-        .unwrap()
-        .add_active_power_buffer(energy, energy);
-    universe
-        .world_mut(world)
-        .unwrap()
-        .attach_active_power_buffer(battery, power_node)
-        .unwrap();
-
     // The segment: a storage seeded with `ammo` of AMMO_ITEM (lands at
     // `StorageId(0)`). No station — the turret has nothing to do with drones.
     let segment = SegmentBuilder::new()
         .storage_with_items(cfg, AMMO_ITEM, ammo)
         .build_for_world(&universe, world);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
-
     let storage = StorageRef::new(segment_id, StorageId::new(0));
+
+    // The battery: a segment power buffer co-resident with the magazine,
+    // charging at the same priority as factories (GH #191). capacity ==
+    // charge_rate == energy ⇒ it tops out at exactly `energy` after one
+    // satisfied tick.
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_power_buffer(energy, energy);
+    let cr = spatial
+        .commit_segment_batch_paired(&mut universe, segment_id, batch)
+        .expect("segment present for battery add")
+        .expect("battery add should commit");
+    let (battery_local, battery_generation) =
+        cr.added_power_buffers[0].expect("power-buffer adds are infallible");
+    let battery = PowerBufferRef::new(segment_id, battery_local);
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_power_buffer(battery, battery_generation.raw(), power_node)
+        .unwrap();
 
     // Wrap into a paired DedicatedServer. The default min-apply-latency floor
     // (= drone_pipeline_delay + 2 = 3) is the Scheduled floor; the Immediate
@@ -181,7 +183,7 @@ fn build_turret_world(
         let (universe, _spatial) = server.universe_and_spatial_both_mut();
         let charged = universe
             .world(world)
-            .and_then(|w| w.active_power_buffer_charge(battery))
+            .and_then(|w| w.power_buffer_charge(battery))
             .unwrap();
         assert_eq!(
             charged, energy,
@@ -190,7 +192,7 @@ fn build_turret_world(
         universe
             .world_mut(world)
             .unwrap()
-            .detach_active_power_buffer(battery)
+            .detach_power_buffer(battery, battery_generation.raw())
             .unwrap();
     }
 
@@ -198,7 +200,7 @@ fn build_turret_world(
         server
             .universe()
             .world(world)
-            .and_then(|w| w.active_power_buffer_charge(battery))
+            .and_then(|w| w.power_buffer_charge(battery))
             .unwrap(),
         energy,
         "detached battery retains its full charge",
@@ -215,6 +217,7 @@ fn build_turret_world(
         segment: segment_id,
         storage,
         battery,
+        battery_generation,
     }
 }
 
@@ -222,20 +225,20 @@ fn build_turret_world(
 fn battery_charge(
     server: &DedicatedServer,
     world: WorldId,
-    battery: ActivePowerBufferId,
+    battery: PowerBufferRef,
 ) -> CompactEnergy {
     server
         .universe()
         .world(world)
-        .and_then(|w| w.active_power_buffer_charge(battery))
+        .and_then(|w| w.power_buffer_charge(battery))
         .unwrap()
 }
 
 /// Runs the out-of-band turret loop for `ticks` ticks against `server`. Each
-/// tick: read a snapshot, decide, submit the two `Immediate` batches (segment
-/// ammo pull + world energy drain) at `delay=0`, then `force_tick()` (which
-/// drains the now-due batches and advances the sim). Returns the number of
-/// shots actually submitted.
+/// tick: read a snapshot, decide, submit the **one** `Immediate` fire batch
+/// (segment ammo pull + battery drain) at `delay=0`, then `force_tick()`
+/// (which drains the now-due batch and advances the sim). Returns the number
+/// of shots actually submitted.
 fn run_turret_loop(
     server: &mut DedicatedServer,
     world: WorldId,
@@ -247,10 +250,7 @@ fn run_turret_loop(
     for _ in 0..ticks {
         if let Some(fire) = turret.fire_batch(server.universe()) {
             server
-                .schedule_server_mutation(world, segment, fire.ammo_pull, 0)
-                .unwrap();
-            server
-                .schedule_server_power_topology(world, fire.energy_drain, 0)
+                .schedule_server_mutation(world, segment, fire, 0)
                 .unwrap();
             shots += 1;
         }
@@ -276,6 +276,7 @@ fn out_of_band_turret_consumes_deterministically() {
         world: tw.world,
         storage: tw.storage,
         battery: tw.battery,
+        battery_generation: tw.battery_generation,
     };
 
     let ammo_before = tw.server.universe().storage_item_count(tw.storage).unwrap();
@@ -329,11 +330,11 @@ fn out_of_band_turret_consumes_deterministically() {
     );
 }
 
-/// Test 2 — the two latency lanes end-to-end, across both tiers. The combat
-/// consumer's two ops both ride the `Immediate` lane: the segment ammo pull
-/// applies at `current + IMMEDIATE_APPLY_LATENCY`, and so does the world
-/// battery drain (the world-tier lane). A structural world op
-/// (`AddActivePowerBuffer`) keeps the reconfiguration floor. The fast and slow
+/// Test 2 — the two latency lanes end-to-end. The combat consumer's two
+/// writes (ammo pull + battery drain) compose into **one** segment batch
+/// (GH #191 P2a — the battery is segment-resident) that applies at
+/// `current + IMMEDIATE_APPLY_LATENCY`. A structural world op
+/// (`AddPowerNode`) keeps the reconfiguration floor. The fast and slow
 /// floors must differ — that's the whole point of the split.
 #[test]
 fn immediate_batches_apply_at_lockstep_floor_scheduled_at_reconfig_floor() {
@@ -352,73 +353,52 @@ fn immediate_batches_apply_at_lockstep_floor_scheduled_at_reconfig_floor() {
 
     let current = tw.server.current_tick();
 
-    // --- Segment Immediate lane: the ammo pull. ---
+    // --- Segment Immediate lane: the whole fire batch (pull + drain). ---
+    let turret = MockTurret {
+        shot_energy: SHOT_ENERGY,
+        world: tw.world,
+        storage: tw.storage,
+        battery: tw.battery,
+        battery_generation: tw.battery_generation,
+    };
+    let fire = turret
+        .fire_batch(tw.server.universe())
+        .expect("charged + stocked turret can fire");
+    assert_eq!(
+        fire.len(),
+        2,
+        "the fire batch is the two-op composition (ammo pull + battery drain)",
+    );
     let (_h1, seg_outputs) = tw
         .server
-        .schedule_server_mutation(
-            tw.world,
-            tw.segment,
-            vec![SegmentOp::StoragePull {
-                storage: StorageIdRef::existing(tw.storage.local, StorageGeneration::ZERO),
-                max_stacks: 1,
-                stack_size: 1,
-            }],
-            0,
-        )
+        .schedule_server_mutation(tw.world, tw.segment, fire, 0)
         .unwrap();
     assert_eq!(
         segment_scheduled_apply_at(&seg_outputs),
         current + IMMEDIATE_APPLY_LATENCY,
-        "segment ammo pull applies at the lockstep floor (current + {IMMEDIATE_APPLY_LATENCY})",
+        "the one-batch fire (ammo pull + battery drain) applies at the lockstep \
+         floor (current + {IMMEDIATE_APPLY_LATENCY})",
     );
 
-    // --- World Immediate lane: the battery drain. ---
-    let (_h2, drain_outputs) = tw
+    // --- World Scheduled lane: a structural power-node add keeps the floor. ---
+    let (_h2, add_outputs) = tw
         .server
-        .schedule_server_power_topology(
-            tw.world,
-            vec![PowerTopologyOp::DrainActivePowerBuffer {
-                id: ActivePowerBufferIdRef::External {
-                    id: tw.battery,
-                    generation: 0,
-                },
-                amount: SHOT_ENERGY,
-            }],
-            0,
-        )
-        .unwrap();
-    let drain_apply_at = world_scheduled_apply_at(&drain_outputs);
-    assert_eq!(
-        drain_apply_at,
-        current + IMMEDIATE_APPLY_LATENCY,
-        "world battery drain applies at the lockstep floor (current + {IMMEDIATE_APPLY_LATENCY})",
-    );
-
-    // --- World Scheduled lane: a structural buffer add keeps the floor. ---
-    let (_h3, add_outputs) = tw
-        .server
-        .schedule_server_power_topology(
-            tw.world,
-            vec![PowerTopologyOp::AddActivePowerBuffer {
-                capacity: 1_000,
-                charge_rate: 10,
-            }],
-            0,
-        )
+        .schedule_server_power_topology(tw.world, vec![PowerTopologyOp::AddPowerNode], 0)
         .unwrap();
     let add_apply_at = world_scheduled_apply_at(&add_outputs);
     assert_eq!(
         add_apply_at,
         current + effective_floor,
-        "structural AddActivePowerBuffer keeps the reconfiguration floor",
+        "structural AddPowerNode keeps the reconfiguration floor",
     );
 
-    // The split is real: both Immediate ops apply strictly before the
-    // structural one.
+    // The split is real: the Immediate fire batch applies strictly before
+    // the structural op.
     assert!(
-        drain_apply_at < add_apply_at,
-        "Immediate drain ({drain_apply_at}) applies strictly before the structural \
-         AddActivePowerBuffer ({add_apply_at})",
+        current + IMMEDIATE_APPLY_LATENCY < add_apply_at,
+        "Immediate fire batch ({}) applies strictly before the structural \
+         AddPowerNode ({add_apply_at})",
+        current + IMMEDIATE_APPLY_LATENCY,
     );
 }
 
@@ -477,12 +457,14 @@ fn out_of_band_consumer_deterministic_sequential_vs_parallel() {
             world: tw.world,
             storage: tw.storage,
             battery: tw.battery,
+            battery_generation: tw.battery_generation,
         };
         let shots = run_turret_loop(&mut tw.server, tw.world, tw.segment, &turret, TICKS);
         // The core-only determinism hash is the per-world `World::state_hash`
-        // (reached via `Universe::world_state_hash`) — it folds the world's
-        // active-power-buffer state. `spatial().state_hash(universe)` is the
-        // COMBINED core+spatial hash, so the two together cover both halves.
+        // (reached via `Universe::world_state_hash`) — it folds the segment
+        // power-buffer charge the drain mutates. `spatial().state_hash
+        // (universe)` is the COMBINED core+spatial hash, so the two together
+        // cover both halves.
         let core_hash = tw.server.universe().world_state_hash(tw.world).unwrap();
         let spatial_hash = tw.server.spatial().state_hash(tw.server.universe());
         (core_hash, spatial_hash, shots)

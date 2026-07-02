@@ -680,7 +680,21 @@ impl SpatialTick {
 ///   `PendingRequest` loses `consumer_id`).
 ///   `factory_core::world::SAVE_VERSION 36 → 37` and
 ///   `factory_protocol::PROTOCOL_VERSION 42 → 43` bump in parallel.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 38;
+///
+/// **38 → 39 (GH #191 P2a — depot power foot on segment buffers):**
+///   `GhostOp::PlaceConstructionDepot`'s
+///   `power_buffer: ActivePowerBufferId` + `power_buffer_generation: u16`
+///   pair becomes `power_source: PowerSourceWireRef` — the depot's power
+///   foot is now a segment power buffer in the depot's anchor segment
+///   (co-segment REJECTED at apply otherwise, same posture as
+///   `SetStationPowerSource`), and the `ConstructionDepot` row carried in
+///   the per-world resync bundle reshapes to match
+///   (`(PowerBufferId, PowerBufferGeneration)`).
+///   `factory_core::world::SAVE_VERSION 37 → 38` bumps in parallel (the
+///   spatial save section carries the depot row);
+///   `factory_protocol::PROTOCOL_VERSION` stays 43 (no core wire change —
+///   GH #211 claims 44).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 39;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

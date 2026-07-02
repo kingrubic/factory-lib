@@ -10,14 +10,17 @@
 
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{ConstructionSpec, Universe};
-use factory_drone::mutation::{GhostIdRef, GhostOp, apply_wire_ghost_batch};
+use factory_drone::mutation::{GhostIdRef, GhostOp, PowerSourceWireRef, apply_wire_ghost_batch};
 use factory_drone::{
     ConstructionDepot, ConstructionDronePool, ConstructionEvent, GhostId, GhostState, SpatialSim,
     TransportCostConfig,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ActivePowerBufferId, CompactEnergy, SegmentId, Ticks, WorldId};
+use factory_types::{
+    CompactEnergy, PowerBufferGeneration, PowerBufferId, PowerBufferRef, SegmentId, Ticks, WorldId,
+};
 
 /// A storage-only segment + a freshly-`new()` server `SpatialSim` (no
 /// drone networks ⇒ the scheduler is a pure no-op).
@@ -32,15 +35,19 @@ fn build_universe_with_segment(spatial: &mut SpatialSim) -> (Universe, WorldId, 
     (universe, world, segment_id)
 }
 
-/// A powered `ActivePowerBuffer`: node + passive generator (ample) +
-/// buffer, attached so the core power phase charges it `charge_rate`/tick
-/// at 100% satisfaction. Freshly-allocated slot ⇒ generation 0.
+/// A powered segment buffer in `segment` (the depot's anchor — GH #191
+/// P2a): node + passive generator (ample) + an `AddPowerBuffer` batch +
+/// world-tier attach, so the core power phase charges it
+/// `charge_rate`/tick at 100% satisfaction. Returns the `(id, generation)`
+/// claim the depot links.
 fn add_charging_buffer(
+    spatial: &mut SpatialSim,
     universe: &mut Universe,
     world: WorldId,
+    segment: SegmentId,
     capacity: CompactEnergy,
     charge_rate: u32,
-) -> ActivePowerBufferId {
+) -> (PowerBufferId, PowerBufferGeneration) {
     let node = factory_types::PowerNodeRef::new(
         world,
         universe.world_mut(world).unwrap().add_power_node(),
@@ -54,16 +61,19 @@ fn add_charging_buffer(
         .unwrap()
         .attach_passive_generator(generator, node)
         .unwrap();
-    let buffer = universe
-        .world_mut(world)
-        .unwrap()
-        .add_active_power_buffer(capacity, charge_rate);
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_power_buffer(capacity, charge_rate);
+    let cr = spatial
+        .commit_segment_batch_paired(universe, segment, batch)
+        .expect("segment present for charging-buffer add")
+        .expect("charging-buffer add should commit");
+    let (buffer, generation) = cr.added_power_buffers[0].expect("power-buffer adds are infallible");
     universe
         .world_mut(world)
         .unwrap()
-        .attach_active_power_buffer(buffer, node)
+        .attach_power_buffer(PowerBufferRef::new(segment, buffer), generation.raw(), node)
         .unwrap();
-    buffer
+    (buffer, generation)
 }
 
 /// A transport-cost config with fixed `static_ticks` travel, energy
@@ -84,13 +94,14 @@ fn fixed_cost(static_ticks: Ticks, static_energy: CompactEnergy) -> TransportCos
 }
 
 /// Places a depot via the trusted seam (no wire validation) with the given
-/// pool capacity and power foot.
+/// pool capacity and power foot (`(PowerBufferId::NONE,
+/// PowerBufferGeneration::ZERO)` for an unpowered depot).
 fn place_depot(
     spatial: &mut SpatialSim,
     world: WorldId,
     segment: SegmentId,
     capacity: u16,
-    power_buffer: ActivePowerBufferId,
+    power_source: (PowerBufferId, PowerBufferGeneration),
 ) {
     assert!(spatial.place_construction_depot(
         world,
@@ -101,19 +112,24 @@ fn place_depot(
                 total: capacity,
                 in_flight: 0,
             },
-            power_buffer,
-            power_buffer_generation: 0,
+            power_buffer: power_source.0,
+            power_buffer_generation: power_source.1,
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
         },
     ));
 }
 
-/// Reads the buffer's charge.
-fn charge(universe: &Universe, world: WorldId, buffer: ActivePowerBufferId) -> CompactEnergy {
-    universe
-        .world(world)
-        .and_then(|w| w.active_power_buffer_charge(buffer))
+/// The unpowered-depot power foot (zero-energy trips only).
+const NO_POWER: (PowerBufferId, PowerBufferGeneration) =
+    (PowerBufferId::NONE, PowerBufferGeneration::ZERO);
+
+/// Reads the segment buffer's charge.
+fn charge(universe: &Universe, segment: SegmentId, buffer: PowerBufferId) -> CompactEnergy {
+    let seg_arc = universe.segment(segment).expect("segment exists");
+    let seg = seg_arc.lock().unwrap();
+    seg.power_buffer_arrays()
+        .charge(buffer)
         .expect("buffer exists")
 }
 
@@ -139,13 +155,14 @@ fn dispatches(outs: &factory_drone::ConstructionOutputs) -> Vec<(GhostId, Ticks,
 // =========================================================================
 
 /// `PlaceConstructionDepot` validates + installs; the one-depot-per-world,
-/// stale-buffer-ref, unknown-segment, and `NoDepot` failure arms all fire
-/// per-op with the rest of the batch applying.
+/// stale-buffer-ref, non-co-segment-buffer, unknown-segment, and `NoDepot`
+/// failure arms all fire per-op with the rest of the batch applying.
 #[test]
 fn depot_wire_ops_validate_and_apply() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
-    let buffer = add_charging_buffer(&mut universe, world, 10_000, 100);
+    let (buffer, generation) =
+        add_charging_buffer(&mut spatial, &mut universe, world, segment, 10_000, 100);
 
     // Capacity with no depot: per-op NoDepot failure.
     let outcome = apply_wire_ghost_batch(
@@ -168,8 +185,11 @@ fn depot_wire_ops_validate_and_apply() {
         vec![GhostOp::PlaceConstructionDepot {
             segment,
             coords: GlobalPosition::at_origin(0, 0),
-            power_buffer: buffer,
-            power_buffer_generation: 1,
+            power_source: PowerSourceWireRef {
+                segment,
+                buffer,
+                generation: generation.raw() + 1,
+            },
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
             capacity: 2,
@@ -181,7 +201,37 @@ fn depot_wire_ops_validate_and_apply() {
         outcome.operation_failures[0]
             .1
             .reason
-            .contains("StaleActivePowerBufferRef")
+            .contains("StalePowerBufferRef")
+    );
+    assert!(spatial.construction_depot(world).is_none());
+
+    // A buffer outside the depot's anchor segment rejects the place (the
+    // co-segment constraint — GH #191 P2a).
+    let outcome = apply_wire_ghost_batch(
+        &universe,
+        &mut spatial,
+        &(),
+        world,
+        vec![GhostOp::PlaceConstructionDepot {
+            segment,
+            coords: GlobalPosition::at_origin(0, 0),
+            power_source: PowerSourceWireRef {
+                segment: SegmentId::new(99, 0),
+                buffer,
+                generation: generation.raw(),
+            },
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
+            capacity: 2,
+        }],
+    )
+    .unwrap();
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("PowerSourceNotCoSegment")
     );
     assert!(spatial.construction_depot(world).is_none());
 
@@ -194,8 +244,11 @@ fn depot_wire_ops_validate_and_apply() {
         vec![GhostOp::PlaceConstructionDepot {
             segment: SegmentId::new(99, 0),
             coords: GlobalPosition::at_origin(0, 0),
-            power_buffer: buffer,
-            power_buffer_generation: 0,
+            power_source: PowerSourceWireRef {
+                segment: SegmentId::new(99, 0),
+                buffer,
+                generation: generation.raw(),
+            },
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
             capacity: 2,
@@ -218,8 +271,11 @@ fn depot_wire_ops_validate_and_apply() {
         vec![GhostOp::PlaceConstructionDepot {
             segment,
             coords: GlobalPosition::at_origin(0, 0),
-            power_buffer: buffer,
-            power_buffer_generation: 0,
+            power_source: PowerSourceWireRef {
+                segment,
+                buffer,
+                generation: generation.raw(),
+            },
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
             capacity: 2,
@@ -245,8 +301,11 @@ fn depot_wire_ops_validate_and_apply() {
         vec![GhostOp::PlaceConstructionDepot {
             segment,
             coords: GlobalPosition::at_origin(5, 5),
-            power_buffer: buffer,
-            power_buffer_generation: 0,
+            power_source: PowerSourceWireRef {
+                segment,
+                buffer,
+                generation: generation.raw(),
+            },
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
             capacity: 9,
@@ -311,7 +370,7 @@ fn no_depot_no_dispatch() {
         "the ghost waits in the queue"
     );
 
-    place_depot(&mut spatial, world, segment, 1, ActivePowerBufferId::NONE);
+    place_depot(&mut spatial, world, segment, 1, NO_POWER);
     spatial.tick(&mut universe);
     let outs = spatial.take_construction_outputs();
     assert_eq!(outs.dispatches.len(), 1, "depot placed ⇒ dispatch");
@@ -340,7 +399,7 @@ fn distance_based_travel_per_ghost() {
             max_drone_capacity: 0,
         },
     );
-    place_depot(&mut spatial, world, segment, 3, ActivePowerBufferId::NONE);
+    place_depot(&mut spatial, world, segment, 3, NO_POWER);
 
     // Distances from the depot at (0,0): 5 (3-4-5 triangle), 50, and 0
     // (at the depot — clamped to the 2-tick minimum).
@@ -372,7 +431,7 @@ fn distance_based_travel_per_ghost() {
 fn power_gates_dispatch_reserves_and_drains() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
-    let buffer = add_charging_buffer(&mut universe, world, 10_000, 100);
+    let buffer = add_charging_buffer(&mut spatial, &mut universe, world, segment, 10_000, 100);
     // 250 energy per trip, 5-tick legs.
     spatial.set_construction_transport_cost(world, fixed_cost(5, 250));
     place_depot(&mut spatial, world, segment, 2, buffer);
@@ -410,7 +469,7 @@ fn power_gates_dispatch_reserves_and_drains() {
         spatial.tick(&mut universe); // ticks 6, 7, 8 (arrival A at 8)
     }
     assert_eq!(
-        charge(&universe, world, buffer),
+        charge(&universe, segment, buffer.0),
         9 * 100 - 250,
         "arrival drained exactly the stamped 250"
     );
@@ -429,7 +488,7 @@ fn cancel_turn_around_frees_pool_at_landing() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
     spatial.set_construction_transport_cost(world, fixed_cost(10, 0));
-    place_depot(&mut spatial, world, segment, 1, ActivePowerBufferId::NONE);
+    place_depot(&mut spatial, world, segment, 1, NO_POWER);
 
     spatial.request_ghost_placement(
         world,
@@ -504,7 +563,7 @@ fn depot_removal_requeues_in_flight_ghosts() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
     spatial.set_construction_transport_cost(world, fixed_cost(10, 0));
-    place_depot(&mut spatial, world, segment, 1, ActivePowerBufferId::NONE);
+    place_depot(&mut spatial, world, segment, 1, NO_POWER);
 
     spatial.request_ghost_placement(
         world,
@@ -546,7 +605,7 @@ fn depot_removal_requeues_in_flight_ghosts() {
     }
 
     // A new depot picks it up again.
-    place_depot(&mut spatial, world, segment, 1, ActivePowerBufferId::NONE);
+    place_depot(&mut spatial, world, segment, 1, NO_POWER);
     spatial.tick(&mut universe);
     assert_eq!(
         spatial.take_construction_outputs().dispatches.len(),
@@ -565,7 +624,7 @@ fn depot_removal_requeues_in_flight_ghosts() {
 fn mid_flight_cost_change_drains_the_stamp() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
-    let buffer = add_charging_buffer(&mut universe, world, 10_000, 100);
+    let buffer = add_charging_buffer(&mut spatial, &mut universe, world, segment, 10_000, 100);
     spatial.set_construction_transport_cost(world, fixed_cost(5, 100));
     place_depot(&mut spatial, world, segment, 1, buffer);
 
@@ -597,7 +656,7 @@ fn mid_flight_cost_change_drains_the_stamp() {
     }
     let fills = universe.current_tick(); // rate 100 ⇒ fills × 100 total charged
     assert_eq!(
-        charge(&universe, world, buffer),
+        charge(&universe, segment, buffer.0),
         (fills * 100 - 100).min(10_000),
         "the arrival drained the 100 stamped at dispatch, not the new 9,999"
     );
@@ -611,7 +670,7 @@ fn mid_flight_cost_change_drains_the_stamp() {
 fn save_restore_mid_flight_rebuilds_ledger() {
     let mut spatial = SpatialSim::new();
     let (mut universe, world, segment) = build_universe_with_segment(&mut spatial);
-    let buffer = add_charging_buffer(&mut universe, world, 10_000, 10);
+    let buffer = add_charging_buffer(&mut spatial, &mut universe, world, segment, 10_000, 10);
     // 100 energy per trip, 12-tick legs, 2 drones: ghost B must wait for
     // charge ≥ reserved(100) + 100 = 200 (20 ticks at 10/tick) — a wide
     // window in which a lost reservation would dispatch B early.
@@ -651,8 +710,8 @@ fn save_restore_mid_flight_rebuilds_ledger() {
             "identical dispatch schedule"
         );
         assert_eq!(
-            charge(&universe, world, buffer),
-            charge(&universe_b, world, buffer),
+            charge(&universe, segment, buffer.0),
+            charge(&universe_b, segment, buffer.0),
             "identical charge trajectory (drain applied exactly once)"
         );
         assert_eq!(
@@ -675,7 +734,14 @@ fn save_restore_mid_flight_rebuilds_ledger() {
 fn depot_dispatch_server_mirror_lockstep() {
     let mut server = SpatialSim::new();
     let (mut server_universe, world, segment) = build_universe_with_segment(&mut server);
-    let server_buffer = add_charging_buffer(&mut server_universe, world, 10_000, 100);
+    let server_buffer = add_charging_buffer(
+        &mut server,
+        &mut server_universe,
+        world,
+        segment,
+        10_000,
+        100,
+    );
 
     let mut mirror = SpatialSim::new_client_mirror();
     let mut mirror_universe = Universe::new_client();
@@ -689,7 +755,14 @@ fn depot_dispatch_server_mirror_lockstep() {
         .add_segment(&mut mirror_universe, world, mirror_segment)
         .unwrap();
     assert_eq!(mirror_segment_id, segment);
-    let mirror_buffer = add_charging_buffer(&mut mirror_universe, world, 10_000, 100);
+    let mirror_buffer = add_charging_buffer(
+        &mut mirror,
+        &mut mirror_universe,
+        world,
+        segment,
+        10_000,
+        100,
+    );
     assert_eq!(mirror_buffer, server_buffer);
 
     // Identical replicated depot + config on both peers.

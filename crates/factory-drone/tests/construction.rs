@@ -26,7 +26,9 @@ use factory_drone::{
     GhostSpec, GhostState, SpatialSim, TransportCostConfig,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ActivePowerBufferId, ScheduledMutationHandle, SegmentId, Ticks, WorldId};
+use factory_types::{
+    PowerBufferGeneration, PowerBufferId, ScheduledMutationHandle, SegmentId, Ticks, WorldId,
+};
 
 /// A storage-only segment + a freshly-`new()` server `SpatialSim` (no
 /// drone networks ⇒ the scheduler is a pure no-op, so a server and a
@@ -76,8 +78,8 @@ fn place_test_depot(spatial: &mut SpatialSim, world: WorldId, segment: SegmentId
                 total: capacity,
                 in_flight: 0
             },
-            power_buffer: ActivePowerBufferId::NONE,
-            power_buffer_generation: 0,
+            power_buffer: PowerBufferId::NONE,
+            power_buffer_generation: PowerBufferGeneration::ZERO,
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
         },
@@ -1839,8 +1841,8 @@ fn recall_and_return_each_free_the_pool_exactly_once() {
                 total: 2,
                 in_flight: 0
             },
-            power_buffer: ActivePowerBufferId::NONE,
-            power_buffer_generation: 0,
+            power_buffer: PowerBufferId::NONE,
+            power_buffer_generation: PowerBufferGeneration::ZERO,
             material_station: ConstructionDepot::NO_MATERIAL_STATION,
             material_station_generation: 0,
         },

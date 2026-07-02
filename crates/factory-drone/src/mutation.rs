@@ -48,9 +48,8 @@
 use factory_core::world::{DroneCountChange, Universe};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ActivePowerBufferId, PowerBufferGeneration, PowerBufferId, PowerBufferRef,
-    ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks,
-    TransportMode, WorldId,
+    PowerBufferGeneration, PowerBufferId, PowerBufferRef, ScheduledMutationHandle,
+    ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks, TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -109,13 +108,14 @@ pub enum SpatialSegmentOp {
     },
 }
 
-/// External-only reference to the power buffer a
-/// [`SpatialSegmentOp::SetStationPowerSource`] links. Carries the full
-/// `(segment, buffer, generation)` triple — the segment is validated
-/// against the request's own segment (the co-segment constraint)
-/// rather than left implicit, so the wire shape already names a
-/// segment if a future remote power foot (#205-class) relaxes the
-/// constraint.
+/// External-only reference to the segment power buffer a trip-energy
+/// link names: a station's [`SpatialSegmentOp::SetStationPowerSource`]
+/// or a depot's [`GhostOp::PlaceConstructionDepot`] power foot. Carries
+/// the full `(segment, buffer, generation)` triple — the segment is
+/// validated against the linking entity's own segment (the co-segment
+/// constraint) rather than left implicit, so the wire shape already
+/// names a segment if a future remote power foot (#205-class) relaxes
+/// the constraint.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerSourceWireRef {
     /// The buffer's owning segment (must equal the station's segment).
@@ -618,7 +618,7 @@ pub enum GhostOp {
     /// powered building that holds + launches the world's construction
     /// drones. **One per world**: a second place is a per-op
     /// `DepotAlreadyPlaced` failure. The op **links** an embedder-created
-    /// core `ActivePowerBuffer` by generation-stamped ref (validated at
+    /// segment power buffer by generation-stamped ref (validated at
     /// apply — liveness + ABA generation, like the segment family's station
     /// refs); it creates **no** core entity, so the closed core never names
     /// "depot" and `factory_protocol::PROTOCOL_VERSION` is untouched.
@@ -630,11 +630,14 @@ pub enum GhostOp {
         segment: SegmentId,
         /// The depot's position — every construction flight's origin.
         coords: GlobalPosition,
-        /// The private power buffer backing dispatch (embedder-created).
-        power_buffer: ActivePowerBufferId,
-        /// The buffer's ABA generation claim (validated at apply; every
-        /// later drain re-checks it via the `_checked` gate).
-        power_buffer_generation: u16,
+        /// The private segment power buffer backing dispatch
+        /// (embedder-created; GH #191 P2a). **Co-segment constraint**: the
+        /// ref's `segment` must equal the op's `segment` field — the
+        /// depot's power foot lives in its anchor segment, the same
+        /// posture as [`SpatialSegmentOp::SetStationPowerSource`]. Buffer
+        /// liveness + ABA generation are validated at apply; every later
+        /// drain re-checks the claim via the segment `drain_checked` gate.
+        power_source: PowerSourceWireRef,
         /// The depot's material station (embedder-created; its typed
         /// demand slots hold the build kits — GH #192 P1b). Validated at
         /// apply like the buffer ref (segment-in-world + liveness + ABA
@@ -1429,8 +1432,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
             GhostOp::PlaceConstructionDepot {
                 segment,
                 coords,
-                power_buffer,
-                power_buffer_generation,
+                power_source,
                 material_station,
                 material_station_generation,
                 capacity,
@@ -1439,9 +1441,9 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                 // power buffer + the material station) by generation-stamped
                 // ref; create no core entity. Per-op gates, each over
                 // replicated state (identical verdict on every peer):
-                // segment live + in this world; buffer ref live + ABA
-                // generation match; material-station ref (unless the
-                // unbacked sentinel) segment-in-world + live + ABA
+                // segment live + in this world; buffer ref co-segment +
+                // live + ABA generation match; material-station ref (unless
+                // the unbacked sentinel) segment-in-world + live + ABA
                 // generation match; one depot per world.
                 if universe.world_for_segment(*segment) != Some(world_id) {
                     failures.push((
@@ -1453,15 +1455,32 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                if let Err(e) = universe.validate_active_power_buffer_ref(
-                    world_id,
-                    *power_buffer,
-                    *power_buffer_generation,
+                // Co-segment constraint (#191 §4): the depot's power foot
+                // must live in its anchor segment — it keeps every arrival
+                // drain bucketed to a segment whose death also kills the
+                // depot (no third-segment drain escapes the orphan
+                // reconcile), the `SetStationPowerSource` posture.
+                if power_source.segment != *segment {
+                    failures.push((
+                        op_index,
+                        GhostOperationFailureInfo {
+                            reason: format!(
+                                "PowerSourceNotCoSegment(buffer segment {:?}, depot segment {:?})",
+                                power_source.segment, segment
+                            ),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                if let Err(e) = universe.validate_power_buffer_ref(
+                    PowerBufferRef::new(power_source.segment, power_source.buffer),
+                    power_source.generation,
                 ) {
                     failures.push((
                         op_index,
                         GhostOperationFailureInfo {
-                            reason: format!("StaleActivePowerBufferRef: {:?}", e),
+                            reason: format!("StalePowerBufferRef: {:?}", e),
                             is_dependency_failure: false,
                         },
                     ));
@@ -1503,8 +1522,10 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                             total: *capacity,
                             in_flight: 0,
                         },
-                        power_buffer: *power_buffer,
-                        power_buffer_generation: *power_buffer_generation,
+                        power_buffer: power_source.buffer,
+                        power_buffer_generation: PowerBufferGeneration::from_raw(
+                            power_source.generation,
+                        ),
                         material_station: *material_station,
                         material_station_generation: *material_station_generation,
                     },

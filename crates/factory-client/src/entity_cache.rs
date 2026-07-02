@@ -75,6 +75,12 @@ impl EntityId for factory_types::StorageId {
     }
 }
 
+impl EntityId for factory_types::PowerBufferId {
+    fn idx(&self) -> usize {
+        (*self).idx()
+    }
+}
+
 /// Per-entry sync glue for cache entries whose authoritative source is a
 /// [`Segment`]. Implemented by per-segment cache entries (e.g. station,
 /// router, storage). Return `false` to signal that `id` is gone from the

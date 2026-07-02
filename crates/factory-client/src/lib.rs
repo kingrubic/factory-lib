@@ -102,6 +102,7 @@ mod mutation_pump;
 pub mod overlay;
 pub mod pending_constructions;
 pub mod pending_removals;
+mod power_buffer_cache;
 mod render_tick;
 mod render_view;
 mod router_cache;
@@ -118,6 +119,7 @@ pub use factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};
+pub use power_buffer_cache::PowerBufferCacheEntry;
 pub use render_tick::RenderTick;
 pub use render_view::{ProjectedFactory, RenderView};
 pub use router_cache::RouterCacheEntry;
@@ -2489,7 +2491,7 @@ pub fn tick_sim_inner(
     // flight's stamped `reserved_energy` + the depot row); applying them here
     // — post-run, before the end-of-tick state — matches the server's
     // construction-bridge position, so the hashed buffer charge converges
-    // with **no wire op**. The `_checked` generation gate makes a
+    // with **no wire op**. The `drain_checked` generation gate makes a
     // removed/reused buffer slot a deterministic no-op on every peer. The
     // ledger settle is a mirror no-op (uniform embedder shape).
     {
@@ -2498,12 +2500,12 @@ pub fn tick_sim_inner(
         if !drains.is_empty() {
             let universe = host.universe_mut();
             for d in &drains {
-                if let Some(mut world) = universe.world_mut(d.world) {
-                    world.drain_active_power_buffer_checked(
-                        d.buffer,
-                        d.buffer_generation,
-                        d.amount,
-                    );
+                if let Some(seg_arc) = universe.segment_arc(d.segment) {
+                    seg_arc
+                        .lock()
+                        .expect("segment lock poisoned")
+                        .power_buffer_arrays_mut()
+                        .drain_checked(d.buffer, d.buffer_generation, d.amount);
                 }
             }
             spatial.settle_construction_power_drains(&drains);

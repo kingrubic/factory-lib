@@ -5210,7 +5210,7 @@ fn execute_tick_impl(
     // here — post-run, before the per-world checksums — matches the client's
     // construction-ingest position, so the hashed buffer charge converges
     // with **no wire op and nothing pending across a save boundary**. The
-    // `_checked` generation gate makes a removed/reused buffer slot a
+    // `drain_checked` generation gate makes a removed/reused buffer slot a
     // deterministic no-op on every peer. The settle releases the
     // server-only ledger reservations for exactly the drained trips.
     {
@@ -5218,12 +5218,12 @@ fn execute_tick_impl(
         let drains = spatial.take_due_construction_power_drains();
         if !drains.is_empty() {
             for d in &drains {
-                if let Some(mut world) = universe.world_mut(d.world) {
-                    world.drain_active_power_buffer_checked(
-                        d.buffer,
-                        d.buffer_generation,
-                        d.amount,
-                    );
+                if let Some(seg_arc) = universe.segment_arc(d.segment) {
+                    seg_arc
+                        .lock()
+                        .expect("segment lock poisoned")
+                        .power_buffer_arrays_mut()
+                        .drain_checked(d.buffer, d.buffer_generation, d.amount);
                 }
             }
             spatial.settle_construction_power_drains(&drains);

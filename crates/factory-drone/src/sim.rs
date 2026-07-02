@@ -938,8 +938,8 @@ pub struct SpatialSim {
     /// replicated inputs only) and drained by the **embedder** via
     /// [`Self::take_due_construction_power_drains`] at the post-wave pre-hash
     /// position (server: the construction bridge; client: the
-    /// construction-event ingest), where it applies each against the core
-    /// buffer with `&mut Universe`. Never crosses a tick boundary (the
+    /// construction-event ingest), where it applies each against the
+    /// segment buffer under its lock. Never crosses a tick boundary (the
     /// embedder contract — debug-asserted empty at `pre_core`); excluded from
     /// snapshot / hash / save / wire by construction (the drains are
     /// re-derivable: an `Outbound` flight implies its future drain).
@@ -1413,9 +1413,9 @@ impl SpatialSim {
     /// arrival, composed by the both-peers `pre_core` advance. The
     /// **embedder** drains this at its post-wave pre-hash position (server:
     /// the construction bridge; client: the construction-event ingest) and
-    /// applies each against the core buffer via
-    /// `world_mut(d.world) → drain_active_power_buffer_checked(d.buffer,
-    /// d.buffer_generation, d.amount)`, then calls
+    /// applies each against the segment buffer via
+    /// `segment_arc(d.segment) → power_buffer_arrays_mut()
+    /// .drain_checked(d.buffer, d.buffer_generation, d.amount)`, then calls
     /// [`Self::settle_construction_power_drains`] with the same slice. Both
     /// peers apply the identical drains at the identical boundary-relative
     /// position, so the hashed buffer charge converges — no wire op.
@@ -1678,9 +1678,24 @@ impl SpatialSim {
                 .get(&world)
                 .copied()
                 .unwrap_or(0);
+            // Generation-gated segment read (GH #191 P2a): a removed (or
+            // removed-and-reused) buffer slot reads as 0 charge, so the
+            // depot degrades to unpowered — only zero-energy trips pass —
+            // instead of budgeting against an unrelated occupant. The
+            // brief segment lock is dropped before the ghost scan below.
             let charge = core
-                .world(world)
-                .and_then(|w| w.active_power_buffer_charge(depot.power_buffer))
+                .segment_arc(depot.segment)
+                .map(|arc| {
+                    let seg = arc.lock().expect("segment lock poisoned");
+                    let buffers = seg.power_buffer_arrays();
+                    if buffers.generation_of(depot.power_buffer)
+                        == Some(depot.power_buffer_generation)
+                    {
+                        buffers.charge(depot.power_buffer).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                })
                 .unwrap_or(0);
             let mut power_budget = charge.saturating_sub(reserved);
             // The material gate's in-scan running debits, per resolved slot:
@@ -1828,6 +1843,7 @@ impl SpatialSim {
             };
             self.pending_power_drains.push(ConstructionPowerDrain {
                 world: arrival.world,
+                segment: depot.segment,
                 buffer: depot.power_buffer,
                 buffer_generation: depot.power_buffer_generation,
                 amount: arrival.reserved_energy,
@@ -8157,12 +8173,12 @@ impl SpatialSim {
         let drains = self.take_due_construction_power_drains();
         if !drains.is_empty() {
             for d in &drains {
-                if let Some(mut world) = core.world_mut(d.world) {
-                    world.drain_active_power_buffer_checked(
-                        d.buffer,
-                        d.buffer_generation,
-                        d.amount,
-                    );
+                if let Some(seg_arc) = core.segment_arc(d.segment) {
+                    seg_arc
+                        .lock()
+                        .expect("segment lock poisoned")
+                        .power_buffer_arrays_mut()
+                        .drain_checked(d.buffer, d.buffer_generation, d.amount);
                 }
             }
             self.settle_construction_power_drains(&drains);

@@ -38,8 +38,9 @@ use factory_core::drone::CoreCorrelationId;
 use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, FlightId, ItemType, ScheduledMutationHandle, SegmentId,
-    StationGeneration, StationId, StationRef, StationSlotId, Ticks, WorldId, tick_is_after,
+    CompactEnergy, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
+    ScheduledMutationHandle, SegmentId, StationGeneration, StationId, StationRef, StationSlotId,
+    Ticks, WorldId, tick_is_after,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -762,10 +763,11 @@ impl ConstructionDronePool {
 ///
 /// The depot **links** an embedder-created core entity by generation-stamped
 /// ref — it never creates one (the closed core never names "depot"): the
-/// private [`ActivePowerBufferId`] is the depot's power foot, charged by the
-/// grid in the core power phase and drained per trip at arrival. The
-/// embedder-owned invariant: nothing else drains a depot's buffer
-/// (`DrainActivePowerBuffer` is not a player op).
+/// private segment [`PowerBufferId`] in the depot's **anchor segment** is
+/// the depot's power foot (GH #191 P2a — the co-segment posture of the
+/// station `power_source` link), charged by the grid in the core power
+/// phase and drained per trip at arrival. The embedder-owned invariant:
+/// nothing else drains a depot's buffer.
 ///
 /// No depot in a world ⇒ no construction dispatch (the build queue
 /// accumulates until one is placed).
@@ -780,14 +782,17 @@ pub struct ConstructionDepot {
     /// The depot's construction-drone pool (absorbs the former per-world
     /// `drone_pools` map).
     pub pool: ConstructionDronePool,
-    /// The private core `ActivePowerBuffer` backing dispatch. Liveness +
-    /// generation are validated at place; every drain rides the
-    /// generation-gated `drain_active_power_buffer_checked`, so a
+    /// The segment power buffer backing dispatch, resident in the depot's
+    /// anchor [`Self::segment`] (co-segment — validated at place, like the
+    /// station `power_source` link). [`PowerBufferId::NONE`] ⇒ an unpowered
+    /// depot: it advertises 0 charge, so only zero-energy trips dispatch.
+    /// Liveness + generation are validated at place; every drain rides the
+    /// generation-gated segment `PowerBufferArrays::drain_checked`, so a
     /// removed/reused buffer slot degrades to a deterministic no-op drain on
     /// every peer.
-    pub power_buffer: ActivePowerBufferId,
+    pub power_buffer: PowerBufferId,
     /// The buffer's ABA generation stamp claimed at place time.
-    pub power_buffer_generation: u16,
+    pub power_buffer_generation: PowerBufferGeneration,
     /// The depot's **material station** (GH #192 P1b): an embedder-created
     /// core station whose typed demand slots hold the build kits
     /// logistics/belts keep stocked — every bill line's pickup withdraw
@@ -827,7 +832,8 @@ impl ConstructionDepot {
 /// A due construction power drain — one arrived flight's stamped trip energy,
 /// applied against its depot's buffer by the **embedder** at the post-wave
 /// pre-hash position (server: the construction bridge; client: the
-/// construction-event ingest) via `drain_active_power_buffer_checked`.
+/// construction-event ingest) via the segment lock +
+/// `PowerBufferArrays::drain_checked` (GH #191 P2a).
 ///
 /// Composed on **both** peers by the ungated `pre_core` flight advance from
 /// replicated state only (the flight's stamped
@@ -838,12 +844,16 @@ impl ConstructionDepot {
 /// is still implied by an `Outbound` flight).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstructionPowerDrain {
-    /// The depot's world (locates the buffer's owning core world).
+    /// The depot's world (the server-only reservation ledger's key —
+    /// one depot per world).
     pub world: WorldId,
-    /// The depot's power buffer.
-    pub buffer: ActivePowerBufferId,
-    /// The depot's claimed buffer generation (the `_checked` ABA gate).
-    pub buffer_generation: u16,
+    /// The buffer's owning segment (the depot's anchor segment — the
+    /// co-segment link posture).
+    pub segment: SegmentId,
+    /// The depot's power buffer within that segment.
+    pub buffer: PowerBufferId,
+    /// The depot's claimed buffer generation (the `drain_checked` ABA gate).
+    pub buffer_generation: PowerBufferGeneration,
     /// The arrived flight's stamped trip energy (reserved at dispatch).
     pub amount: CompactEnergy,
 }

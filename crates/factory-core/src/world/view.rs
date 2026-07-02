@@ -437,6 +437,19 @@ impl<'a> WorldRef<'a> {
         self.world.active_power_buffer_charge(id)
     }
 
+    /// Current charge of a segment-resident consumer-agnostic power buffer
+    /// (GH #191) — the out-of-band consumer's snapshot read (a combat
+    /// battery's "can I fire" check). `None` when the ref's segment is not
+    /// in this world, the segment is gone, or the buffer slot is dead.
+    pub fn power_buffer_charge(&self, buffer: PowerBufferRef) -> Option<CompactEnergy> {
+        if !self.contains_segment(buffer.segment) {
+            return None;
+        }
+        let seg_arc = self.universe.segment(buffer.segment)?;
+        let seg = seg_arc.lock().expect("segment lock poisoned");
+        seg.power_buffer_arrays().charge(buffer.local)
+    }
+
     // -------------------------------------------------------------------------
     // Fluid reads. `FluidNetworkRef` / `FluidNodeRef` are segment-scoped;
     // validate segment membership first.

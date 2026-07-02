@@ -69,7 +69,10 @@ again.
   `coords` (every flight's origin), the pool `{total, in_flight}` (an
   abstract counter — no positioned drones), and two **generation-stamped
   links to embedder-created core entities** (the closed core never names
-  "depot"): the private `ActivePowerBuffer` power foot, and the **material
+  "depot"): the private **segment power-buffer** power foot in the depot's
+  anchor segment (`(PowerBufferId, PowerBufferGeneration)` — co-segment,
+  the station `power_source` posture; GH #191 P2a retargeted it off the
+  world-tier `ActivePowerBuffer`), and the **material
   station** whose typed demand slots hold the build kits
   (`NO_MATERIAL_STATION` sentinel ⇒ an unbacked depot — bill-less ghosts
   only). The generation claims are the owner identity every later
@@ -122,8 +125,10 @@ dispatches cannot double-count one budget:
 
 1. **Free drone** — `depot.pool.available()`.
 2. **Power** — `charge − ledger ≥ TripCost.energy_cost`, where `charge` is
-   the hashed `ActivePowerBuffer` state and the **ledger** is the
-   server-only per-world Σ of outstanding `Outbound` stamps.
+   the hashed segment `PowerBufferArrays` state (a generation-gated read —
+   a removed/reused slot reads 0, degrading the depot to unpowered) and
+   the **ledger** is the server-only per-world Σ of outstanding `Outbound`
+   stamps.
 3. **Materials** — every bill line's resolved demand slot covers its `qty`
    out of `available_to_supply` minus the scan's per-slot running total.
    Lines resolve against the depot material station's **typed demand slots
@@ -145,11 +150,12 @@ gate is server-only (clients never dispatch); the **drain at arrival is a
 both-peer synchronous direct call, not a scheduled op**: both peers' ungated
 `pre_core` advance composes the due drains from replicated inputs (the stamp
 + the depot's buffer ref/generation), and the **embedder** applies them via
-`drain_active_power_buffer_checked` at the post-wave pre-hash position —
+the segment lock + `PowerBufferArrays::drain_checked` at the post-wave
+pre-hash position —
 `factory-server` immediately before `run_construction_bridge`,
 `factory-client` right after the construction ingest, `SpatialSim::tick` at
 its own tail (ListenHost is single-universe; the server site covers it).
-The `_checked` generation gate makes a removed/reused buffer a deterministic
+The `drain_checked` generation gate makes a removed/reused buffer a deterministic
 no-op on every peer. **Nothing is ever pending across a save boundary**: a
 drain either ran with its tick or is still implied by an `Outbound` flight —
 which the ledger rebuild (Σ `Outbound` stamps, on both snapshot installs)
@@ -292,7 +298,11 @@ Versions as of the workstream close: `SAVE_VERSION = 35`,
 `SPATIAL_PROTOCOL_VERSION = 37`, `factory_protocol::PROTOCOL_VERSION = 41`
 (untouched by #192 — the only core touches were the pub widening of
 `validate_active_power_buffer_ref` and the `remove_unreserved_items`
-comment family).
+comment family). GH #191 P2a later retargeted the depot's power foot onto
+the segment power buffer (`SAVE 37→38` / `SPATIAL_PROTOCOL 38→39`: the
+`ConstructionDepot` row + `GhostOp::PlaceConstructionDepot`, which now
+carries a `PowerSourceWireRef` validated co-segment with the depot's
+anchor at apply).
 
 ## Maintenance clause
 
@@ -322,7 +332,7 @@ scheduled-mutation cancel/lockout discipline.
   cross-item guards, `CargoDropped` timing).
 - `docs/claude/closed-core-boundary.md` — the substrate↔consumer partition
   + the agent-agnostic `PortReserve`/`Withdraw`/`Deposit` seam.
-- `docs/claude/out-of-band-consumers.md` — the `ActivePowerBuffer` foot +
+- `docs/claude/out-of-band-consumers.md` — power-buffer consumption +
   apply-latency tiers.
 - `docs/claude/overlay.md` — the handle-match teardown pattern the
   ghost-drop reuses.

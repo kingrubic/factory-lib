@@ -15,8 +15,8 @@ use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, RouterId, SegmentId,
-    StationId, StorageId, Ticks, WorldId,
+    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, PowerBufferId, RouterId,
+    SegmentId, StationId, StorageId, Ticks, WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -32,6 +32,7 @@ use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::overlay::OverlayService;
 use crate::pending_constructions::PendingConstructions;
 use crate::pending_removals::PendingRemovals;
+use crate::power_buffer_cache::PowerBufferCacheEntry;
 use crate::router_cache::RouterCacheEntry;
 use crate::station_cache::StationCacheEntry;
 use crate::storage_cache::StorageCacheEntry;
@@ -114,6 +115,16 @@ pub struct ClientServices {
     /// contents and cursor positions are discrete state with no sub-tick
     /// interpolation — read directly from the entry's snapshot.
     storage_caches: HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
+    /// Per-segment power-buffer caches with observation tracking (GH #191
+    /// P2a — the segment-tier battery/trip-energy render row; the
+    /// world-tier `active_power_buffer_caches` retires with its entity at
+    /// P2b).
+    ///
+    /// Power buffers are segment-local; population is gated on observation.
+    /// Charge interpolates sub-tick via the satisfaction-scaled fill rate,
+    /// synced every tick (an attached buffer charges every tick — no dirty
+    /// bitmap).
+    power_buffer_caches: HashMap<SegmentId, EntityCache<PowerBufferId, PowerBufferCacheEntry>>,
     /// The render-overlay value-prediction queue + the two captured-intent
     /// registries, grouped so the per-broadcast lifecycle hooks thread one
     /// `&mut OverlayRegistries` instead of three parallel borrows. See
@@ -1150,6 +1161,12 @@ impl ClientServices {
         if self.storage_caches.contains_key(&segment_id) {
             self.sync_storages(segment, slot_limit_registry, tick);
         }
+        // Sync power buffers (iterate-all-observed, every tick: an attached
+        // buffer charges each tick, so there is no dirty bitmap to consume;
+        // stale ids pruned in-place).
+        if self.power_buffer_caches.contains_key(&segment_id) {
+            self.sync_power_buffers(segment, slot_limit_registry, tick);
+        }
 
         // All dirty-bitmap consumers have run for this segment — clear the
         // bitmaps so the next tick starts with a clean slate. The four cache
@@ -1384,6 +1401,7 @@ impl ClientServices {
         self.station_caches.remove(&segment_id);
         self.router_caches.remove(&segment_id);
         self.storage_caches.remove(&segment_id);
+        self.power_buffer_caches.remove(&segment_id);
     }
 
     /// Returns the number of segments with factory caches.
@@ -1945,6 +1963,111 @@ impl ClientServices {
         let tick = segment.current_tick();
         let slot_limit_registry = universe.slot_limit_registry();
         let Some(cache) = self.storage_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(&segment, slot_limit_registry, tick);
+    }
+
+    // === Power Buffer Cache Operations (GH #191 P2a) ===
+
+    /// Returns a reference to the power-buffer cache for a segment.
+    pub fn power_buffer_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<PowerBufferId, PowerBufferCacheEntry>> {
+        self.power_buffer_caches.get(&segment_id)
+    }
+
+    /// Returns the segment ids that have an existing power-buffer cache.
+    pub fn power_buffer_cache_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.power_buffer_caches.keys().copied()
+    }
+
+    /// Sets the observed power-buffer ids for a segment (replaces current
+    /// set).
+    ///
+    /// Eagerly drops cache entries for buffers no longer in the observed set
+    /// via `cleanup_stale()` — same slot-reuse defense as
+    /// `set_observed_storages` (`PowerBufferId` is a tombstoned narrow
+    /// index).
+    pub fn set_observed_power_buffers(&mut self, segment_id: SegmentId, ids: &[PowerBufferId]) {
+        if ids.is_empty() && !self.power_buffer_caches.contains_key(&segment_id) {
+            return;
+        }
+        let cache = self.power_buffer_caches.entry(segment_id).or_default();
+        cache.set_observed(ids);
+        cache.cleanup_stale();
+    }
+
+    /// Adds a power buffer to the observation set for a segment.
+    pub fn observe_power_buffer(&mut self, segment_id: SegmentId, id: PowerBufferId) {
+        let cache = self.power_buffer_caches.entry(segment_id).or_default();
+        cache.observe(id);
+    }
+
+    /// Removes a power buffer from the observation set for a segment.
+    ///
+    /// Eagerly drops the cached entry to harden the slot-reuse defense —
+    /// same narrow tombstoned index shape as `unobserve_storage`.
+    pub fn unobserve_power_buffer(&mut self, segment_id: SegmentId, id: PowerBufferId) {
+        if let Some(cache) = self.power_buffer_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+            cache.remove(id);
+        }
+    }
+
+    /// Returns the observed power-buffer ids for a segment, or `None` if the
+    /// segment has no power-buffer cache.
+    pub fn observed_power_buffers(&self, segment_id: SegmentId) -> Option<&[PowerBufferId]> {
+        self.power_buffer_caches
+            .get(&segment_id)
+            .map(|c| c.observed())
+    }
+
+    /// Cleans up stale entries from a segment's power-buffer cache.
+    pub fn cleanup_power_buffer_cache(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.power_buffer_caches.get_mut(&segment_id) {
+            cache.cleanup_stale();
+        }
+    }
+
+    /// Syncs every observed power buffer in `segment` from segment state —
+    /// called every tick from `sync_entities` (an attached buffer charges
+    /// each tick, so there is no dirty signal to narrow the walk; observed
+    /// sets are expected to be small — the on-screen batteries). Stale ids
+    /// are pruned via the [`crate::SyncFromSegment`] dispatch.
+    pub fn sync_power_buffers(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
+        let segment_id = segment.id();
+        let Some(cache) = self.power_buffer_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(segment, slot_limit_registry, tick);
+    }
+
+    /// Syncs every observed power buffer in `segment_id` from segment state.
+    /// Used after `set_observed_power_buffers` / `observe_power_buffer` so
+    /// the new set is immediately rendered without waiting for the next
+    /// tick; a buffer gone from the segment is pruned (no phantom zero
+    /// entry).
+    pub fn sync_observed_power_buffers(&mut self, universe: &Universe, segment_id: SegmentId) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
+        let Some(cache) = self.power_buffer_caches.get_mut(&segment_id) else {
             return;
         };
         if cache.observed().is_empty() {

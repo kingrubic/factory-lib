@@ -741,7 +741,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   37 → 38` (`FlightInfo` drain-stamp payload, `SetStationPowerSource`,
 //   the `CapacityUpdate`/`DemandRequest` physical-charge semantic) bump
 //   in parallel.
-pub const SAVE_VERSION: u32 = 37;
+// - `38`: GH #191 P2a — the construction-depot power foot retargets from
+//   the world-tier `ActivePowerBufferArrays` to a segment power buffer in
+//   the depot's anchor segment: the spatial section's `ConstructionDepot`
+//   row reshapes (`power_buffer: ActivePowerBufferId` →
+//   `PowerBufferId` + `power_buffer_generation: u16` →
+//   `PowerBufferGeneration`). `factory_drone_protocol::
+//   SPATIAL_PROTOCOL_VERSION 38 → 39` bumps in parallel
+//   (`GhostOp::PlaceConstructionDepot` carries a `PowerSourceWireRef`);
+//   `factory_protocol::PROTOCOL_VERSION` unchanged (no core wire change —
+//   #211 claims 44).
+pub const SAVE_VERSION: u32 = 38;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

@@ -14,8 +14,8 @@ use factory_core::drone::StationInfo;
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
 use factory_types::{
-    ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, StorageId,
-    WorldId,
+    ActivePowerBufferId, FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, StationId,
+    StorageId, WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -29,6 +29,7 @@ use crate::overlay::{
     DomainKey, PendingOp, PendingRecipeChange, project_factory_buffers, project_factory_recipe,
     project_station, project_storage,
 };
+use crate::power_buffer_cache::PowerBufferCacheEntry;
 use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
@@ -165,6 +166,18 @@ impl<'a> RenderView<'a> {
         segment: SegmentId,
     ) -> Option<&EntityCache<StorageId, StorageCacheEntry>> {
         self.services.storage_cache(segment)
+    }
+
+    /// Per-segment power-buffer cache (GH #191 P2a): charge/capacity with
+    /// sub-tick fill interpolation for observed segment power buffers — a
+    /// combat battery's charge bar. The segment-tier sibling of
+    /// [`Self::active_power_buffer_cache`] (which GH #191 P2b retires with
+    /// the world-tier entity).
+    pub fn power_buffer_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<PowerBufferId, PowerBufferCacheEntry>> {
+        self.services.power_buffer_cache(segment)
     }
 
     /// Per-segment factory item-buffer state cache (authoritative — the
@@ -345,6 +358,11 @@ impl<'a> RenderView<'a> {
     /// Observed storages for `segment`.
     pub fn observed_storages(&self, segment: SegmentId) -> Option<&[StorageId]> {
         self.services.observed_storages(segment)
+    }
+
+    /// Observed power buffers for `segment`.
+    pub fn observed_power_buffers(&self, segment: SegmentId) -> Option<&[PowerBufferId]> {
+        self.services.observed_power_buffers(segment)
     }
 
     /// Observed fluid tanks for `world`.

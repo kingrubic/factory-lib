@@ -8997,7 +8997,7 @@ fn zero_energy_ten_tick_transport_cost() -> factory_drone::TransportCostConfig {
 /// at the origin) with `total` construction drones, plus the
 /// [`zero_energy_ten_tick_transport_cost`] config — construction dispatch
 /// requires a per-world depot (no depot ⇒ ghosts sit queued), and with the
-/// zero-energy config the power gate passes with `ActivePowerBufferId::NONE`
+/// zero-energy config the power gate passes with `PowerBufferId::NONE`
 /// (no core buffer entity needed).
 ///
 /// Uses the trusted direct seams on `SpatialSim` (no wire validation), so in
@@ -9025,8 +9025,8 @@ fn place_zero_cost_depot(
                 },
                 material_station: factory_drone::ConstructionDepot::NO_MATERIAL_STATION,
                 material_station_generation: 0,
-                power_buffer: factory_types::ActivePowerBufferId::NONE,
-                power_buffer_generation: 0,
+                power_buffer: factory_types::PowerBufferId::NONE,
+                power_buffer_generation: factory_types::PowerBufferGeneration::ZERO,
             },
         ),
         "world already had a construction depot"
@@ -11007,8 +11007,8 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
                 total: 1,
                 in_flight: 0,
             },
-            power_buffer: factory_types::ActivePowerBufferId::NONE,
-            power_buffer_generation: 0,
+            power_buffer: factory_types::PowerBufferId::NONE,
+            power_buffer_generation: factory_types::PowerBufferGeneration::ZERO,
             material_station: station,
             material_station_generation: station_generation,
         },
