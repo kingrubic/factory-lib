@@ -1,0 +1,331 @@
+# Power-buffer convergence (#191) — implementation plan
+
+**This is an implementation/workstream plan (`docs/plans/`), not architecture
+(`docs/claude/`).** It rots by design — file:line refs, phasing, the deletion
+checklist. **On completion: distill the enduring architecture into the existing
+docs** (`closed-core-boundary.md` litmus + state partition,
+`out-of-band-consumers.md` combat seam retier, `architecture.md` power phase,
+`construction-subsystem.md` depot foot) **and delete this plan.** See
+`docs/plans/README.md`.
+
+**Status (2026-07-02):** design **reviewed → GO** (4 Codex rounds, constrained
+mandate per `docs/claude/design-review.md`; history in §9). Implementation not
+started. The [#191 issue comment](https://github.com/richkcho/factory-lib/issues/191#issuecomment-4862890934)
+is the review-artifact snapshot; **this file is the living plan** during
+implementation. The #191 issue body carries the deletion checklist (the
+no-cruft close condition) and the History of the direction inversion.
+
+**Decisions locked (user, 2026-07-02):**
+- **Lower into segment-local** — generalize the segment mechanism; retire the
+  world-tier `ActivePowerBufferArrays` by migrating its consumers down. (The
+  pre-#192 issue body proposed the inverse; #192 inverted it.)
+- **Reservations are consumer-side** (the #192 depot pattern) — zero core
+  reservation state.
+- **P1/P2 phasing inside one issue; P1 without P2 is not a valid resting
+  state** (it leaves two generic mechanisms — the cruft outcome the deletion
+  checklist exists to prevent).
+- **Factory-model node-derived network membership** (fixes #209's class).
+- **Co-segment constraint** on a station's power source (review-forced, §4).
+
+---
+
+## §1 The entity — `PowerBufferArrays` (per-segment)
+
+- New segment-resident SoA adapted from `StationPowerBuffers`' hot columns:
+  `charge`, `capacity`, `charge_rate`, `energy_remainder`, `is_charging_online`
+  (PackedBitmap, segment convention), `network_ids` (cached membership, §2) +
+  `impl_tombstoned_arrays!` (`u16` `PowerBufferId`, `PowerBufferGeneration`
+  sidecar, free list). **Dropped columns**: `reserved_energy` (reservations
+  leave core), `waiting_for_power` (dead — no setter exists at HEAD),
+  `consumer_types` (no consumer identity in core).
+- Cross-segment ref: `PowerBufferRef { segment, buffer }` (+ a claimed
+  generation wherever stamped) — the `FluidNetworkRef` pattern.
+- Rides segment save + `state_hash` like every segment SoA (core
+  `SAVE_VERSION` bump; `StationPowerBuffers` leaves the same snapshot).
+- **Fill**: in `prepare_and_run_segment`
+  (`crates/factory-core/src/world/orchestrator.rs:2641`), the exact position
+  of today's `fill_station_buffers` (wave head, after the substrate-effect
+  apply, before `run()`) — same fractional-accumulator formula +
+  pre-charge-fullness demand transitions, minus the dead wake arm. The
+  per-segment order **effects → charge → run is unchanged**.
+- **Lifecycle**: `SegmentOp::{AddPowerBuffer { capacity, charge_rate },
+  RemovePowerBuffer { buffer, claimed_generation }}` — queued mutation-API ops
+  on the structural floor, wire-ABA-validated like every `Add*`/`Remove*`
+  family. Remove detaches from its node (§2); consumers' stale
+  generation-stamped claims decay to no-ops.
+
+## §2 Membership + topology (fixes #209)
+
+Follow the **factory model**, not today's station model:
+
+- A buffer attaches to a world `PowerNodeId`
+  (`SegmentOp::{AttachPowerBuffer, DetachPowerBuffer}`; attach validates the
+  node against the graph sidecar at apply and writes the resolved
+  `PowerNetworkId` into the segment's cached `network_ids` column).
+- The world keeps `node_segment_power_buffers: HashMap<PowerNodeId,
+  Vec<PowerBufferRef>>` (the `node_active_buffers` precedent,
+  `crates/factory-core/src/world/power_api.rs:2437`), maintained at
+  attach/detach/node-removal.
+- The two topology-rewrite sites gain a buffer loop beside the factory one:
+  `sync_network_merge` (`power_api.rs:1699`) remaps `old → new` across segment
+  buffer columns (the `FactoryArrays::remap_power_network` shape);
+  `reconcile_node_removal_split` (`power_api.rs:890`) walks `nodes_in_new` →
+  the node index → rewrites each buffer's cached column to its component's
+  network and transfers charging demand (the split's existing active-buffer
+  accounting precedent, `power_api.rs:960`). This closes #209's class:
+  membership is answerable at splits because it is node-derived.
+- Unattached buffer ⇒ `network_ids = NONE` ⇒ never charges — well-defined,
+  the same posture as today's `None`-network station.
+
+## §3 The two drain ingresses (the item-side symmetry)
+
+| ingress | vocabulary | lane / position | consumer |
+|---|---|---|---|
+| mutation API | `SegmentOp::DrainPowerBuffer { buffer, claimed_generation, amount }` | segment `Immediate` lane (`IMMEDIATE_APPLY_LATENCY = 1`) — passes the out-of-band §3.1 checklist: best-effort clamp at apply, generation-gated, infallible-at-apply, no cancel/reservation/reconfig-drain need (the `StoragePull` precedent) | out-of-band (combat battery, P2) |
+| effect seam | `CoreEffect::PowerBufferDrain { buffer, buffer_generation, owner, owner_generation, amount }` — replaces `PortEnergyWithdraw`; `PortEnergyReserve` is **deleted with no successor** | per-segment `effect_apply_queue`, wave-head apply — the exact position `PortEnergyWithdraw` holds today | in-band drone addon (logistics trips, P1) |
+
+Both are generation-gated best-effort (#119-class defense: a removed/reused
+buffer deterministically no-ops on every peer). The effect additionally
+carries the owner-station gate (§4). Neither is reconfig-gated (no slot-retype
+interaction); the classification gets a row in `reconfiguration-lockout.md`'s
+placement map at land.
+
+## §4 Drone logistics rework (P1)
+
+- **Link**: the spatial-side per-station config (the #104 slice) gains
+  `power_source: Option<(PowerBufferRef, PowerBufferGeneration)>`, set by a new
+  spatial wire op (`SetStationPowerSource` — the #108 `SetStationDroneCount`
+  precedent). `None` ⇒ no trip energy ⇒ the dispatch gate fails — parity with
+  today's never-charging `None`-network station.
+- **Co-segment constraint**: the linked buffer must live in the station's own
+  segment — validated (and rejected otherwise) at `SetStationPowerSource`
+  apply. Three things depend on it: the drain stays bucketed to
+  `flight.src.segment` exactly as today, so (a) the owner-ABA gate and the
+  buffer gate check under **one** segment lock at the wave-head apply, (b)
+  `CancelFlightRef`'s existing src/dst sweep coverage
+  (`crates/factory-drone/src/messages.rs:491`, `sim.rs:4333`) reaches every
+  queued drain (it carries no third segment), and (c) the flight stamp's
+  segment is derivable from the immutable `owner_stations` column. A remote
+  power foot is a future-consumer design (#205-class), not this workstream.
+- **Composition contract**: the embedder composes station + buffer + node
+  attach + link (the depot precedent, generalized). Same-batch placement
+  resolves refs through the established pending-ref contract
+  (`wire-aba-validation.md`); if the cross-tier pending-ref remap (core
+  `PowerBufferRef` inside a spatial op) proves unsupported at implementation,
+  the fallback is two-step placement (link after the core batch commits) — a
+  composition-flow detail, not an architecture fork.
+- **Scheduler gate (unchanged shape)**: the supplier cache keeps its energy
+  field + anticipation clock (`crates/factory-drone/src/cache.rs:69`), with a
+  **semantic swap** from "available (physical − core reserve)" to "physical
+  charge projection". Cache = last broadcast − Σ commit debits; broadcasts
+  carry real charge, so the cache under-estimates while charging — the safe
+  direction, exactly as today. **Clock semantics change with the swap**: the
+  commit debit raises `energy_modified_tick` to the drain's **apply tick**,
+  not the enqueue tick as today — broadcasts between commit and apply carry
+  still-undrained physical charge and must not resurrect the debited energy.
+  (Today's enqueue-tick stamp is correct only because the core reserve makes
+  post-enqueue broadcasts already-net; that prop disappears with
+  `reserved_energy`.)
+- **Commit (server-only)**: gate `charge(real) − ledger(buffer) ≥ trip energy`
+  under the segment lock at the commit position → increment the **server-only
+  per-buffer ledger**, stamp the flight row (new parallel columns on
+  `FlightArrays`: `(PowerBufferId, PowerBufferGeneration, reserved_energy)`,
+  NONE-sentinel for unpowered trips; the segment half of the ref is derivable
+  from the immutable `owner_stations` column under the co-segment constraint —
+  the #192 flight-stamp pattern widened to the full drain target), and enqueue
+  the drain effect keyed at the dispatch-apply tick (both peers enqueue via
+  `enqueue_flight_events` ⊕ `collect_flight_events` — no new lockstep path).
+  A gate failure aborts the commit exactly where a failed
+  `apply_port_energy_reserve` aborts today
+  (`crates/factory-core/src/drone/segment_state.rs:433` — the `#[must_use]`
+  contract holds; the cache pre-check keeps it debug-assert-rare). **The
+  rejected-flight rollback contract holds**: the commit flow reserves energy
+  before the outgoing-cargo reserve and unwinds on
+  `Insufficient`/`ItemTypeMismatch`/`InvalidSlot` (today's explicit energy
+  rollback in `enqueue_outputs`) — on exactly that path the ledger entry and
+  flight stamp are dropped and **no drain is enqueued**. **The commit-time
+  core mutation disappears entirely** — today's in-place both-peer
+  `PortEnergyReserve` alignment problem goes away; commit's only lockstep
+  artifact is the queued drain.
+- **Stamp source — one authoritative read, at commit**: the scheduler/cache
+  path (`CapacityUpdate` → `StationMeta` → `SupplierCandidate`) carries energy
+  as a **value only**; buffer identity never enters the cache. The committed
+  drain target is bound by a **single read of the live `power_source` link at
+  the main-thread commit position** — the same segment-lock hold as the energy
+  gate, so `(link, charge, ledger)` are mutually consistent — and every
+  downstream reader consumes that stamp. A link that is `None` or
+  generation-dead at commit aborts through the existing rejected-flight path.
+  A link mutated between the pipelined scheduler decision and the commit
+  affects only future commits — the pipelined job never binds identity.
+- **Carried, not derived (the #192 discipline)**: the flight wire envelope
+  (`FlightInfo`) gains the committed drain payload
+  `(PowerBufferId, PowerBufferGeneration)` (the amount rides the existing
+  `energy_cost` carriage; the segment is `flight.src.segment` under the
+  co-segment constraint — today's exact routing); **both** enqueue paths, the
+  restore rebuild, and the ledger consume the carried stamp and never consult
+  the live `power_source` link. Today's collection derives the consumer from
+  the station — sound only because the station→consumer link is
+  add-time-immutable; the new link is **mutable** (`SetStationPowerSource`),
+  so any post-commit re-derivation would skew. Precisely: **derivation happens
+  exactly once, at commit, on the authority that owns the decision;
+  re-derivation at ingest/restore is what is eliminated.**
+- **Owner-ABA gate preserved**: `CoreEffect::PowerBufferDrain` carries the
+  owner station stamp `(station, station_generation)` alongside the buffer
+  generation, and the wave-head apply no-ops unless **both** match — the #119
+  removed-owner discipline kept exactly: removed-owner cancels are
+  future-stamped (`removal + drone_pipeline_delay`,
+  `crates/factory-drone/src/network.rs:379`), so an owner removed after
+  enqueue can have its dispatch-tick drain fire before the cancel sweep
+  arrives; today the `station_generation` gate on `PortEnergyWithdraw`
+  (`crates/factory-core/src/world/segment.rs:2300`) no-ops that drain, and a
+  buffer-only gate would have spent charge for a killed flight. (The combat
+  **op** ingress carries no owner stamp — best-effort by design; only the
+  flight-tied effect needs the owner gate.)
+- **Apply**: the drain fires at the wave head of the dispatch-apply tick on
+  both peers, clamped + double-generation-gated (buffer + owner). The server
+  retires the ledger entry once its drain has **actually applied**: the
+  `pre_core` sweep drops entries with `apply_at < current_tick` (**strictly
+  past** — a due drain applies at the wave head of its own tick, after that
+  tick's `pre_core`; retiring at `apply_at ≤ now` would expose one tick of
+  still-undrained charge to same-tick commit gates). The ≤1-tick overlap in
+  the other direction (drain applied at the wave head, entry swept next
+  `pre_core`) double-counts conservatively — a marginal commit may abort,
+  never over-commit. (#192's composed-due mirror; server-only bookkeeping,
+  never lockstep state.)
+- **Cancel-before-apply** (recall inside the pipeline window): the recall
+  path's queue-presence check keeps its exact semantics — still-queued →
+  un-queue the drain (the existing #120-symmetric cancel lane) + drop the
+  ledger entry; already-fired → energy spent, no compensation (today's
+  behavior). No release exists because nothing was reserved in core; the cache
+  self-heals at the next broadcast (the anticipation clock already owns
+  stale-clobber protection).
+- **Restore**: the queued drains themselves persist natively — the
+  `effect_apply_queue` is hashed, saved core state on every peer (no
+  re-enqueue). The server-only ledger rebuilds as Σ stamped
+  `(buffer, reserved_energy)` over flights whose dispatch-apply is still
+  future, keyed by `(owner_stations[i].segment, stamped buffer id)` — the
+  #192 rebuild-from-`Outbound`-stamps mirror, **never consulting the live
+  `power_source` link** (which may have changed since commit). **Nothing new
+  is pending across a save**: a drain either applied with its tick or sits in
+  the hashed queue with its flight stamp.
+
+## §5 Capacity/observable plumbing
+
+- `PortObservable` drops `available_energy` — it is already documented as the
+  *pure-core substrate-only* projection whose spatial fields are composed
+  consumer-side (`crates/factory-core/src/drone/segment_state.rs:443`); buffer
+  charge joins `coordinates`/`network_id`/drone-counts as an
+  **addon-composed** `CapacityUpdate` field, read via a new
+  `Segment::power_buffer_charge(id) -> Option<CompactEnergy>` during the same
+  post_core visit that builds capacity updates (joined through the station's
+  `power_source` link).
+- `CapacityUpdate` keeps carrying energy (semantic swap to physical charge):
+  the supplier cache is replicated spatial state (#164 partition + carrier),
+  so mirrors keep maintaining it identically. `SPATIAL_PROTOCOL` bump.
+
+## §6 P2 — lower the world consumers, retire the world tier
+
+- **Combat battery**: placement composes `AddPowerBuffer` (+ attach) instead
+  of the `PowerTopologyOp` family; the per-tick drain becomes
+  `SegmentOp::DrainPowerBuffer` — combat's two writes (ammo `StoragePull` +
+  battery drain) now ride **one** segment `Immediate` lane. Reads: the
+  snapshot exposes segment buffer charge; the client render surface moves from
+  `active_power_buffer_cache` to a segment entity-cache row.
+- **Depot foot**: `ConstructionDepot`'s generation-stamped power link
+  retargets to `(PowerBufferRef, generation)` in its anchor segment; the
+  both-peer `pending_power_drains` embedder call sites keep their exact
+  wave-relative positions, calling a segment-scoped
+  `drain_power_buffer_checked`. Ledger + gate mechanics unchanged.
+- **Retire**: `ActivePowerBufferArrays`, `fill_active_power_buffers` (the
+  PHASE 1a block at `orchestrator.rs:2429` deletes), the world
+  `drain_active_power_buffer*` surface, `node_active_buffers`, the
+  `PowerTopologyOp::*ActivePowerBuffer*` wire family + validate/apply arms,
+  `active_power_buffer_cache`.
+- **World `Immediate` lane disposition**: `DrainActivePowerBuffer` was that
+  lane's only op. At P2 either a remaining consumer exists or the
+  `world_batch_floor` machinery is pruned / documented dormant — decided at
+  P2 on the issue checklist, never silently left.
+
+## §7 Versions, oracles, tests
+
+- Bumps: core `SAVE` (segment SoA swap + `StationConfig` shape), `PROTOCOL`
+  (SegmentOp additions; `StationSpec` shape; the P2 world-family removal),
+  `SPATIAL_PROTOCOL` (EffectKind swap, the `FlightInfo` drain-payload
+  carriage, `CapacityUpdate` semantic, `SetStationPowerSource`), spatial
+  `SAVE` (station link, the flight stamp columns
+  `(PowerBufferId, PowerBufferGeneration, reserved_energy)`, depot link).
+- Parity: state re-record expected (hashed columns added/deleted);
+  **wake_traj must hold byte-identical through P1's logistics rework** — the
+  fill keeps its position and the drain keeps its tick, so any wake diff is a
+  regression signal, not a declared shift. `--all-features` run on every
+  landing commit (the parity binary is not in the sanity gate).
+- Tests: the #209 regression pair (merge starvation + slot-reuse aliasing →
+  green on node-derived membership); lockstep divergence tests for the drain
+  effect (mirror parity across dispatch / cancel / restore); an ABA pair for
+  the `DrainPowerBuffer` op + effect (two-commit add/remove split, the #119
+  lesson); depot flows re-run at P2; the `out_of_band_consumer.rs` mock
+  retargets at P2.
+
+### Landing order (suggested; adjust at implementation, every commit passes the full gate)
+
+1. **P1a** — core `PowerBufferArrays` + lifecycle/attach/drain ops + the node
+   index + the two topology-rewrite loops (+ the #209 regression pair).
+   Additive; no consumer yet. Core `SAVE`/`PROTOCOL` bump; parity state
+   re-record (rkyv shape).
+2. **P1b** — drone logistics cutover (link + co-segment validation + commit
+   stamp + carried payload + ledger + drain effect + cache clock swap) and the
+   core deletion sweep (`StationPowerBuffers`, `PortEnergyReserve`/
+   `PortEnergyWithdraw`, `StationConfig` energy fields,
+   `PortObservable.available_energy`). `SPATIAL_PROTOCOL`/spatial `SAVE`
+   bumps; parity state re-record; wake_traj must hold.
+3. **P2a** — combat battery + depot foot lowering (op retarget, entity-cache
+   row, depot link + drain call sites).
+4. **P2b** — world-tier retirement + the world-`Immediate`-lane disposition +
+   docs distill + this plan pruned (issue closes on the checklist).
+
+## §8 Out of scope / deliberately deferred (do not pull forward)
+
+- #205 / #206 / #207 designs (relays / personal roboport / dimensional
+  backing) — this design only guarantees the buffer primitive stays
+  consumer-agnostic. Includes any remote / cross-segment power foot (the
+  co-segment constraint's relaxation).
+- #204 segment-lifecycle contract; buffer behavior on segment removal is
+  inherited (dies with its segment; stale claims generation-decay), not
+  redesigned here.
+- Any world-tier / mobile buffer resurrection (vehicles) —
+  wait-for-the-consumer.
+- The in-band addon-framework promotion (#188).
+- Renaming core's `drone/` module (the item seam keeps its residence; naming
+  is cosmetic follow-up).
+- Client rendering of station energy (never existed; the P2 entity-cache row
+  serves combat's battery only).
+- Resurrecting the `waiting_for_power` wake arm (dead code being deleted, not
+  fixed).
+- Atomic / preview mutation semantics (the #181 decline stands).
+
+## §9 Review history
+
+Constrained design review (`docs/claude/design-review.md`, Codex gpt-5.5
+high): **4 rounds → GO** (2026-07-02).
+
+- **r1 NO-GO(1)**: mirror ingest derived the drain target from the mutable
+  `power_source` link (FlightInfo carried no buffer ref) → fixed: **carried
+  payload** on the flight envelope. +3 SHOULDs folded: the commit debit's
+  anticipation clock raises to the **apply** tick (physical-charge broadcasts
+  must not resurrect the debit); the rejected-flight path drops ledger entry +
+  stamp and enqueues no drain; the ledger sweep retires **strictly past**
+  entries only.
+- **r2 NO-GO(3)**: the drain lost today's #119 owner-ABA gate (removed-owner
+  cancels are future-stamped and can lose the race to the dispatch-tick
+  drain) → fixed: **double-generation-gated drain** (buffer + owner stamps); a
+  drain bucketed in a third segment escapes `CancelFlightRef`'s src/dst
+  sweep → fixed: **co-segment constraint** on `power_source`; the server
+  ledger was unrebuildable at restore (amount-only stamp) → fixed: the flight
+  row stamps the full `(PowerBufferId, PowerBufferGeneration,
+  reserved_energy)`.
+- **r3 NO-GO(1)**: the committed stamp had no specified source (the
+  scheduler/cache path is value-only, and re-reading the live link looked like
+  the eliminated derivation) → fixed: **§4 stamp-source clarification** — one
+  authoritative read at the main-thread commit position; what is eliminated is
+  *re*-derivation at ingest/restore, not the commit's own read.
+- **r4 GO** — r3 closed; no new fatal flaws.

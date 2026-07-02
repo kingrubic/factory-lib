@@ -15,5 +15,6 @@ Distinct from `docs/claude/`:
 ## Current plans
 
 - [`addon-decouple-182.md`](addon-decouple-182.md) — the addon/mod framework + pluggable-topology design plan for [#182](https://github.com/richkcho/factory-lib/issues/182) (under umbrella #150). Architecture distills to `docs/claude/addon-architecture.md` on completion; this plan is then pruned.
+- [`power-buffer-191.md`](power-buffer-191.md) — the power-buffer convergence plan for [#191](https://github.com/richkcho/factory-lib/issues/191): one segment-local consumer-agnostic buffer (P1 generalize + drone-logistics cutover, P2 lower combat/depot + retire the world tier); design-reviewed → GO 2026-07-02. Distills into the existing power/boundary docs on completion (no new architecture doc); this plan is then pruned.
 
 *(The [#198](https://github.com/richkcho/factory-lib/issues/198) dimensional-storage plan landed D0–D4 and was pruned; its architecture lives in [`docs/claude/dimensional-storage.md`](../claude/dimensional-storage.md) + the taxonomy in [`docs/claude/out-of-band-consumers.md`](../claude/out-of-band-consumers.md). The [#192](https://github.com/richkcho/factory-lib/issues/192) construction-depots plan landed P1a+P1b and was pruned; its architecture lives in [`docs/claude/construction-subsystem.md`](../claude/construction-subsystem.md), with forward work filed as #205/#206/#207.)*
