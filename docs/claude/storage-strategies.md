@@ -24,11 +24,11 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 | Fluid network | `DenseMap<FluidNetworkId, FluidNetwork>` | `FluidNetworkId` u16 | Hot | `world/segment.rs` |
 | Fluid node graph | `BTreeMap`-backed `FluidNodeGraph` | `FluidNodeId` u16 (free-list reuse + `node_generations` sidecar) | Cold | `fluid/node_graph.rs` (via `define_node_graph!`) |
 | Station (segment-side) | `SegmentStationArrays` (SoA) | `StationId` u32 | Hot | `drone/station.rs` |
-| Station power buffer | `StationPowerBuffers` (SoA) | `PowerConsumerId` u16 | Hot | `power/buffers.rs` |
+| Power buffer (segment-side) | `PowerBufferArrays` (SoA) | `PowerBufferId` u16 (tombstone + generation sidecar) | Hot | `power/power_buffer.rs` |
 | Power network | `DenseMap<PowerNetworkId, PowerNetwork>` | `PowerNetworkId` u32 | Hot | `world/orchestrator.rs` |
 | Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic, no reuse) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
 | Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs` (on `World`) |
-| Energy buffer / passive consumer / passive generator / cyclic generator / active power buffer | `*Arrays` (SoA, universe-level) | u32 | Hot | `world/power_api.rs` |
+| Energy buffer / passive consumer / passive generator / cyclic generator | `*Arrays` (SoA, universe-level) | u32 | Hot | `world/power_api.rs` |
 | Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `factory-drone/src/sim.rs` (`SpatialSim`) |
 | Research counter / cap | `DenseMap<ResearchTypeId, u64>` | `ResearchTypeId` u8 (≤256) | Cold | `world/orchestrator.rs`, `world/segment.rs` |
 | World | `DenseMap<WorldId, World>` | `WorldId` u32 | Hot | `world/orchestrator.rs` |

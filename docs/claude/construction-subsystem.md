@@ -302,7 +302,10 @@ comment family). GH #191 P2a later retargeted the depot's power foot onto
 the segment power buffer (`SAVE 37→38` / `SPATIAL_PROTOCOL 38→39`: the
 `ConstructionDepot` row + `GhostOp::PlaceConstructionDepot`, which now
 carries a `PowerSourceWireRef` validated co-segment with the depot's
-anchor at apply).
+anchor at apply); #191 P2b then deleted the world-tier
+`ActivePowerBuffer` family outright (`validate_active_power_buffer_ref`
+went with it — the depot link validates via
+`Universe::validate_power_buffer_ref`).
 
 ## Maintenance clause
 

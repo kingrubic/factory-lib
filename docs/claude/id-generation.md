@@ -85,12 +85,11 @@ wire boundary, instead of silently indexing into an unrelated entity.
 | `PassiveGeneratorId` | `World.passive_generator_arrays.generations` | `validate_passive_generator_ref` | yes |
 | `EnergyBufferId` | `World.energy_buffer_arrays.generations` | `validate_energy_buffer_ref` | yes |
 | `PassiveConsumerId` | `World.passive_consumer_arrays.generations` | `validate_passive_consumer_ref` | yes |
-| `ActivePowerBufferId` | `World.active_power_buffer_arrays.generations` | `validate_active_power_buffer_ref` | yes |
+| `PowerBufferId` | `Segment.power_buffer_arrays.generations` | `validate_power_buffer_ref` | yes |
 | `ConnectionBufferId` | `ConnectionBufferArrays.generations` | `validate_connection_buffer_ref` | no (test-only) |
 | `FluidNetworkId` | `Segment.fluid_network_generations` | `validate_fluid_network_ref` | no (test-only) |
 | `FluidConsumerId` | `FluidConsumerBufferArrays.generations` | `validate_fluid_consumer_ref` | no (test-only) |
 | `FluidProducerId` | `FluidProducerBufferArrays.generations` | `validate_fluid_producer_ref` | no (test-only) |
-| `PowerConsumerId` | `StationPowerBuffers.generations` | `validate_power_consumer_ref` | no (test-only) |
 | `CyclicGeneratorId` | `World.cyclic_generator_arrays.generations` | `validate_cyclic_generator_ref` | no (test-only) |
 | `PowerNetworkId` | `World.power_network_generations` | `validate_power_network_ref` | no (test-only) |
 | `DroneNetworkId` | `SpatialSim.drone_network_generations` (`factory-drone`) | `SpatialSim::validate_drone_network_ref` | no (test-only) |

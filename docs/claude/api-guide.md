@@ -209,21 +209,20 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
 
 **Note on fluid fill rate pulsing:** In surplus networks (production > consumption), consumer fill rates oscillate with producer activity. When a producer factory is actively cycling, satisfaction exceeds 100% and consumers fill faster than their nominal rate. When the producer goes idle (between cycles or output-blocked), satisfaction drops to ~100% and consumers fill at their nominal rate. This "pulsing" is expected — consumers are never starved, but the surplus delivery concentrates during active periods. If rendering fluid gauges, consider smoothing the displayed fill rate to avoid visible jitter.
 
-**Active Power Buffer Cache** - For animating charge bars on turrets and similar entities. APB observation is world-scoped — reach it through `observation_mut(world)?`:
+**Power Buffer Cache** - For animating charge bars on turrets, station power feet, and similar entities (the segment-resident consumer-agnostic buffer, GH #191). Observation is segment-scoped:
 ```rust
-// Register which active power buffers to observe (after frustum culling)
+// Register which power buffers to observe (after frustum culling)
 client.observation_mut(world).unwrap()
-      .set_observed_active_power_buffers(&[buffer_id]);
+      .set_observed_power_buffers(seg, &[buffer_id]);
 
-// Query interpolated charge for rendering; active_power_buffer_cache() is
-// None for a world with no APB observations yet (lazy creation).
-let obs = client.observation(world).unwrap();
-if let Some(cache) = obs.active_power_buffer_cache()
+// Query interpolated charge for rendering; power_buffer_cache(seg) is
+// None for a segment with no observations yet (lazy creation).
+if let Some(cache) = client.render_view().power_buffer_cache(seg)
     && let Some(entry) = cache.get(buffer_id)
 {
     let fill = entry.fill_ratio(render_tick);     // Option<f32>, 0.0-1.0
     let charge = entry.charge(render_tick);       // f32, Joules
-    let capacity = entry.capacity();              // Energy
+    let capacity = entry.capacity();              // CompactEnergy
 }
 ```
 
@@ -254,7 +253,7 @@ use factory_client::ObservationSet;
 let mut set = ObservationSet::new();
 set.factories.extend(visible_factories);          // Vec<FactoryRef>
 set.belts.extend(visible_belts);                  // Vec<BeltRef>
-set.active_power_buffers.extend(visible_apbs);    // Vec<ActivePowerBufferId>
+set.power_buffers.extend(visible_buffers);        // Vec<PowerBufferRef>
 set.fluid_tanks.extend(visible_tanks);            // Vec<FluidTankRef>
 client.observation_mut(world).unwrap().set_observation(&set);
 
@@ -264,11 +263,11 @@ client.observation_mut(world).unwrap().extend_observation(&delta_set);
 // Drop every observation in this world:
 client.observation_mut(world).unwrap().clear_observation();
 ```
-`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / `with_fluid_tanks()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention applied throughout the per-world facades).
+`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_power_buffers()` / `with_fluid_tanks()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention applied throughout the per-world facades).
 
-**Important:** Caches are synced automatically during `tick()` via [dirty-driven sync](#cache-sync--dirty-tracking) — only entries that actually changed this tick are touched. Belt caches sync for the intersection of executed belts and observed belts; factory caches sync for executed/dirty factories and those with power/fluid satisfaction changes (observed only); fluid buffer caches piggyback on factory dirty marks. Router, storage, and station caches sync only for ids set in their respective `dirty_*_bitmap`. Active power buffer caches and fluid network pool caches stay on iterate-all (their state changes every tick).
+**Important:** Caches are synced automatically during `tick()` via [dirty-driven sync](#cache-sync--dirty-tracking) — only entries that actually changed this tick are touched. Belt caches sync for the intersection of executed belts and observed belts; factory caches sync for executed/dirty factories and those with power/fluid satisfaction changes (observed only); fluid buffer caches piggyback on factory dirty marks. Router, storage, and station caches sync only for ids set in their respective `dirty_*_bitmap`. Power-buffer caches and fluid network pool caches stay on iterate-all (their state changes every tick).
 
-**Per-kind observation cache table** — factories, belts, fluid tanks (via network), routers, storages, and stations all have per-entity observation caches. Active power buffers are world-scoped. Add per-kind observation only when a concrete consumer needs it; existing kinds are listed below.
+**Per-kind observation cache table** — factories, belts, fluid tanks (via network), routers, storages, stations, and power buffers all have per-entity observation caches. Add per-kind observation only when a concrete consumer needs it; existing kinds are listed below.
 
 | Kind | Cache | Observation API | Sync model |
 |---|---|---|---|
@@ -278,7 +277,7 @@ client.observation_mut(world).unwrap().clear_observation();
 | Router | `router_cache` | `observe_router`, `set_observed_routers`, `set_observation` | dirty (`dirty_routers_bitmap`) |
 | Storage | `storage_cache` | `observe_storage`, `set_observed_storages`, `set_observation` | dirty (`dirty_storages_bitmap`) |
 | Station | `station_cache` | `observe_station`, `set_observed_stations`, `set_observation` | dirty (`dirty_stations_bitmap`) |
-| Active power buffer | `active_power_buffer_cache` | `set_observed_active_power_buffers` | iterate-all (always-dirty) |
+| Power buffer | `power_buffer_cache` | `observe_power_buffer`, `set_observed_power_buffers`, `set_observation` | iterate-all (charges every tick) |
 | Fluid network pool | `fluid_network_pool_cache` | `set_observed_fluid_tanks` | iterate-all (always-dirty) |
 
 ### Cache sync + dirty tracking
@@ -674,8 +673,8 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Observe factories (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_factories(seg, &ids)` |
 | Observe belts (per segment) | factory-client | `client.observation_mut(world).unwrap().observe_segment_belts(seg)` (all) or `.observe_belt(seg, id)` |
 | Observe by declarative set | factory-client | `client.observation_mut(world).unwrap().set_observation(&set)` where `set: ObservationSet` |
-| Observe active buffers (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_active_power_buffers(&[id])` |
+| Observe power buffers (per segment) | factory-client | `client.observation_mut(world).unwrap().set_observed_power_buffers(seg, &[id])` |
 | Observe fluid tanks (per world, cached per network) | factory-client | `client.observation_mut(world).unwrap().observe_fluid_tank(tank_ref)` |
-| Render active buffers (per world) | factory-client | `client.observation(world).unwrap().active_power_buffer_cache()?.get(id)` |
+| Render power buffers (per segment) | factory-client | `client.render_view().power_buffer_cache(seg)?.get(id)` |
 | **Testing** | | |
 | Build test segment | factory-core | `SegmentBuilder::new()...build_for_world(&universe, world)` |

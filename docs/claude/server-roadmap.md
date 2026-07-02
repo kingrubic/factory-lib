@@ -229,7 +229,7 @@ These are the simplest possible universe-mutation ops (single field, predictable
 pub struct WorldSnapshotBundle {
     pub world_id: WorldId,
     /// The World subset: power networks, generation sidecar, power node graph,
-    /// energy buffers, passive consumers, active power buffers, generators,
+    /// energy buffers, passive consumers, generators,
     /// power cycles. Same shape as factory_core::world::snapshot::WorldSnapshot.
     pub world: WorldSnapshot,
     /// Segments owned by this world. Universe-scoped SegmentId still globally

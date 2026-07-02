@@ -39,8 +39,12 @@ enum FactoryIdRef {
 Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `StationIdRef`,
 `FluidNodeIdRef`, `FluidTankIdRef`, `PassiveFluidSourceIdRef`,
 `PowerNodeIdRef`, `EnergyBufferIdRef`, `PassiveConsumerIdRef`,
-`PassiveGeneratorIdRef`, `ActivePowerBufferIdRef`. `BufferedNodeRef`
+`PassiveGeneratorIdRef`. `BufferedNodeRef`
 (used by `AddEdge` endpoints) flattens the same three variants per kind.
+(`SegmentPowerBufferWireRef` — the world-tier attach ops' ref to a
+segment power buffer — is **External-only** by construction: the buffer's
+lifecycle lives in segment batches, so a world batch can never name a
+pending one.)
 
 - **External**: ABA-validated. Server checks `generation` against the
   per-array sidecar at apply time. Named "External" because the

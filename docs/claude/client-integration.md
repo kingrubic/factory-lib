@@ -409,9 +409,9 @@ Render cache synchronisation is gated on **observation**. Unobserved entities do
 | Belt cache | `observation_mut(w).observe_belt(seg, id)` or `.observe_segment_belts(seg)` | `render_view().belt_cache(seg)?.get(belt_id).distances_into(rt, &mut scratch)` |
 | Factory cache | `observation_mut(w).set_observed_factories(seg, &ids)` | `render_view().factory_cache(seg)?.get(id).progress(rt)` / `.power_satisfaction()` / `.status()` |
 | Fluid buffer cache | Same observation set as factories | `render_view().fluid_buffer_cache(seg)?.get(id).consumer_fill_ratio(port, rt)` |
-| Active power buffer cache | `observation_mut(w).set_observed_active_power_buffers(&[id])` (world-scoped) | `render_view().active_power_buffer_cache(w)?.get(id).fill_ratio(rt)` |
+| Power buffer cache | `observation_mut(w).observe_power_buffer(seg, id)` or `set_observed_power_buffers(seg, &ids)` | `render_view().power_buffer_cache(seg)?.get(id).fill_ratio(rt)` / `.charge(rt)` |
 | Fluid network pool cache | `observation_mut(w).set_observed_fluid_tanks(&[tank_ref])` (world-scoped; cache keyed by network) | `observation(w).fluid_network_pool_cache()?.get(network).tank_fill(rt, capacity)` |
-| Station cache | `observation_mut(w).observe_station(seg, id)` or `set_observed_stations(seg, &ids)` | `render_view().station_cache(seg)?.get(id).config()` / `.energy_capacity()` / `.slots()` |
+| Station cache | `observation_mut(w).observe_station(seg, id)` or `set_observed_stations(seg, &ids)` | `render_view().station_cache(seg)?.get(id).config()` / `.slots()` |
 | Router cache | `observation_mut(w).observe_router(seg, id)` or `set_observed_routers(seg, &ids)` | `render_view().router_cache(seg)?.get(id).num_priority_inputs()` / `.num_rr_outputs()` etc. |
 | Storage cache | `observation_mut(w).observe_storage(seg, id)` or `set_observed_storages(seg, &ids)` | `render_view().storage_cache(seg)?.get(id).slots()` / `.capacity()` / `.occupied_count()` |
 

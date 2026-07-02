@@ -84,17 +84,15 @@ Two families of bitmaps live on `Segment`:
 ## Power System
 
 - **Power networks** generate energy and distribute it to segments via satisfaction ratios.
-- **`StationPowerBuffers`** (in `power/buffers.rs`): Segment-local SoA storage for station energy buffers. Stations accumulate energy based on network satisfaction and consume it per-trip. Uses generational slot reuse for ABA protection.
+- **`PowerBufferArrays`** (in `power/power_buffer.rs`): Segment-local SoA for **consumer-agnostic power buffers** (GH #191) — the one battery primitive backing drone-station trip energy, the construction depot's power foot, and combat batteries. Node-attached membership (a cached `network_ids` column rewritten at merge/split, the factory model), charge-from-satisfaction fill at the segment wave head, generational slot reuse + apply-time `drain_checked` gate for ABA protection. Reservations are consumer-side (server-only ledgers + flight stamps); core carries zero reservation state.
 - **Factory power**: Factories use network satisfaction ratios directly (no per-factory buffers). Production speed scales with satisfaction.
 - **Passive generators**: Constant-rate power sources (e.g., baseline generators). Created via `add_passive_generator(output_per_tick)` then attached to a power node via `attach_passive_generator(id, node)`. Removal via `remove_passive_generator(id)` auto-detaches.
 - **Cyclic generators**: Variable-output power sources (solar panels, wind turbines, tides) that modulate output based on a `PowerCycle` — a repeating piecewise-linear curve. Created via `add_power_cycle()` and `add_cyclic_generator(node, cycle_id, peak_power)`. Stored in `CyclicGeneratorArrays`.
 - **Passive consumers**: Always-on power drains. Created via `add_passive_consumer(power)`, attached to nodes. Stored in `PassiveConsumerArrays`.
 - **Energy buffers**: Battery-like charge storage attached to power nodes. Created via `add_energy_buffer(capacity)`. Stored in `EnergyBufferArrays`.
-- **Active power buffers**: Charge-from-satisfaction buffers (e.g., turret capacitors). Stored in `ActivePowerBufferArrays`.
 - **Execution model** per tick (the closed-tick seams, sequenced by the external driver — `SpatialSim::tick` / `CompositionDriver`):
   1. Generate energy on each network (passive generators, cyclic generators modulated by power cycles) and compute satisfaction ratios.
-  1a. Fill active power buffers.
-  2. Run segments independently (each segment handles factories, belts, routers, fluid execution, and drone port/queue work). Fluid execution (`run_fluid_post_execution`) is integrated into segment batched execution — there is no separate Universe-level fluid phase.
+  2. Run segments independently (each segment handles factories, belts, routers, fluid execution, and drone port/queue work; the wave head fills the segment's power buffers from satisfaction before `run()`). Fluid execution (`run_fluid_post_execution`) is integrated into segment batched execution — there is no separate Universe-level fluid phase.
   3. Sync barrier for drone queues (drained into the spatial scheduler's frozen snapshot — see Threading below).
 - **Parallelism preservation**: Keeping power buffers and fluid networks local to segments preserves future opportunities to run segments in parallel without shared mutable state.
 
@@ -137,7 +135,7 @@ Drone/logistics consumer state lives in the `factory-drone` crate (see [`spatial
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
 
 - **`World`**: Power-closed segment group. Cross-World power connections are a type error.
-  - **Owns:** `segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>`, all power state (power_networks, power_node_graph, energy_buffer_arrays, passive_consumer_arrays, active_power_buffer_arrays, passive_generator_arrays, cyclic_generator_arrays + reverse indexes), `power_cycles`, `coords: WorldCoords`.
+  - **Owns:** `segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>`, all power state (power_networks, power_node_graph, energy_buffer_arrays, passive_consumer_arrays, passive_generator_arrays, cyclic_generator_arrays + reverse indexes, incl. `node_segment_power_buffers` for the segment-resident buffers), `power_cycles`, `coords: WorldCoords`.
   - **Key methods**: `id()`, `coords()`, `segments()`, `segment(id)` (within-world lookup), plus all the power API methods moved here from Universe (see `world/power_api.rs`).
   - **Construction**: A freshly-constructed Universe has **no worlds**; callers allocate them explicitly via `Universe::add_world(coords)`.
 
@@ -217,12 +215,11 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Router | `RouterArrays` | `logistics/router.rs` |
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
-| Station Power | `StationPowerBuffers` | `power/buffers.rs` |
+| Power Buffers | `PowerBufferArrays` | `power/power_buffer.rs` (segment-owned) |
 | Energy Buffers | `EnergyBufferArrays` | `world/power_api.rs` |
 | Passive Consumers | `PassiveConsumerArrays` | `world/power_api.rs` |
 | Passive Generators | `PassiveGeneratorArrays` | `world/power_api.rs` |
 | Cyclic Generators | `CyclicGeneratorArrays` | `world/power_api.rs` |
-| Active Power Buffers | `ActivePowerBufferArrays` | `world/power_api.rs` |
 | Fluid Buffers | `FluidBufferArrays` | `fluid/buffers.rs` |
 | Fluid Node Graph | `FluidNodeGraph` | `fluid/node_graph.rs` (segment-owned) |
 | Fluid Networks | `DenseMap<FluidNetworkId, FluidNetwork>` | `world/segment.rs` (segment-owned) |

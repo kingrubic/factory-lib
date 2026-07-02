@@ -59,13 +59,14 @@ two-part test is the criterion the proxy was approximating.
 |---|---|---|---|
 | Belts (item positions, motion, fullness) | **Yes** — belt-flow loop every tick | **No** — would expand seam with belt internals | **substrate** |
 | Item slots (`StationSlotConfig`, `reserved_incoming`, fullness flags) | **Yes** — port/belt logic every tick | **No** — port concept itself would externalize | **substrate** |
-| Power consumer slot (`power_consumer_id`) + buffer + charge math | **Yes** — power-network tick every step | **No** — power network would learn external-consumer concepts | **substrate** |
-| `StationConfig.{energy_buffer_capacity, energy_charge_rate, slots, slot_limit_config_id}` | **Yes** — read by power tick / port logic | **No** | **substrate** |
+| Segment power buffer (`PowerBufferArrays` — charge/capacity/rate + charge math, GH #191) | **Yes** — wave-head fill from satisfaction every tick | **No** — power network would learn external-consumer concepts | **substrate** |
+| `StationConfig.{slots, slot_limit_config_id}` | **Yes** — read by port logic | **No** | **substrate** |
 | Drone reservoir (`available_*_drones`, `in_flight_*_drones`) | **No** — only spatial reads (dispatch decisions) | **Yes** — `CoreEffect::StationDrone` *disappeared* with the cut | consumer |
 | Station-level `is_awake` / `wake_at_tick` | **No** — only spatial reads (demand-gen wake) | **Yes** | consumer |
 | `network_id` (drone-network membership) | **No** — only spatial reads | **Yes** | consumer |
 | `coordinates` (per-station storage) | **No** — only spatial reads (distance match) | **Yes** | consumer |
 | `StationConfig.{local_drones, global_drones}` (drone-count config) | **No** — only the conservation invariant reads it | **Yes** — invariant moved with reservoir | consumer |
+| Station energy (buffer/reserve/consume; the pre-#191 `StationPowerBuffers`) | — | — | **re-classified & deleted** — GH #191 moved trip energy onto the consumer-agnostic segment buffer; the station-bound machinery (incl. `PortEnergyReserve` and core reservation state) was deleted, reservations went consumer-side (server ledger + flight stamps) |
 
 Belts and item slots correctly classify as substrate; the rest failed
 the litmus by part 1 *and* extracted under part 2, and now lives
@@ -87,24 +88,22 @@ the part-2 litmus enforces.
 ### 2.1 Outside → core (effects, exhaustive)
 
 ```
-PortReserve        { port, qty }                                       — reserve incoming capacity.        No wake.   In-place at schedule-time.
-PortDeposit        { port, station_generation, item, qty }             — add items.                        Wakes intrinsically.  Apply generation-gated.
-PortWithdraw       { port, station_generation, item, qty }             — remove items; record observable.  No wake.   Apply generation-gated.
-PortEnergyReserve  { node, qty }                                       — reserve outgoing energy budget.   No wake.   In-place at flight commit.
-PortEnergyWithdraw { node, station_generation, qty }                   — debit a node's power buffer.      No wake.   Apply + cancel-release generation-gated. Infallible (precondition = prior PortEnergyReserve).
+PortReserve      { port, qty }                                         — reserve incoming capacity.        No wake.   In-place at schedule-time.
+PortDeposit      { port, station_generation, item, qty }               — add items.                        Wakes intrinsically.  Apply generation-gated.
+PortWithdraw     { port, station_generation, item, qty }               — remove items; record observable.  No wake.   Apply generation-gated.
+PowerBufferDrain { buffer, buffer_generation, owner, owner_generation, amount }
+                                                                       — debit a segment power buffer.     No wake.   Apply DOUBLE-generation-gated (buffer + owner), clamped best-effort.
 StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
 ```
 
-**In-place vs queued.** `PortReserve` and `PortEnergyReserve` are the two
-in-place reservation variants: applied synchronously at schedule-time
-(demand-gen for items via
-[`SegmentPortState::apply_port_reserve`](../../crates/factory-core/src/drone/segment_state.rs);
-flight commit for energy via
-[`SegmentPortState::apply_port_energy_reserve`](../../crates/factory-core/src/drone/segment_state.rs)),
+**In-place vs queued.** `PortReserve` is the one
+in-place reservation variant: applied synchronously at schedule-time
+(demand-gen via
+[`SegmentPortState::apply_port_reserve`](../../crates/factory-core/src/drone/segment_state.rs)),
 never enqueued onto `effect_apply_queue`. The `EffectKind` tag set
-omits both — only the cancellable variants (`{EnergyWithdraw, Withdraw,
-Deposit}`) need cancel-lane sweep discriminants. **The queued variants
-apply core-side, at the wave head**:
+omits it — only the cancellable queued variants (`{EnergyWithdraw,
+Withdraw, Deposit}`) need cancel-lane sweep discriminants. **The queued
+variants apply core-side, at the wave head**:
 [`Segment::apply_due_port_effects`](../../crates/factory-core/src/world/segment.rs)
 drains `effect_apply_queue` as the first statement of
 `Universe::prepare_and_run_segment`, per segment on its pinned wave
@@ -112,27 +111,31 @@ worker — a litmus upgrade (read-test, §1 part 1): the queue is read by
 core's **own per-tick simulation**, consumers are pure producers on
 the channel, and the per-withdraw observation rides the
 `Segment.applied_port_withdraws` sibling channel back out (drained by
-the consumer's `post_core`). **The energy reserve→withdraw
-contract**: every `PortEnergyWithdraw` enqueued onto a segment's
-`effect_apply_queue` has a matching, already-applied `PortEnergyReserve`
-on the supplier's `StationPowerBuffers.reserved_energy[supplier]` column;
-apply-time `consume_amount` is infallible bookkeeping that decrements
-both columns. The cancel sweep returns swept entries so the cancel path
-can release the reservation per unfired `PortEnergyWithdraw`.
+the consumer's `post_core`). **There is no core-side energy
+reservation** (GH #191 deleted `PortEnergyReserve` with no successor):
+the trip-energy drain is committed against a **consumer-side** contract
+— the server's flight-commit gate checks `charge − ledger ≥ trip
+energy` under the segment lock, a server-only per-buffer ledger tracks
+committed-but-unapplied drains, and the flight row stamps
+`(buffer, generation, amount)` so restore rebuilds the ledger from
+stamps. The drain itself is best-effort/clamped at apply; the cancel
+sweep un-queues a still-queued drain (nothing to release — nothing was
+reserved in core).
 
 **Station-slot ABA defense.** Each of the three queued variants
-carries a `station_generation: StationGeneration` (a typed `u16`
-newtype) captured at enqueue time from the target station's
-generation sidecar on `SegmentStationArrays` (the standard
+carries a station generation stamp (`station_generation` on the item
+pair; the `(owner, owner_generation)` half of `PowerBufferDrain`'s
+double gate — the drain additionally carries its committed
+`(buffer, buffer_generation)` target, stamped once at flight commit
+and never re-derived) captured at enqueue time from the target
+station's generation sidecar on `SegmentStationArrays` (the standard
 `TombstonedArrays` lifecycle).
 Apply (`Segment::apply_due_port_effects` — core-owned at the wave
-head) and energy cancel-release
-(`SpatialSim::cancel`'s swept-Vec loop) validate liveness AND
+head) validates liveness AND
 generation (`SegmentStationArrays::station_aba_ok`) before any slot
 mutation; a mismatch (slot reused or tombstoned since enqueue) silently
-skips. The OLD occupant's reservation/buffer was zeroed at tombstone
-(`StationPowerBuffers::remove_consumer` zeros `reserved_energy[idx]`;
-`SegmentStationArrays::remove_station` resets `slot_states[idx] =
+skips. The OLD occupant's slot state was zeroed at tombstone
+(`SegmentStationArrays::remove_station` resets `slot_states[idx] =
 StationSlots::default()`), so the OLD-side leak is benign; the
 generation gate is what keeps NEW's accounting untouched. Both
 `is_valid` AND generation are required — a tombstoned-but-not-yet-
@@ -149,7 +152,7 @@ the demander-side `pending_requests`-path ABA by construction.
 `crates/factory-core/src/drone/effect.rs` carries **no agent
 vocabulary** (the pre-cut `CoreEffect::StationDrone`, with
 `StationDroneDir` and `mode: TransportMode`, is gone). The Out-side
-energy debit is the generic `PortEnergyWithdraw`; the Out-side
+energy debit is the generic `PowerBufferDrain`; the Out-side
 reservoir decrement and the In-side reservoir increment + scheduler
 wake are spatial-internal events on
 [`factory_drone::SegmentSpatialState`](../../crates/factory-drone/src/segment_spatial_state.rs)'s
@@ -182,10 +185,11 @@ pub struct PortObservable {
     pub station_present: bool,
     pub available: u16,
     pub push_enabled: bool,
-    pub available_energy: CompactEnergy,
     pub became_non_full: bool,
     pub became_non_empty: bool,
-    // — no coordinates, no network_id, no drone counts —
+    // — no coordinates, no network_id, no drone counts, no energy
+    //   (buffer charge is addon-composed via the station's power_source
+    //    link at CapacityUpdate build; GH #191) —
 }
 ```
 
@@ -247,19 +251,14 @@ intrinsic to a real graph mutation: `PortDeposit` wakes (items
 arrived); item-buffer charging wakes via the power tick;
 `PortWithdraw` does not wake (belt re-flow is core's internal
 `became_non_full` flag, not a seam concern); `PortReserve` does
-not wake (a reservation is a promise); `PortEnergyReserve` does
-not wake (a substrate-level energy reservation is also a promise —
-no `waiting_for_power` bit transitions on reserve, only on the
-fire-time `consume_amount`); `PortEnergyWithdraw` does not wake
-(an energy debit is not a graph mutation per se — the substrate
-clamp / brownout updates a buffer level but doesn't schedule any
-logistics work). The drone-return wake lives with the reservoir in
+not wake (a reservation is a promise); `PowerBufferDrain` does not
+wake (an energy debit is not a graph mutation per se — the clamped
+drain updates a buffer level but doesn't schedule any logistics
+work). The drone-return wake lives with the reservoir in
 the spatial scheduler (it fires from
 `factory_drone::segment_spatial_state::apply_scheduler_event`'s
 `SchedulerEventKind::Return` arm — agent-domain, not substrate).
-The in-place `apply_port_energy_reserve` and the cancel-time
-`release_energy_reservation` both mutate substrate without
-touching the wake channel. Every core wake follows a substrate
+Every core wake follows a substrate
 mutation.
 
 ## 3. State partition
@@ -272,12 +271,12 @@ The substrate↔consumer cut, made concrete:
    │   Belts, factories, routers, fluid networks, power networks     │
    │   Port item slots (StationSlotConfig, reserved_incoming,        │
    │     became_non_*, slot state SoA)                               │
-   │   Power consumer node (power_consumer_id, energy buffer,        │
-   │     energy_buffer_capacity, energy_charge_rate)                 │
+   │   Segment power buffers (PowerBufferArrays: charge/capacity/    │
+   │     rate + node-derived membership; GH #191 — no reservation    │
+   │     state, no consumer identity)                                │
    │   Item-graph & power-graph deterministic tick                   │
    │   global_ids (entity identity for replication)                  │
-   │   StationConfig::{slots, slot_limit_config_id,                  │
-   │                   energy_buffer_capacity, energy_charge_rate}   │
+   │   StationConfig::{slots, slot_limit_config_id}                  │
    │   PortObservable producer + StructuralEvent log                 │
    │                                                                 │
    └─────────────────────────────────────────────────────────────────┘
@@ -304,14 +303,19 @@ The substrate↔consumer cut, made concrete:
    └─────────────────────────────────────────────────────────────────┘
 ```
 
-`StationConfig` is split: the slot/energy fields are core
+`StationConfig` is split: the slot fields are core
 (factory-graph properties); the drone-count config lives with the
 reservoir (`DroneModeConfig` columns on the spatial index;
 `StationSpec` carries `local_drones` / `global_drones` as top-level
 fields so the wire `AddStation` op still ships the data), because the
 conservation invariant `available + in_flight == drone_count`
 (`SegmentStationSpatialIndex::sanity_check_against_is_alive`) lives
-entirely consumer-side.
+entirely consumer-side. Station **energy** left `StationConfig`
+altogether (GH #191): a station's power foot is a separately-composed
+segment power buffer, linked drone-side by the generation-stamped
+`power_source` claim (`SetStationPowerSource`, co-segment) — the
+buffer is substrate; the link, the ledger, and the flight stamps are
+consumer state.
 
 ## 4. Two-ingress taxonomy
 
@@ -645,14 +649,17 @@ The residual-entanglement list, all items closed:
 - ~~`CoreEffect::StationDrone` + `StationDroneDir` in
   `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
   seam.~~ **Closed by #105** (Phase 7b — substrate variant deleted;
-  energy debit became the generic `CoreEffect::PortEnergyWithdraw`;
+  energy debit became the generic `CoreEffect::PortEnergyWithdraw`
+  — since superseded by #191's `PowerBufferDrain` against the
+  segment power buffer;
   reservoir + return-wake became spatial-side `SchedulerApplyEvent`
   on `factory_drone::SegmentSpatialState.scheduler_apply_queue`).
 - ~~The transitional `CommitResult.stations_woken` field +
   `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch field
   (7a-ii).~~ **Closed by #106** (pure-core `PortObservable`
   `became_non_*` + `available_energy` projection lets spatial wake
-  its own stations from observables). The fields are gone, and the
+  its own stations from observables; #191 later dropped
+  `available_energy` — buffer charge is addon-composed). The fields are gone, and the
   visibility exception went with them: the successor tick-time
   channel `Segment.port_observables` follows the `pub(super)`
   convention of every other `#[rkyv(with = Skip)]` field on
