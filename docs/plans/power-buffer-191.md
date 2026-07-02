@@ -10,7 +10,8 @@ docs** (`closed-core-boundary.md` litmus + state partition,
 
 **Status (2026-07-02):** design **reviewed → GO** (4 Codex rounds, constrained
 mandate per `docs/claude/design-review.md`; history in §9). **P1a + P1b
-landed** (see the landing order in §7); P2a next. The
+landed** (see the landing order in §7); P2a next — **fresh sessions enter
+via the §11 handoff**. The
 [#191 issue comment](https://github.com/richkcho/factory-lib/issues/191#issuecomment-4862890934)
 is the review-artifact snapshot; **this file is the living plan** during
 implementation. The #191 issue body carries the deletion checklist (the
@@ -316,8 +317,9 @@ placement map at land.
    stamp; `SetStationPowerSource` wire-carries a full
    `PowerSourceWireRef { segment, buffer, generation }` (co-segment
    REJECTED at apply, wire shape ready for a #205 relaxation).
-3. **P2a** — combat battery + depot foot lowering (op retarget, entity-cache
-   row, depot link + drain call sites).
+3. **P2a — NEXT** (see the §11 handoff) — combat battery + depot foot
+   lowering (op retarget, entity-cache row, depot link + drain call
+   sites).
 4. **P2b** — world-tier retirement + the world-`Immediate`-lane disposition +
    docs distill + this plan pruned (issue closes on the checklist).
 
@@ -490,3 +492,104 @@ fill's wake arm is dead; deleting it sheds no behavior).
 **Then P2a / P2b** per §6 and the landing order — combat battery + depot
 foot lowering, world-tier retirement, the world-`Immediate`-lane
 disposition, docs distill (§8's KEEP note bounds the deletion), plan prune.
+
+## §11 P2a handoff (fresh-session entry point)
+
+Start here. Read §6 (the reviewed P2 design), §8 (the KEEP note — the
+world-tier **attachment family is topology and stays**; only the
+`ActivePowerBufferArrays` ENTITY dies), and the §7 landing-order P1b
+entry (as-landed deviations). Anchors are as of `df15322`.
+
+**State**: P1a `a36bb76` + P1b `df15322` landed (SAVE 37 / PROTOCOL 43 /
+SPATIAL 38; wake_traj held byte-identical ×25 through both). Two generic
+buffer mechanisms now coexist — the segment `PowerBufferArrays` (in
+production for logistics trips) and the world `ActivePowerBufferArrays`
+(combat battery + depot foot) — which is exactly the cruft resting state
+the deletion checklist forbids; P2 removes the world **entity**. The
+parallel **#211** may hold uncommitted files — **stage explicitly,
+never `git add -A`** — and #211 claims the next `PROTOCOL_VERSION`
+(44); P2b's world-family removal must check the live constant first.
+P2a itself needs no `PROTOCOL` bump (spatial-tier only).
+
+**P2a goal**: retarget both world-buffer consumers onto the segment
+primitive so P2b is a pure deletion. Wake_traj must hold again (no
+logistics timing change; the depot drains keep their exact
+wave-relative positions); state re-records (`ConstructionDepot` row +
+`GhostOp` reshape ⇒ spatial-section `SAVE 37→38` +
+`SPATIAL_PROTOCOL 38→39`).
+
+**Ordered work list** (anchors from the P1b session):
+
+1. **Depot foot retarget** (the lib-resident consumer):
+   `ConstructionDepot.{power_buffer: ActivePowerBufferId,
+   power_buffer_generation: u16}`
+   (`factory-drone/src/construction/mod.rs:788-790`) →
+   `(PowerBufferId, PowerBufferGeneration)` **in the depot's anchor
+   segment** (the station link's co-segment posture);
+   `GhostOp::PlaceConstructionDepot.power_buffer{,_generation}`
+   (`factory-drone/src/mutation.rs:634-637`) reshapes likewise, apply
+   validation swaps `validate_active_power_buffer_ref` →
+   `Universe::validate_power_buffer_ref` (pub since P1b) + co-segment
+   vs the op's `segment` field (apply arms `mutation.rs:1433/1459/1507`).
+2. **Drain carrier + call sites keep positions**:
+   `ConstructionPowerDrain` (`construction/mod.rs:840`) carries the
+   segment ref (keep `world` — the ledger stays per-world keyed, one
+   depot per world; `release_construction_power` unchanged,
+   `sim.rs:2019`); the decider's budget read
+   `active_power_buffer_charge(depot.power_buffer)` (`sim.rs:1683`) →
+   segment lock + generation-gated `power_buffer_arrays().charge()`;
+   the drain composition at arrival (`sim.rs:1832` region) swaps
+   payload; the three embedder apply sites swap
+   `world.drain_active_power_buffer_checked(..)` → segment lock +
+   `power_buffer_arrays_mut().drain_checked(..)` at the SAME
+   wave-relative positions: server bridge
+   (`factory-server/src/lib.rs:5218-5231`), client construction-event
+   ingest (`factory-client/src/lib.rs:2497-2510`), and the
+   `SpatialSim::tick` convenience embedder (`sim.rs:~8100`).
+   `rebuild_construction_power_ledger` mechanics unchanged.
+3. **Combat battery seam retarget** (combat itself is embedder-side —
+   the in-repo surface is the mock + docs): the
+   `factory-server/tests/out_of_band_consumer.rs` mock's placement
+   composes `SegmentMutationBatch::add_power_buffer` + world-tier
+   attach instead of `add_active_power_buffer`, and its per-tick drain
+   becomes `SegmentOp::DrainPowerBuffer` (already `Immediate` since
+   P1a) — combat's two writes (ammo `StoragePull` + battery drain) then
+   ride ONE segment `Immediate` request; assert that composition.
+4. **Read surface + client render row**: there is NO facade read for
+   segment buffer charge yet — add `WorldRef::power_buffer_charge`
+   (sibling of `active_power_buffer_charge`, `view.rs:436`) for the
+   out-of-band read path, and a per-segment power-buffer **entity-cache
+   row** in `factory-client` (charge/capacity; the
+   `station_cache.rs`-family sync pattern, core-only — no spatial
+   half) surfaced via `render_view.rs`. The old
+   `active_power_buffer_cache.rs` stays until P2b deletes it with the
+   family.
+5. **Tests**: depot flows re-fixture (`tests/depot.rs`,
+   `tests/depot_materials.rs` — embedder composes buffer+attach+place);
+   the mock test asserts the one-lane combat composition; ghost
+   archives are hashed, so parity state re-records — wake must hold.
+
+**Then P2b** (§6 retire list, all anchors live): delete
+`ActivePowerBufferArrays` (`power_api.rs:383`) + the PHASE 1a fill
+(`orchestrator.rs:2408/2448-2454`) + the world drain surface
+(`power_api.rs:2661-2723`, `view.rs:1003-1026`) + `node_active_buffers`
++ `PowerTopologyOp::{Add,Remove,Attach,Detach}ActivePowerBuffer` +
+`ActivePowerBufferIdRef` (`power_wire_ops.rs:81/227+`) + validate/apply
+arms + `active_power_buffer_cache.rs` (+ its `services.rs`/`world.rs`/
+`lib.rs`/`concurrent.rs`/`render_view.rs` plumbing) + the
+`ActivePowerBufferId`/`Generation` types; decide the world-`Immediate`
+lane on the issue (`world_batch_floor`,
+`factory-server/src/lib.rs:1395/2111` — `DrainActivePowerBuffer` is its
+only op: prune or document dormant, **never silently left**); `PROTOCOL`
+bump (next free slot — check #211); docs distill per the plan header +
+prune this file; #191 closes on the issue's deletion checklist.
+
+**Verified in the P1b session (don't re-derive)**: the P1b test
+fixtures of record are `tests/common/mod.rs`'s
+`add_linked_power_buffer` (seeded) / `back_station_with_charging_buffer`
+(charging — golden-safe) / `buffer_charge`, plus
+`PowerBufferArrays::add_charge` for direct seeding; the zero-quantity
+**probe flight** pattern (`tests/power/commit_gate.rs`) is the clean
+commit-gate observable. Parity procedure: `PARITY_RECORD=1 cargo
+nextest run --all-features -E 'binary(parity)'`, then assert
+`git diff <goldens> | grep -c '^[-+]wake'` = 0.
