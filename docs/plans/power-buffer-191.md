@@ -290,24 +290,37 @@ placement map at land.
   lesson); depot flows re-run at P2; the `out_of_band_consumer.rs` mock
   retargets at P2.
 
-### Landing order (suggested; adjust at implementation, every commit passes the full gate)
+### Landing order (every commit passes the full gate)
 
-1. **P1a** — core `PowerBufferArrays` + lifecycle/attach/drain ops + the node
-   index + the two topology-rewrite loops (+ the #209 regression pair).
-   Additive; no consumer yet. Core `SAVE`/`PROTOCOL` bump; parity state
-   re-record (rkyv shape).
-2. **P1b** — drone logistics cutover (link + co-segment validation + commit
-   stamp + carried payload + ledger + drain effect + cache clock swap) and the
-   core deletion sweep (`StationPowerBuffers`, `PortEnergyReserve`/
-   `PortEnergyWithdraw`, `StationConfig` energy fields,
-   `PortObservable.available_energy`). `SPATIAL_PROTOCOL`/spatial `SAVE`
-   bumps; parity state re-record; wake_traj must hold.
+1. **P1a ✅ LANDED `a36bb76`** — core `PowerBufferArrays` + lifecycle/drain
+   segment ops + world-tier attach/detach + the node index + **three**
+   topology-rewrite loops (+ the #209 regression pair). Additive; no
+   consumer yet. `SAVE 35→36` / `PROTOCOL 41→42`; parity state re-recorded,
+   wake_traj byte-identical ×25. As-landed deviations in the header above.
+2. **P1b — NEXT** (see the §10 handoff) — drone logistics cutover (link +
+   co-segment validation + commit stamp + carried payload + ledger + drain
+   effect + cache clock swap) and the core deletion sweep
+   (`StationPowerBuffers`, `PortEnergyReserve`/`PortEnergyWithdraw`,
+   `StationConfig` energy fields, `PortObservable.available_energy`).
+   `SPATIAL_PROTOCOL`/spatial-section `SAVE` bumps; parity state re-record;
+   wake_traj must hold.
 3. **P2a** — combat battery + depot foot lowering (op retarget, entity-cache
    row, depot link + drain call sites).
 4. **P2b** — world-tier retirement + the world-`Immediate`-lane disposition +
    docs distill + this plan pruned (issue closes on the checklist).
 
 ## §8 Out of scope / deliberately deferred (do not pull forward)
+
+**In scope to KEEP (do not misread the deletion checklist):** the power-node
+graph, networks, and the world-tier **entity↔node attachment family** —
+including the new `PowerTopologyOp::{AttachPowerBuffer, DetachPowerBuffer}`.
+That surface is *topology*, not a buffer mechanism: networks span segments,
+and every powered entity (factories via `AttachToPowerNode`, generators,
+consumers, buffers) attaches through it. What P2 deletes is the world-tier
+buffer **entity** (`ActivePowerBufferArrays` + its fill/drain surface + the
+`PowerTopologyOp::*ActivePowerBuffer*` family). After P2 the world tier's
+only involvement with power buffers is graph membership — no entity, no
+charge, no fill, no drain.
 
 - #205 / #206 / #207 designs (relays / personal roboport / dimensional
   backing) — this design only guarantees the buffer primitive stays
@@ -353,3 +366,114 @@ high): **4 rounds → GO** (2026-07-02).
   authoritative read at the main-thread commit position; what is eliminated is
   *re*-derivation at ingest/restore, not the commit's own read.
 - **r4 GO** — r3 closed; no new fatal flaws.
+
+## §10 P1b handoff (fresh-session entry point)
+
+Start here. Read §4 (the reviewed drone-logistics design — every mechanism
+below is specified there), §5, and the P1a as-landed deviations in the
+header. Anchors are as of `a36bb76`.
+
+**State**: P1a landed (`a36bb76`); the new entity + ops exist end-to-end
+with tests (`crates/factory-core/tests/power/power_buffer.rs`) but nothing
+consumes them in production yet. The parallel **#211** workstream may have
+uncommitted files in the tree — **stage explicitly, never `git add -A`** —
+and #211 also claims the next `PROTOCOL_VERSION`; check the live constant
+before bumping (P1a took 42; whoever lands next takes the next free slot).
+
+**P1b goal**: cut drone logistics trip energy over to per-station segment
+buffers; delete the core energy machinery. **wake_traj must stay
+byte-identical** (the drain keeps `PortEnergyWithdraw`'s exact tick and
+queue; the fill keeps its position) — any wake diff is a regression, not a
+declared shift. state_traj re-records (archives reshape).
+
+**Ordered work list** (anchors from the P1a session):
+
+1. **Link**: the spatial-side per-station config gains
+   `power_source: Option<(PowerBufferRef, PowerBufferGeneration)>` + a
+   `SetStationPowerSource` wire op on the `SpatialSegmentOp` family
+   (`factory-drone/src/mutation.rs`; the #108 `SetStationDroneCount`
+   precedent). **Co-segment constraint validated at apply** (reject
+   `buffer.segment != station.segment`). `None` ⇒ the dispatch energy gate
+   fails (parity with today's never-charging `None`-network station).
+2. **Scheduler gate**: the supplier cache's energy field swaps semantic to
+   *physical charge projection*; the commit debit raises
+   `energy_modified_tick` to the drain's **apply tick**, not the enqueue
+   tick (`factory-drone/src/cache.rs:69` clock doc, `:674` decrement,
+   `:608` ingest guard). Verified: the clock guards stale-clobber only (no
+   recharge projection), so the cache under-estimates while charging — the
+   safe direction survives the swap.
+3. **Commit** (server-only, `enqueue_outputs`, `factory-drone/src/sim.rs`
+   ~`:5966`): **one authoritative read of the live `power_source` link at
+   the segment-lock commit position** → gate
+   `charge(real) − ledger(buffer) ≥ trip energy` (charge via
+   `Segment::power_buffer_arrays().charge(id)`) → increment the server-only
+   per-buffer ledger → stamp new `FlightArrays` parallel columns
+   `(PowerBufferId, PowerBufferGeneration, reserved_energy)`
+   (`factory-drone/src/flight.rs` ~`:212`; NONE-sentinel for unpowered
+   trips). **Rejected-flight rollback**: drop ledger entry + stamp, enqueue
+   no drain, on exactly the arms that roll back energy today (`sim.rs`
+   ~`:6029`/`:6110`). The abort contract mirrors today's `#[must_use]`
+   `apply_port_energy_reserve` (`factory-core/src/drone/segment_state.rs:433`).
+4. **Carried payload**: `FlightInfo` gains
+   `(PowerBufferId, PowerBufferGeneration)` (`factory-drone/src/messages.rs`
+   ~`:104`; the amount rides the existing `energy_cost`); **both**
+   `enqueue_flight_events` ⊕ `collect_flight_events` (`sim.rs` ~`:6340`;
+   today's per-flight EnergyWithdraw enqueue at ~`:6374` hard-routes to
+   `flight.src.segment` — keep the routing, swap the payload) consume the
+   carried stamp. Never read the live link at ingest or restore.
+5. **The drain effect**: replace `CoreEffect::PortEnergyWithdraw`
+   (`factory-core/src/drone/effect.rs:194`) with `PowerBufferDrain
+   { buffer, buffer_generation, owner, owner_generation, amount }`; the
+   wave-head apply arm (`factory-core/src/world/segment.rs` ~`:2300`) keeps
+   the owner `station_aba_ok` gate and adds the buffer gate
+   (`PowerBufferArrays::drain_checked`). Delete `PortEnergyReserve` — no
+   successor. Cancel lane keeps queue-presence semantics (`sim.rs` ~`:4383`
+   recall: still-queued → un-queue + drop ledger entry; fired → spent, no
+   compensation). Ledger sweep retires strictly-past entries
+   (`apply_at < now`) in `pre_core`.
+6. **Core deletion sweep**: `StationPowerBuffers`
+   (`factory-core/src/power/buffers.rs`, whole file) +
+   `PowerConsumerId`/`PowerConsumerType`/`PowerConsumerGeneration`/
+   `PowerConsumerRef` + `validate_power_consumer_ref`; the station fill +
+   wake block in `prepare_and_run_segment`
+   (`factory-core/src/world/orchestrator.rs` ~`:2661` — keep the P1a
+   `power_buffer_arrays` fill beside it); `add_station`'s auto-registration
+   + `StationConfig.{energy_buffer_capacity, energy_charge_rate}` (wire
+   `StationSpec` reshapes ⇒ `PROTOCOL` bump — check the #211 collision);
+   `PortObservable.available_energy`
+   (`factory-core/src/drone/segment_state.rs` ~`:443`–`:527`) — the addon
+   composes buffer charge at `CapacityUpdate`-build via the station's
+   `power_source` link instead; the reserve/consume/release trio; the
+   Segment eq/diff/sanity arms; keep only the `power_buffer_arrays` halves
+   of the demand-recompute + segment-removal sweeps (`orchestrator.rs`
+   ~`:2342` region, `power_api.rs` ~`:578` region — P1a added them beside
+   the station ones).
+7. **`CapacityUpdate`**: keeps carrying energy, semantic swap to physical
+   charge (`factory-drone/src/network.rs` ~`:621`); the supplier cache is
+   replicated spatial state (#164), so mirrors keep maintaining it
+   identically.
+8. **Versions + oracles**: core `SAVE 36→37` (segment archive loses
+   `StationPowerBuffers`; `FlightArrays` gains the stamp columns — spatial
+   sections gate under the single core `SAVE_VERSION`); `PROTOCOL 42→`
+   next-free (`StationSpec` shape); `SPATIAL_PROTOCOL 37→38` (`FlightInfo`
+   payload, `CapacityUpdate` semantic, `SetStationPowerSource`, the
+   EffectKind swap). Gate: full pre-commit suite + `PARITY_RECORD=1 cargo
+   nextest run --all-features -E 'binary(parity)'`, then assert
+   `git diff <goldens> | grep -c '^[-+]wake'` = 0.
+9. **Tests**: mirror-lockstep divergence across dispatch / cancel / restore
+   (`factory-server/tests/client_server_integration.rs` precedents);
+   restore ledger rebuild = Σ stamps over future-dispatch flights, never
+   the live link; wake-correctness on the demander paths (the #200
+   PUSH-stall lesson: `schedule_wake`, min-wins, on shared sweep paths);
+   #120-symmetric cancel routing.
+
+**Verified in the P1a session (don't re-derive)**: client and server share
+the `Universe::commit_segment_batch*` post-processing (the wire pipeline's
+`commit_segment_batch_scheduled` hook routes both peers through it), so the
+power side-effect block — including the P1a node-index sweep — is
+peer-symmetric. `StationPowerBuffers.waiting_for_power` has no setter (the
+fill's wake arm is dead; deleting it sheds no behavior).
+
+**Then P2a / P2b** per §6 and the landing order — combat battery + depot
+foot lowering, world-tier retirement, the world-`Immediate`-lane
+disposition, docs distill (§8's KEEP note bounds the deletion), plan prune.
