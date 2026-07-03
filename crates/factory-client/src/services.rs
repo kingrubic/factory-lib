@@ -578,14 +578,6 @@ impl ClientServices {
         self.fluid_network_pool_caches.entry(world_id).or_default()
     }
 
-    /// Returns a mutable reference without creating a new partition.
-    pub fn fluid_network_pool_cache_opt_mut(
-        &mut self,
-        world_id: WorldId,
-    ) -> Option<&mut FluidNetworkPoolCache> {
-        self.fluid_network_pool_caches.get_mut(&world_id)
-    }
-
     /// Replaces the observed tanks for a world.
     pub fn set_observed_fluid_tanks(&mut self, world_id: WorldId, tanks: &[FluidTankRef]) {
         self.fluid_network_pool_caches
@@ -1505,15 +1497,6 @@ impl ClientServices {
         self.router_caches.get_mut(&segment_id)
     }
 
-    /// Returns a mutable reference to the router cache for a segment, creating
-    /// an empty one if it doesn't exist.
-    pub fn ensure_router_cache(
-        &mut self,
-        segment_id: SegmentId,
-    ) -> &mut EntityCache<RouterId, RouterCacheEntry> {
-        self.router_caches.entry(segment_id).or_default()
-    }
-
     /// Returns the segment ids that have an existing router cache.
     pub fn router_cache_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
         self.router_caches.keys().copied()
@@ -1672,15 +1655,6 @@ impl ClientServices {
         segment_id: SegmentId,
     ) -> Option<&mut EntityCache<StorageId, StorageCacheEntry>> {
         self.storage_caches.get_mut(&segment_id)
-    }
-
-    /// Returns a mutable reference to the storage cache for a segment, creating
-    /// an empty one if it doesn't exist.
-    pub fn ensure_storage_cache(
-        &mut self,
-        segment_id: SegmentId,
-    ) -> &mut EntityCache<StorageId, StorageCacheEntry> {
-        self.storage_caches.entry(segment_id).or_default()
     }
 
     /// Returns the segment ids that have an existing storage cache.

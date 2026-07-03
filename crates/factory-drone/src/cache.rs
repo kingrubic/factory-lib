@@ -316,100 +316,6 @@ impl SupplierCache {
         best.map(|(candidate, _)| candidate)
     }
 
-    /// PULL-side analogue of [`Self::find_supplier_any_global_position`] that
-    /// returns ALL matching suppliers in scheduler-preference order rather
-    /// than only the single best: same-global-position suppliers first
-    /// (sorted by local distance, closest first), then cross-global-position
-    /// suppliers (sorted by global distance). The first element is
-    /// byte-identical to `find_supplier_any_global_position`'s result, so a
-    /// caller that consumes only `[0]` is unchanged.
-    ///
-    /// Unlike [`Self::find_push_suppliers_any_global_position`], this applies
-    /// NO push/drone/energy filter — PULL dispatches the *demander's* drones,
-    /// so supplier-side capability is irrelevant here; the network's per-pass
-    /// budget + `determine_transport_mode` decide feasibility per candidate.
-    /// The only filters are item-type match and `available >= min_qty`.
-    ///
-    /// Used by the PULL scheduler to fall back past a
-    /// reconfiguration-locked best supplier to the next-best, mirroring
-    /// PUSH's iterate-and-skip over `find_push_suppliers_any_global_position`.
-    pub fn find_suppliers_any_global_position_sorted(
-        &self,
-        item_type: ItemType,
-        min_qty: u16,
-        demander_coords: GlobalPosition,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
-    ) -> Vec<SupplierCandidate> {
-        // Same-global-position suppliers, sorted by local distance. The
-        // first element matches `find_supplier`'s strict-min pick (stable
-        // sort preserves `rows` order on ties).
-        let mut results = self.find_suppliers_sorted(item_type, min_qty, demander_coords, coords);
-
-        // Cross-global-position suppliers (no same-global, no push/drone/
-        // energy filter), sorted by global distance (closest first) —
-        // mirrors the cross-global half of
-        // `find_supplier_any_global_position`.
-        let mut cross_global: Vec<SupplierCandidate> = self
-            .rows
-            .iter()
-            .filter_map(|((cached_item_type, station, slot), row)| {
-                if *cached_item_type != item_type {
-                    return None;
-                }
-                if row.available < min_qty {
-                    return None;
-                }
-                let candidate = self.candidate(*station, *slot, row, coords)?;
-                // Must be cross-global-position (same-global handled above).
-                if demander_coords.same_world(&candidate.coordinates) {
-                    return None;
-                }
-                Some(candidate)
-            })
-            .collect();
-
-        cross_global.sort_by(|a, b| {
-            demander_coords
-                .world_distance_to(&a.coordinates)
-                .cmp(&demander_coords.world_distance_to(&b.coordinates))
-        });
-        results.extend(cross_global);
-        results
-    }
-
-    /// Find all suppliers for item type, sorted by distance to demander.
-    ///
-    /// Returns all suppliers that have at least `min_qty` items available,
-    /// sorted by distance (closest first).
-    ///
-    /// Only returns suppliers at the same global position as the demander.
-    pub fn find_suppliers_sorted(
-        &self,
-        item_type: ItemType,
-        min_qty: u16,
-        demander_coords: GlobalPosition,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
-    ) -> Vec<SupplierCandidate> {
-        let mut results: Vec<SupplierCandidate> = self
-            .rows
-            .iter()
-            .filter(|((cached_item_type, _, _), row)| {
-                *cached_item_type == item_type && row.available >= min_qty
-            })
-            .filter_map(|((_, station, slot), row)| {
-                let candidate = self.candidate(*station, *slot, row, coords)?;
-                // Only include suppliers at the same global position
-                demander_coords.local_distance_to(&candidate.coordinates)?;
-                Some(candidate)
-            })
-            .collect();
-
-        results.sort_by(|a, b| {
-            sort_distance(demander_coords, a).cmp(&sort_distance(demander_coords, b))
-        });
-        results
-    }
-
     /// Find push-capable suppliers for item type, sorted by distance to demander.
     ///
     /// Returns suppliers that:
@@ -1148,46 +1054,6 @@ mod tests {
         assert_eq!(candidate.station, make_station(0, 0));
     }
 
-    /// The PULL sorted enumeration's first element must equal the
-    /// single best `find_supplier_any_global_position` returns — the
-    /// byte-identity anchor: a caller that consumed only the single best
-    /// sees the identical pick at `[0]`. The list
-    /// must also carry every matching supplier, closest-first.
-    #[test]
-    fn find_suppliers_any_global_position_sorted_first_matches_single_best() {
-        let demander = GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0));
-        let near = GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(5, 0));
-        let far = GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(50, 0));
-        let near_station = make_station(0, 0);
-        let far_station = make_station(1, 0);
-
-        let mut cache = SupplierCache::new();
-        cache.apply_updates(&[
-            make_capacity_update_with_global(near_station, StationSlotId(0), 42, 100, near, 0, 2),
-            make_capacity_update_with_global(far_station, StationSlotId(0), 42, 100, far, 0, 2),
-        ]);
-        let registry = coord_registry(&[(near_station, near), (far_station, far)]);
-
-        let single = cache
-            .find_supplier_any_global_position(42, 1, demander, &registry)
-            .expect("a supplier exists");
-        let sorted = cache.find_suppliers_any_global_position_sorted(42, 1, demander, &registry);
-
-        assert_eq!(sorted.len(), 2, "both suppliers must be enumerated");
-        assert_eq!(
-            sorted[0].station, single.station,
-            "sorted[0] must equal the single-best pick (the byte-identity anchor)",
-        );
-        assert_eq!(
-            sorted[0].station, near_station,
-            "the closest supplier must rank first",
-        );
-        assert_eq!(
-            sorted[1].station, far_station,
-            "the farther supplier must rank second",
-        );
-    }
-
     #[test]
     fn find_supplier_any_global_position_cross_dim_no_supplier_drones() {
         let mut cache = SupplierCache::new();
@@ -1733,11 +1599,6 @@ mod tests {
                 .find_supplier(42, 0, GlobalPosition::at_origin(0, 0), &registry)
                 .is_none(),
             "min_qty 0 must not match a zero tombstone"
-        );
-        assert!(
-            cache
-                .find_suppliers_sorted(42, 0, GlobalPosition::at_origin(0, 0), &registry)
-                .is_empty()
         );
         // `has_supplier` must agree with `find_*.is_some()` on the
         // `min_qty == 0` tombstone edge (its `available > 0` gate mirrors

@@ -2939,7 +2939,7 @@ fn station_reservoir(
     let s = arc.lock().expect("spatial lock");
     let idx = s.station_index();
     (
-        idx.available_drones(station_id),
+        idx.available_drones_for_mode(station_id, factory_types::TransportMode::Local),
         idx.in_flight_drones_for_mode(station_id, factory_types::TransportMode::Local),
     )
 }

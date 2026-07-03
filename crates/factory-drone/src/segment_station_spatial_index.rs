@@ -365,16 +365,6 @@ impl SegmentStationSpatialIndex {
         self.power_source_generations[idx] = generation;
     }
 
-    /// Returns the number of available local drones (Local-mode
-    /// convenience reader).
-    #[inline]
-    pub fn available_drones(&self, id: StationId) -> u16 {
-        self.available_local_drones
-            .get(id.idx())
-            .copied()
-            .unwrap_or(0)
-    }
-
     /// Returns the number of available drones for a specific transport
     /// mode.
     #[inline]
@@ -400,13 +390,6 @@ impl SegmentStationSpatialIndex {
             TransportMode::Global => self.global_drones_config.get(id.idx()),
         };
         cfg.map(|c| c.drone_count).unwrap_or(0)
-    }
-
-    /// Returns whether any drone is available (local or global).
-    #[inline]
-    pub fn has_any_drone(&self, id: StationId) -> bool {
-        self.available_drones_for_mode(id, TransportMode::Local) > 0
-            || self.available_drones_for_mode(id, TransportMode::Global) > 0
     }
 
     /// Dispatches a drone for a specific transport mode (decrements

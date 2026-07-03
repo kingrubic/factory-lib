@@ -395,12 +395,6 @@ impl PowerBufferArrays {
         self.is_valid(id).then(|| self.nodes[id.idx()])
     }
 
-    /// Whether this buffer currently reports charge demand online (`false`
-    /// for a dead id).
-    pub fn is_charging_online(&self, id: PowerBufferId) -> bool {
-        self.is_valid(id) && self.is_charging_online.get(id.idx())
-    }
-
     /// Live slot generation (`None` for a dead id) — for consumers stamping
     /// a claim at link/commit time.
     pub fn generation_of(&self, id: PowerBufferId) -> Option<PowerBufferGeneration> {

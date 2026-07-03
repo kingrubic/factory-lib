@@ -103,7 +103,7 @@ fn available_drones(spatial: &SpatialSim, segment_id: SegmentId, station_idx: u1
         .lock()
         .unwrap()
         .station_index()
-        .available_drones(StationId::new(station_idx))
+        .available_drones_for_mode(StationId::new(station_idx), TransportMode::Local)
 }
 
 fn station_is_awake(spatial: &SpatialSim, segment_id: SegmentId, station_idx: u16) -> bool {

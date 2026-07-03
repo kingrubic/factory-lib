@@ -1039,8 +1039,8 @@ impl SegmentStationArrays {
     // `network_id` accessors here (closed-core boundary) — read
     // them via `factory_drone::SegmentStationSpatialIndex` instead.
     // Likewise the reservoir accessors
-    // (`available_drones` / `available_drones_for_mode` /
-    // `in_flight_drones_for_mode` / `has_any_drone`) and mutators
+    // (`available_drones_for_mode` /
+    // `in_flight_drones_for_mode`) and mutators
     // (`set_drone_count` / `dispatch_drone[_for_mode]` /
     // `return_drone[_for_mode]`) live on
     // `factory_drone::SegmentStationSpatialIndex`.

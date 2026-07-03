@@ -888,7 +888,9 @@ fn process_station_demand_requests(
     // network's `schedule_pull_trips` can reserve drones across
     // multiple matched demands from this demander in a single
     // scheduling pass.
-    let available_local_drones = spatial.station_index.available_drones(station_id);
+    let available_local_drones = spatial
+        .station_index
+        .available_drones_for_mode(station_id, TransportMode::Local);
     let available_global_drones = spatial
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
@@ -1164,7 +1166,9 @@ fn broadcast_station_capacity(
     let network_id = spatial.station_index.network_id(station_id);
 
     // Station-level info (shared across all slots)
-    let available_local_drones = spatial.station_index.available_drones(station_id);
+    let available_local_drones = spatial
+        .station_index
+        .available_drones_for_mode(station_id, TransportMode::Local);
     let available_global_drones = spatial
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);

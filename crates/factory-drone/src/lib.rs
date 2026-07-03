@@ -68,7 +68,6 @@ pub use construction::{
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
-    ObservedFlightState,
 };
 pub use messages::{
     BouncedRedeposit, CancelFlightRef, CancelOp, CapacityUpdate, CargoDropped, DemandExpired,

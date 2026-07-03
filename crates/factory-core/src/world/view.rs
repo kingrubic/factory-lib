@@ -360,16 +360,6 @@ impl<'a> WorldRef<'a> {
         self.world.power_cycle_intensity(id)
     }
 
-    /// Computes cyclic intensities from this world's power cycles, in
-    /// `PowerCycleId` order.
-    pub fn cyclic_intensities(&self) -> Vec<u32> {
-        self.world
-            .power_cycles
-            .iter()
-            .map(|c| c.intensity())
-            .collect()
-    }
-
     pub fn network_for_node(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
         if node.world != self.world_id {
             return None;

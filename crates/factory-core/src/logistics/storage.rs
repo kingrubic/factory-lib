@@ -15,8 +15,6 @@
 use std::collections::BTreeMap;
 
 use crate::logistics::buffer::BeltSource;
-#[cfg(test)]
-use crate::logistics::config::SlotLimitConfigRegistry;
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, SlotLimitConfigId, StorageId};
@@ -1264,16 +1262,8 @@ mod tests {
         Stack::new(item_type, count)
     }
 
-    /// Config ID for the test registry's u16::MAX slot limit.
+    /// Config ID for the u16::MAX slot-limit config used across these tests.
     const TEST_CFG: SlotLimitConfigId = SlotLimitConfigId(0);
-
-    /// Creates a registry with a single u16::MAX slot limit config at `TEST_CFG`.
-    #[allow(dead_code)]
-    fn test_registry() -> SlotLimitConfigRegistry {
-        let mut registry = SlotLimitConfigRegistry::new();
-        registry.add(SlotLimitConfig::new(u16::MAX));
-        registry
-    }
 
     fn cfg(limit: u16) -> SlotLimitConfig {
         SlotLimitConfig::new(limit)

@@ -306,9 +306,10 @@ impl DroneNetwork {
     /// * Drones owned by `removed` are removed (cargo lost) — the
     ///   flight slot is freed and no `DroneReturn` fires (the owner
     ///   is gone).
-    /// * Drones with `from`/`to` pointing at `removed` (mid-Outbound)
-    ///   are converted to `Returning`; the drone goes home empty.
-    /// * Drones already returning are unaffected — `from`/`to` are
+    /// * Drones whose far endpoint (`far_station`) is `removed`
+    ///   (mid-Outbound) are converted to `Returning`; the drone goes
+    ///   home empty.
+    /// * Drones already returning are unaffected — the far endpoint is
     ///   post-delivery vestigial; the drone goes to `owner`.
     ///
     /// Drops:
@@ -333,7 +334,7 @@ impl DroneNetwork {
     /// | Pre-dispatch demand, demander==removed | (none — the segment-mutation pipeline already cleared `pending_requests` synchronously via `apply_removal`) |
     /// | Owner-removed Outbound flight | `OwnerKilledOutbound` |
     /// | Owner-removed Returning flight | `OwnerKilledReturning` |
-    /// | Outbound flight converted (from/to removed) | `Converted { new_return_tick }` |
+    /// | Outbound flight converted (far endpoint removed) | `Converted { new_return_tick }` |
     ///
     /// `current_tick` is used to compute the new `arrival_tick` for
     /// converted flights (one full one-way travel back to the owner —
@@ -343,7 +344,7 @@ impl DroneNetwork {
     /// Returns `(cancels, carry_home)`: the `CancelOp`s above plus one
     /// [`CarryHomeRedeposit`] per `Converted` **PUSH** flight (the only
     /// disposition whose owner survives *and* carries cargo).
-    /// The flight-private `(source_slot, item, qty)` are captured here
+    /// The flight-private `(owner_slot, item, qty)` are captured here
     /// (where `flight_arrays` is live) for the `SpatialSim` composer,
     /// which gates each on the cargo-aboard test before enqueuing.
     pub fn cleanup_for_removed_station(

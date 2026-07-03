@@ -1501,13 +1501,6 @@ impl ConstructionSubsystem {
         true
     }
 
-    /// Iterates `(world, queued ghosts)` across every world with a
-    /// non-empty build queue, in ascending [`WorldId`] order — the
-    /// deterministic scan order for the build-timer decider.
-    pub fn iter_build_queue(&self) -> impl Iterator<Item = (WorldId, &[GhostId])> {
-        self.build_queue.iter().map(|(w, q)| (*w, q.as_slice()))
-    }
-
     /// The worlds with a non-empty build queue, in ascending [`WorldId`] order
     /// — the deterministic outer scan of the dispatch loop. Collected (not
     /// borrowed) so the caller can mutate the queue / pool / flights while

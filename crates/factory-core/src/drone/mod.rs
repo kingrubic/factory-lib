@@ -220,7 +220,7 @@ pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;
 // `SlotCapacity`/`StationMeta`/`SupplierCandidate`/`SupplierCache`/
 // `DroneFlightState`/`FlightArrays`/`FlightCleanup*`/`FlightRequest`/
-// `ObservedFlightState`/`DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/
+// `DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/
 // `DroneQueues`/`PendingRequest`/`SegmentSpatialState`/
 // `TransportDistance`/`TransportCostConfig`/`TransportCostConfigRegistry`/
 // `TripCost` are re-exported from `factory_drone::*` (the modules

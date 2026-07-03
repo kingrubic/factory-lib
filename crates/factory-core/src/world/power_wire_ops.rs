@@ -263,16 +263,6 @@ impl From<PowerTopologyOp> for WorldOp {
     }
 }
 
-impl WorldOp {
-    /// Borrow the inner [`PowerTopologyOp`] when this is a power-topology op.
-    /// Returns `None` for any future non-power-topology variant.
-    pub fn as_power_topology(&self) -> Option<&PowerTopologyOp> {
-        match self {
-            WorldOp::PowerTopology(op) => Some(op),
-        }
-    }
-}
-
 // =============================================================================
 // Id mappings — pending→real resolution for `AppliedWorldMutation`
 // =============================================================================

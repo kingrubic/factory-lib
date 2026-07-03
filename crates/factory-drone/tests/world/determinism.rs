@@ -290,14 +290,12 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
             std::iter::once((key_station, GlobalPosition::at_origin(0, 0))).collect();
         // Per-network sub-caches — segment 2 is a net-0 demander, so
         // its net-0 sub-cache holds the staged net-0 supplier.
-        let found = sp
+        let entry = sp
             .drone_queues()
             .supplier_cache(DroneNetworkId(0))
             .expect("segment 2's net-0 sub-cache exists (it has a net-0 demander)")
-            .find_suppliers_sorted(ITEM, 1, GlobalPosition::at_origin(30, 0), &registry);
-        let entry = found
-            .iter()
-            .find(|c| c.station == key_station && c.slot == StationSlotId(0))
+            .find_supplier(ITEM, 1, GlobalPosition::at_origin(30, 0), &registry)
+            .filter(|c| c.station == key_station && c.slot == StationSlotId(0))
             .expect("staged supplier entry must be present in the demander's cache");
         assert_eq!(
             entry.available, 3,

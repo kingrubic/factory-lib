@@ -48,9 +48,10 @@ impl Segment {
 
     /// Caches per-network satisfaction and `power_delivered` directly from
     /// shared `&PowerNetwork` references — same job as
-    /// [`Self::set_network_satisfactions`] + [`Self::set_network_power_delivered`]
-    /// on a precomputed `Vec<u64>` snapshot, but eliminates the orchestrator-side
-    /// intermediate Vecs by reading the values straight off the network refs.
+    /// [`Self::set_network_satisfactions`] on a precomputed `Vec<u64>` snapshot
+    /// (plus the per-network `power_delivered`), but eliminates the
+    /// orchestrator-side intermediate Vecs by reading the values straight off
+    /// the network refs.
     ///
     /// Index corresponds to `PowerNetworkId.0`. Callers must construct
     /// `networks` so that gaps (network-id slots without a real network) are
@@ -121,17 +122,6 @@ impl Segment {
             }
         }
         result
-    }
-
-    /// Sets the network power_delivered values for this segment.
-    ///
-    /// Called by Universe before each run() to cache power accounting values.
-    /// Index corresponds to PowerNetworkId.
-    pub fn set_network_power_delivered(&mut self, power_delivered: &[u64]) {
-        self.network_power_delivered.clear();
-        self.network_power_delivered
-            .extend_from_slice(power_delivered);
-        self.network_power_delivered_set_by_world = true;
     }
 
     /// Returns the cumulative power delivered for a factory's power network.

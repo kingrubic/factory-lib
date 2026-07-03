@@ -407,7 +407,7 @@ pub struct Segment {
     /// Cumulative power delivered per network at current tick.
     /// Indexed by PowerNetworkId. Updated by Universe before each run() call.
     pub(super) network_power_delivered: Vec<u64>,
-    /// True when `set_network_power_delivered` was called (Universe path).
+    /// True when `cache_network_state_from_refs` was called (Universe path).
     /// When false, `run_batched` rebuilds from the networks slice each tick.
     network_power_delivered_set_by_world: bool,
 

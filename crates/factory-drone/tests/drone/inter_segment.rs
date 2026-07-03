@@ -815,7 +815,7 @@ fn get_station_available_drones(
     spatial
         .with_segment_spatial(segment_id, |s| {
             s.station_index()
-                .available_drones(StationId::new(station_idx))
+                .available_drones_for_mode(StationId::new(station_idx), TransportMode::Local)
         })
         .unwrap_or(0)
 }
@@ -2773,7 +2773,7 @@ fn global_drone_returns_to_global_pool() {
                 let idx = s.station_index();
                 (
                     idx.available_drones_for_mode(StationId::new(0), TransportMode::Global),
-                    idx.available_drones(StationId::new(0)),
+                    idx.available_drones_for_mode(StationId::new(0), TransportMode::Local),
                 )
             })
             .unwrap_or((0, 0));
@@ -2801,7 +2801,7 @@ fn global_drone_returns_to_global_pool() {
                 let idx = s.station_index();
                 (
                     idx.available_drones_for_mode(StationId::new(0), TransportMode::Global),
-                    idx.available_drones(StationId::new(0)),
+                    idx.available_drones_for_mode(StationId::new(0), TransportMode::Local),
                 )
             })
             .unwrap_or((0, 0));
