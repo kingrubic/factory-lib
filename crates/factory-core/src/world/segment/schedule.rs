@@ -298,7 +298,7 @@ impl Segment {
     /// Computes a sort key for a LayerStep to group batchable components contiguously.
     ///
     /// Sort order: (ComponentType, BatchIndex, ComponentId)
-    /// - Belts first (type 0), then Factories (1), Routers (2), Storages (3), StationSlots (4)
+    /// - Belts first (type 0), then Factories (1), Routers (2), Storages (3), Ports (4)
     /// - SCC blocks last (type 5)
     /// - Within each type, components are grouped by their batch index
     /// - Within each batch, components are sorted by ID for determinism
@@ -327,7 +327,7 @@ impl Segment {
                     bank: slot_bank_id,
                     slot: slot_idx,
                 })) => {
-                    // Deterministic tie-breaker: combine station and slot indices
+                    // Deterministic tie-breaker: combine bank and slot indices
                     let key = ((slot_bank_id.0 as u64) << 32) | (slot_idx.0 as u64);
                     (4, 0, key)
                 }
@@ -363,7 +363,7 @@ impl Segment {
                 bank: slot_bank_id,
                 slot: slot_idx,
             })) => {
-                // Deterministic tie-breaker: combine station and slot indices
+                // Deterministic tie-breaker: combine bank and slot indices
                 let key = ((slot_bank_id.0 as u64) << 32) | (slot_idx.0 as u64);
                 (4, 0, key)
             }
@@ -823,7 +823,7 @@ impl Segment {
                 }
             }
 
-            // Station slots
+            // Ports
             for (idx, &(slot_bank_id, slot_id)) in layer.ports.iter().enumerate() {
                 let step = ExecutionStep::Node(GraphNode::Port(PortId {
                     bank: slot_bank_id,

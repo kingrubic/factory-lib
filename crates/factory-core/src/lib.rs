@@ -15,14 +15,14 @@
 
 #![deny(unsafe_code)]
 
-/// Drone logistics system for point-to-point item transport between stations.
-pub mod drone;
 /// Execution scheduling primitives (lazy evaluation, compiled execution).
 pub mod execution;
 /// Fluid network system with conservation-based pool mechanics.
 pub mod fluid;
 /// Core logistics primitives (belts, routers, storage, connections).
 pub mod logistics;
+/// Port substrate for point-to-point item transport between slot banks.
+pub mod port;
 /// Power generation and distribution system.
 pub mod power;
 /// Production systems (factories).

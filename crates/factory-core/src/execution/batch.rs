@@ -61,7 +61,7 @@ pub struct BatchLayer {
     pub factory_batches: Vec<BatchGroup<FactoryId>>,
     /// Storage IDs in this layer
     pub storages: Vec<StorageId>,
-    /// Station slot IDs in this layer (segment-local station + slot pairs)
+    /// Port IDs in this layer (segment-local bank + slot pairs)
     pub ports: Vec<(SlotBankId, SlotId)>,
     /// Stable execution order for this layer (mix of batches + scalars)
     pub steps: Vec<BatchStep>,
@@ -80,7 +80,7 @@ pub enum BatchStep {
     RouterBatch(usize),
     /// Execute a storage (passive, but tracked for completeness).
     Storage(StorageId),
-    /// Execute a station slot (buffer drain/fill + wake propagation).
+    /// Execute a slot (buffer drain/fill + wake propagation).
     Port(SlotBankId, SlotId),
     /// Execute an SCC block by index.
     SccBlock(usize),
@@ -140,7 +140,7 @@ pub enum BatchType {
     Router,
     Factory,
     Storage,
-    /// Station slot for drone logistics
+    /// Slot for consumer logistics
     Port,
     /// Component is in an SCC that runs linearly
     LinearScc,

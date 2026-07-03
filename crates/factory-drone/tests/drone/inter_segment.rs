@@ -7,10 +7,10 @@
 //!
 //! Each segment has its own power network.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;

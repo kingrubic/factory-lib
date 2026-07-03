@@ -1,7 +1,7 @@
 //! Topology building functions for Segment.
 //!
 //! Contains methods for building dependency graphs, computing factory-belt indices,
-//! and deriving station slot adjacency information.
+//! and deriving slot adjacency information.
 
 use crate::execution::{BatchSchedule, ExecutionStep};
 use crate::logistics::buffer::BufferRef;
@@ -82,7 +82,7 @@ impl Segment {
             vertex_to_step.push(step);
         }
 
-        // Add station slots discovered from graph_edges (they're sparse, so scan edges)
+        // Add slots discovered from graph_edges (they're sparse, so scan edges)
         let mut seen_ports: HashSet<(SlotBankId, SlotId)> = HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
@@ -145,7 +145,7 @@ impl Segment {
         (graph, vertex_to_step, step_to_vertex)
     }
 
-    /// Rebuilds the station slot index for O(1) lookup from slot ID to execution order index.
+    /// Rebuilds the slot index for O(1) lookup from slot ID to execution order index.
     pub(super) fn rebuild_slot_index(&mut self) {
         self.slot_to_order_index.clear();
 
@@ -253,18 +253,18 @@ impl Segment {
             .rebuild_from_slices(downstream.iter().map(|v| v.as_slice()));
     }
 
-    /// Derives station slot adjacency maps from graph_edges.
+    /// Derives slot adjacency maps from graph_edges.
     ///
     /// Populates `slot_input_belts` and `slot_output_belts` for O(1)
-    /// lookup of belts connected to each station slot. Only topology data is rebuilt;
-    /// station slot runtime state is preserved.
+    /// lookup of belts connected to each slot. Only topology data is rebuilt;
+    /// slot runtime state is preserved.
     pub(super) fn derive_port_adjacency(&mut self) {
         self.slot_input_belts.clear();
         self.slot_output_belts.clear();
         self.port_state.slot_banks_mut().clear_buffer_topology();
 
         for edge in &self.graph_edges {
-            // Belt feeds INTO station slot (station slot is consumer)
+            // Belt feeds INTO slot (slot is consumer)
             if let Some(ref to) = edge.to
                 && let GraphNode::Port(PortId {
                     bank: slot_bank_id,
@@ -283,7 +283,7 @@ impl Segment {
                     );
                 }
             }
-            // Station slot feeds OUT to belt (station slot is producer)
+            // Slot feeds OUT to belt (slot is producer)
             if let Some(ref from) = edge.from
                 && let GraphNode::Port(PortId {
                     bank: slot_bank_id,
@@ -318,7 +318,7 @@ impl Segment {
         self.compute_storage_belt_indices();
         self.compute_router_belt_indices();
 
-        // Refresh station slot adjacency (topology may have changed)
+        // Refresh slot adjacency (topology may have changed)
         self.derive_port_adjacency();
 
         // Build adjacency list for the dependency graph
@@ -356,7 +356,7 @@ impl Segment {
         // Apply the sorted execution order
         self.execution_order = new_execution_order;
 
-        // Rebuild station slot index for O(1) lookup (must be after execution_order is set)
+        // Rebuild slot index for O(1) lookup (must be after execution_order is set)
         self.rebuild_slot_index();
 
         // Build order_to_batch mapping (must be after execution_order is finalized)

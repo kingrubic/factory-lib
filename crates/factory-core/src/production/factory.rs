@@ -180,7 +180,7 @@
 //!
 //! The `Universe` orchestrates power distribution before segment execution:
 //! 1. Power networks generate energy
-//! 2. Energy distributed to segments (into station buffers)
+//! 2. Energy distributed to segments (into power buffers)
 //! 3. Segments run independently using network satisfaction ratios
 //!
 //! # Performance Considerations

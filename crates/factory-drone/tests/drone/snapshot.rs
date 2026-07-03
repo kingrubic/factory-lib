@@ -3,10 +3,10 @@
 //! Tests that drone systems (networks, flights, stations) survive
 //! snapshot serialization and that execution continues identically.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::graph::{

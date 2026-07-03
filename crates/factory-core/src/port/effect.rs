@@ -2,7 +2,7 @@
 //!
 //! This module names ONLY
 //! substrate concepts — `{port, node, item, energy, qty}` — and never
-//! an agent (drone, bot, hand). Agent-side mutations (the drone
+//! an agent (a bot, a hand, a courier). Agent-side mutations (the agent
 //! reservoir, scheduler wakes) live entirely in the consumer crate's
 //! own per-segment scheduler-apply queue
 //! (`factory_drone::segment_spatial_state::SchedulerApplyEvent`).
@@ -28,22 +28,22 @@
 //!   (`factory_drone::segment_spatial_state::SchedulerEventKindTag`).
 //! * [`PortObservable`] — the pure-core port-supply
 //!   observable projection. Carries substrate-only fields
-//!   (`{port, station_present, available, push_enabled,
+//!   (`{port, bank_present, available, push_enabled,
 //!   became_non_full, became_non_empty}`). Consumed
 //!   by the `Segment.port_observables` wake channel (drained by
 //!   `factory_drone::SpatialSim`'s commit-time + tick-time paths).
 //! * The per-tick applied-withdraw log core appends — one
-//!   `(StationId, StationGeneration)` record per applied
-//!   [`CoreEffect::PortWithdraw`], naming the supplier station (plus its
+//!   `(SlotBankId, SlotBankGeneration)` record per applied
+//!   [`CoreEffect::PortWithdraw`], naming the supplier bank (plus its
 //!   ABA stamp) whose capacity the spatial addon re-advertises in
-//!   `post_core`. The addon re-snapshots that station live, so the log
+//!   `post_core`. The addon re-snapshots that bank live, so the log
 //!   carries only the identity, not captured values. Lives on
 //!   `crate::world::Segment` (drained via
 //!   `crate::world::Segment::take_applied_port_withdraws`).
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
 //!
 //! The cancel-lane wire carriers (`CancelOp` / `CancelFlightRef`) live
-//! in `factory-drone` next to their subset sibling
+//! in the consumer crate next to their subset sibling
 //! `DemandExpired` — consumer vocabulary, never read by core (the
 //! cancel sweeps here take a bare correlation + kind mask).
 
@@ -63,31 +63,32 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// reused in a session).
 ///
 /// **Correlation namespace contract:** `CoreCorrelationId` is a
-/// drone-`RequestId` namespace in production today, but the substrate
+/// transport `RequestId` namespace in production today, but the substrate
 /// seam is namespace-agnostic by construction: the substrate
 /// `PortDeposit` arm
 /// ([`crate::world::Segment::apply_due_port_effects`]) never touches
-/// the drone's `pending_requests` ledger. The demander-side cleanup is
-/// a drone-private
+/// the consumer's `pending_requests` ledger. The demander-side cleanup is
+/// a consumer-private
 /// `factory_drone::SchedulerEventKind::DeliveryCleanup { demander }`
 /// event on `SegmentSpatialState.scheduler_apply_queue` (the enum
-/// lives in `factory-drone`; only the drone subsystem can enqueue
+/// lives in the consumer crate; only that consumer can enqueue
 /// this variant). A
 /// second composition addon may therefore emit `PortDeposit` with
-/// any `correlation` value (including ones colliding with live drone
-/// requests) without disturbing the drone's pending ledger. Each
+/// any `correlation` value (including ones colliding with live consumer
+/// requests) without disturbing the consumer's pending ledger. Each
 /// consumer owns its own correlation lookup; the substrate `correlation`
 /// field carries the consumer-private id through the substrate seam
 /// for the consumer's own post-drain pass.
 ///
 /// See `docs/claude/closed-core-boundary.md` §5 for the full
-/// extensibility analysis and the regression test
-/// `crates/factory-drone/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
+/// extensibility analysis and the regression test in the consumer
+/// crate's `tests/composition.rs` (a substrate `PortDeposit` does not
+/// touch the consumer's pending-requests ledger).
 pub type CoreCorrelationId = RequestId;
 
 /// The belt-coupled port endpoint identity: a cross-segment reference
 /// pairing a [`SegmentId`] with the segment-local [`PortId`]
-/// `(station, slot)` (the `*Id` vs `*Ref` convention).
+/// `(bank, slot)` (the `*Id` vs `*Ref` convention).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CorePort {
     pub segment: SegmentId,
@@ -106,27 +107,27 @@ pub struct CorePort {
 /// unrepresentable. The item-side reservation half of the seam
 /// vocabulary (`PortReserve`) is applied **in
 /// place** under the live segment lock —
-/// [`crate::drone::SegmentPortState::apply_port_reserve`] —
+/// [`crate::port::SegmentPortState::apply_port_reserve`] —
 /// never queued, so it has no variant here and (with no
 /// enqueue→apply window) no ABA stamp. The energy side has **no
 /// reservation at all** (GH #191): consumers hold their own
 /// reservation ledgers and the queued [`Self::PowerBufferDrain`] is
 /// generation-gated best-effort at apply.
 ///
-/// **Station-slot ABA defense.** The two port variants
+/// **Slot-bank ABA defense.** The two port variants
 /// (`PortWithdraw`, `PortDeposit`) each carry a
-/// `station_generation: StationGeneration` captured at enqueue time from the target
-/// station's [`crate::utils::TombstonedArrays::generation`] sidecar on
+/// `bank_generation: SlotBankGeneration` captured at enqueue time from the target
+/// bank's [`crate::utils::TombstonedArrays::generation`] sidecar on
 /// `SlotBankArrays`. Apply / cancel-release sites validate the
 /// stamp against the current slot's generation and silently skip on
 /// mismatch — the slot was reused between enqueue and apply
-/// ([`crate::drone::station::SlotBankArrays::remove_slot_bank`]
+/// ([`crate::port::slot_bank::SlotBankArrays::remove_slot_bank`]
 /// resets `slot_states[idx] = SlotBank::default()` at tombstone),
 /// so the NEW
-/// occupant's accounting must not be touched. `station_generation` is
-/// the supplier station for `PortWithdraw`, the
-/// demander station for `PortDeposit`. [`Self::PowerBufferDrain`] is
-/// **double**-generation-gated: the owner-station stamp
+/// occupant's accounting must not be touched. `bank_generation` is
+/// the supplier bank for `PortWithdraw`, the
+/// demander bank for `PortDeposit`. [`Self::PowerBufferDrain`] is
+/// **double**-generation-gated: the owner-bank stamp
 /// (`owner_generation`, the same #119 discipline) AND the buffer's own
 /// [`PowerBufferGeneration`] claim — see the variant doc. The in-place
 /// reservation is applied under the live segment lock, so it has no
@@ -135,13 +136,13 @@ pub struct CorePort {
 pub enum CoreEffect {
     /// `-= item_count` (clears outgoing reservation; sets
     /// `became_non_full` iff was full). Appends a
-    /// `(station, generation)` record to the per-tick applied-withdraw
+    /// `(bank, generation)` record to the per-tick applied-withdraw
     /// log so the spatial addon re-advertises the supplier's capacity in
     /// `post_core`. No wake. Carried with [`EffectKind::Withdraw`].
     ///
-    /// `station_generation` is the supplier station's generation at
+    /// `bank_generation` is the supplier bank's generation at
     /// enqueue time (PUSH=src, PULL=dst). Apply silently skips if the
-    /// supplier was tombstoned since enqueue (station-slot ABA
+    /// supplier was tombstoned since enqueue (slot-bank ABA
     /// defense).
     PortWithdraw {
         port: CorePort,
@@ -155,10 +156,10 @@ pub enum CoreEffect {
     /// `closed-core-boundary.md` §2.4). Carried with
     /// [`EffectKind::Deposit`].
     ///
-    /// `station_generation` is the demander station's generation at
+    /// `bank_generation` is the demander bank's generation at
     /// enqueue time (PUSH=dst, PULL=src). Apply silently skips if the
     /// demander was tombstoned since enqueue — no `add_items`, no wake
-    /// (station-slot ABA defense).
+    /// (slot-bank ABA defense).
     PortDeposit {
         port: CorePort,
         bank_generation: SlotBankGeneration,
@@ -175,17 +176,17 @@ pub enum CoreEffect {
     /// Carried with [`EffectKind::EnergyWithdraw`].
     ///
     /// The double gate (#119 discipline, #191 review r2):
-    /// * `(owner, owner_generation)` — the flight's owner station
+    /// * `(owner, owner_generation)` — the flight's owner bank
     ///   (`flight.src.local` on `flight.src.segment`, where this
     ///   effect is bucketed under the co-segment constraint), stamped
     ///   at enqueue. Removed-owner cancels are future-stamped
-    ///   (`removal + drone_pipeline_delay`), so an owner removed after
+    ///   (`removal` + the pipeline delay), so an owner removed after
     ///   enqueue can have its dispatch-tick drain fire before the
     ///   cancel sweep arrives — the owner gate no-ops that drain so a
     ///   killed flight never spends charge.
     /// * `(buffer, buffer_generation)` — the committed drain target,
     ///   stamped ONCE at the server's flight commit from the live
-    ///   station `power_source` link and carried (never re-derived at
+    ///   bank's `power_source` link and carried (never re-derived at
     ///   ingest/restore — the link is mutable). A buffer removed (or
     ///   removed-and-reused) since commit deterministically no-ops on
     ///   every peer.
@@ -196,7 +197,7 @@ pub enum CoreEffect {
     /// overcommit prevention, and the clamp keeps a marginal race
     /// best-effort rather than negative.
     ///
-    /// The agent-side dispatch bookkeeping (e.g. the drone reservoir
+    /// The agent-side dispatch bookkeeping (e.g. the agent reservoir
     /// decrement) is a separate spatial-side event on the consumer's
     /// `scheduler_apply_queue`, NOT this substrate effect.
     PowerBufferDrain {
@@ -212,7 +213,7 @@ pub enum CoreEffect {
 /// [`CoreEffect`]'s variants ([`EnqueuedEffect::kind`] is the derived
 /// witness); the in-place reservation (`apply_port_reserve`) has no
 /// tag — and no queued variant
-/// to tag. Agent-side kind tags (e.g. drone
+/// to tag. Agent-side kind tags (e.g. the agent's
 /// Dispatch/Return) live on the consumer's scheduler queue, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum EffectKind {
@@ -251,25 +252,25 @@ impl EnqueuedEffect {
 }
 
 /// The pure-core port observable projection: names
-/// only substrate concepts — `{port, station_present, available,
+/// only substrate concepts — `{port, bank_present, available,
 /// push_enabled, became_non_*}`. **No agent vocab**
-/// (no coordinates, no network_id, no drone counts, and — since
-/// GH #191 — no energy: station trip energy is a consumer-composed
+/// (no coordinates, no network_id, no agent counts, and — since
+/// GH #191 — no energy: bank trip energy is a consumer-composed
 /// join of the spatial `power_source` link with the segment
 /// `PowerBufferArrays` charge, made at `CapacityUpdate`/demand-gen
 /// build, not a substrate observable).
 ///
 /// Captured **immediately after** the underlying substrate mutation
 /// (e.g. a `PortDeposit` item-count increment) so any same-tick
-/// earlier substrate effect on this station is already reflected.
-/// `station_present == false` reproduces today's `config(station).is_none()`
+/// earlier substrate effect on this bank is already reflected.
+/// `bank_present == false` reproduces today's `config(bank).is_none()`
 /// early-return.
 ///
 /// Consumed by the wake channel
 /// (`crate::world::Segment.port_observables`) — every wake-source push
 /// site captures the post-mutation slot state, and the spatial drain
 /// calls `wake()` per event. (The capacity rebroadcast no longer reads
-/// a captured observable: it re-snapshots each withdrawn-from station
+/// a captured observable: it re-snapshots each withdrawn-from bank
 /// live in `post_core` from the applied-withdraw identity log.)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PortObservable {
@@ -292,7 +293,7 @@ pub struct PortObservable {
 /// could not land" signal, the deposit-side analog of the
 /// applied-withdraw log. Pushed by the wave-head
 /// [`crate::world::Segment::apply_due_port_effects`] when a queued
-/// `PortDeposit` survives the station-slot ABA gate (the demander slot
+/// `PortDeposit` survives the slot-bank ABA gate (the demander slot
 /// is still live) but its slot has been **re-typed** since the flight
 /// was scheduled (`slot_item_type != Some(item)`). On a bounce the
 /// deposit applies **no** `add_items` and skips the wake — it reports
@@ -300,8 +301,8 @@ pub struct PortObservable {
 /// mirror of the [`CoreEffect::PortWithdraw`] cross-item guard).
 ///
 /// **Core stays flight-ignorant.** The report names only the substrate
-/// (`{correlation, item, qty, station, slot}`): the demander port that
-/// could not receive (`station`/`slot` are segment-local — the owning
+/// (`{correlation, item, qty, bank, slot}`): the demander port that
+/// could not receive (`bank`/`slot` are segment-local — the owning
 /// segment is implicit, it is the segment this log lives on), the cargo
 /// (`item`/`qty`) that did not land, and the opaque
 /// [`CoreCorrelationId`] the consumer uses to recover the flight (hence
@@ -319,7 +320,7 @@ pub struct PortObservable {
 /// sibling of the applied-withdraw log).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepositBounce {
-    /// The opaque per-flight correlation (`= RequestId` in the drone
+    /// The opaque per-flight correlation (`= RequestId` in the transport
     /// namespace; see [`CoreCorrelationId`]) the bounced
     /// `PortDeposit` carried. The consumer recovers the flight from it.
     pub correlation: CoreCorrelationId,
@@ -327,7 +328,7 @@ pub struct DepositBounce {
     pub item: ItemType,
     /// The quantity the deposit would have added.
     pub qty: u16,
-    /// The demander station the deposit targeted (segment-local; the
+    /// The demander bank the deposit targeted (segment-local; the
     /// segment is the one this log lives on).
     pub bank: SlotBankId,
     /// The demander slot the deposit targeted.
@@ -337,10 +338,10 @@ pub struct DepositBounce {
 /// Generic core→spatial port-lifecycle event.
 ///
 /// Produced by core's mutation pipeline onto the universe-level
-/// `structural_log` (today only `PortRemoved` is emitted — on station
+/// `structural_log` (today only `PortRemoved` is emitted — on bank
 /// removal in `crate::world::mutation`); consumers drain it via
 /// `Universe::drain_structural_log` /
-/// `Universe::drain_structural_log_per_commit` (e.g. the drone
+/// `Universe::drain_structural_log_per_commit` (e.g. the transport
 /// scheduler prunes pending requests targeting a removed port).
 /// `PortAdded` / `PortConfigChanged` are reserved seam vocabulary with
 /// no current producer. In particular, slot-config changes (item type /

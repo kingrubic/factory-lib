@@ -6,8 +6,8 @@
 //! `set_station_coords` API — `StationSpec.coordinates` is the only
 //! place a station's location is set.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_drone::SpatialSim;

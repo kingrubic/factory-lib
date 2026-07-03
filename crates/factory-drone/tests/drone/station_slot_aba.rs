@@ -44,7 +44,7 @@
 //!    `segment_spatial_state.rs` (covers TS1-TS2).
 //!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_drone::{FlightDirection, FlightDisposition};

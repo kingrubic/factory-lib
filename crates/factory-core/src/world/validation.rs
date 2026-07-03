@@ -1257,7 +1257,7 @@ pub fn validate_compilation_eligibility(
     //      - multiple external storage edges feeding the same factory slot
     //        (ambiguous storage→recipe-item mapping).
     //    `Port` edges are treated as internal here: compiled mode does
-    //    not yet drain/fill drone station slots, so a station-fed executed
+    //    not yet drain/fill slots, so a slot-fed executed
     //    factory must be all-internal on that side or the segment is rejected.
     let (io_errors, external_outputs, external_inputs) =
         validate_and_build_external_io(segment, &executed_set);
@@ -1285,7 +1285,7 @@ pub fn validate_compilation_eligibility(
 ///
 /// For each executed factory, walks the segment's graph edges and:
 ///   - emits `MixedExternalInternalIO` if the factory has both external
-///     (storage) and internal (factory/router/station-slot/dangling) edges
+///     (storage) and internal (factory/router/slot/dangling) edges
 ///     on the same side;
 ///   - emits `AmbiguousExternalIO` if two or more external storage edges
 ///     feed the same factory slot;
@@ -1338,7 +1338,7 @@ fn validate_and_build_external_io(
                         .or_default()
                         .push(sid);
                 }
-                // Internal: factory / router / station-slot, OR dangling source.
+                // Internal: factory / router / slot, OR dangling source.
                 _ => {
                     entry.has_internal_inputs = true;
                 }
@@ -1360,7 +1360,7 @@ fn validate_and_build_external_io(
                         .or_default()
                         .push(sid);
                 }
-                // Internal: factory / router / station-slot, OR dangling sink.
+                // Internal: factory / router / slot, OR dangling sink.
                 _ => {
                     entry.has_internal_outputs = true;
                 }

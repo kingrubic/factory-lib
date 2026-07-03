@@ -13,10 +13,10 @@
 //! world ends up with its drone counters restored after the flight's
 //! re-queued return processes.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::graph::{

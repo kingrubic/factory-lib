@@ -1,19 +1,19 @@
 //! Universe orchestration for multi-segment simulation.
 //!
 //! Contains the `Universe` struct that coordinates segments, power networks,
-//! and drone logistics into a coherent simulation tick.
+//! and consumer logistics into a coherent simulation tick.
 
-// The drone-network / cancel-lane / scheduler-IPC / spatial-snapshot
+// The consumer-network / cancel-lane / scheduler-IPC / spatial-snapshot
 // machinery lives on `factory_drone::SpatialSim`; only the generic
 // two-lane seam vocab (`StructuralEvent`) is referenced here. There is
-// no `Universe::station_coords` / `station_info` — the joined
-// accessors are on `factory_drone::SpatialSim`.
-use crate::drone::StructuralEvent;
+// no `Universe`-level slot-bank coordinate / joined-info accessor — the
+// joined accessors are on `factory_drone::SpatialSim`.
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
     ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig,
 };
+use crate::port::StructuralEvent;
 use crate::power::{NetworkStats, PowerNetwork, PowerNodeGraph};
 use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
 use crate::utils::WakeableArrays;
@@ -167,11 +167,11 @@ pub struct RemovedWorldCache {
 }
 
 /// A power-closed segment group. All segments within a World share
-/// power networks and can contain stations in the same drone networks.
-/// Cross-World power connections are a type error.
+/// power networks and can contain slot banks in the same consumer
+/// networks. Cross-World power connections are a type error.
 ///
-/// World owns segments and power networks; drone networks live on
-/// `SpatialSim` in `factory-drone` (cross-world by design). See
+/// World owns segments and power networks; consumer networks live on
+/// the driver-side `SpatialSim` (cross-world by design). See
 /// `docs/claude/multiplayer.md` for the deployment model.
 pub struct World {
     /// Unique identifier for this world within the universe.
@@ -184,7 +184,7 @@ pub struct World {
     /// `WorldCoords` (the geometry wrapper is not serialized).
     pub(super) geometry: WorldGeometry,
     /// Segment map. **BTreeMap** (not HashMap) so iteration order is deterministic
-    /// — required for lockstep multiplayer, since merge phases (drone messages,
+    /// — required for lockstep multiplayer, since merge phases (consumer messages,
     /// research accumulation, power propagation) drain segments in iteration order.
     pub(super) segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>,
     /// Cached sorted set of segment IDs (updated on add/remove).
@@ -310,11 +310,11 @@ impl World {
     /// MVP implementation: serializes the world's [`WorldSnapshot`] +
     /// segment payload via rkyv and hashes the resulting bytes with xxh3.
     /// Correct by construction — anything excluded from `WorldSnapshot`
-    /// *and* from `Segment`'s rkyv derives is excluded from the hash. Universe-level state (drone
+    /// *and* from `Segment`'s rkyv derives is excluded from the hash. Universe-level state (consumer
     /// networks, research, registries, `current_tick`) is intentionally
     /// not covered here; callers that need a universe-wide checksum
     /// should use `SpatialSim::state_hash` (the combined universe-wide
-    /// checksum lives on the `factory-drone` driver).
+    /// checksum lives on the driver side).
     ///
     /// **Quiescence**: call between simulation phases — typically
     /// immediately before or after `SpatialSim::tick`. `PowerNetwork`
@@ -358,7 +358,7 @@ struct WorldHashRepr {
     segments: Vec<(SegmentId, super::segment::Segment)>,
 }
 
-/// The universe contains all worlds, power networks, drone logistics,
+/// The universe contains all worlds, power networks, consumer logistics,
 /// research state, and configuration registries.
 ///
 /// Execution order per tick:
@@ -380,18 +380,18 @@ pub struct Universe {
     /// worlds get distinct IDs — `segment_to_world` keys must be globally unique.
     pub(super) next_segment: usize,
 
-    // Drone logistics
+    // Consumer logistics
     //
-    // The drone/spatial runtime state (`drone_networks`,
+    // The consumer/spatial runtime state (the consumer networks,
     // `network_config_ids`, `segment_spatial`,
     // `transport_cost_registry`, the cancel queues, the render-only
     // `active_flights` registry) lives on the external
     // `factory_drone::SpatialSim` driver, not on `Universe`.
     // `factory-core` is fully topology-agnostic; the
     // generic two-lane seam vocab (`structural_log` below,
-    // `drone::effect::*`, `drone::segment_state::SegmentPortState`,
-    // `drone::station`, `drone::config`) is core-owned. There is **no**
-    // `factory-core → factory-drone` Cargo edge — `SpatialSim`
+    // `port::effect::*`, `port::state::SegmentPortState`,
+    // `port::slot_bank`, `port::config`) is core-owned. There is **no**
+    // `factory-core →` consumer Cargo edge — `SpatialSim`
     // *calls* core's `pub` phase seams; core never calls into spatial.
     pub(super) current_tick: Ticks,
 
@@ -440,8 +440,8 @@ pub struct Universe {
     /// the commit's `CommitResult.structural_removals` here; the
     /// external `SpatialSim::commit_segment_batch_paired` drains +
     /// consumes the log **per-commit, at its tail** (after the
-    /// add-mirror loop), so the spatial-side
-    /// `station_index.network_id(sid)` lookup at consume time happens
+    /// add-mirror loop), so the spatial-side slot-bank `network_id`
+    /// lookup at consume time happens
     /// before any subsequent commit can reuse the slot. Generic
     /// substrate seam vocab only — the events carry no spatial type
     /// (consumers do their own joins at consume time).
@@ -525,11 +525,11 @@ impl Universe {
     /// entirely on `SpatialSim` — the `Universe` itself is
     /// mode-agnostic, so this is functionally identical to
     /// [`Self::new`] and exists only to document embedder intent).
-    /// `SpatialSim::tick` does not advance drone-network scheduler
-    /// state in client-mirror mode; embedders are responsible for
-    /// receiving authoritative per-tick drone outputs from a
+    /// `SpatialSim::tick` does not advance the consumer-network
+    /// scheduler state in client-mirror mode; embedders are responsible
+    /// for receiving authoritative per-tick consumer outputs from a
     /// server-mode pair and applying them before each tick — see
-    /// `docs/claude/drone-subsystem.md` §5a for the apply ordering
+    /// `docs/claude/spatial-boundary.md` for the apply ordering
     /// contract.
     pub fn new_client() -> Self {
         Self::new_client_with_threads(0)
@@ -691,7 +691,7 @@ impl Universe {
     /// universe was mirroring may still exist on the authoritative side
     /// (the server keeps the world ticking for any other subscribed
     /// client). For actual destructive world removal — which cascades
-    /// through every station to cancel in-flight drones — use the
+    /// through every slot bank to cancel in-flight trips — use the
     /// `UniverseOp::RemoveWorld` universe-tier mutation (defined in
     /// `factory-protocol`), whose apply path runs the cascade and
     /// *then* calls this primitive.
@@ -703,14 +703,14 @@ impl Universe {
     ///   world.
     ///
     /// Does NOT touch:
-    /// - `drone_networks` (universe-scoped; some networks may still
-    ///   serve stations in remaining worlds).
+    /// - the spatial-side consumer networks (universe-scoped; some
+    ///   networks may still serve slot banks in remaining worlds).
     /// - `active_flights` (render-only registry; entries that
     ///   reference the dropped world's segments are left intact and
     ///   become dangling — readers must no-op gracefully on missing
     ///   segment lookups).
     /// - `pending_demand_expired_applies` /
-    ///   `pending_drone_demand_expirations` (universe-scoped apply
+    ///   the paired spatial-side demand-expiry queue (universe-scoped apply
     ///   queues; entries targeting the dropped world's segments are
     ///   left intact and become graceful no-ops on apply via
     ///   `segment_arc(...)?` guards downstream).
@@ -768,8 +768,8 @@ impl Universe {
 
     /// Adds a segment to the specified world with an auto-generated ID.
     ///
-    /// Pass a **station-empty**
-    /// `Segment` — stations carry spatial-owned state and must be added
+    /// Pass a **bank-empty**
+    /// `Segment` — slot banks carry spatial-owned state and must be added
     /// via `factory_drone::SpatialSim::commit_segment_batch_paired`
     /// after attachment.
     pub fn add_segment(
@@ -785,7 +785,7 @@ impl Universe {
 
     /// Inserts a segment with a specific ID into the specified world.
     ///
-    /// Pass a **station-empty**
+    /// Pass a **bank-empty**
     /// `Segment` — see [`Self::add_segment`].
     pub fn insert_segment(
         &mut self,
@@ -810,15 +810,15 @@ impl Universe {
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
         // A segment must be inserted
-        // station-empty. Stations carry spatial-owned state
-        // (`coordinates` / `network_id` in
-        // `factory_drone::SegmentStationSpatialIndex`) that only
+        // bank-empty. Slot banks carry spatial-owned state
+        // (`coordinates` / `network_id` in the spatial-owned
+        // per-segment spatial index) that only
         // `SpatialSim::commit_segment_batch_paired` can seed — a
-        // detached `Segment` with pre-added stations would silently
+        // detached `Segment` with pre-added slot banks would silently
         // lose those fields. In-tree embedders always pass empty
-        // segments (`SegmentBuilder` has no `station(...)` method);
+        // segments (`SegmentBuilder` has no slot-bank method);
         // save/load + subscribe-resync bulk-install `SegmentSpatialState`
-        // by a separate path. Add stations via the paired API after
+        // by a separate path. Add slot banks via the paired API after
         // insertion.
         #[cfg(feature = "sanity-check")]
         debug_assert_eq!(
@@ -899,13 +899,13 @@ impl Universe {
         self.segment_to_world.insert(id, world_id);
 
         // The per-segment `SegmentSpatialState` create + the
-        // drone-queues request-ID counter seed live on the paired
+        // consumer-queue request-ID counter seed live on the paired
         // `factory_drone::SpatialSim::{add_segment, insert_segment}`,
         // which seed with the registered `SegmentId` returned by
         // (or passed to) this core insert — seeding from a pre-`set_id`
         // placeholder id would let multiple segments emit colliding
-        // `RequestId`s. The serialized `Segment` is drone-free and the
-        // runtime spatial state lives on `SpatialSim`. No
+        // `RequestId`s. The serialized `Segment` carries no consumer
+        // state and the runtime spatial state lives on `SpatialSim`. No
         // `core → spatial` Cargo edge.
 
         // Register factories in power node graph (for later detach/query operations)
@@ -1216,7 +1216,7 @@ impl Universe {
     /// `Self::validate_storage_ref` (private sibling).
     ///
     /// `pub` (not `pub(super)`): the spatial wire pipeline's
-    /// `SetStationPowerSource` arm
+    /// slot-bank power-source arm
     /// (`factory_drone::mutation::apply_wire_spatial_segment_batch`)
     /// validates the linked buffer cross-crate — the same posture as
     /// [`Self::validate_slot_bank_ref`].
@@ -1338,7 +1338,7 @@ impl Universe {
         check_tombstoned_generation(segment.factory_arrays(), r, r.local, claimed_generation)
     }
 
-    /// Validates an external `StationRef` against the server's current
+    /// Validates an external `SlotBankRef` against the server's current
     /// per-slot generation sidecar inside `SlotBankArrays`.
     ///
     /// Returns `Ok(())` on a live + matching-generation slot, `Err(StaleRefError::NotFound)`
@@ -1347,8 +1347,8 @@ impl Universe {
     /// caller captured it.
     ///
     /// **Public cross-crate ABA primitive** (`pub` rather than
-    /// `pub(super)` so `factory-drone-protocol`'s
-    /// `apply_wire_spatial_segment_batch` can validate `StationWireRef`s
+    /// `pub(super)` so the spatial wire protocol crate's
+    /// `apply_wire_spatial_segment_batch` can validate slot-bank wire refs
     /// against the server's current per-slot generation sidecar without
     /// reaching through the `validate_wire_ops` wrapper — the spatial
     /// wire ops are a different enum so the wrapper doesn't apply).
@@ -1497,9 +1497,9 @@ impl Universe {
         )
     }
 
-    // `validate_drone_network_ref` lives on
-    // `factory_drone::SpatialSim` (it reads the spatial-owned
-    // `drone_networks` / `drone_network_generations`) and calls the
+    // The consumer-network ref validator lives on
+    // `factory_drone::SpatialSim` (it reads the spatial-owned consumer
+    // networks + their generation sidecar) and calls the
     // `pub` core helper
     // `factory_core::world::check_dense_map_generation` cross-crate.
 
@@ -1518,12 +1518,12 @@ impl Universe {
     // `docs/claude/overlay.md`.
 
     // -------------------------------------------------------------------------
-    // Drone Logistics
+    // Consumer Logistics
     // -------------------------------------------------------------------------
 
-    // The drone-network / active_flights / cancel-lane /
+    // The consumer-network / active_flights / cancel-lane /
     // consume_structural-consumer / transport-cost-config /
-    // `cascade_drone_state_for_removed_world` methods live on the
+    // removed-world-cascade methods live on the
     // external `factory_drone::SpatialSim` driver (it owns the
     // spatial runtime state). `drain_structural_log` /
     // `structural_log_is_empty` (the generic two-lane seam) +
@@ -1535,7 +1535,7 @@ impl Universe {
     /// seam: the external `SpatialSim::commit_segment_batch_paired`
     /// drains here **per-commit, at its tail** (after the add-mirror
     /// loop) and consumes the entries on its own (spatial-owned)
-    /// `segment_spatial` / `drone_networks` (the `consume_structural`
+    /// `segment_spatial` / consumer networks (the `consume_structural`
     /// consumer lives in `factory_drone::SpatialSim`; the producer
     /// and this drain are core-owned). Substrate vocab only
     /// (`StructuralEvent`).
@@ -1554,7 +1554,7 @@ impl Universe {
     /// The `factory_drone`
     /// `Addon` hooks take `&Universe`, so no composition addon can
     /// drain this `&mut self` channel in-hook (compile-time enforced).
-    /// In production the drone addon drains the structural log per-commit
+    /// In production the spatial addon drains the structural log per-commit
     /// (the `_per_commit` bypass variant); this counted tick-time variant
     /// is for direct `&mut Universe` callers (e.g. an embedder), and the
     /// debug-assert guards them.
@@ -1574,7 +1574,7 @@ impl Universe {
                  channel-ownership contract violated. At most one tick-time caller may \
                  drain `structural_log` per tick (the Addon hooks are \
                  `&Universe`, so this is a direct `&mut Universe` caller; see \
-                 CompositionDriver / Addon docs in factory-drone).",
+                 CompositionDriver / Addon docs in the driver crate).",
                 prev + 1
             );
         }
@@ -1625,7 +1625,7 @@ impl Universe {
     /// this fires).
     ///
     /// **Sibling**: addon-resident channels reset themselves. The
-    /// drone addon's per-segment scheduler-event counter
+    /// spatial addon's per-segment scheduler-event counter
     /// (`SegmentSpatialState::drain_scheduler_events_at`) is reset
     /// inside `SpatialSim::pre_core` since `factory-core` doesn't see
     /// the spatial state type.
@@ -1653,15 +1653,14 @@ impl Universe {
         self.structural_log.is_empty()
     }
 
-    // There is no `Universe::station_coords` /
-    // `Universe::station_info` — `coordinates` / `network_id` live on
-    // `factory_drone::SegmentStationSpatialIndex`, and
-    // `factory-core` cannot reach `factory-drone`. The joined
-    // accessors live on `factory_drone::SpatialSim::{station_coords,
-    // station_info}`, which compose `Segment::slot_bank_info`
+    // There is no `Universe`-level joined slot-bank coordinate / info
+    // accessor — `coordinates` / `network_id` live on the spatial-owned
+    // per-segment spatial index, and `factory-core` cannot reach the
+    // driver crate. The joined accessors live on the driver-side
+    // `factory_drone::SpatialSim`, which composes `Segment::slot_bank_info`
     // with the spatial-side fields.
 
-    /// Returns the number of stations in a segment.
+    /// Returns the number of slot banks in a segment.
     pub fn slot_bank_count(&self, segment: SegmentId) -> Option<usize> {
         Some(
             self.segment_arc(segment)?
@@ -1673,14 +1672,16 @@ impl Universe {
         )
     }
 
-    // There is no `Universe::station_energy_level` — a station carries
-    // no core energy state (GH #191); trip energy lives on the linked
-    // segment `PowerBufferArrays` row (`Segment::power_buffer_arrays`).
+    // There is no `Universe`-level slot-bank energy accessor — a slot
+    // bank carries no core energy state (GH #191); trip energy lives on
+    // the linked segment `PowerBufferArrays` row
+    // (`Segment::power_buffer_arrays`).
 
-    // There is no `Universe::station_drone_counts` — the drone
-    // reservoir is spatial-owned. The joined accessor lives on
-    // `factory_drone::SpatialSim::station_drone_counts` (joins the live
-    // `(available, in_flight)` from the spatial-owned `SegmentStationSpatialIndex`).
+    // There is no `Universe`-level slot-bank agent-count accessor — the
+    // transport-agent reservoir is spatial-owned. The joined accessor
+    // lives on the driver-side `factory_drone::SpatialSim` (joins the
+    // live `(available, in_flight)` from the spatial-owned per-segment
+    // spatial index).
 
     /// Returns the current universe tick.
     pub fn current_tick(&self) -> Ticks {
@@ -1690,7 +1691,7 @@ impl Universe {
     /// Returns the monotonic segment-id allocation cursor.
     ///
     /// `pub` read-only accessor: the `pub(super)` field itself is not
-    /// reachable from outside the crate, and `factory-drone`'s
+    /// reachable from outside the crate, and the driver crate's
     /// `universe_context` integration test asserts the round-trip on
     /// it cross-crate.
     pub fn next_segment(&self) -> usize {
@@ -1960,9 +1961,9 @@ impl Universe {
     ///
     /// This bare entry is for
     /// spatial-less callers and `debug_assert`s (under `sanity-check`)
-    /// that the batch carries no station adds or removals — station
-    /// lifecycle must mirror into the spatial-owned
-    /// `SegmentStationSpatialIndex` via
+    /// that the batch carries no slot-bank adds or removals — slot-bank
+    /// lifecycle must mirror into the spatial-owned per-segment spatial
+    /// index via
     /// `factory_drone::SpatialSim::commit_segment_batch_paired` (the
     /// canonical entry, which drives
     /// [`Self::commit_segment_batch_paired_internal`]).
@@ -1980,10 +1981,10 @@ impl Universe {
     }
 
     /// Spatial-paired commit entry — sibling of [`Self::commit_segment_batch`]
-    /// that **bypasses the bare-commit station-op assertion**. Used by
+    /// that **bypasses the bare-commit slot-bank-op assertion**. Used by
     /// `factory_drone::SpatialSim::commit_segment_batch_paired` (the
     /// canonical caller); production embedders MUST route there so the
-    /// spatial-side `SegmentStationSpatialIndex` mirrors station
+    /// spatial-side per-segment spatial index mirrors slot-bank
     /// lifecycle.
     ///
     /// The `structural_log` this fills is carrier-clean
@@ -2005,7 +2006,7 @@ impl Universe {
 
     /// Scheduled-apply counterpart of
     /// [`Self::commit_segment_batch_paired_internal`] — applies under
-    /// [`super::mutation::ApplyContext::Scheduled`] so station-slot retypes
+    /// [`super::mutation::ApplyContext::Scheduled`] so slot retypes
     /// (item-type / mode) are accepted by the op-gate. Driven by
     /// `factory_drone::SpatialSim::commit_segment_batch_paired_scheduled`,
     /// which is the sole production caller (the shared wire executor
@@ -2212,20 +2213,19 @@ impl Universe {
             }
         }
 
-        // Drone-network cleanup for stations the segment-mutation
+        // Consumer-network cleanup for slot banks the segment-mutation
         // tombstoned, driven by the generic `StructuralEvent` seam.
         // The carrier-clean `structural_log` is
         // appended here and drained per-commit by
         // `factory_drone::SpatialSim::commit_segment_batch_paired`
         // at its tail (after the add-mirror loop), where the
-        // spatial-side `station_index` is freshly mirrored so the
+        // spatial-side slot-bank index is freshly mirrored so the
         // `port → network_id` join hits the just-added value. The
         // per-commit drain happens before any subsequent commit can
         // reuse the slot, so the consumer-side join can't land on a
         // reused slot's new occupant. See
-        // `factory_drone::SpatialSim::consume_structural` and
-        // `crates/factory-drone/src/network.rs`'s
-        // `cleanup_for_removed_station` for the contract.
+        // `factory_drone::SpatialSim::consume_structural` and the
+        // driver's removed-slot-bank network cleanup for the contract.
         self.structural_log
             .extend(commit_result.structural_removals.iter().copied());
 
@@ -2274,20 +2274,20 @@ impl Universe {
     /// Returns `true` if the segment was removed, `false` if it didn't exist.
     ///
     /// **Closed-core primitive — pair it on spatial sims.** This removes only
-    /// core state; the closed core knows nothing about the `factory-drone`
-    /// drone subsystem. On a sim paired with an authoritative `SpatialSim`
+    /// core state; the closed core knows nothing about the driver's
+    /// transport subsystem. On a sim paired with an authoritative `SpatialSim`
     /// (dedicated server, listen-host, or standalone authoritative client),
     /// remove segments through the paired API instead —
     /// `SpatialSim::remove_segment` or `factory-client`'s
-    /// `ClientWorldMut::remove_segment` — which clean the drone network for the
-    /// segment's stations (supplier cache + pending demands + in-flight trips)
-    /// *before* this core removal. Removing a drone-participating segment
+    /// `ClientWorldMut::remove_segment` — which clean the consumer network for the
+    /// segment's slot banks (supplier cache + pending demands + in-flight trips)
+    /// *before* this core removal. Removing a consumer-participating segment
     /// through this bare core path leaks that state and lets the scheduler
     /// match the now-absent supplier (a `Deposit` with no matching `Withdraw`
-    /// = item creation): the station list is gone by the time
+    /// = item creation): the slot-bank list is gone by the time
     /// `SpatialSim`'s tick-start `reconcile_segment_spatial` runs, so the
     /// cleanup can no longer collect it (the bare path is only entry-reconciled,
-    /// never drone-cleaned).
+    /// never consumer-cleaned).
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         let Some(&world_id) = self.segment_to_world.get(&segment) else {
             return false;
@@ -2382,10 +2382,10 @@ impl Universe {
         }
     }
 
-    // collect_pending_from_segments / run_drone_networks_with_pending
+    // collect_pending_from_segments / the consumer-network run pass
     // are scheduler-side (`factory_drone::SpatialSim`).
 
-    /// Runs the **drone-free, `NetworkOutputs`-free** front half of the
+    /// Runs the **consumer-free, `NetworkOutputs`-free** front half of the
     /// closed deterministic core tick:
     /// PHASE 1 power generation/satisfaction, per world. (Power-buffer
     /// charging is no longer a `core_pre` phase — since #191 it runs at the
@@ -2393,7 +2393,7 @@ impl Universe {
     /// cross-crate phase seam — the
     /// external `SpatialSim` driver calls this; core cannot name
     /// `SegmentSpatialState` / `NetworkOutputs` / the cancel-lane,
-    /// so the drone phases are driver-orchestrated around the core
+    /// so the consumer phases are driver-orchestrated around the core
     /// seams (`SpatialSim::tick`). `current_tick` is bound from
     /// `self.current_tick`
     /// (constant until tick-end [`Self::advance_tick`]).
@@ -2431,14 +2431,14 @@ impl Universe {
         }
     }
 
-    /// Runs the **drone-free, `NetworkOutputs`-free** back half of the
+    /// Runs the **consumer-free, `NetworkOutputs`-free** back half of the
     /// closed deterministic core tick:
     /// the `&self` parallel segment wave + research-counter merge. `pub`
     /// cross-crate phase seam (see [`Self::run_closed_tick_core_pre`]).
     /// `current_tick` / `world_count` are
     /// bound from `self` (constant during the tick). The driver runs
-    /// the drone pre-drain
-    /// strictly before this; the drone post-gen and cleanup-merge
+    /// the consumer pre-drain
+    /// strictly before this; the consumer post-gen and cleanup-merge
     /// strictly after.
     ///
     /// Execution model:
@@ -2514,7 +2514,7 @@ impl Universe {
             segment_bins[Self::worker_bin_for_segment(id, worker_count)].push((world, arc));
         }
 
-        // Drone scheduling is not interleaved here — it is
+        // Consumer scheduling is not interleaved here — it is
         // driver-orchestrated outside this closed wave. Every worker
         // runs only its own segment bin (the segment pass is the
         // sole parallelism in this method).
@@ -2654,7 +2654,7 @@ impl Universe {
         // the same-tick fill), before `run()`. No wake arm. Disjoint
         // borrows: the fill reads the freshly cached satisfactions
         // while writing to `power_buffer_arrays`. This is the exact
-        // position (and formula) the deleted `fill_station_buffers`
+        // position (and formula) the deleted slot-bank power-buffer fill
         // held, so charge trajectories are tick-identical across the
         // #191 cutover.
         let satisfactions = &segment.network_satisfactions;
@@ -2687,12 +2687,12 @@ impl Universe {
              bank-removal commit appends to `structural_log` and \
              `SpatialSim::commit_segment_batch_paired` drains it per-commit \
              via `consume_structural`, which populates the spatial-side \
-             `pending_drone_demand_expirations` — so a capture mid-commit \
+             demand-expiry queue — so a capture mid-commit \
              (after the apply, before that commit-tail drain) would read \
-             pre-consume `drone_networks`/`pending_requests`, diverging from \
+             pre-consume consumer-network / pending-request state, diverging from \
              the post-consume state HEAD captured at commit time). This core \
              guard checks the `structural_log` half only — the spatial-side \
-             drone-cleanup buffer half is asserted by the paired \
+             consumer-cleanup buffer half is asserted by the paired \
              `SpatialSim::spatial_snapshot` (it can't see core's private \
              `structural_log`; this can't see the spatial buffer). \
              Snapshots are only valid between ticks; call `SpatialSim::tick` \
@@ -2728,7 +2728,7 @@ impl Universe {
     }
 
     /// Builds a [`UniverseContext`] capturing the universe-tier
-    /// non-spatial fields. The drone/spatial half ships alongside it as
+    /// non-spatial fields. The consumer/spatial half ships alongside it as
     /// a `SpatialUniverseContext`
     /// via `SpatialSim::spatial_universe_context`.
     ///
@@ -2745,7 +2745,7 @@ impl Universe {
              not yet drained + consumed it \
              (see `Universe::snapshot`'s guard for the full \
              rationale; this core guard checks the `structural_log` half \
-             only, the spatial drone-cleanup buffer half is asserted by the \
+             only, the spatial consumer-cleanup buffer half is asserted by the \
              paired `SpatialSim::spatial_universe_context`). Snapshots are \
              only valid between ticks; call `SpatialSim::tick` before \
              snapshotting."
@@ -2786,8 +2786,8 @@ impl Universe {
     /// here; apply it via the per-world bundle path
     /// ([`Self::apply_world_snapshot`]).
     ///
-    /// The drone/spatial half (`transport_cost_registry`,
-    /// `drone_networks`, `drone_pipeline_delay`,
+    /// The consumer/spatial half (`transport_cost_registry`, the consumer
+    /// networks, the pipeline-delay config,
     /// `pending_demand_expired_applies`, `active_flights`) ships
     /// alongside this context as a
     /// `SpatialUniverseContext`
@@ -3047,7 +3047,7 @@ impl Universe {
             world.segment_ids_cache.insert(id);
         }
 
-        // The drone/spatial state lives in the sibling
+        // The consumer/spatial state lives in the sibling
         // `SpatialSnapshot`,
         // and the runtime fields live on the external
         // `factory_drone::SpatialSim` driver. The paired
@@ -3055,7 +3055,7 @@ impl Universe {
         // SpatialSim)` together: it calls this `from_snapshot` then
         // `SpatialSim::apply_spatial_snapshot(blob.spatial)`. A bare
         // `from_snapshot` (no paired driver) yields a well-formed
-        // drone-free universe.
+        // consumer-free universe.
         Self {
             worlds,
             segment_to_world,
@@ -4065,16 +4065,16 @@ mod factory_sidecar_tests {
 #[cfg(test)]
 mod slot_bank_sidecar_tests {
     //! Tests for the `SlotBankArrays` per-slot generation sidecar
-    //! and `Universe::validate_slot_bank_ref`. `StationId` is a narrow `u16`
+    //! and `Universe::validate_slot_bank_ref`. `SlotBankId` is a narrow `u16`
     //! segment-local slot index.
     //!
-    //! Stations use the standard `TombstonedArrays` lifecycle: `add`
+    //! Slot banks use the standard `TombstonedArrays` lifecycle: `add`
     //! consumes freed slots from `free_list` (bumping the per-slot
     //! generation on reuse) and `remove_slot_bank` tombstones in place.
     //! The `NotFound` branch catches stale refs to tombstoned slots and
     //! the `Mismatch` branch catches stale refs to reused slots.
     use super::*;
-    use crate::drone::config::{SlotBankConfig, SlotConfig};
+    use crate::port::config::{SlotBankConfig, SlotConfig};
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{SegmentId, SlotBankId, SlotBankRef, SlotLimitConfigId};
@@ -4206,7 +4206,7 @@ mod slot_bank_sidecar_tests {
     #[test]
     fn validate_rejects_generation_mismatch_on_reused_slot() {
         // Real ABA path: allocate a slot, capture its generation, remove
-        // it, allocate a new station (which reuses the slot and bumps
+        // it, allocate a new slot bank (which reuses the slot and bumps
         // the generation), then try to validate the old ref. The slot
         // index still matches but the claimed generation is stale, so
         // validation hits `Mismatch`.
@@ -4243,7 +4243,7 @@ mod slot_bank_sidecar_tests {
     #[test]
     fn compact_tail_drops_trailing_tombstones() {
         // `compact_tail` must walk every parallel column of
-        // `SlotBankArrays` (including the per-station
+        // `SlotBankArrays` (including the per-bank
         // `Vec<SlotBank>`) and drop trailing dead slots — a column
         // skipped by the walk would desync the arrays and trip this
         // test.
@@ -4298,9 +4298,9 @@ mod slot_bank_sidecar_tests {
 mod world_network_sidecar_tests {
     //! Tests for the `PowerNetworkId` generation sidecar on the
     //! per-world power-network store (`DenseMap::allocate` + sidecar
-    //! bump via `PowerNetAlloc`). The `DroneNetworkId` sibling is
-    //! spatial-owned and tested in
-    //! `factory-drone/tests/drone_network_sidecar.rs`. The power
+    //! bump via `PowerNetAlloc`). The consumer-network-id sibling is
+    //! spatial-owned and tested in the driver crate's network-sidecar
+    //! tests. The power
     //! network path additionally exercises the
     //! merge-releases-absorbed-slot flow — skipping the release would
     //! leak absorbed networks in `power_networks` as dead memory.

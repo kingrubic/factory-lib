@@ -2,12 +2,12 @@
 //!
 //! A `PowerBufferArrays` row is a placeable energy store that charges from its
 //! power network ∝ satisfaction each tick and is drained by **consumers
-//! outside the core** (the drone addon's flight trips, an out-of-band combat
+//! outside the core** (the consumer addon's flight trips, an out-of-band combat
 //! battery) through generation-gated best-effort drains. The core holds **no
 //! reservation state** for these buffers — reserve/consume/release protocols
 //! live consumer-side (the #192 ledger + stamped-drain pattern).
 //!
-//! Unlike the deleted station-bound `StationPowerBuffers` (which this
+//! Unlike the deleted slot-bank-bound power-buffer type (which this
 //! type replaced in #191 P1b), a row carries no
 //! consumer identity and no wake machinery: charging is self-contained, and
 //! liveness questions belong to the consumer that owns the drain schedule.
@@ -19,7 +19,7 @@
 //! consulted at wire ingress via `Universe::validate_power_buffer_ref` and
 //! re-gated at apply by [`PowerBufferArrays::drain_checked`] (the drain is
 //! deferred-keyed by consumers, so apply-time ABA defense is load-bearing —
-//! the #119 station-generation-gate discipline).
+//! the #119 slot-bank-generation-gate discipline).
 //!
 //! The hand-rolled [`PowerBufferArrays::add`] and the
 //! [`PowerBufferArrays::remove`] → macro-emitted `mark_removed` paths are the
@@ -74,8 +74,8 @@ pub struct DisplacedNetwork {
 /// lifecycle invariants and the atomicity contract in
 /// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 ///
-/// The station fill (`fill_station_buffers`) this fill inherited its
-/// formula + wave-head position from was deleted with the station
+/// The prior slot-bank fill this fill inherited its
+/// formula + wave-head position from was deleted with the slot-bank
 /// mechanism in #191 P1b — this is now the only per-tick buffer charge
 /// path.
 #[derive(Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -320,7 +320,7 @@ impl PowerBufferArrays {
     }
 
     /// Generation-gated best-effort drain — the apply-time ABA defense for
-    /// deferred-keyed consumer drains (the #119 station-generation-gate
+    /// deferred-keyed consumer drains (the #119 slot-bank-generation-gate
     /// discipline). If
     /// `claimed_generation` does not match the live slot generation (the
     /// buffer was removed, or removed and the slot reused, between the
@@ -403,8 +403,8 @@ impl PowerBufferArrays {
 
     /// Returns `(network_id, charge_rate)` pairs for all currently-online
     /// buffer charge demand. Call before removing a segment, then report
-    /// offline on each network to clean up phantom demand (the
-    /// `StationPowerBuffers::online_charging_demand` twin).
+    /// offline on each network to clean up phantom demand (the deleted
+    /// slot-bank-bound power buffer's `online_charging_demand` twin).
     pub fn online_charging_demand(&self) -> impl Iterator<Item = (PowerNetworkId, Power)> + '_ {
         self.is_charging_online
             .iter_set_bits()

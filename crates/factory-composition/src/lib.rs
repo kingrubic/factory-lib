@@ -146,7 +146,7 @@
 //!   touch the counter); the counted tick-level variant + its
 //!   debug-assert guard a direct `&mut Universe` caller (e.g. an
 //!   embedder).
-//! - Per-segment [`factory_core::drone::SegmentPortState::drain_effects_at`] —
+//! - Per-segment [`factory_core::port::SegmentPortState::drain_effects_at`] —
 //!   **core-owned**: the sole tick-time drainer is the
 //!   wave-head `Segment::apply_due_port_effects`. Addons are pure
 //!   *producers* on this channel; an addon's tick-time drain is the
@@ -182,7 +182,7 @@
 //!
 //! ## Correlation namespace contract
 //!
-//! `factory_core::drone::effect::CoreCorrelationId` is a drone
+//! `factory_core::port::effect::CoreCorrelationId` is a drone
 //! `RequestId` namespace in production, but the substrate seam is
 //! **namespace-agnostic**: the wave-head apply's substrate arms
 //! (`Segment::apply_due_port_effects`) perform

@@ -1,7 +1,7 @@
 //! Integration tests for station sleep/wake behavior and belt↔drone end-to-end pipelines.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, SlotBankSpec,

@@ -2409,7 +2409,7 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
 /// state-after observation, not a queue-content check.
 #[test]
 fn bundle_replay_dropped_by_tick_cursor() {
-    use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_client::factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_client::factory_core::world::SlotBankSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_drone::{FlightDirection, FlightInfo};
@@ -2660,7 +2660,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// is the clean signal.)
 #[test]
 fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
-    use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_client::factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_client::factory_core::utils::TombstonedArrays;
     use factory_client::factory_core::world::SlotBankSpec;
     use factory_client::factory_core::world::mutation::{SegmentMutationBatch, SlotBankIdRef};
@@ -3053,7 +3053,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     // mirrors; only the scheduler is gated off) — then unsubscribes
     // world A and asserts world B's cache drops the now-removed
     // supplier.
-    use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_client::factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_client::factory_core::world::SlotBankSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
@@ -3209,7 +3209,7 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
     // cascade before the scrub for non-mirrors, exactly as the
     // `UniverseOp::RemoveWorld` apply path does; without it this test
     // panics on the assert.
-    use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_client::factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_client::factory_core::world::SlotBankSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
@@ -4377,7 +4377,7 @@ fn setup_station_projection_client(
     factory_types::SlotBankId,
     SlotLimitConfigId,
 ) {
-    use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_client::factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_client::factory_core::utils::builders::SegmentBuilder;
     use factory_client::factory_core::world::SlotBankSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
@@ -4491,7 +4491,7 @@ fn projected_station_reflects_add_and_remove() {
 
 #[test]
 fn projected_station_reflects_config_ops() {
-    use factory_client::factory_core::drone::SlotMode;
+    use factory_client::factory_core::port::SlotMode;
 
     let (mut client, segment_id, station_id, cfg) = setup_station_projection_client(0);
     let world_id = WorldId(0);
@@ -4580,7 +4580,7 @@ fn projected_station_miss_path_and_unobserved() {
 
 #[test]
 fn projection_does_not_affect_state_hash_station() {
-    use factory_client::factory_core::drone::SlotMode;
+    use factory_client::factory_core::port::SlotMode;
 
     let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(100);
     let world_id = WorldId(0);
@@ -4620,7 +4620,7 @@ fn projection_does_not_affect_state_hash_station() {
 
 #[test]
 fn station_config_op_reconfig_rejected_snaps_back() {
-    use factory_client::factory_core::drone::SlotMode;
+    use factory_client::factory_core::port::SlotMode;
 
     let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(0);
     let world_id = WorldId(0);

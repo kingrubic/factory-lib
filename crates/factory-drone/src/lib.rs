@@ -9,10 +9,10 @@
 //! Cargo edge (the compile-time proof of the closed core; the only
 //! NORMAL edge is `factory-drone → factory-core`).
 //!
-//! The generic two-lane effect seam (`factory_core::drone::effect::*`)
+//! The generic two-lane effect seam (`factory_core::port::effect::*`)
 //! and the core port endpoint (`SegmentPortState`,
 //! `SegmentStationArrays`, `StationConfig`, …) live in `factory-core`;
-//! `SpatialSim` names them via `factory_core::drone::*` (spatial→core,
+//! `SpatialSim` names them via `factory_core::port::*` (spatial→core,
 //! allowed). The crate-cut rationale and ownership diagram live in
 //! `docs/claude/spatial-boundary.md`.
 
@@ -74,6 +74,7 @@ pub use messages::{
     DemandRequest, DispatchFailure, DispatchFailureReason, FlightDirection, FlightDisposition,
     FlightInfo, WithdrawBounceSweep,
 };
+pub use mutation::{DroneCountChange, DroneError};
 pub use network::DroneNetwork;
 pub use policy::{
     DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_PIPELINE_DELAY, MAX_FLIGHT_LEG_TICKS,
@@ -82,7 +83,7 @@ pub use policy::{
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use segment_spatial_state::SegmentSpatialState;
 pub use segment_station_spatial_index::SegmentStationSpatialIndex;
-pub use sim::{ActiveFlight, FlightStatus, SPATIAL_ADDON_TAG, SpatialSim};
+pub use sim::{ActiveFlight, FlightStatus, SPATIAL_ADDON_TAG, SpatialSim, StationInfo};
 pub use spatial_snapshot::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use transport::TransportDistance;
 pub use transport_cost::{TransportCostConfig, TransportCostConfigRegistry, TripCost};

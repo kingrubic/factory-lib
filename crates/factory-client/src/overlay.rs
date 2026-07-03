@@ -53,11 +53,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use factory_core::drone::{SlotMode, StationInfo};
 use factory_core::logistics::{
     MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode,
 };
+use factory_core::port::SlotMode;
 use factory_core::production::{FactoryBufferInfo, FactoryBufferPort, Recipe};
+use factory_drone::StationInfo;
 use factory_protocol::ScheduledMutationHandle;
 use factory_types::{
     FactoryId, ItemBatch, ItemType, SegmentId, SlotBankId, SlotId, SlotLimitConfigId, StorageId,

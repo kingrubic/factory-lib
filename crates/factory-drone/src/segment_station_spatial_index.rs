@@ -58,7 +58,7 @@
 
 use std::collections::BTreeSet;
 
-use factory_core::drone::DroneError;
+use crate::mutation::DroneError;
 use factory_core::utils::PackedBitmap;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{

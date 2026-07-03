@@ -1,18 +1,18 @@
 //! Tests for station mutation API, query APIs, and incremental drone management.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig, SlotMode};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig, SlotMode};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, DroneCountChange, MutationError, PendingEdgeSpec,
-    SegmentMutationBatch, SlotBankSpec,
+    BeltEndpointRef, ConnectionTarget, MutationError, PendingEdgeSpec, SegmentMutationBatch,
+    SlotBankSpec,
 };
-use factory_drone::SpatialSim;
 use factory_drone::mutation::{
     PowerSourceWireRef, SpatialSegmentOp, StationWireRef, apply_wire_spatial_segment_batch,
 };
+use factory_drone::{DroneCountChange, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotBankId, SlotBankRef, SlotId,
@@ -694,7 +694,7 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
         .expect_err("over-remove must fail");
     assert!(matches!(
         err,
-        factory_core::drone::DroneError::InsufficientAvailableDrones {
+        factory_drone::DroneError::InsufficientAvailableDrones {
             available: 2,
             requested: 5,
         }
@@ -780,7 +780,7 @@ fn drone_count_change_on_failed_pending_station_cascades() {
     // `is_valid` guard. A typed error (not a silent `Ok(())`) lets the
     // wire pipeline record the failure and keeps the client overlay from
     // diverging — the caller surfaces a per-op failure.
-    use factory_core::drone::DroneError;
+    use factory_drone::DroneError;
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,

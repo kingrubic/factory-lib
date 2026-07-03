@@ -16,11 +16,11 @@
 use super::super::common::{
     TEST_CFG, add_linked_power_buffer, count_items, run_segment_checked, with_segment,
 };
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     ConnectionBufferArrays, RouterArrays, SlotLimitConfig, SlotLimitConfigRegistry,
     config::StackSizeConfig,
 };
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{

@@ -20,8 +20,8 @@
 //! tests completing under `--features sanity-check` without panicking is
 //! itself the proof the skip is clean.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{SlotBankSpec, Universe};

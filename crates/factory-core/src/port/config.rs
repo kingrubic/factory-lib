@@ -1,13 +1,13 @@
-//! Configuration types for drone logistics stations.
+//! Configuration types for slot banks (the belt-coupled port container).
 //!
-//! Station configuration (`StationConfig`, `SlotConfig`) defines
-//! per-station structure. The drone-count slice (`DroneModeConfig`)
-//! lives in `factory-spatial` (closed-core
-//! boundary: consumer-domain — only the spatial scheduler
-//! reads `drone_count` for the conservation invariant). Per-network
+//! Bank configuration (`SlotBankConfig`, `SlotConfig`) defines
+//! per-bank structure. The transport-agent-count slice (the transport
+//! mode-config) lives in `factory-spatial` (closed-core
+//! boundary: consumer-domain — only the transport scheduler
+//! reads the agent count for the conservation invariant). Per-network
 //! transport cost configuration (`TransportCostConfig`,
-//! `TransportCostConfigRegistry`) lives in the `factory-drone`
-//! crate's `transport_cost` module.
+//! `TransportCostConfigRegistry`) lives in the consumer crate's
+//! `transport_cost` module.
 
 use factory_types::{ItemType, SlotLimitConfigId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -16,20 +16,20 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 // Slot Configuration
 // =============================================================================
 
-/// Mode for a station slot: supply items to the network or demand items from it.
+/// Mode for a slot: supply items to the network or demand items from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum SlotMode {
-    /// Slot supplies items to the network (other stations can pull from here).
-    /// If `push_enabled` is true, this station can initiate trips to demanders.
+    /// Slot supplies items to the network (other banks can pull from here).
+    /// If `push_enabled` is true, this bank can initiate trips to demanders.
     Supply { push_enabled: bool },
     /// Slot demands items from the network (will pull from suppliers).
     Demand,
-    /// Slot is disabled and does not participate in drone logistics.
+    /// Slot is disabled and does not participate in logistics.
     #[default]
     Disabled,
 }
 
-/// Configuration for a station slot.
+/// Configuration for a slot.
 /// Used when configuring an unconfigured slot or reconfiguring an existing slot.
 #[derive(Debug, Clone)]
 pub struct SlotConfigParams {
@@ -41,7 +41,7 @@ pub struct SlotConfigParams {
     pub capacity: u16,
     /// Minimum batch size before shipping.
     pub min_batch_size: u16,
-    /// Maximum batch size per drone trip (0 = no limit, request full quantity).
+    /// Maximum batch size per trip (0 = no limit, request full quantity).
     pub max_batch_size: u16,
 }
 
@@ -79,7 +79,7 @@ impl SlotConfigParams {
         self
     }
 
-    /// Sets the maximum batch size per drone trip (0 = no limit).
+    /// Sets the maximum batch size per trip (0 = no limit).
     pub fn with_max_batch_size(mut self, max_batch_size: u16) -> Self {
         debug_assert!(
             max_batch_size == 0 || max_batch_size >= self.min_batch_size,
@@ -100,7 +100,7 @@ pub struct DisplacedItems {
     pub count: u16,
 }
 
-/// Immutable configuration for a station slot.
+/// Immutable configuration for a slot.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotConfig {
     /// Item type filter. None = unconfigured (rejects all items).
@@ -111,13 +111,13 @@ pub struct SlotConfig {
     pub mode: SlotMode,
     /// Minimum batch size before shipping (wait until this many items available).
     pub min_batch_size: u16,
-    /// Maximum batch size per drone trip (0 = no limit, request full quantity).
+    /// Maximum batch size per trip (0 = no limit, request full quantity).
     pub max_batch_size: u16,
 }
 
 impl SlotConfig {
     /// Creates an unconfigured slot with the given capacity.
-    /// Unconfigured slots reject all items and do not participate in drone logistics.
+    /// Unconfigured slots reject all items and do not participate in logistics.
     pub fn unconfigured(capacity: u16) -> Self {
         Self {
             item_type: None,
@@ -164,7 +164,7 @@ impl SlotConfig {
         self
     }
 
-    /// Sets the maximum batch size per drone trip (0 = no limit).
+    /// Sets the maximum batch size per trip (0 = no limit).
     pub fn with_max_batch_size(mut self, max_batch_size: u16) -> Self {
         debug_assert!(
             max_batch_size == 0 || max_batch_size >= self.min_batch_size,
@@ -203,38 +203,38 @@ impl SlotConfig {
 }
 
 // =============================================================================
-// Station Configuration
+// Bank Configuration
 // =============================================================================
 
-// `DroneModeConfig` lives in `factory-spatial` (closed-core
+// The transport mode-config lives in `factory-spatial` (closed-core
 // boundary: it is the conservation-invariant RHS;
-// consumer-domain). Callers `use factory_spatial::DroneModeConfig`.
+// consumer-domain). Callers import it from `factory-spatial`.
 
-/// Immutable configuration for a logistics station — substrate-only.
+/// Immutable configuration for a slot bank — substrate-only.
 ///
-/// The drone-count slice
-/// (`local_drones` / `global_drones`, both `DroneModeConfig`) lives on
-/// `factory-drone`'s `SegmentStationSpatialIndex` (closed-core
+/// The transport-agent-count slice
+/// (the local + global agent counts, in the transport mode-config) lives
+/// on the consumer's per-segment spatial index (closed-core
 /// boundary), and so does the trip-energy `power_source` link
-/// (GH #191 — a station carries no core energy state; trip energy is a
-/// segment `PowerBufferArrays` row the spatial addon links). `StationConfig`
+/// (GH #191 — a bank carries no core energy state; trip energy is a
+/// segment `PowerBufferArrays` row the spatial addon links). `SlotBankConfig`
 /// carries only the substrate fields that core's per-tick simulation
 /// reads (slots — port logic; slot-limit config id — port logic).
 ///
-/// `Default` is derived so that `SegmentStationArrays::remove_station`
-/// can swap in `StationConfig::default()` on tombstone, freeing the
+/// `Default` is derived so that `SlotBankArrays::remove_slot_bank`
+/// can swap in `SlotBankConfig::default()` on tombstone, freeing the
 /// `slots` heap without needing to enumerate every field. Any future
 /// heap-owning field added here is automatically cleared on removal.
 #[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotBankConfig {
-    /// Slot configurations for this station.
+    /// Slot configurations for this bank.
     pub slots: Vec<SlotConfig>,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
 }
 
 impl SlotBankConfig {
-    /// Creates a new station configuration with the given slots.
+    /// Creates a new bank configuration with the given slots.
     pub fn new(slots: Vec<SlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             slots,
@@ -242,12 +242,10 @@ impl SlotBankConfig {
         }
     }
 
-    // There are intentionally no `with_drones` /
-    // `with_local_drones` / `with_global_drones` / `total_drones`
-    // builders here (closed-core boundary). Set drone counts via
-    // `StationSpec::with_drones` / `with_local_drones` /
-    // `with_global_drones` instead — the wire-spec carries the
-    // spatial-side drone-count fields directly. Likewise no energy
+    // There are intentionally no agent-count builders here
+    // (closed-core boundary). Set the agent counts via the
+    // wire-spec's builders instead — the wire-spec carries the
+    // spatial-side agent-count fields directly. Likewise no energy
     // builders: link a segment power buffer via the spatial
-    // `SetStationPowerSource` op instead (GH #191).
+    // power-source op instead (GH #191).
 }

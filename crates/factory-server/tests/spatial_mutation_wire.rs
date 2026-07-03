@@ -17,14 +17,15 @@ use std::sync::Arc;
 
 use factory_addon_types::{AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_client::NetworkedClient;
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::SlotBankIdRef;
-use factory_core::world::mutation::{DroneCountChange, SlotBankSpec};
+use factory_core::world::mutation::SlotBankSpec;
 use factory_core::world::wire_ops::SegmentOp;
 use factory_core::world::{SegmentMutationBatch, Universe};
+use factory_drone::DroneCountChange;
 use factory_drone::SPATIAL_ADDON_TAG;
 use factory_drone::mutation::{
     SpatialAddonRejected, SpatialAddonRequest, SpatialAddonScheduled,

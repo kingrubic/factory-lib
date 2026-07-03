@@ -152,7 +152,7 @@ pub trait TombstonedArrays {
     ///
     /// Defaults to `u16` via `impl_tombstoned_arrays!` for every container
     /// whose generation never escapes onto a carrier/wire. Containers whose
-    /// stamp *travels* (today only `SegmentStationArrays` → `StationGeneration`)
+    /// stamp *travels* (today only `SlotBankArrays` → `SlotBankGeneration`)
     /// opt into a `#[repr(transparent)]` newtype over `u16` so the value is
     /// born typed in the storage column — 0 runtime cost, byte-identical
     /// archive. `Copy` backs the `generation()` accessor's `.copied()`; that is

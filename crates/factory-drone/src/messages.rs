@@ -558,7 +558,7 @@ pub struct CancelFlightRef {
 /// owner's world enqueues the **byte-identical** redirect.
 ///
 /// **Fully self-contained** — it carries everything the deposit's
-/// [`factory_core::drone::CoreEffect::PortDeposit`] needs (the `correlation` +
+/// [`factory_core::port::CoreEffect::PortDeposit`] needs (the `correlation` +
 /// `station_generation` ABA stamp included), so a peer applies exactly
 /// what the server enqueued with no flight-row read (the
 /// `CancelOp`-self-contained philosophy). The peer enqueues the deposit

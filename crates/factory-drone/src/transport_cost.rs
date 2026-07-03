@@ -3,7 +3,7 @@
 //! Per-network cost parameters (`TransportCostConfig`,
 //! `TransportCostConfigRegistry`) controlling drone speed and energy
 //! costs, plus the `TripCost` result type. Station structure lives in
-//! `factory_core::drone::config`; the trip-cost side is
+//! `factory_core::port::config`; the trip-cost side is
 //! consumer-domain and lives here.
 
 use crate::transport::TransportDistance;

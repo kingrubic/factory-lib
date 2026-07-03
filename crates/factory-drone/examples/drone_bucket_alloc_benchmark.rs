@@ -34,7 +34,7 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use factory_core::drone::effect::EffectKind;
+use factory_core::port::effect::EffectKind;
 use factory_drone::{FlightDirection, FlightInfo};
 use factory_spatial::GlobalPosition;
 use factory_types::{

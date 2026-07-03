@@ -10,8 +10,8 @@
 //!
 //! | Bitmap | Producer | Consumer |
 //! |---|---|---|
-//! | `factory_dirty` / `belt_dirty` / `router_dirty` / `storage_dirty` / `station_dirty` | mutation paths + arena `wake` | `apply_dirty_caches` walks them |
-//! | `factory_removed` / `belt_removed` / `router_removed` / `storage_removed` / `station_removed` / `tank_removed` | arena `remove` | `apply_dirty_caches` unobserves them |
+//! | `factory_dirty` / `belt_dirty` / `router_dirty` / `storage_dirty` / `slot_bank_dirty` | mutation paths + arena `wake` | `apply_dirty_caches` walks them |
+//! | `factory_removed` / `belt_removed` / `router_removed` / `storage_removed` / `slot_bank_removed` / `tank_removed` | arena `remove` | `apply_dirty_caches` unobserves them |
 //! | `factory_buffer_ids_changed` | recipe-resize sites | `apply_dirty_caches` invalidates the buffer-ID cache layer |
 //!
 //! ## Why one struct
@@ -54,7 +54,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// helpers; arena `wake` / `remove` methods set bits via
 /// [`crate::utils::WakeableArrays::mark_dirty_in_tracking`] (for shared
 /// trait wakes) or directly (for inherent `wake` / `remove` on belt /
-/// station / storage / fluid-tank / router / factory arenas).
+/// slot-bank / storage / fluid-tank / router / factory arenas).
 ///
 /// On Segment the field is annotated `#[rkyv(with = rkyv::with::Skip)]`
 /// so the bitmaps don't ride the wire — they're per-tick state and

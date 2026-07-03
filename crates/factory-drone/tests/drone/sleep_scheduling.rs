@@ -1,8 +1,8 @@
 //! Tests for drone dispatch bug fixes: reserved_incoming tracking,
 //! min_batch timed retry, and sleep scheduling correctness.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{

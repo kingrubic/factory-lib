@@ -45,7 +45,7 @@
 //!   [`SpatialMutationRejectionReason`] (whole-request reject; routes
 //!   to the originating client only).
 
-use factory_core::world::{DroneCountChange, Universe};
+use factory_core::world::Universe;
 use factory_spatial::GlobalPosition;
 use factory_types::{
     PowerBufferGeneration, PowerBufferId, PowerBufferRef, ScheduledMutationHandle,
@@ -74,7 +74,7 @@ pub enum SpatialSegmentOp {
     /// failures (insufficient available drones / in-flight floor)
     /// surface in [`AppliedSpatialSegmentMutation::operation_failures`]
     /// as [`SpatialOperationFailureInfo`] with the wrapped
-    /// [`factory_core::drone::DroneError`] formatted into the `reason`
+    /// [`DroneError`] formatted into the `reason`
     /// string. Stale [`StationWireRef`] (generation mismatch) similarly
     /// surfaces as per-op [`SpatialOperationFailureInfo`].
     SetStationDroneCount {
@@ -107,6 +107,115 @@ pub enum SpatialSegmentOp {
         source: Option<PowerSourceWireRef>,
     },
 }
+
+/// How a [`SpatialSegmentOp::SetStationDroneCount`] wire op mutates the
+/// station's drone count for one
+/// [`TransportMode`].
+///
+/// Public + rkyv-derivable so the wire
+/// [`SpatialSegmentOp::SetStationDroneCount`] variant can carry the same
+/// enum across the network (re-exported to the wire surface via
+/// `factory_drone_protocol::mutation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Deserialize, Serialize)]
+pub enum DroneCountChange {
+    /// Absolute new total (matches the old immediate
+    /// `set_station_drone_count`). Fails with
+    /// [`DroneError::InFlightDronesExceedCount`] if the requested total
+    /// is below the in-flight count for `mode`.
+    Set(u16),
+    /// Add `count` to the current total. Infallible at apply time
+    /// (already-flying drones plus the increase always fit in the new
+    /// total).
+    Add(u16),
+    /// Remove `count` from the available (non-in-flight) pool. Fails
+    /// with [`DroneError::InsufficientAvailableDrones`] if `count`
+    /// exceeds the current available.
+    Remove(u16),
+}
+
+/// Error types for drone station operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DroneError {
+    /// The station was not found.
+    StationNotFound,
+    /// Cannot set drone count below in-flight drones.
+    InFlightDronesExceedCount { in_flight: u16, requested: u16 },
+    /// Cannot remove more drones than are available (not in-flight).
+    InsufficientAvailableDrones { available: u16, requested: u16 },
+    /// Cannot set drone count below in-flight + pending-dispatched drones.
+    /// Pending-dispatched drones have been committed by the scheduler but
+    /// have not yet fired their `Dispatch` event on the per-segment
+    /// scheduler-apply queue (the window between `T_decide` and
+    /// `dispatch_tick = T_decide + drone_pipeline_delay`). A player drone-count
+    /// reduction inside that window must not invalidate the pending dispatch,
+    /// otherwise the Dispatch contract gate (`apply_scheduler_event`)
+    /// trips in debug and a release-build
+    /// phantom flight ships items without a drone.
+    PendingDispatchesExceedCount {
+        in_flight: u16,
+        pending_dispatches: u16,
+        requested: u16,
+    },
+    /// `Add` would overflow `u16`. The wire op is `DroneCountChange::Add(u16)`,
+    /// so a malicious or buggy client can request a count above `u16::MAX -
+    /// current_total`. Caught before any mutation runs.
+    DroneCountOverflow { current_total: u16, requested: u16 },
+    /// Station's segment belongs to a different world than the facade.
+    CrossWorld {
+        segment: SegmentId,
+        facade_world: factory_types::WorldId,
+    },
+}
+
+impl std::fmt::Display for DroneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StationNotFound => write!(f, "station not found"),
+            Self::InFlightDronesExceedCount {
+                in_flight,
+                requested,
+            } => write!(
+                f,
+                "cannot set drone count to {requested}: {in_flight} drones are in flight"
+            ),
+            Self::InsufficientAvailableDrones {
+                available,
+                requested,
+            } => write!(
+                f,
+                "cannot remove {requested} drones: only {available} available"
+            ),
+            Self::PendingDispatchesExceedCount {
+                in_flight,
+                pending_dispatches,
+                requested,
+            } => write!(
+                f,
+                "cannot set drone count to {requested}: {in_flight} in flight + \
+                 {pending_dispatches} pending dispatch (scheduler-committed, not yet departed)"
+            ),
+            Self::DroneCountOverflow {
+                current_total,
+                requested,
+            } => write!(
+                f,
+                "drone count add overflows u16: current total {current_total} + requested {requested} > {}",
+                u16::MAX
+            ),
+            Self::CrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "station's segment {:?} does not belong to world {}",
+                segment, facade_world.0
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DroneError {}
 
 /// External-only reference to the segment power buffer a trip-energy
 /// link names: a station's [`SpatialSegmentOp::SetStationPowerSource`]

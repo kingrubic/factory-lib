@@ -45,8 +45,8 @@ use std::rc::Rc;
 use common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
 };
-use factory_core::drone::{CoreEffect, CorePort, EnqueuedEffect, SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{CoreEffect, CorePort, EnqueuedEffect, SlotBankConfig, SlotConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;

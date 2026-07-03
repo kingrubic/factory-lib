@@ -64,7 +64,7 @@ impl NetworkIdAllocator<PowerNetworkId> for PowerNetAlloc<'_> {
 /// call. Fresh slot → push `0`. Reused slot → `wrapping_add(1)`.
 ///
 /// Generic over id type (the caller passes `id.idx()`) so the same
-/// helper serves `PowerNetAlloc` and `DroneNetAlloc`.
+/// helper serves `PowerNetAlloc` and the consumer's network allocator.
 ///
 /// Invariant: after this call, `generations.len() ==
 /// networks.capacity()` of the backing `DenseMap`.

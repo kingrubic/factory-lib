@@ -11,8 +11,8 @@
 //! reach `validate_*_ref` (whose wrappers stay `pub(super)` — see
 //! `ref_validation.rs`).
 
-use crate::drone::SlotMode;
 use crate::logistics::{RouterPortSlot, Stack, StorageMode};
+use crate::port::SlotMode;
 use crate::production::{FactoryBufferPort, Recipe};
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
@@ -60,7 +60,7 @@ pub enum SegmentOp {
     AddRouter { spec: RouterSpec },
     /// Add a new belt edge. Maps to `SegmentMutation::add_edge`.
     AddEdge { spec: PendingEdgeSpec },
-    /// Add a new station. Maps to `SegmentMutation::add_station`.
+    /// Add a new slot bank. Maps to `SegmentMutation::add_slot_bank`.
     AddSlotBank { spec: SlotBankSpec },
     /// Remove a factory (and optionally cascade-remove connected belts).
     /// Maps to `SegmentMutation::remove_factory` / `remove_factory_only`.
@@ -77,9 +77,9 @@ pub enum SegmentOp {
     /// Remove a router (and optionally cascade-remove connected belts).
     /// Maps to `SegmentMutation::remove_router` / `remove_router_only`.
     RemoveRouter { router: RouterIdRef, cascade: bool },
-    /// Remove a station (and optionally cascade-remove connected belts across
+    /// Remove a slot bank (and optionally cascade-remove connected belts across
     /// every slot). Maps to `SegmentMutation::remove_slot_bank` /
-    /// `remove_station_only`.
+    /// `remove_slot_bank_only`.
     RemoveSlotBank { bank: SlotBankIdRef, cascade: bool },
     /// Remove a belt. Maps to `SegmentMutation::remove_belt`.
     RemoveBelt { belt: BeltIdRef },
@@ -192,7 +192,7 @@ pub enum SegmentOp {
     /// Disconnect a factory's fluid output port. Mirror of
     /// `DisconnectFluidInput` for producer buffers.
     DisconnectFluidOutput { factory: FactoryIdRef, port: u8 },
-    /// Set or clear a station slot's filtered item type. Maps to
+    /// Set or clear a slot's filtered item type. Maps to
     /// `SegmentMutation::set_slot_item_type`. Rebuilds the
     /// implied `BufferFilter` on every belt buffer attached to the
     /// slot at apply time; items incompatible with the new filter
@@ -202,7 +202,7 @@ pub enum SegmentOp {
         slot: SlotId,
         item_type: Option<ItemType>,
     },
-    /// Set a station slot's [`SlotMode`]. Maps to
+    /// Set a slot's [`SlotMode`]. Maps to
     /// `SegmentMutation::set_slot_mode`. Filter rebuilds only
     /// happen when the implied filter actually changes (Disabled ↔
     /// Supply/Demand); same-shape transitions skip the walk.
@@ -211,9 +211,9 @@ pub enum SegmentOp {
         slot: SlotId,
         mode: SlotMode,
     },
-    /// Set a station's slot-limit config id. Maps to
+    /// Set a slot bank's slot-limit config id. Maps to
     /// `SegmentMutation::set_slot_bank_limit_config_id`. Writes the
-    /// new id onto `StationConfig` and every connected belt buffer's
+    /// new id onto `SlotBankConfig` and every connected belt buffer's
     /// stored `slot_limit_config_id`. Fails apply with
     /// `MutationError::InvalidSlotLimitConfigId` if the id isn't
     /// registered.
@@ -314,19 +314,19 @@ pub enum SegmentOp {
         port: FactoryBufferPort,
         count: u16,
     },
-    /// Add `quantity` items to a station slot. Maps to
+    /// Add `quantity` items to a slot. Maps to
     /// `SegmentMutationBatch::slot_add_items`. Wakes the
-    /// station. Returns the new item count via
+    /// slot bank. Returns the new item count via
     /// `OpResult::SlotAddItems`.
     SlotAddItems {
         bank: SlotBankIdRef,
         slot: SlotId,
         quantity: u16,
     },
-    /// Remove up to `quantity` items from a station slot (clamped to
+    /// Remove up to `quantity` items from a slot (clamped to
     /// the slot's current count). Maps to
     /// `SegmentMutationBatch::slot_remove_items`. Wakes the
-    /// station. Returns the count actually removed via
+    /// slot bank. Returns the count actually removed via
     /// `OpResult::SlotRemoveItems`.
     SlotRemoveItems {
         bank: SlotBankIdRef,
@@ -369,7 +369,7 @@ pub enum LatencyClass {
     /// Best-effort, fire-and-forget consumption that needs **none** of the
     /// extra guarantees — only the irreducible lockstep-delivery floor. The
     /// server applies an `Immediate` batch at the minimal latency instead of
-    /// the drone-driven reconfiguration floor.
+    /// the consumer-driven reconfiguration floor.
     Immediate,
     /// Everything else: the op may be cancelled, invalidates in-flight effects
     /// (retype/remove/restructure), reserves resources, or participates in a
@@ -390,7 +390,7 @@ impl SegmentOp {
     ///
     /// The vetted segment-tier `Immediate` set is deliberately narrow — two
     /// out-of-band consumers' best-effort storage moves. Both only add/remove
-    /// items in a storage container: neither targets a station slot's item
+    /// items in a storage container: neither targets a slot's item
     /// **type**, so neither can race a slot retype (the only thing the
     /// `Immediate`-lane latency reduction would otherwise expose), both are
     /// absent from the reconfiguration conflict matrix, and both share the
@@ -920,7 +920,7 @@ fn validate_op_at_index(
         }
         SegmentOp::AddEdge { spec } => {
             // `AddEdge` endpoints can reference existing factories,
-            // storages, station slots, or routers; any `Existing*`
+            // storages, slots, or routers; any `Existing*`
             // variant carries a generation claim that must be
             // validated against the segment's per-array sidecars.
             validate_endpoint(universe, segment_id, op_index, &spec.from)?;
@@ -1297,7 +1297,7 @@ impl std::error::Error for WireCascadeReason {}
 /// Only `BeltIdRef::Pending` and `FluidTankIdRef::Pending` need remap:
 /// `AddEdge` and `AddTank` are the only `Add*` variants the wire-layer
 /// filter can drop (they carry refs that can be stale or unresolvable).
-/// Refs for the other pending kinds (factory, storage, router, station,
+/// Refs for the other pending kinds (factory, storage, router, slot bank,
 /// fluid node, fluid source) pass through untouched — their `Add*` ops
 /// carry no refs and can't be filtered, so their kind-position never shifts.
 ///
@@ -2211,8 +2211,8 @@ mod cascade_remap_tests {
     // its builder counterpart has the simplest segment-state assertion
     // (`storage_slot_limit_config_id` query). The other 4 variants
     // share executor / validator / resolver shape; their builder
-    // counterparts are covered end-to-end in
-    // `tests/drone/station_mutation.rs` and `tests/mutation_coverage.rs`.
+    // counterparts are covered end-to-end in the consumer (driver) crate's
+    // slot-bank mutation tests and `tests/mutation_coverage.rs`.
     // =========================================================================
 
     /// `SegmentOp::SetStorageSlotLimitConfigId` round-trips through

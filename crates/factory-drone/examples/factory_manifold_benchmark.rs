@@ -53,8 +53,8 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack, StackSizeConfig};
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };

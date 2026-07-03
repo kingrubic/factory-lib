@@ -16,8 +16,8 @@
 //!   station of a network is removed, the next capacity scatter drops that
 //!   network's sub-cache (so it cannot linger in the per-world hash).
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::SpatialSim;

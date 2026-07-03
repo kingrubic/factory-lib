@@ -44,7 +44,7 @@ impl Segment {
         // 5. Router arrays (needs connection_buffers for buffer ID validation)
         self.router_arrays.sanity_check(&self.connection_buffers);
 
-        // 6. Station arrays (drone logistics)
+        // 6. Slot-bank arrays (consumer logistics)
         self.port_state.slot_banks().sanity_check();
 
         // 6a. Consumer-agnostic power buffers — `charge <= capacity`

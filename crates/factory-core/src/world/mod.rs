@@ -21,10 +21,10 @@ pub mod validation;
 mod view;
 pub mod wire_ops;
 
-// The drone/spatial scheduler surface (`NetworkOutputs`/`CollectedPending`,
+// The spatial/consumer scheduler surface (`NetworkOutputs`/`CollectedPending`,
 // `SpatialSnapshot`/`SpatialUniverseContext`/`SpatialWorldBundle`/
-// `SaveBlob`) lives in the `factory-drone` crate. Downstream names
-// it via `factory_drone::*` (and `factory-drone-protocol`
+// `SaveBlob`) lives in the consumer (driver) crate. Downstream names
+// it via `factory_drone::*` (and the consumer's protocol crate
 // re-exports the `Spatial*` carriers from there). No `core → spatial`
 // Cargo edge.
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
@@ -33,13 +33,12 @@ pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndp
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderPowerBufferRef,
     BuilderSlotBankRef, CommitFailures, CommitResult, CompactionResult, ConnectionTarget,
-    DroneCountChange, EndpointChange, FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef,
-    FluidTankIdRef, ItemLossReport, MutationError, OpResult, OperationFailure,
-    PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId,
-    PendingFluidTankId, PendingPassiveFluidSourceId, PendingPowerBufferId, PendingRouterId,
-    PendingSlotBankId, PendingStorageId, PowerBufferIdRef, RecipeChangeInfo, RouterIdRef,
-    RouterSpec, SegmentMutation, SegmentMutationBatch, SlotBankIdRef, SlotBankSpec, StorageIdRef,
-    StorageSpec,
+    EndpointChange, FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef,
+    ItemLossReport, MutationError, OpResult, OperationFailure, PassiveFluidSourceIdRef,
+    PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId, PendingFluidTankId,
+    PendingPassiveFluidSourceId, PendingPowerBufferId, PendingRouterId, PendingSlotBankId,
+    PendingStorageId, PowerBufferIdRef, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation,
+    SegmentMutationBatch, SlotBankIdRef, SlotBankSpec, StorageIdRef, StorageSpec,
 };
 // The render-only flight registry lives in
 // `factory_drone::{ActiveFlight, FlightStatus}` with the `SpatialSim`
@@ -53,8 +52,8 @@ pub use power_wire_ops::{
     PowerTopologyOp, SegmentPowerBufferWireRef, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
-// `check_dense_map_generation` is re-exported `pub` so
-// `factory_drone::SpatialSim::validate_drone_network_ref` can call
+// `check_dense_map_generation` is re-exported `pub` so the consumer's
+// network-ref validate on `factory_drone::SpatialSim` can call
 // it cross-crate.
 pub use ref_validation::{StaleRefError, check_dense_map_generation};
 pub use segment::Segment;

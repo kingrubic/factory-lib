@@ -1,14 +1,14 @@
 //! Segment-local port state.
 //!
 //! * [`SegmentPortState`] — the belt-coupled **core port endpoint**:
-//!   `station_arrays` (`SlotBank` inventory/transfer, drone-count
-//!   reservoirs, `StationConfig`, power-consumer ids, the port's own
+//!   `slot_banks` (`SlotBank` inventory/transfer, agent-count
+//!   reservoirs, `SlotBankConfig`, power-consumer ids, the port's own
 //!   sleep/wake + tombstone bookkeeping) and the generic per-segment
 //!   `effect_apply_queue`. Lives in `factory-core` as
 //!   `Segment.port_state`.
 //! * Its scheduler-facing sibling `SegmentSpatialState` (in the
-//!   `factory-drone` crate, owned per-segment by `SpatialSim`) holds
-//!   `drone_queues` (IPC double-buffer + supplier cache) and
+//!   consumer crate, owned per-segment by `SpatialSim`) holds
+//!   the transport queues (IPC double-buffer + supplier cache) and
 //!   `pending_requests` (the `RequestId → reserved_qty` ledger).
 //!
 //! Operations that need *both* structs are free functions in
@@ -22,7 +22,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::SlotBankConfig;
 use super::effect::{CoreCorrelationId, CorePort, EffectKind, EnqueuedEffect, PortObservable};
-use super::station::SlotBankArrays;
+use super::slot_bank::SlotBankArrays;
 
 /// Information about a demand slot that needs items.
 ///
@@ -43,7 +43,7 @@ pub struct DemandSlotInfo {
 // SegmentPortState — the belt-coupled core port endpoint
 // =============================================================================
 
-/// Segment-local **core port endpoint**: station storage + the generic
+/// Segment-local **core port endpoint**: bank storage + the generic
 /// effect-apply queue. Stays in `factory-core` (the belt drain target).
 ///
 /// `PartialEq` is manual (below) instead of derived so the debug-only
@@ -53,7 +53,7 @@ pub struct DemandSlotInfo {
 /// `#[rkyv(with = Skip)]` on it).
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentPortState {
-    /// Segment-local station storage (SoA for performance).
+    /// Segment-local bank storage (SoA for performance).
     ///
     /// `pub`: the
     /// `factory_drone::segment_spatial_state` free fns
@@ -64,7 +64,7 @@ pub struct SegmentPortState {
     /// Per-segment generic effect-apply queue.
     ///
     /// Keyed by the absolute tick at which the queued effect should
-    /// fire. Each entry is an [`EnqueuedEffect`] — a drone-agnostic
+    /// fire. Each entry is an [`EnqueuedEffect`] — an agent-agnostic
     /// [`CoreEffect`](super::effect::CoreEffect) plus the [`CoreCorrelationId`] (so the cancel
     /// lane can sweep a flight's effects) and an [`EffectKind`] tag
     /// (so the per-disposition kind-mask sweeps selectively).
@@ -76,7 +76,7 @@ pub struct SegmentPortState {
     /// through [`SegmentPortState::sweep_effects`] (addon `pre_core`
     /// work, always before the wave drain), with optional re-queue at
     /// `new_return_tick` for the `FlightDisposition::Converted`
-    /// disposition (the wire enum lives in `factory-drone`).
+    /// disposition (the wire enum lives in the consumer crate).
     ///
     /// **BTreeMap** for deterministic iteration order across server
     /// and client mirrors. Inner `Vec` order is retained — within a
@@ -203,7 +203,7 @@ impl SegmentPortState {
     /// enqueue — same-tick included — lands before the drain regardless
     /// of slice order; the canonical producer of a stale entry is a
     /// **`post_core`** same-tick enqueue (a `post_core` producer must
-    /// future-stamp `>= tick + 1` — see the factory-drone
+    /// future-stamp `>= tick + 1` — see the consumer crate's
     /// `composition` module doc, "The in-wave apply contract").
     /// Debug-asserted; drain ticks must therefore be visited in
     /// serially nondecreasing order.
@@ -230,7 +230,7 @@ impl SegmentPortState {
              effect was enqueued for a tick whose drain already ran and can never be applied. \
              Core drains this queue at the wave head, after every addon's pre_core — \
              a post_core producer must future-stamp (>= current_tick + 1; see the \
-             factory-drone `composition` module doc, \"The in-wave apply contract\").",
+             consumer crate's `composition` module doc, \"The in-wave apply contract\").",
             self.effect_apply_queue
                 .iter()
                 .find(|(k, _)| factory_types::tick_is_after(tick, **k))
@@ -305,7 +305,7 @@ impl SegmentPortState {
     /// for `correlation` of a kind in `kinds`? **Non-destructive** (no
     /// drain-counter touch, no removal).
     ///
-    /// The drone addon's station-removal **cargo-aboard** gate
+    /// The transport addon's bank-removal **cargo-aboard** gate
     /// uses this to require an enqueued (not-yet-delivered) `PortDeposit` —
     /// which excludes a never-enqueued flight from the carry-home.
     pub fn has_pending_effect(&self, correlation: CoreCorrelationId, kinds: &[EffectKind]) -> bool {
@@ -320,7 +320,7 @@ impl SegmentPortState {
     /// `effect_apply_queue` key), or `None` if none is pending.
     /// **Non-destructive.** Iterates the `BTreeMap` in ascending tick order.
     ///
-    /// The drone addon's carry-home **pickup prediction**: a
+    /// The transport addon's carry-home **pickup prediction**: a
     /// `Converted` PUSH flight's `PortWithdraw` fires at its enqueued tick
     /// (`dispatch_tick`). Comparing that to the tick the `Converted` cancel
     /// would sweep it (`apply_at_tick`) predicts, at the removal cleanup,
@@ -340,17 +340,17 @@ impl SegmentPortState {
     }
 
     /// Read-only: the `(item, qty)` of the first queued `PortDeposit` for
-    /// `correlation` targeting `station`, in deterministic
+    /// `correlation` targeting `bank`, in deterministic
     /// `effect_apply_queue` order (BTreeMap tick key, then enqueue order).
     /// **Non-destructive.**
     ///
-    /// The drone addon's station-removal **drop notification**
+    /// The transport addon's bank-removal **drop notification**
     /// reads the about-to-be-lost cargo off the deposit that targets the
     /// removed owner (it will ABA-skip at its apply tick) without removing
-    /// it. Filtering by `station` is load-bearing: a carry-home flight can
+    /// it. Filtering by `bank` is load-bearing: a carry-home flight can
     /// hold two same-`correlation` deposits — the original at the now-removed
     /// demander and the redirect at the supplier — and the drop must read the
-    /// one targeting the removed station.
+    /// one targeting the removed bank.
     pub fn peek_deposit_to_slot_bank(
         &self,
         correlation: CoreCorrelationId,
@@ -368,14 +368,14 @@ impl SegmentPortState {
     }
 
     /// Read-only: the `(item, qty)` of the first queued `PortDeposit` for
-    /// `correlation`, **any** target station, in deterministic
+    /// `correlation`, **any** target bank, in deterministic
     /// `effect_apply_queue` order. **Non-destructive.**
     ///
-    /// The drone addon's station-removal drop notification uses
+    /// The transport addon's bank-removal drop notification uses
     /// this on the far demander segment for case A (OwnerKilledOutbound PUSH),
     /// where the doomed delivery deposit targets the *alive* demander (whose
-    /// station id the cancel-lane does not carry) — so it cannot filter by
-    /// station like [`Self::peek_deposit_to_slot_bank`]. A flight has one
+    /// bank id the cancel-lane does not carry) — so it cannot filter by
+    /// bank like [`Self::peek_deposit_to_slot_bank`]. A flight has one
     /// delivery deposit per demander segment, so "first by correlation" is
     /// unambiguous there.
     pub fn peek_deposit_qty(
@@ -396,9 +396,9 @@ impl SegmentPortState {
     }
 
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
-    /// Returns `false` iff the slot/station vanished (the in-place
+    /// Returns `false` iff the slot/bank vanished (the in-place
     /// demand-gen caller uses this to `break`). In-place ONLY —
-    /// [`crate::drone::CoreEffect`]
+    /// [`crate::port::CoreEffect`]
     /// has no queued reservation variant; demand-gen
     /// applies it under the live segment lock.
     // `pub`:
@@ -410,25 +410,25 @@ impl SegmentPortState {
     }
 
     /// Snapshots the **pure-core**
-    /// [`PortObservable`] projection for a station slot —
+    /// [`PortObservable`] projection for a slot —
     /// substrate-only fields, no agent vocab. The spatial-domain
-    /// fields (`coordinates`, `network_id`, `available_local_drones`,
-    /// `available_global_drones`, and — since GH #191 — the station's
+    /// fields (`coordinates`, `network_id`, the available local/global
+    /// agent counts, and — since GH #191 — the bank's
     /// trip energy, joined from the spatial `power_source` link) are
     /// composed consumer-side by the
-    /// spatial addon from its per-station index when it builds a
+    /// spatial addon from its per-bank index when it builds a
     /// `CapacityUpdate`.
     ///
     /// Captured immediately after a substrate mutation (e.g. a
     /// `PortDeposit`'s item-count increment) so any same-tick earlier
-    /// substrate effect on this station is already reflected.
-    /// `config(station).is_none()` ⇒ `station_present = false`, which
+    /// substrate effect on this bank is already reflected.
+    /// `config(bank).is_none()` ⇒ `bank_present = false`, which
     /// makes the spatial consumer skip the push.
     ///
     /// The transition bits (`became_non_full`, `became_non_empty`) are
     /// read **non-destructively** via
-    /// [`crate::drone::station::SlotBank::became_non_full_at`] /
-    /// [`crate::drone::station::SlotBank::became_non_empty_at`] —
+    /// [`crate::port::slot_bank::SlotBank::became_non_full_at`] /
+    /// [`crate::port::slot_bank::SlotBank::became_non_empty_at`] —
     /// the intra-core belt-wake path still owns the destructive
     /// `check_and_clear_transitions` consume contract. The caller
     /// (`wake_slot_neighbors` post-consume) overrides these
@@ -490,16 +490,16 @@ impl SegmentPortState {
     }
 
     // =========================================================================
-    // Station Management
+    // Bank Management
     // =========================================================================
 
-    /// Adds a station to this port state and returns its local ID.
+    /// Adds a bank to this port state and returns its local ID.
     ///
-    /// The caller (Segment) is responsible for constructing the StationRef.
+    /// The caller (Segment) is responsible for constructing the SlotBankRef.
     pub fn add_slot_bank(&mut self, segment: SegmentId, config: SlotBankConfig) -> SlotBankId {
         // `coordinates` / `network_id` do not ride the
-        // core station SoA — they are mirrored into the spatial-owned
-        // `SegmentStationSpatialIndex` by `SpatialSim::commit_segment_batch_paired`.
+        // core bank SoA — they are mirrored into the consumer's
+        // per-segment spatial index by `SpatialSim::commit_segment_batch_paired`.
         self.slot_banks.add(segment, config)
     }
 

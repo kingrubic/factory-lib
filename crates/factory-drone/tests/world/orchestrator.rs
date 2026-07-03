@@ -9,7 +9,7 @@
 //! - Drone logistics
 
 use super::super::common::{add_linked_power_buffer, run_checked, run_checked_multi};
-use factory_core::drone::{SlotBankConfig, SlotConfig};
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;

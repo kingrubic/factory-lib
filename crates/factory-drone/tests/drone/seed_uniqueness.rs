@@ -25,8 +25,8 @@
 //!    two demand, the sim runs well past `DEMAND_REQUEST_TIMEOUT`,
 //!    and no debug_assert fires.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack};
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{

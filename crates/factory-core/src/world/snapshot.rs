@@ -14,8 +14,8 @@
 //!    (e.g. `state_hash`, client sync, test fixtures).
 //! 2. **Versioned save blob** via `SpatialSim::to_save_bytes` /
 //!    `SpatialSim::from_save_bytes` (the combined core⊕spatial save
-//!    blob lives on the `factory-drone`
-//!    driver) — wraps the snapshot in a header + gzip
+//!    blob lives on the driver crate) — wraps the snapshot in a
+//!    header + gzip
 //!    encoding so callers can persist it, stream it, or checksum it. This
 //!    layer does not touch the filesystem; it emits and consumes
 //!    `Vec<u8>` / `&[u8]` blobs and leaves durability concerns (atomic
@@ -166,10 +166,9 @@ pub struct UniverseSnapshot {
 
     /// ID generation counter.
     pub next_segment: usize,
-    // The drone/spatial serialized surface (`drone_networks`,
-    // `drone_network_generations`, `transport_cost_registry`,
-    // `drone_pipeline_delay`, `pending_demand_expired_applies`,
-    // `segment_spatial`) lives in the sibling
+    // The spatial/consumer serialized surface (network state, transport
+    // config, pipeline delay, pending applies, and the per-segment
+    // spatial state) lives in the sibling
     // `factory_drone::SpatialSnapshot`, paired with this snapshot in
     // the save blob + combined `state_hash` via `SaveBlob`.
 }
@@ -242,12 +241,10 @@ pub struct UniverseContext {
     /// post-resync segment creation continues without ID collision
     /// against entries the client may not have observed yet.
     pub next_segment: usize,
-    // The drone/spatial resync surface (`last_drone_apply_tick`,
-    // `transport_cost_registry`, `drone_networks`,
-    // `drone_network_generations`, `drone_pipeline_delay`,
-    // `pending_demand_expired_applies`, `active_flights_projection`,
-    // and `assigned_worlds` — the per-recipient filter key for the
-    // projection) lives in the sibling
+    // The spatial/consumer resync surface (last-apply tick, transport
+    // config, network state, pipeline delay, pending applies, the
+    // active-flight projection, and `assigned_worlds` — the
+    // per-recipient filter key for the projection) lives in the sibling
     // `factory_drone::SpatialUniverseContext`, shipped alongside
     // this `UniverseContext` at welcome/full-resync.
 }
@@ -762,7 +759,7 @@ pub const SAVE_VERSION: u32 = 39;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
-/// lives on the `factory-drone` driver; this error type stays core).
+/// lives on the driver crate; this error type stays core).
 #[derive(Debug)]
 pub enum SaveError {
     /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an

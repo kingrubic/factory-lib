@@ -1,5 +1,5 @@
 //! Write-only, deterministic wake-event recorder for the determinism parity
-//! harness (`crates/factory-drone/tests/parity/`). Gated behind the
+//! harness (the consumer crate's `tests/parity/`). Gated behind the
 //! `wake-trace` Cargo feature.
 //!
 //! ## The byte-identical-behavior invariant
@@ -26,14 +26,16 @@ pub enum WakeKind {
     Factory = 0,
     /// `RouterArrays::wake` (generic [`crate::utils::WakeableArrays`] body).
     Router = 1,
-    /// `BeltSleepArrays::wake` (belts, incl. station-slot belt neighbours).
+    /// `BeltSleepArrays::wake` (belts, incl. slot belt neighbours).
     Belt = 2,
-    /// `factory_drone::SegmentStationSpatialIndex::wake` — immediate
-    /// station wake (no target tick). Discriminant `3` is golden-pinned —
+    /// Immediate slot-bank wake (no target tick), recorded by the
+    /// consumer's spatial index on the driver side (the wake is keyed on
+    /// the slot-bank id). Discriminant `3` is golden-pinned —
     /// NEVER renumber.
     SlotBank = 3,
-    /// `factory_drone::SegmentStationSpatialIndex::schedule_wake` —
-    /// timed station wake (discriminant `4` is golden-pinned).
+    /// Timed slot-bank wake, recorded by the consumer's spatial index on
+    /// the driver side (keyed on the slot-bank id). Discriminant `4` is
+    /// golden-pinned.
     SlotBankScheduled = 4,
 }
 
@@ -49,7 +51,7 @@ mod imp {
         /// by `factory_drone::composition::CompositionDriver::run` (see the
         /// public `set_current_tick` doc below) and
         /// by the harness around between-tick mutation batches. Immediate
-        /// station wakes take no tick argument, so this supplies their event
+        /// slot-bank wakes take no tick argument, so this supplies their event
         /// tick.
         current_tick: Ticks,
         /// Per-tick buckets of `(kind as u8, entity_id, wake_tick)`. Each
@@ -141,7 +143,7 @@ mod imp {
 
 use crate::Ticks;
 
-/// Sets the ambient tick for subsequent immediate station wakes.
+/// Sets the ambient tick for subsequent immediate slot-bank wakes.
 ///
 /// **Caller contract:** the sole production
 /// caller is `factory_drone::composition::CompositionDriver::run`
@@ -152,7 +154,7 @@ use crate::Ticks;
 /// calling this
 /// mid-tick would corrupt the byte-identity bucket the parity oracle
 /// asserts). The parity-test harness also sets it explicitly at
-/// scenario boundaries (`crates/factory-drone/tests/parity/`) for
+/// scenario boundaries (the consumer crate's `tests/parity/`) for
 /// scenario isolation; those are not within-tick advances.
 ///
 /// **Setting this once per production tick** + the per-tick bucket
@@ -176,7 +178,7 @@ pub fn set_current_tick(tick: Ticks) {
 }
 
 /// Records a wake whose target tick is known at the call site
-/// (Factory/Router/Belt scheduled wakes; timed station wakes).
+/// (Factory/Router/Belt scheduled wakes; timed slot-bank wakes).
 #[inline]
 pub fn record(kind: WakeKind, entity_id: u32, wake_tick: Ticks) {
     #[cfg(feature = "wake-trace")]
@@ -185,7 +187,7 @@ pub fn record(kind: WakeKind, entity_id: u32, wake_tick: Ticks) {
     let _ = (kind, entity_id, wake_tick);
 }
 
-/// Records an immediate station wake (no target tick — woken "now"); the
+/// Records an immediate slot-bank wake (no target tick — woken "now"); the
 /// event tick is the ambient `current_tick`.
 #[inline]
 pub fn record_immediate(kind: WakeKind, entity_id: u32) {

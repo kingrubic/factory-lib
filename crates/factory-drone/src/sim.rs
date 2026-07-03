@@ -16,15 +16,14 @@ use crate::messages::{
     BouncedRedeposit, CancelFlightRef, CancelOp, CapacityUpdate, CargoDropped, DemandExpired,
     FlightDirection, FlightDisposition, FlightInfo, WithdrawBounceSweep,
 };
-use factory_core::drone::effect::StructuralEvent;
-use factory_core::drone::effect::{
+use factory_core::port::effect::StructuralEvent;
+use factory_core::port::effect::{
     CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
 };
-use factory_core::drone::{DepositBounce, DroneError, SlotBankConfig, StationInfo};
+use factory_core::port::{DepositBounce, SlotBankConfig, SlotInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
-    CommitFailures, CommitResult, DroneCountChange, PendingSlotBankId, Segment,
-    SegmentMutationBatch, Universe,
+    CommitFailures, CommitResult, PendingSlotBankId, Segment, SegmentMutationBatch, Universe,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
@@ -43,12 +42,43 @@ use crate::construction::{
     MIN_CONSTRUCTION_TRAVEL_TICKS, MaterialDepositBack, MaterialLine, PendingGhostPlacement,
 };
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
+use crate::mutation::{DroneCountChange, DroneError};
 use crate::network::{CarryHomeRedeposit, DroneNetwork};
 use crate::segment_spatial_state::{
     SchedulerApplyEvent, SchedulerEventKind, SchedulerEventKindTag, SegmentSpatialState,
 };
 use crate::transport::TransportDistance;
 use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
+
+/// Observed state of a station for query APIs.
+///
+/// The joined view across the crate cut: the core-owned half
+/// ([`factory_core::port::SlotBankInfo`] — config + per-slot state) plus
+/// the spatial-owned `coordinates` / `network_id` and drone counts.
+/// Built by [`SpatialSim::station_info`].
+///
+/// Carries no energy fields (GH #191): station trip energy lives on
+/// the linked segment `PowerBufferArrays` row, read through the
+/// spatial `power_source` link, not on the station.
+#[derive(Debug, Clone, Default)]
+pub struct StationInfo {
+    /// Station configuration.
+    pub config: SlotBankConfig,
+    /// Station coordinates.
+    pub coordinates: GlobalPosition,
+    /// Drone network ID.
+    pub network_id: DroneNetworkId,
+    /// Per-slot state.
+    pub slots: Vec<SlotInfo>,
+    /// Available local drones.
+    pub available_local_drones: u16,
+    /// In-flight local drones.
+    pub in_flight_local_drones: u16,
+    /// Available global drones.
+    pub available_global_drones: u16,
+    /// In-flight global drones.
+    pub in_flight_global_drones: u16,
+}
 
 /// The Return-side spatial scheduler event from just the owner triple
 /// (`src` segment + station + transport mode) plus the owner
@@ -71,7 +101,7 @@ use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 /// "drone-return wake leaves with the reservoir to the spatial
 /// scheduler" — this function implements exactly that.
 fn return_scheduler_event(
-    correlation: factory_core::drone::effect::CoreCorrelationId,
+    correlation: factory_core::port::effect::CoreCorrelationId,
     src_station: SlotBankId,
     transport_mode: TransportMode,
     station_generation: SlotBankGeneration,

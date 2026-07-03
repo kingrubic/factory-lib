@@ -23,7 +23,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{SlotBankSpec, Universe};
-use factory_core::{drone::config::SlotBankConfig, drone::config::SlotConfig};
+use factory_core::{port::config::SlotBankConfig, port::config::SlotConfig};
 use factory_drone::{FlightInfo, NetworkOutputs, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{

@@ -11,11 +11,12 @@
 //! flight-commit ingress paths (server batched `enqueue_outputs` vs
 //! client per-flight `enqueue_flight_events`).
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
-use factory_core::world::{DroneCountChange, SlotBankSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
+use factory_drone::DroneCountChange;
 use factory_drone::drone_coord::NetworkOutputs;
 use factory_drone::policy::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo, PendingRequest, SpatialSim};

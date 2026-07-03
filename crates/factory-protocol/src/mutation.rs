@@ -1454,8 +1454,8 @@ mod tests {
     #[test]
     fn apply_wire_segment_batch_applies_slot_retype_under_scheduled_context() {
         use crate::AppliedMappings;
-        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
+        use factory_core::port::{SlotBankConfig, SlotConfig};
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
         use factory_core::world::{SlotBankIdRef, Universe};
@@ -1552,8 +1552,8 @@ mod tests {
     #[test]
     fn apply_wire_segment_batch_skips_reconfig_rejected_ops() {
         use crate::AppliedMappings;
-        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
+        use factory_core::port::{SlotBankConfig, SlotConfig};
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
         use factory_core::world::{SlotBankIdRef, Universe};

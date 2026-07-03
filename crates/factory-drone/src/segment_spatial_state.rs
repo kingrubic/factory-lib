@@ -10,7 +10,7 @@
 //! `factory_core::world::Segment::apply_due_port_effects` drains and
 //! applies the `effect_apply_queue` at the wave head.
 //! The belt-coupled [`SegmentPortState`] core port endpoint lives in
-//! `factory_core::drone::segment_state`; the free fns reach it through
+//! `factory_core::port::state`; the free fns reach it through
 //! that module.
 
 use std::collections::BTreeMap;
@@ -30,8 +30,8 @@ use crate::policy::{
 use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
-use factory_core::drone::effect::{CoreCorrelationId, CorePort};
-use factory_core::drone::segment_state::SegmentPortState;
+use factory_core::port::effect::{CoreCorrelationId, CorePort};
+use factory_core::port::state::SegmentPortState;
 use factory_core::utils::TombstonedArrays;
 
 // =============================================================================
@@ -129,7 +129,7 @@ pub enum SchedulerEventKind {
 }
 
 /// Discriminant-only tag for [`SegmentSpatialState::sweep_scheduler_events`]
-/// cancel-lane masking. Parallels [`factory_core::drone::EffectKind`]'s
+/// cancel-lane masking. Parallels [`factory_core::port::EffectKind`]'s
 /// role for the substrate queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum SchedulerEventKindTag {
@@ -367,7 +367,7 @@ impl SegmentSpatialState {
 
     /// Cancel-lane sweep: removes every entry matching `correlation`
     /// whose kind tag is in `kinds`, **and returns the swept entries**.
-    /// Parallels [`factory_core::drone::SegmentPortState::sweep_effects`]
+    /// Parallels [`factory_core::port::SegmentPortState::sweep_effects`]
     /// for the substrate queue; called by `SpatialSim::cancel`'s sweep
     /// loop in the same per-segment iteration that sweeps the substrate
     /// side.
@@ -1212,7 +1212,7 @@ fn broadcast_station_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::drone::config::{SlotBankConfig, SlotConfig};
+    use factory_core::port::config::{SlotBankConfig, SlotConfig};
     use factory_core::power::PowerBufferArrays;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{DroneNetworkId, SegmentId, SlotBankId, SlotLimitConfigId};

@@ -9,7 +9,7 @@
 //!   - `InputStackBuffer`: Receives from belts (implements `BeltSink`)
 //!   - `OutputStackBuffer`: Provides to belts (implements `BeltSource`)
 //!
-//! - **ItemBuffer**: Batching accumulators for factories/stations
+//! - **ItemBuffer**: Batching accumulators for factories/slots
 //!   - `InputItemBuffer`: Receives from belts, factories pull items (implements `BeltSink`)
 //!   - `OutputItemBuffer`: Factories push items, provides to belts (implements `BeltSource`)
 //!
@@ -273,7 +273,7 @@ impl BeltSource for OutputStackBuffer {
 }
 
 // =============================================================================
-// Item Buffers (Batching accumulators for factories/stations)
+// Item Buffers (Batching accumulators for factories/slots)
 // =============================================================================
 
 /// Shared state for item buffers.
@@ -536,7 +536,7 @@ impl ItemBufferState {
     }
 }
 
-/// A batching input buffer for factory/station inputs.
+/// A batching input buffer for factory/slot inputs.
 ///
 /// Receives items from belts and accumulates them until factories
 /// pull them for production. Implements `BeltSink` only.
@@ -769,7 +769,7 @@ impl InputItemBuffer {
     }
 }
 
-/// A batching output buffer for factory/station outputs.
+/// A batching output buffer for factory/slot outputs.
 ///
 /// Factories push items here, and belts pull them for transport.
 /// Implements `BeltSource` only.
@@ -1219,9 +1219,9 @@ pub(crate) enum ConnectionBuffer {
     InputStack(InputStackBuffer),
     /// Router output buffer: single-stack passthrough, BeltSource only.
     OutputStack(OutputStackBuffer),
-    /// Factory/station input: batching accumulator, BeltSink only.
+    /// Factory/slot input: batching accumulator, BeltSink only.
     InputItem(InputItemBuffer),
-    /// Factory/station output: batching with output stack size, BeltSource only.
+    /// Factory/slot output: batching with output stack size, BeltSource only.
     OutputItem(OutputItemBuffer),
 }
 

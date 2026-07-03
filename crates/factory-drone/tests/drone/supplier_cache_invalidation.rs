@@ -13,8 +13,8 @@
 //! `drone_queues().supplier_cache()` accessor; single-supplier fixtures
 //! make "any item-X supplier cached" ≡ "the supplier is cached".
 
-use factory_core::drone::SlotMode;
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::SlotMode;
 use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
@@ -403,8 +403,8 @@ fn mirror_world_removal_scrubs_surviving_segment_caches() {
 /// never-dropped registry entry.
 #[test]
 fn backfill_skips_station_removed_before_network() {
-    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
+    use factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_core::production::FactoryArrays;
     use factory_core::world::SlotBankSpec;
     use factory_core::world::segment::Segment;

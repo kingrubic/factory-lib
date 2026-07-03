@@ -34,7 +34,7 @@
 use std::collections::BTreeMap;
 
 use crate::transport_cost::TransportCostConfig;
-use factory_core::drone::CoreCorrelationId;
+use factory_core::port::CoreCorrelationId;
 use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
 use factory_types::{

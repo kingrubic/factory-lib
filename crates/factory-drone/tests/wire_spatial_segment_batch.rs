@@ -6,11 +6,12 @@
 //! `crates/factory-drone/tests/drone/station_mutation.rs` cover the
 //! pub `SpatialSim::apply_station_drone_count_change` seam directly.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch, SlotBankSpec};
+use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
+use factory_drone::DroneCountChange;
 use factory_drone::SpatialSim;
 use factory_drone::mutation::{
     SpatialSegmentOp, SpatialWireApplyError, StationWireRef, apply_wire_spatial_segment_batch,
@@ -411,7 +412,7 @@ fn apply_wire_spatial_tombstoned_station_via_wire_is_stale_ref() {
 
 #[test]
 fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_target() {
-    use factory_core::drone::DroneError;
+    use factory_drone::DroneError;
 
     let (universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     // Don't add any station — invoke the seam directly with an
@@ -456,7 +457,7 @@ fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_t
 
 #[test]
 fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
-    use factory_core::drone::DroneError;
+    use factory_drone::DroneError;
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -487,7 +488,7 @@ fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
 
 #[test]
 fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
-    use factory_core::drone::DroneError;
+    use factory_drone::DroneError;
     use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
     use factory_types::{PortId, RequestId, SlotBankGeneration, SlotId};
 
@@ -567,7 +568,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
 /// floor, succeeds.
 #[test]
 fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor() {
-    use factory_core::drone::DroneError;
+    use factory_drone::DroneError;
     use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
     use factory_types::{PortId, RequestId, SlotBankGeneration, SlotId};
 

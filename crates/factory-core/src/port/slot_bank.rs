@@ -1,7 +1,7 @@
-//! Logistics station types and SoA storage.
+//! Slot-bank types and SoA storage.
 //!
-//! Stations are universe-level entities that store items and coordinate drone delivery.
-//! Each station has multiple storage slots, each locked to a specific item type.
+//! Slot banks are universe-level entities that store items and coordinate delivery by a consumer.
+//! Each bank has multiple storage slots, each locked to a specific item type.
 
 use super::config::{SlotBankConfig, SlotConfig, SlotMode};
 use crate::logistics::buffer::ConnectionBufferArrays;
@@ -9,105 +9,78 @@ use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
-use factory_spatial::GlobalPosition;
 use factory_types::{
-    ConnectionBufferId, DroneNetworkId, ItemType, SegmentId, SlotBankGeneration, SlotBankId,
-    SlotBankRef, SlotId, SlotLimitConfigId,
+    ConnectionBufferId, ItemType, SegmentId, SlotBankGeneration, SlotBankId, SlotBankRef, SlotId,
+    SlotLimitConfigId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
 
 // =============================================================================
-// Station Query Types
+// Slot Bank Query Types
 // =============================================================================
 
-/// Observed state of a station for query APIs.
-///
-/// Carries no energy fields (GH #191): station trip energy lives on
-/// the linked segment `PowerBufferArrays` row, read through the
-/// spatial `power_source` link, not on the station.
-#[derive(Debug, Clone, Default)]
-pub struct StationInfo {
-    /// Station configuration.
-    pub config: SlotBankConfig,
-    /// Station coordinates.
-    pub coordinates: GlobalPosition,
-    /// Drone network ID.
-    pub network_id: DroneNetworkId,
-    /// Per-slot state.
-    pub slots: Vec<SlotInfo>,
-    /// Available local drones.
-    pub available_local_drones: u16,
-    /// In-flight local drones.
-    pub in_flight_local_drones: u16,
-    /// Available global drones.
-    pub available_global_drones: u16,
-    /// In-flight global drones.
-    pub in_flight_global_drones: u16,
-}
-
-/// Observed state of a single station slot.
+/// Observed state of a single bank slot.
 #[derive(Debug, Clone)]
 pub struct SlotInfo {
     /// Slot configuration (item type, mode, capacity, min batch).
     pub config: SlotConfig,
     /// Current item count in this slot.
     pub item_count: u16,
-    /// Items reserved for outgoing drone trips.
+    /// Items reserved for outgoing trips.
     pub reserved_outgoing: u16,
-    /// Space reserved for incoming drone trips.
+    /// Space reserved for incoming trips.
     pub reserved_incoming: u16,
 }
 
-/// The `factory-core`-owned half of [`StationInfo`] — every field
-/// except `coordinates` / `network_id` and the
-/// 4 drone count fields, which all live on
-/// `factory_drone::SegmentStationSpatialIndex` (closed-core
-/// boundary).
+/// The `factory-core`-owned half of the consumer crate's full
+/// per-bank view — every field except `coordinates` / `network_id`
+/// and the 4 agent-count fields, which all live on the consumer
+/// crate's per-segment spatial index (closed-core boundary; see
+/// `docs/claude/closed-core-boundary.md`).
 ///
-/// Built by [`crate::world::Segment::slot_bank_info`];
-/// `factory_drone::SpatialSim::station_info` joins it with the
-/// spatial-side `coordinates` / `network_id` / 4 drone counts to
-/// rebuild the full [`StationInfo`]. Cache freshness for the joined
-/// view is maintained by the per-flight `mark_stations_dirty_batch`
-/// calls in `factory_drone::SpatialSim`.
+/// Built by [`crate::world::Segment::slot_bank_info`]; the consumer
+/// crate joins it with the spatial-side `coordinates` / `network_id`
+/// / 4 agent counts to rebuild the full per-bank view. Cache freshness
+/// for the joined view is maintained by the consumer crate's
+/// per-flight bank-dirty batch calls.
 #[derive(Debug, Clone, Default)]
 pub struct SlotBankInfo {
-    /// Station configuration.
+    /// Slot-bank configuration.
     pub config: SlotBankConfig,
     /// Per-slot state.
     pub slots: Vec<SlotInfo>,
 }
 
 // =============================================================================
-// SlotBank - Per-Station SoA Storage for Slot State
+// SlotBank - Per-Bank SoA Storage for Slot State
 // =============================================================================
 
-/// Per-station SoA storage for slot state. One `SlotBank` instance lives
-/// per live station in `SlotBankArrays::slot_states`, indexed by
-/// `StationId`. Dead (tombstoned) stations hold an empty (default)
+/// Per-bank SoA storage for slot state. One `SlotBank` instance lives
+/// per live bank in `SlotBankArrays::slot_states`, indexed by
+/// `SlotBankId`. Dead (tombstoned) banks hold an empty (default)
 /// `SlotBank` whose inner `Vec`s carry no heap.
 ///
 /// # Layout
 ///
-/// Each station owns its own set of parallel `Vec`s — one entry per slot.
-/// All accessors take a single `slot_idx: usize` argument; the station
+/// Each bank owns its own set of parallel `Vec`s — one entry per slot.
+/// All accessors take a single `slot_idx: usize` argument; the bank
 /// dimension is implicit in whichever `SlotBank` reference the caller
 /// holds. For hot loops that touch multiple slot fields in a row, callers
 /// should borrow `&SlotBank` / `&mut SlotBank` once outside the
 /// loop and reuse it across all per-slot reads.
 ///
-/// # Why per-station indirection (not a flat layout)
+/// # Why per-bank indirection (not a flat layout)
 ///
 /// A flat layout (a single `SlotStateArrays` struct with
-/// `station_base_offsets: Vec<usize>` plus flat parallel columns indexed by
+/// `bank_base_offsets: Vec<usize>` plus flat parallel columns indexed by
 /// `base_offset + slot`) would be more cache-local for
 /// demand/supply phase reads, but it makes stable-id tombstone reuse
-/// architecturally impossible: reusing a freed station slot with a different
+/// architecturally impossible: reusing a freed bank entry with a different
 /// `slot_count` would require memmove-sliding the tail of every flat
-/// column. The per-station indirection lets
+/// column. The per-bank indirection lets
 /// `SlotBankArrays` support real tombstone+reuse via
-/// `TombstonedArrays`. The extra pointer dereference per station is the
+/// `TombstonedArrays`. The extra pointer dereference per bank is the
 /// accepted cost; if profiling shows pressure in phase-2 hot loops
 /// (`drain_input_buffers` / `fill_output_buffers`), the followup is to build
 /// an auxiliary flat cache rebuilt on segment tick, not to reintroduce the
@@ -144,13 +117,13 @@ impl SlotBank {
         }
     }
 
-    /// Returns the number of slots owned by this station.
+    /// Returns the number of slots owned by this bank.
     #[inline]
     pub fn slot_count(&self) -> usize {
         self.item_counts.len()
     }
 
-    /// Returns `true` if this station has no slots.
+    /// Returns `true` if this bank has no slots.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.item_counts.is_empty()
@@ -277,7 +250,7 @@ impl SlotBank {
     }
 
     /// Removes items from a slot and clears the corresponding outgoing reservation.
-    /// Used for drone pickup (reservation is fulfilled when items depart).
+    /// Used for a trip pickup (reservation is fulfilled when items depart).
     #[inline]
     pub fn remove_items_with_reservation(&mut self, slot_idx: usize, quantity: u16) {
         if slot_idx < self.item_counts.len() {
@@ -313,7 +286,7 @@ impl SlotBank {
         }
     }
 
-    /// Clears incoming reservation (after drone delivers). Returns `true` on
+    /// Clears incoming reservation (after a trip delivers). Returns `true` on
     /// success, `false` if `slot_idx` is out of bounds.
     #[inline]
     pub fn clear_incoming_reservation(&mut self, slot_idx: usize, quantity: u16) -> bool {
@@ -327,7 +300,7 @@ impl SlotBank {
 
     /// Releases an outgoing reservation WITHOUT removing items — the
     /// cancel-lane counterpart to [`Self::remove_items_with_reservation`].
-    /// When a drone flight is cancelled before its `Withdraw`
+    /// When a flight is cancelled before its `Withdraw`
     /// fires, the reserved cargo stays in the slot and only the
     /// reservation is freed. Outgoing analog of
     /// [`Self::clear_incoming_reservation`]; `saturating_sub` matches the
@@ -440,8 +413,8 @@ impl SlotBank {
 
     /// Non-destructive read of `became_non_empty` for
     /// a slot. Returns `false` if `slot_idx` is out of bounds. Used by
-    /// [`crate::drone::SegmentPortState::snapshot_port_observable`] to
-    /// fold transition bits into the pure-core [`crate::drone::PortObservable`]
+    /// [`crate::port::SegmentPortState::snapshot_port_observable`] to
+    /// fold transition bits into the pure-core [`crate::port::PortObservable`]
     /// projection without disturbing the destructive consume contract
     /// of [`Self::check_and_clear_transitions`] (which the intra-core
     /// belt-wake path still relies on).
@@ -559,7 +532,7 @@ impl SlotBank {
 // =============================================================================
 //
 // Previously the default methods of a single-implementor slot-ops trait;
-// folded to inherent methods here. `slot_bank` / `station_slots_mut`
+// folded to inherent methods here. `slot_bank` / `slot_bank_mut`
 // (and the `slot_states` / `slot_states_mut` accessors they use) are the
 // inherent methods defined on the main `impl` block below.
 
@@ -600,7 +573,7 @@ impl SlotBankArrays {
     }
 
     /// Reserves items for an outbound flight. Returns `true` on success,
-    /// `false` if the station or slot is gone. Callers must check — a
+    /// `false` if the bank or slot is gone. Callers must check — a
     /// swallowed reservation silently diverges capacity from any
     /// pending-request bookkeeping paired with it.
     #[inline]
@@ -618,7 +591,7 @@ impl SlotBankArrays {
     }
 
     /// Reserves space for an inbound flight. Returns `true` on success,
-    /// `false` if the station or slot is gone. Callers must check — see
+    /// `false` if the bank or slot is gone. Callers must check — see
     /// [`slot_reserve_outgoing`](Self::slot_reserve_outgoing).
     #[inline]
     #[must_use]
@@ -634,8 +607,8 @@ impl SlotBankArrays {
         }
     }
 
-    /// Clears incoming reservation (after drone delivers). Returns `true`
-    /// on success, `false` if the station or slot is gone.
+    /// Clears incoming reservation (after a trip delivers). Returns `true`
+    /// on success, `false` if the bank or slot is gone.
     #[inline]
     pub fn slot_clear_incoming_reservation(
         &mut self,
@@ -654,7 +627,7 @@ impl SlotBankArrays {
     /// UNDERFLOWED (see [`SlotBank::clear_outgoing_reservation`] — surfaced
     /// for a post-lock `debug_assert!`; a panic under the lock would
     /// poison the `Mutex`); a missing
-    /// station/slot is a silent no-op (`false`). Outgoing analog of
+    /// bank/slot is a silent no-op (`false`). Outgoing analog of
     /// [`slot_clear_incoming_reservation`](Self::slot_clear_incoming_reservation).
     #[inline]
     pub fn slot_clear_outgoing_reservation(
@@ -669,7 +642,7 @@ impl SlotBankArrays {
         }
     }
 
-    /// Adds items to a station slot.
+    /// Adds items to a bank slot.
     #[inline]
     pub fn slot_add_items(&mut self, slot_bank_id: SlotBankId, slot_id: SlotId, quantity: u16) {
         if let Some(slots) = self.slot_bank_mut(slot_bank_id) {
@@ -680,8 +653,8 @@ impl SlotBankArrays {
     // NOTE: there is intentionally no `slot_remove_items` default method
     // (a raw removal that ALSO clears `reserved_outgoing` via
     // `remove_items_with_reservation`) — an "external remove" wired to
-    // such a method would drain cargo a drone flight committed to
-    // (over-delivery). Drone pickup fulfils-and-clears via
+    // such a method would drain cargo a flight committed to
+    // (over-delivery). A trip pickup fulfils-and-clears via
     // `SlotBankArrays::remove_items` in
     // `Segment::apply_due_port_effects`'s `PortWithdraw` arm; external
     // removal clamps to available via
@@ -689,45 +662,45 @@ impl SlotBankArrays {
 }
 
 // =============================================================================
-// Segment-Local Station Arrays (for parallel drone logistics)
+// Segment-Local Slot Bank Arrays (for parallel transport logistics)
 // =============================================================================
 
-/// Bespoke tombstoned SoA for segment-local stations: narrow `u16`
-/// `StationId` keys with a `PackedBitmap` liveness bitmap and parallel `Vec`
-/// columns for per-tick drone scheduling.
-/// Indexed by `StationId` (dense u16 indices within this segment).
+/// Bespoke tombstoned SoA for segment-local slot banks: narrow `u16`
+/// `SlotBankId` keys with a `PackedBitmap` liveness bitmap and parallel `Vec`
+/// columns for per-tick transport scheduling.
+/// Indexed by `SlotBankId` (dense u16 indices within this segment).
 ///
-/// Stations are OWNED by segments in the parallel architecture.
-/// This enables each segment to process its stations without shared mutable state.
+/// Slot banks are OWNED by segments in the parallel architecture.
+/// This enables each segment to process its banks without shared mutable state.
 ///
 /// ## Slot lifecycle invariants
 ///
-/// `StationId` is a narrow `u16` slot index. The per-slot `generations:
-/// Vec<StationGeneration>` sidecar is consulted only at
+/// `SlotBankId` is a narrow `u16` slot index. The per-slot `generations:
+/// Vec<SlotBankGeneration>` sidecar is consulted only at
 /// wire ingress via `Universe::validate_slot_bank_ref`
-/// and by `station_aba_ok` against drone-effect stamps.
+/// and by `slot_bank_aba_ok` against consumer-effect stamps.
 /// Internal `is_valid` checks are pure liveness.
 ///
-/// Stations participate in the standard `TombstonedArrays` lifecycle:
+/// Slot banks participate in the standard `TombstonedArrays` lifecycle:
 /// `add` consumes freed slots from `free_list` (bumping the per-slot
 /// generation on reuse) and `remove_slot_bank` tombstones in place. Slot
 /// reuse works because `slot_states: Vec<SlotBank>` is a plain
-/// parallel column — each station owns its own `SlotBank`, so a
+/// parallel column — each bank owns its own `SlotBank`, so a
 /// reused slot simply overwrites the previous inhabitant's inner SoA
-/// without disturbing other stations' layouts.
+/// without disturbing other banks' layouts.
 ///
 /// The hand-rolled `add` and `remove_slot_bank` are the only sanctioned
 /// slot-lifecycle mutators and must honor the atomicity contract documented
 /// in `crates/factory-core/src/utils/soa_lifecycle.rs`.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotBankArrays {
-    // === HOT PATH (every drone scheduling tick) ===
-    // The per-station `is_awake`
+    // === HOT PATH (every transport scheduling tick) ===
+    // The per-bank `is_awake`
     // and `wake_at_tick` SoA columns live on
-    // `factory_drone::SegmentStationSpatialIndex` (closed-core
-    // boundary) — only the spatial
-    // scheduler reads/writes them; core's deterministic tick never
-    // does. Core sites that would otherwise fire a station wake push
+    // the consumer crate's per-segment spatial index (closed-core
+    // boundary; see `docs/claude/closed-core-boundary.md`) — only the
+    // spatial scheduler reads/writes them; core's deterministic tick
+    // never does. Core sites that would otherwise fire a bank wake push
     // `PortObservable` events onto
     // two wake channels: commit-time
     // (`CommitResult::port_observables` for the per-op apply helpers
@@ -737,35 +710,32 @@ pub struct SlotBankArrays {
     // `SpatialSim::commit_segment_batch_paired` / `post_core` drain
     // them respectively.
     //
-    // The per-station drone
+    // The per-bank transport-agent
     // reservoir (4 `available_*` / `in_flight_*` columns) AND the
-    // `StationConfig` drone-count slice (`local_drones` /
-    // `global_drones`, both `DroneModeConfig`) also live on
-    // `factory_drone::SegmentStationSpatialIndex` — only the spatial
-    // scheduler reads/mutates the reservoir; core's deterministic tick
-    // never does. The conservation invariant
-    // `available + in_flight == drone_count` is enforced by
+    // consumer-side per-bank agent-count slice (per-mode local/global
+    // counts) also live on the consumer crate's per-segment spatial
+    // index — only the spatial scheduler reads/mutates the reservoir;
+    // core's deterministic tick never does. The conservation invariant
+    // `available + in_flight == agent_count` is enforced by
     // the spatial-side `sanity_check_against_is_alive`.
-    // Drone-count changes apply through the spatial wire op
-    // (`factory_drone_protocol::SpatialSegmentOp::SetStationDroneCount`)
-    // directly via the pub
-    // `SpatialSim::apply_station_drone_count_change` seam — no core
-    // bridging.
-    /// Per-station slot state. One `SlotBank` entry per slot (live or
+    // Agent-count changes apply through the consumer's spatial
+    // set-agent-count wire op directly via the pub agent-count-change
+    // seam — no core bridging.
+    /// Per-bank slot state. One `SlotBank` entry per slot (live or
     /// tombstoned). Dead slots hold an empty `SlotBank::default()`.
     slot_states: Vec<SlotBank>,
 
     // === WARM PATH (scheduling decisions) ===
-    // The per-station `coordinates`
+    // The per-bank `coordinates`
     // and `network_ids` columns live on
-    // `factory_drone::SegmentStationSpatialIndex` (closed-core
+    // the consumer crate's per-segment spatial index (closed-core
     // boundary) — only the spatial
     // scheduler reads them; core's deterministic tick never does. The
-    // per-station trip-energy link (`power_source_*`, GH #191) lives
-    // there too — a station carries no core energy state.
+    // per-bank trip-energy link (`power_source_*`, GH #191) lives
+    // there too — a bank carries no core energy state.
 
     // === COLD PATH (configuration) ===
-    /// Station configurations.
+    /// Slot-bank configurations.
     configs: Vec<SlotBankConfig>,
     /// Maps to global identity (segment + local_id).
     global_ids: Vec<SlotBankRef>,
@@ -774,7 +744,7 @@ pub struct SlotBankArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection (wire ABA defense),
-    /// typed as `StationGeneration` — the only in-sim producer of
+    /// typed as `SlotBankGeneration` — the only in-sim producer of
     /// the stamp `CoreEffect` / `SchedulerEventKind` carriers propagate.
     generations: Vec<SlotBankGeneration>,
     /// Min-first set of reusable slot indices.
@@ -798,49 +768,49 @@ impl_tombstoned_arrays!(
 );
 
 impl SlotBankArrays {
-    /// Creates a new empty station arrays structure.
+    /// Creates a new empty slot-bank arrays structure.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the number of station slots (live + tombstoned) in this segment.
+    /// Returns the number of slot banks (live + tombstoned) in this segment.
     /// Matches the canonical `generations.len()` used by every sibling
     /// tombstoned container.
     pub fn len(&self) -> usize {
         self.generations.len()
     }
 
-    /// Returns true if there are no station slots.
+    /// Returns true if there are no slot banks.
     pub fn is_empty(&self) -> bool {
         self.generations.is_empty()
     }
 
     /// Returns the per-slot liveness bitmap (live slots = set bits).
-    /// Cross-crate readers (the spatial-side `SegmentStationSpatialIndex::sanity_check_against_is_alive`)
+    /// Cross-crate readers (the spatial-side `sanity_check_against_is_alive`)
     /// need this to walk only live slots when asserting the
-    /// conservation invariant `available + in_flight == drone_count`.
+    /// conservation invariant `available + in_flight == agent_count`.
     /// Core owns liveness (the tombstone manager is here); spatial
     /// reads, never writes.
     pub fn is_alive_bitmap(&self) -> &PackedBitmap {
         &self.is_alive
     }
 
-    /// ABA-defense gate: `true` iff `station` is still live AND its generation
-    /// sidecar still matches `stamp` (the generation captured when a drone
+    /// ABA-defense gate: `true` iff `bank` is still live AND its generation
+    /// sidecar still matches `stamp` (the generation captured when a consumer
     /// effect / scheduler event was enqueued). Both predicates are required:
     /// a tombstoned-but-not-yet-reused slot keeps its pre-tombstone generation
     /// (`generations[idx]` only bumps on REUSE), so `generation == stamp` alone
     /// would falsely match a dead slot — `is_valid` rules that out; a reused slot
     /// bumps the generation so the stamp mismatches the new occupant.
     ///
-    /// Centralizes the predicate shared by the spatial-side drone apply /
+    /// Centralizes the predicate shared by the spatial-side consumer apply /
     /// cancel-release seams. See `docs/claude/closed-core-boundary.md`.
     #[inline]
     pub fn slot_bank_aba_ok(&self, bank: SlotBankId, stamp: SlotBankGeneration) -> bool {
         self.is_valid(bank) && self.generation(bank.idx()) == Some(stamp)
     }
 
-    /// Adds a station and returns its segment-local ID.
+    /// Adds a slot bank and returns its segment-local ID.
     ///
     /// Reuses a freed slot from `free_list` if one exists (bumping the
     /// per-slot generation sidecar for wire-ABA defense); otherwise
@@ -857,16 +827,16 @@ impl SlotBankArrays {
             self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             // The `is_awake`/`wake_at_tick` reuse-branch overwrites
-            // happen in `SegmentStationSpatialIndex::add`
+            // happen in the spatial-side `add`
             // (spatial-owned); `SpatialSim::commit_segment_batch_paired`
             // calls it in lockstep with this `add`.
             //
             // The same spatial-side `add` performs the reservoir
             // reuse-branch overwrites
-            // (`available_*[idx] = drone_count`, `in_flight_*[idx] = 0`),
-            // reading `local_drones` / `global_drones`
-            // from the `StationSpec` (via `commit_segment_batch_paired`'s
-            // `add_seeds` extraction).
+            // (`available_*[idx] = agent_count`, `in_flight_*[idx] = 0`),
+            // reading the per-mode local/global counts
+            // from the consumer-side add spec (via
+            // `commit_segment_batch_paired`'s `add_seeds` extraction).
             self.slot_states[idx] = slot_bank;
             self.configs[idx] = config;
             self.global_ids[idx] = SlotBankRef { segment, local };
@@ -879,7 +849,7 @@ impl SlotBankArrays {
             self.is_alive.set(idx);
             self.generations.push(SlotBankGeneration::ZERO);
             // The `is_awake`/`wake_at_tick` + reservoir tail-pushes
-            // happen in `SegmentStationSpatialIndex::add`
+            // happen in the spatial-side `add`
             // (spatial-owned).
             self.slot_states.push(slot_bank);
             self.configs.push(config);
@@ -888,19 +858,19 @@ impl SlotBankArrays {
         }
     }
 
-    /// Tombstones a station slot.
+    /// Tombstones a slot bank.
     ///
     /// Returns `true` if the slot was alive and has been marked dead.
     /// Heap-owning parallel columns at `idx` are reset per the lifecycle
-    /// contract in [`crate::utils::soa_lifecycle`]: the station's
+    /// contract in [`crate::utils::soa_lifecycle`]: the bank's
     /// `SlotBank` inner SoA is dropped (all per-slot Vecs freed) and
-    /// the `StationConfig` is swapped for `Default`, freeing `slots` and
+    /// the `SlotBankConfig` is swapped for `Default`, freeing `slots` and
     /// any future heap-owning config fields in one step. Callers are
     /// responsible for any cross-container cleanup (e.g., unlinking
-    /// flights targeting this station) *before* invoking this.
+    /// flights targeting this bank) *before* invoking this.
     ///
-    /// `tracking` (if `Some`) gets the station's bit set in
-    /// `station_removed` so client cache pruning can observe the
+    /// `tracking` (if `Some`) gets the bank's bit set in
+    /// `slot_bank_removed` so client cache pruning can observe the
     /// tombstone. Pass `None` for server-only builds that don't track
     /// cache state.
     pub fn remove_slot_bank(
@@ -913,14 +883,14 @@ impl SlotBankArrays {
         }
         let idx = id.idx();
         // The `is_awake`/`wake_at_tick` columns live on
-        // `factory_drone::SegmentStationSpatialIndex`.
+        // the consumer crate's per-segment spatial index.
         // The spatial index leaves removed slots' wake state stale
         // (no-op removal); demand-gen's explicit `is_valid` skip
         // prevents reads on tombstoned slots, and slot reuse via
         // `free_list.pop_first()` overwrites all four spatial columns
         // through the spatial-side `add` reuse branch.
         // Drop all heap owned by this slot: SlotBank' inner Vecs and
-        // StationConfig.slots. `add` overwrites both on reuse.
+        // SlotBankConfig.slots. `add` overwrites both on reuse.
         self.slot_states[idx] = SlotBank::default();
         self.configs[idx] = SlotBankConfig::default();
         // After the early-return on `!is_valid`, `mark_removed` always
@@ -934,10 +904,10 @@ impl SlotBankArrays {
 
     /// Returns true if any demand slot has available_to_receive >= min_batch_size.
     ///
-    /// Used for the sleep decision: stations with no actionable demand sleep immediately.
+    /// Used for the sleep decision: banks with no actionable demand sleep immediately.
     /// Uses `available_to_receive` (which accounts for `reserved_incoming`) to avoid
     /// duplicate requests for slots with in-flight deliveries. The `SlotBank`
-    /// borrow is hoisted once outside the per-slot loop so the per-station
+    /// borrow is hoisted once outside the per-slot loop so the per-bank
     /// indirection is paid once per call, not once per slot.
     pub fn has_actionable_demand(&self, id: SlotBankId) -> bool {
         let Some(config) = self.configs.get(id.idx()) else {
@@ -963,7 +933,7 @@ impl SlotBankArrays {
 
     /// Returns true if any demand slot has 0 < available_to_receive < min_batch_size.
     ///
-    /// Used to schedule timed retries: the station has some space but not enough
+    /// Used to schedule timed retries: the bank has some space but not enough
     /// for a full batch, so it should wake later to re-check after belts drain items.
     /// Shares `has_actionable_demand`'s borrow-once hoisting.
     pub fn has_sub_threshold_demand(&self, id: SlotBankId) -> bool {
@@ -990,30 +960,27 @@ impl SlotBankArrays {
 
     // There are intentionally no `coordinates` / `set_coordinates` /
     // `network_id` accessors here (closed-core boundary) — read
-    // them via `factory_drone::SegmentStationSpatialIndex` instead.
-    // Likewise the reservoir accessors
-    // (`available_drones_for_mode` /
-    // `in_flight_drones_for_mode`) and mutators
-    // (`set_drone_count` / `dispatch_drone[_for_mode]` /
-    // `return_drone[_for_mode]`) live on
-    // `factory_drone::SegmentStationSpatialIndex`.
+    // them via the consumer crate's per-segment spatial index instead.
+    // Likewise the reservoir accessors (per-mode available / in-flight
+    // reads) and mutators (set-count / dispatch / return) live on
+    // the consumer crate's per-segment spatial index.
     // The reservoir is consumer-domain; only the spatial
-    // scheduler touches it. The per-station trip-energy link
+    // scheduler touches it. The per-bank trip-energy link
     // (`power_source_*`, GH #191) lives there too.
 
-    /// Returns the global station ID.
+    /// Returns the global slot-bank ID.
     #[inline]
     pub fn global_id(&self, id: SlotBankId) -> Option<SlotBankRef> {
         self.global_ids.get(id.idx()).copied()
     }
 
-    /// Returns a reference to the station config.
+    /// Returns a reference to the bank config.
     pub fn config(&self, id: SlotBankId) -> Option<&SlotBankConfig> {
         self.configs.get(id.idx())
     }
 
     /// Returns one slot's currently-configured `item_type`, or `None` if
-    /// the station/slot is out of range or the slot has no item type.
+    /// the bank/slot is out of range or the slot has no item type.
     ///
     /// The flight pipeline uses this to validate that an in-flight pickup
     /// still matches the slot's configuration: the queued `PortWithdraw`
@@ -1029,9 +996,9 @@ impl SlotBankArrays {
             .and_then(|slot_cfg| slot_cfg.item_type)
     }
 
-    /// Sets the `item_type` on one slot of a station.
+    /// Sets the `item_type` on one slot of a bank.
     ///
-    /// Returns the previous `Option<ItemType>`, or `None` if the station or
+    /// Returns the previous `Option<ItemType>`, or `None` if the bank or
     /// slot id is out of range. The connected belt buffers' filters are NOT
     /// touched here — the segment-level mutation that wraps this call is
     /// responsible for rebuilding filters via the connection-buffer pool.
@@ -1040,7 +1007,7 @@ impl SlotBankArrays {
     /// scheduled mutation API (`SetSlotItemType` through the wire /
     /// scheduled commit path), which the core op-gate forces to be
     /// scheduled-only (`Direct` retypes are rejected). A mid-flight supplier
-    /// retype is made safe by the withdraw-bounce backstop (the drone
+    /// retype is made safe by the withdraw-bounce backstop (the consumer-side
     /// reconfiguration lock that formerly drained in-flight withdraws was
     /// removed). Bypassing the op-gate with this raw setter would
     /// reopen the 0-lead race.
@@ -1057,15 +1024,15 @@ impl SlotBankArrays {
         Some(prev)
     }
 
-    /// Sets the `SlotMode` on one slot of a station.
+    /// Sets the `SlotMode` on one slot of a bank.
     ///
-    /// Returns the previous mode, or `None` if the station or slot id is
+    /// Returns the previous mode, or `None` if the bank or slot id is
     /// out of range.
     ///
     /// `pub(crate)`: see [`Self::set_slot_item_type`] — slot retypes
     /// must go through the scheduled mutation API (the core op-gate forces
     /// scheduled-only; mid-flight safety is the withdraw-bounce backstop,
-    /// not a drone lock drain).
+    /// not a consumer lock drain).
     pub(crate) fn set_slot_mode(
         &mut self,
         id: SlotBankId,
@@ -1079,10 +1046,10 @@ impl SlotBankArrays {
         Some(prev)
     }
 
-    /// Replaces the station's `slot_limit_config_id`. Affects every slot
-    /// (the field is one-per-station, not one-per-slot).
+    /// Replaces the bank's `slot_limit_config_id`. Affects every slot
+    /// (the field is one-per-bank, not one-per-slot).
     ///
-    /// Returns the previous id, or `None` if the station id is out of
+    /// Returns the previous id, or `None` if the bank id is out of
     /// range. The connected belt buffers' stored config_ids are NOT
     /// touched here — the segment-level mutation that wraps this call is
     /// responsible for updating each buffer via
@@ -1098,29 +1065,29 @@ impl SlotBankArrays {
         Some(prev)
     }
 
-    /// Returns the per-station slot slice for direct access.
+    /// Returns the per-bank slot slice for direct access.
     #[inline]
     pub fn slot_states(&self) -> &[SlotBank] {
         &self.slot_states
     }
 
-    /// Returns the per-station slot slice for direct mutable access.
+    /// Returns the per-bank slot slice for direct mutable access.
     #[inline]
     pub fn slot_states_mut(&mut self) -> &mut [SlotBank] {
         &mut self.slot_states
     }
 
-    /// Returns a reference to the `SlotBank` for one station, or
-    /// `None` if the station index is out of range.
+    /// Returns a reference to the `SlotBank` for one bank, or
+    /// `None` if the bank index is out of range.
     #[inline]
     pub fn slot_bank(&self, slot_bank_id: SlotBankId) -> Option<&SlotBank> {
         self.slot_states.get(slot_bank_id.idx())
     }
 
-    /// Convenience: item count for a station slot by raw `usize` indices.
+    /// Convenience: item count for a bank slot by raw `usize` indices.
     ///
     /// Returns `None` if either index is out of range. Callers holding
-    /// typed `StationId` / `SlotId` values should prefer
+    /// typed `SlotBankId` / `SlotId` values should prefer
     /// [`Self::slot_bank`] followed by the per-slot accessors on
     /// `SlotBank`.
     #[inline]
@@ -1130,7 +1097,7 @@ impl SlotBankArrays {
             .and_then(|slots| slots.item_count(slot_idx))
     }
 
-    /// Convenience: reserved incoming for a station slot by raw indices.
+    /// Convenience: reserved incoming for a bank slot by raw indices.
     #[inline]
     pub fn slot_state_reserved_incoming(
         &self,
@@ -1142,7 +1109,7 @@ impl SlotBankArrays {
             .and_then(|slots| slots.reserved_incoming(slot_idx))
     }
 
-    /// Convenience: reserved outgoing for a station slot by raw indices.
+    /// Convenience: reserved outgoing for a bank slot by raw indices.
     #[inline]
     pub fn slot_state_reserved_outgoing(
         &self,
@@ -1154,14 +1121,14 @@ impl SlotBankArrays {
             .and_then(|slots| slots.reserved_outgoing(slot_idx))
     }
 
-    /// Returns a mutable reference to the `SlotBank` for one station,
-    /// or `None` if the station index is out of range.
+    /// Returns a mutable reference to the `SlotBank` for one bank,
+    /// or `None` if the bank index is out of range.
     #[inline]
     pub fn slot_bank_mut(&mut self, slot_bank_id: SlotBankId) -> Option<&mut SlotBank> {
         self.slot_states.get_mut(slot_bank_id.idx())
     }
 
-    /// Adds items to a station slot.
+    /// Adds items to a bank slot.
     ///
     /// Sets the `became_non_empty` transition flag when the slot's
     /// **available-to-supply** count (`item_count - reserved_outgoing`) rises
@@ -1171,7 +1138,7 @@ impl SlotBankArrays {
     /// `fill_output_buffers_into` exposes). For an unreserved slot
     /// (`reserved_outgoing == 0`) `available == item_count`, so this matches
     /// a raw-emptiness check; it diverges only for a
-    /// drone-supplier slot whose cargo is committed to a flight — this is the
+    /// supplier slot whose cargo is committed to a flight — this is the
     /// ADD-side half of the belt-wake pairing (the cancel-release half is
     /// `SpatialSim::cancel` → `Segment::wake_supply_slot_output_belts`).
     pub fn add_items(&mut self, slot_bank_id: SlotBankId, slot_id: SlotId, quantity: u16) {
@@ -1187,7 +1154,7 @@ impl SlotBankArrays {
         }
     }
 
-    /// Removes items from a station slot (for pickup by drones).
+    /// Removes items from a bank slot (for pickup by a transport agent).
     /// Also clears the corresponding outgoing reservation.
     /// Sets the `became_non_full` transition flag if the slot was at capacity.
     pub fn remove_items(&mut self, slot_bank_id: SlotBankId, slot_id: SlotId, quantity: u16) {
@@ -1215,7 +1182,7 @@ impl SlotBankArrays {
     /// withdraw is skipped (it would otherwise drain the slot's new stock),
     /// but the flight's `reserved_outgoing` claim must still be freed.
     /// `available_to_supply` rises by `quantity`; `item_count` is untouched.
-    /// A nonexistent station/slot is a silent no-op.
+    /// A nonexistent bank/slot is a silent no-op.
     pub fn release_outgoing_reservation(
         &mut self,
         slot_bank_id: SlotBankId,
@@ -1228,18 +1195,18 @@ impl SlotBankArrays {
     }
 
     /// Removes up to `quantity` **unreserved** items for an external
-    /// (non-drone) mutation. Clamps the removal against
+    /// (non-transport) mutation. Clamps the removal against
     /// `available_to_supply` (= `item_count - reserved_outgoing`) so cargo
-    /// a drone has already committed to is never drained, and removes raw
+    /// a flight has already committed to is never drained, and removes raw
     /// items WITHOUT clearing the outgoing reservation. Contrast
-    /// [`Self::remove_items`], the drone-pickup path that fulfils AND
+    /// [`Self::remove_items`], the trip-pickup path that fulfils AND
     /// clears the reservation. Sets the `became_non_full` transition flag
     /// if the slot dropped below capacity (so input belts wake on the
     /// opened space). Returns the actual amount removed.
     ///
     /// Demand slots usually carry no outgoing reservation (so the clamp
     /// equals the raw count), but not always: a construction depot's
-    /// material station reserves its **demand** slots outgoing for the
+    /// material bank reserves its **demand** slots outgoing for the
     /// one-boundary reserve→pickup window of each dispatched build kit
     /// (GH #192 P1b) — and on the cancel/deposit-back path that
     /// reservation is boundary-visible. The clamp is what keeps a
@@ -1274,13 +1241,12 @@ impl SlotBankArrays {
         }
     }
 
-    // There is intentionally no `awake_stations()` accessor here
+    // There is intentionally no awake-banks accessor here
     // (closed-core boundary): `is_awake` lives on
-    // `factory_drone::SegmentStationSpatialIndex`, and the one
-    // station-iterating consumer
-    // (`factory_drone::segment_spatial_state::generate_demand_requests`)
-    // iterates via `0..station_arrays().len()` with an explicit
-    // `is_valid` skip + `spatial.station_index.is_awake(id)` check.
+    // the consumer crate's per-segment spatial index, and the one
+    // bank-iterating consumer (the spatial demand-request generator)
+    // iterates via `0..len()` with an explicit
+    // `is_valid` skip + an awake check on the spatial index.
 
     // -------------------------------------------------------------------------
     // Buffer Topology
@@ -1293,7 +1259,7 @@ impl SlotBankArrays {
         }
     }
 
-    /// Registers an input buffer ID for a station slot.
+    /// Registers an input buffer ID for a bank slot.
     pub fn add_slot_input_buffer(
         &mut self,
         slot_bank_id: SlotBankId,
@@ -1308,7 +1274,7 @@ impl SlotBankArrays {
         }
     }
 
-    /// Registers an output buffer ID for a station slot.
+    /// Registers an output buffer ID for a bank slot.
     pub fn add_slot_output_buffer(
         &mut self,
         slot_bank_id: SlotBankId,
@@ -1327,7 +1293,7 @@ impl SlotBankArrays {
     // Belt Buffer Transfer
     // -------------------------------------------------------------------------
 
-    /// Drains items from input connection buffers into the station slot's item_count.
+    /// Drains items from input connection buffers into the bank slot's item_count.
     ///
     /// For each input buffer connected to this slot, pulls items up to remaining capacity.
     /// Sets the `became_non_empty` transition flag when available-to-supply
@@ -1348,10 +1314,10 @@ impl SlotBankArrays {
         Self::drain_input_buffers_into(slots, sl, capacity, buffers);
     }
 
-    /// Fills output connection buffers from the station slot's item_count.
+    /// Fills output connection buffers from the bank slot's item_count.
     ///
     /// For each output buffer connected to this slot, pushes items from the slot.
-    /// Does NOT clear outgoing reservations (belt-driven removal, not drone pickup).
+    /// Does NOT clear outgoing reservations (belt-driven removal, not a trip pickup).
     /// Sets the `became_non_full` transition flag if the slot was at capacity and items left.
     pub fn fill_output_buffers(
         &mut self,
@@ -1371,9 +1337,9 @@ impl SlotBankArrays {
         Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers, slot_limit_config);
     }
 
-    /// Combined drain + fill for one station slot in a single `SlotBank`
+    /// Combined drain + fill for one bank slot in a single `SlotBank`
     /// lookup. The segment-level per-slot execution loop calls this so the
-    /// per-station indirection is paid once per slot instead of twice
+    /// per-bank indirection is paid once per slot instead of twice
     /// (once for drain, once for fill).
     pub fn execute_slot_transfer(
         &mut self,
@@ -1422,7 +1388,7 @@ impl SlotBankArrays {
                     // Wake the output belt when AVAILABLE-to-supply
                     // (`item_count - reserved_outgoing`) rises 0 → positive,
                     // not raw `item_count`. A belt only pulls unreserved cargo;
-                    // for a drone-supplier slot whose items are committed to a
+                    // for a supplier slot whose items are committed to a
                     // flight, raw `item_count` is already nonzero — a raw-count
                     // check would miss the wake and strand the freshly-drained
                     // surplus. Unreserved slots (`reserved_outgoing == 0`)
@@ -1450,7 +1416,7 @@ impl SlotBankArrays {
         for i in 0..buffer_count {
             // Push only UNRESERVED items. `available_to_supply =
             // item_count - reserved_outgoing` — a belt must not drain cargo
-            // a drone flight has committed to (over-delivery).
+            // a flight has committed to (over-delivery).
             // `reserved_outgoing == 0` (the common / no-flight
             // case) ⇒ this equals the raw `item_count`. The
             // `was_full` / `became_non_full` checks below intentionally
@@ -1489,8 +1455,8 @@ impl SlotBankArrays {
     /// The canonical length is `generations.len()` (matches `len()`).
     /// The spatial-side columns (`is_awake` / `wake_at_tick` / the 4
     /// reservoir columns) and the conservation invariant
-    /// `available + in_flight == drone_count` are checked by
-    /// `factory_drone::SegmentStationSpatialIndex::sanity_check_against_is_alive`
+    /// `available + in_flight == agent_count` are checked by
+    /// the spatial-side `sanity_check_against_is_alive`
     /// (called from `SpatialSim::sanity_check` post-segment).
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
@@ -1502,10 +1468,10 @@ impl SlotBankArrays {
         // Tombstone invariants: generations length, bitmap capacity, free_list.
         self.sanity_check_tombstone_invariants(len);
 
-        // Per-station slot state sanity. Only check live slots —
+        // Per-bank slot state sanity. Only check live slots —
         // tombstoned slots' parallel rows are stale.
         for i in self.is_alive.iter_set_bits() {
-            // Live station's slot_states slot count must match the config's slot count.
+            // Live bank's slot_states slot count must match the config's slot count.
             debug_assert_eq!(
                 self.slot_states[i].slot_count(),
                 self.configs[i].slots.len(),
@@ -1573,8 +1539,8 @@ mod tests {
 
     #[test]
     fn slot_bank_default_reserve_returns_false() {
-        // Tombstoned stations hold a `SlotBank::default()` (zero-slot).
-        // Every reservation on such a station must return false so callers
+        // Tombstoned banks hold a `SlotBank::default()` (zero-slot).
+        // Every reservation on such a bank must return false so callers
         // know the capacity reservation did not land.
         let mut slots = SlotBank::default();
         assert!(!slots.reserve_incoming(0, 5));
@@ -1678,10 +1644,10 @@ mod tests {
     use super::super::config::SlotConfig;
     use factory_types::{SegmentId, SlotLimitConfigId};
 
-    /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots.
-    /// No drone-count parameter — drone-count config
-    /// lives on `factory_drone::SegmentStationSpatialIndex`. Tests that need
-    /// drone-count semantics live alongside the spatial-side methods.
+    /// Helper: creates a simple SlotBankConfig with `slot_count` unconfigured slots.
+    /// No agent-count parameter — agent-count config
+    /// lives on the consumer crate's per-segment spatial index. Tests that need
+    /// agent-count semantics live alongside the spatial-side methods.
     fn simple_config(slot_count: usize) -> SlotBankConfig {
         let slots: Vec<SlotConfig> = (0..slot_count)
             .map(|_| SlotConfig::unconfigured(100))
@@ -1695,9 +1661,9 @@ mod tests {
 
     // ---- add() initializes all fields correctly ----
 
-    // Wake-state and drone-reservoir initialization/dispatch/return/
-    // drone-count tests live with the columns they exercise in
-    // `crates/factory-drone/src/segment_station_spatial_index.rs`.
+    // Wake-state and transport-agent-reservoir initialization/dispatch/
+    // return/agent-count tests live with the columns they exercise in
+    // the consumer crate's per-segment spatial index module.
     // What lives here: tests that exercise the substrate-only
     // state (slot_states / configs).
 
@@ -1706,7 +1672,7 @@ mod tests {
         let mut arrays = SlotBankArrays::new();
         let id = arrays.add(test_segment_id(), simple_config(3));
 
-        // Slot states should have 3 slots for this station, all zero.
+        // Slot states should have 3 slots for this bank, all zero.
         let slots = arrays.slot_bank(id).expect("bank slots exist");
         assert_eq!(slots.slot_count(), 3);
         assert_eq!(slots.item_count(0), Some(0));

@@ -167,7 +167,7 @@ pub enum SinkEndpoint<'a> {
     Disconnected,
     /// Output goes to a router input (single-stack passthrough, no config needed).
     StackBuffer(&'a mut InputStackBuffer),
-    /// Output goes to a factory/station input buffer (config-aware slot limits).
+    /// Output goes to a factory/slot input buffer (config-aware slot limits).
     ItemBuffer {
         buffer: &'a mut InputItemBuffer,
         config: &'a SlotLimitConfig,

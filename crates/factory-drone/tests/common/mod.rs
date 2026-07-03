@@ -19,11 +19,11 @@
 mod belt_checker;
 pub use belt_checker::*;
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
     SlotLimitConfigRegistry, Storage, StorageMode,
 };
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::graph::{

@@ -1,6 +1,6 @@
 //! Station observation caching for efficient rendering.
 //!
-//! Mirrors the [`StationInfo`](factory_core::drone::StationInfo) read surface
+//! Mirrors the [`StationInfo`](factory_drone::StationInfo) read surface
 //! exposed by `WorldRef::station_info` so renderers can access station state
 //! through `RenderView` without holding `&Universe`. Discrete state — no
 //! sub-tick interpolation; each entry is a snapshot at its `sync_tick`.
@@ -11,11 +11,12 @@
 //! for every observed station. Observation gates sync — unobserved stations
 //! incur zero memory and zero per-tick cost.
 
-use factory_core::drone::config::SlotBankConfig;
-use factory_core::drone::{SlotInfo, StationInfo};
 use factory_core::logistics::SlotLimitConfigRegistry;
+use factory_core::port::SlotInfo;
+use factory_core::port::config::SlotBankConfig;
 use factory_core::world::segment::Segment;
 use factory_drone::SegmentSpatialState;
+use factory_drone::StationInfo;
 use factory_spatial::GlobalPosition;
 use factory_types::{DroneNetworkId, SlotBankId, Ticks};
 

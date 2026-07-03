@@ -26,8 +26,8 @@ mod cascade_remap_drone_tests {
     /// observe the post-add state in wire order within a single batch.
     #[test]
     fn wire_slot_item_ops_round_trip_emit_op_results() {
-        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
+        use factory_core::port::{SlotBankConfig, SlotConfig};
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{OpResult, SlotBankSpec};
         use factory_core::world::{SlotBankIdRef, Universe};
@@ -131,8 +131,8 @@ mod cascade_remap_drone_tests {
     /// the station-ref validation arm).
     #[test]
     fn wire_slot_item_ops_stale_ref_validates() {
-        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
+        use factory_core::port::{SlotBankConfig, SlotConfig};
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::SlotBankSpec;
         use factory_core::world::{SlotBankIdRef, Universe};

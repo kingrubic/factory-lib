@@ -10,9 +10,9 @@
 
 use std::borrow::Cow;
 
-use factory_core::drone::StationInfo;
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
+use factory_drone::StationInfo;
 use factory_types::{
     FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, SlotBankId, StorageId, WorldId,
 };

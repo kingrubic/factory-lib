@@ -9,20 +9,17 @@
 //! cache layer via the bitmap-driven sync wired through `ListenHost::tick`.
 
 use factory_client::SlotLimitConfig;
-use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+use factory_client::factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::utils::TombstonedArrays;
-use factory_client::factory_core::world::{
-    FactorySpec,
-    mutation::{DroneCountChange, SlotBankSpec},
-    segment::Segment,
-};
+use factory_client::factory_core::world::{FactorySpec, mutation::SlotBankSpec, segment::Segment};
 use factory_client::factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_client::factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerRole, SlotBankId, SlotLimitConfigId, TransportMode,
     WorldId,
 };
+use factory_drone::DroneCountChange;
 use factory_drone::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};

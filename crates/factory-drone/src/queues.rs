@@ -7,7 +7,7 @@
 //!
 //! Only the segment → network direction lives here; there are no
 //! per-kind incoming queues — flight events are applied
-//! through [`factory_core::drone::SegmentPortState`]'s tick-keyed apply
+//! through [`factory_core::port::SegmentPortState`]'s tick-keyed apply
 //! queue populated from [`crate::messages::FlightInfo`]
 //! broadcasts. Cancellations apply through the
 //! [`crate::SpatialSim::queue_cancel`] queue at the stamped

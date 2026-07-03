@@ -59,7 +59,6 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
-use crate::drone::{CorePort, PortObservable, SlotBankConfig, SlotMode, StructuralEvent};
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidNodeError,
     FluidNodeRemovalResult, PassiveFluidSourceError,
@@ -69,6 +68,7 @@ use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, ReassignResult, RouterPort,
     RouterPortKind, RouterPortSlot, SlotLimitConfigRegistry, Stack, Storage, StorageMode,
 };
+use crate::port::{CorePort, PortObservable, SlotBankConfig, SlotMode, StructuralEvent};
 use crate::production::factory::{
     DisplacedFluid, DisplacedStack, FactoryBufferConfig, FactoryBufferPort,
 };
@@ -172,7 +172,7 @@ pending_id!(
 );
 
 pending_id!(
-    /// Pending station ID for a station that will be created on commit.
+    /// Pending slot-bank ID for a slot bank that will be created on commit.
     ///
     /// See [`PendingFactoryId`] for sizing rationale.
     PendingSlotBankId
@@ -251,7 +251,7 @@ pending_id!(
 ///
 ///   **Removal ops accept `External` only.** The eight Remove* variants
 ///   in [`super::wire_ops::SegmentOp`] — `RemoveFactory`,
-///   `RemoveStorage`, `RemoveRouter`, `RemoveStation`, `RemoveBelt`,
+///   `RemoveStorage`, `RemoveRouter`, `RemoveSlotBank`, `RemoveBelt`,
 ///   `RemoveFluidNode`, `RemoveTank`, `RemovePassiveFluidSource` —
 ///   target real entities. Cross-batch refs to pending actions belong
 ///   to cancellation (the `CancelScheduledMutation` wire op), not
@@ -374,7 +374,7 @@ id_ref!(
 );
 
 id_ref!(
-    /// Reference to a station: either an existing one, or a station being added
+    /// Reference to a slot bank: either an existing one, or a slot bank being added
     /// earlier in the same mutation batch.
     SlotBankIdRef, SlotBankId, PendingSlotBankId, SlotBankGeneration
 );
@@ -481,7 +481,7 @@ macro_rules! builder_ref {
             /// Resolve against the position-indexed `added_*` slots
             /// populated by `commit()`. See the `id_ref!`-generated
             /// `resolve` for slot semantics. Generic over the slot's
-            /// generation type — factory/storage/station columns carry a
+            /// generation type — factory/storage/slot-bank columns carry a
             /// typed `*Generation`; the rest stay `u16`.
             pub fn resolve<G>(&self, slots: &[Option<($id, G)>]) -> Option<$id> {
                 match self {
@@ -509,7 +509,7 @@ builder_ref!(
 );
 
 builder_ref!(
-    /// Builder-side reference to a station. Paired with [`SlotBankIdRef`] on the wire.
+    /// Builder-side reference to a slot bank. Paired with [`SlotBankIdRef`] on the wire.
     BuilderSlotBankRef, SlotBankIdRef, SlotBankId, PendingSlotBankId
 );
 
@@ -545,7 +545,7 @@ builder_ref!(
 // Connection Target Types
 // =============================================================================
 
-/// Wire-facing reference to a buffered node (factory, storage, station slot).
+/// Wire-facing reference to a buffered node (factory, storage, slot).
 ///
 /// The three `Existing*` variants carry a claimed `generation` that
 /// [`super::wire_ops::validate_wire_ops`] checks against the server's
@@ -565,7 +565,7 @@ pub enum BufferedNodeRef {
         id: StorageId,
         generation: StorageGeneration,
     },
-    /// An existing station slot in the segment.
+    /// An existing slot in the segment.
     ExistingPort {
         id: SlotBankId,
         slot: SlotId,
@@ -575,7 +575,7 @@ pub enum BufferedNodeRef {
     PendingFactory(PendingFactoryId),
     /// A storage container that will be created by this mutation.
     PendingStorage(PendingStorageId),
-    /// A station slot on a station that will be created by this mutation.
+    /// A slot on a slot bank that will be created by this mutation.
     PendingPort(PendingSlotBankId, SlotId),
     /// A factory created by an earlier scheduled batch (cross-batch
     /// ref). Apply-time resolver rewrites this into `ExistingFactory
@@ -589,7 +589,7 @@ pub enum BufferedNodeRef {
         handle: ScheduledMutationHandle,
         op_index: u16,
     },
-    /// A station slot on a station created by an earlier scheduled batch.
+    /// A slot on a slot bank created by an earlier scheduled batch.
     ScheduledPort {
         handle: ScheduledMutationHandle,
         op_index: u16,
@@ -633,7 +633,7 @@ impl From<PendingStorageId> for BufferedNodeRef {
 /// Connection target specifying both the node and connection-type-specific information.
 ///
 /// Both variants select a pre-allocated buffer:
-/// - **Buffered**: Factory, storage, and station slot connections select a buffer by index.
+/// - **Buffered**: Factory, storage, and slot connections select a buffer by index.
 /// - **Router**: Router connections specify the port kind (priority vs round-robin);
 ///   the direction (input/output) is determined by context. Ports are assigned
 ///   sequentially during commit for pending routers.
@@ -725,7 +725,7 @@ impl ConnectionTarget {
         }
     }
 
-    /// Create a wire connection target for an existing station slot.
+    /// Create a wire connection target for an existing slot.
     /// Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn port(id: SlotBankId, slot: SlotId) -> Self {
         ConnectionTarget::Buffered {
@@ -738,7 +738,7 @@ impl ConnectionTarget {
         }
     }
 
-    /// Create a connection target for a pending station slot.
+    /// Create a connection target for a pending slot.
     pub fn pending_port(id: PendingSlotBankId, slot: SlotId) -> Self {
         ConnectionTarget::Buffered {
             node: BufferedNodeRef::PendingPort(id, slot),
@@ -761,7 +761,7 @@ impl ConnectionTarget {
 
 /// Specification for a pending edge (belt connection) between any two endpoints.
 ///
-/// Each endpoint can be connected to a buffered node (factory, storage, station slot),
+/// Each endpoint can be connected to a buffered node (factory, storage, slot),
 /// a router port, or left dangling (unconnected). Router ports are assigned
 /// sequentially within each `(router_id, port_kind, direction)` group during commit.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -834,12 +834,12 @@ impl BeltEndpointRef {
         ))
     }
 
-    /// Creates a connected endpoint targeting an existing station slot.
+    /// Creates a connected endpoint targeting an existing slot.
     pub fn port(id: SlotBankId, slot: SlotId) -> Self {
         Self::Connected(ConnectionTarget::port(id, slot))
     }
 
-    /// Creates a connected endpoint targeting a pending station slot.
+    /// Creates a connected endpoint targeting a pending slot.
     pub fn pending_port(id: PendingSlotBankId, slot: SlotId) -> Self {
         Self::Connected(ConnectionTarget::pending_port(id, slot))
     }
@@ -858,7 +858,7 @@ impl BeltEndpointRef {
 // Only the builder variants appear in the internal IR. The wire types
 // continue to own the rkyv derives and serve as the wire format.
 
-/// Builder-side reference to a buffered node (factory, storage, station slot).
+/// Builder-side reference to a buffered node (factory, storage, slot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuilderBufferedNodeRef {
     ExistingFactory(FactoryId),
@@ -1155,10 +1155,10 @@ pub enum MutationError {
     BeltEndNotDangling { belt: BeltId, end: BeltEnd },
     /// Belt end is already dangling (cannot disconnect an already-dangling end).
     BeltEndAlreadyDangling { belt: BeltId, end: BeltEnd },
-    /// Referenced station slot was not found.
+    /// Referenced slot was not found.
     SlotNotFound { bank: SlotBankId, slot: SlotId },
-    /// Referenced station was not found (defensive — the commit pipeline
-    /// already silent-skips ops on tombstoned stations, so this only
+    /// Referenced slot bank was not found (defensive — the commit pipeline
+    /// already silent-skips ops on tombstoned slot banks, so this only
     /// surfaces if internal SoA state diverges).
     SlotBankNotFound(SlotBankId),
     /// Reconnection would create a forbidden router-to-router edge.
@@ -1195,7 +1195,7 @@ pub enum MutationError {
     /// generic error and rely on context to convey the cascade. New code
     /// is preferring this clearer shape.
     FluidTankDependencyFailed { pending: PendingFluidTankId },
-    /// A station-slot retype (item-type or mode change) was
+    /// A slot retype (item-type or mode change) was
     /// submitted on the `Direct` (0-lead) commit path. Slot retypes MUST be
     /// scheduled so they get a reconfiguration lock plus
     /// lead time before the slot's config changes — a 0-lead retype races
@@ -1299,7 +1299,7 @@ impl std::fmt::Display for MutationError {
                 write!(
                     f,
                     "SlotBank {:?} slot {:?} retype rejected: slot reconfiguration must be \
-                     scheduled (drone reconfiguration lock + lead time), not applied directly",
+                     scheduled (reconfiguration lock + lead time), not applied directly",
                     bank, slot
                 )
             }
@@ -1316,7 +1316,7 @@ impl std::error::Error for MutationError {}
 /// In-process commit-path classifier the universal commit choke point
 /// ([`SegmentMutationBatch::commit_inner`]) consults to gate slot-retype ops.
 ///
-/// Station-slot retypes (item-type / mode) MUST be applied through the
+/// Slot retypes (item-type / mode) MUST be applied through the
 /// scheduled-mutation pipeline so they get a
 /// reconfiguration lock and lead time before the slot's config changes;
 /// a 0-lead `Direct` retype races in-flight withdraws and orphans the paired
@@ -1338,7 +1338,7 @@ pub(crate) enum ApplyContext {
     Direct,
     /// The scheduled-apply path (set only by the wire executor via the
     /// `*_scheduled` entry points). Slot-retype ops apply normally — the
-    /// drone reconfiguration lock has already drained in-flight withdraws.
+    /// reconfiguration lock has already drained in-flight withdraws.
     Scheduled,
 }
 
@@ -1357,7 +1357,7 @@ pub struct ItemLossReport {
     pub factory_buffers: Vec<(FactoryId, Vec<Stack>)>,
     /// Items lost from router connection buffers (e.g. when disconnecting a belt from a router).
     pub router_buffers: Vec<(RouterId, Stack)>,
-    /// Items lost from removed station slots. Each slot's item count is
+    /// Items lost from removed slots. Each slot's item count is
     /// paired with its configured item type to form a `Stack`; slots with
     /// `item_type: None` or `item_count: 0` are skipped.
     pub slots: Vec<(SlotBankId, Vec<Stack>)>,
@@ -1559,8 +1559,8 @@ pub struct CommitResult {
     pub added_routers: Vec<Option<(RouterId, u16)>>,
     /// Per-position results for queued `AddEdge` ops.
     pub added_belts: Vec<Option<(BeltId, u16)>>,
-    /// Per-position results for queued `AddStation` ops. The generation is
-    /// the typed `StationGeneration` captured at allocation; lowered to
+    /// Per-position results for queued `AddSlotBank` ops. The generation is
+    /// the typed `SlotBankGeneration` captured at allocation; lowered to
     /// `u16` at the wire boundary.
     pub added_slot_banks: Vec<Option<(SlotBankId, SlotBankGeneration)>>,
     /// Per-position results for queued `AddPowerBuffer` ops (GH #191). See
@@ -1624,7 +1624,7 @@ pub struct CommitResult {
     /// Belts removed during this mutation (including cascade removals from
     /// factory/storage/router removal).
     pub removed_belts: Vec<BeltId>,
-    /// Stations removed during this mutation (including cascade removals).
+    /// Slot banks removed during this mutation (including cascade removals).
     pub removed_slot_banks: Vec<SlotBankId>,
     /// Commit-time wake channel. PortObservables
     /// pushed by the per-op apply helpers (`apply_slot_add_items`,
@@ -1632,9 +1632,8 @@ pub struct CommitResult {
     /// One push per apply call, unconditional.
     ///
     /// **Drain**: `factory_drone::SpatialSim::commit_segment_batch_paired`
-    /// drains this Vec after its add-mirror loop and applies
-    /// `spatial.station_index.wake(obs.port.port.station)` per
-    /// observable.
+    /// drains this Vec after its add-mirror loop and wakes the consumer's
+    /// spatial index at each observable's port bank.
     ///
     /// **Bare-caller behavior**: bare `Universe::commit_segment_batch` /
     /// `SegmentMutation::commit_default` (test-only, spatial-less)
@@ -1651,36 +1650,36 @@ pub struct CommitResult {
     /// `run_closed_tick_core_wave`, drained in `SpatialSim::post_core`).
     /// Same observable type, two different ownership/drain regimes.
     pub port_observables: Vec<PortObservable>,
-    /// Generic [`StructuralEvent::PortRemoved`] events for stations
+    /// Generic [`StructuralEvent::PortRemoved`] events for slot banks
     /// tombstoned by this mutation. The caller —
     /// `SpatialSim::commit_segment_batch_paired`'s tail drain via
     /// `Universe::drain_structural_log` — performs, per entry and in
     /// this order, the demander-side `pending_requests` clear then the
-    /// universe-level `cleanup_drone_network_for_removed_station`
+    /// universe-level cleanup of the consumer's network
     /// (purging pending demands / dispatches / supplier-cache rows /
-    /// in-flight drones referencing the tombstoned station). The
-    /// `network_id` is joined spatial-side at consume time from
-    /// `SegmentStationSpatialIndex::network_id` (`on_removed` is a no-op
+    /// in-flight transport agents referencing the tombstoned bank). The
+    /// `network_id` is joined spatial-side at consume time from the
+    /// consumer's spatial-index `network_id` column (`on_removed` is a no-op
     /// so the column-mirror leaves the stale-but-correct value at the
-    /// just-tombstoned slot). See `crates/factory-drone/src/network.rs`'s
-    /// `cleanup_for_removed_station` for the cleanup contract.
+    /// just-tombstoned slot). See the consumer crate's network-cleanup
+    /// routine for the cleanup contract.
     ///
     /// Carrier-clean: the events carry no `network_id` — the consume
     /// runs per-commit (at the tail of `commit_segment_batch_paired`),
     /// so the spatial-side lookup happens before any subsequent commit
     /// can reuse the slot.
     pub structural_removals: Vec<StructuralEvent>,
-    /// Station slots whose supply-relevant config changed in this batch
-    /// — one `(station, slot)` per `SetItemType` that actually changed
+    /// Slots whose supply-relevant config changed in this batch
+    /// — one `(bank, slot)` per `SetItemType` that actually changed
     /// the item type and per `SetMode` that actually changed the mode.
     ///
     /// **Drain**: `factory_drone::SpatialSim::commit_segment_batch_paired`
     /// reads this (from the normalized `Ok` / `Err.partial_result`) and
     /// scrubs the slot's now-stale supplier advertisement from every
-    /// drone-network cache, every per-segment demand-gen cache, and the
+    /// consumer-network cache, every per-segment demand-gen cache, and the
     /// committed segment's capacity carriers (the config-change
     /// invalidation rule). Carries no item type: the old item key is
-    /// gone post-rewrite, and a `(station, slot)` retain drops the stale
+    /// gone post-rewrite, and a `(bank, slot)` retain drops the stale
     /// row whatever its old item was.
     ///
     /// **Channel choice**: rides `CommitResult` rather than the
@@ -1769,7 +1768,7 @@ impl CommitResult {
         lookup_id(&self.added_belts, pending.0)
     }
 
-    /// Looks up the allocated station ID for a pending ID.
+    /// Looks up the allocated slot-bank ID for a pending ID.
     pub fn slot_bank(&self, pending: PendingSlotBankId) -> Option<SlotBankId> {
         lookup_id(&self.added_slot_banks, pending.0)
     }
@@ -2058,61 +2057,60 @@ pub struct RouterSpec {
     pub rr_output_count: usize,
 }
 
-/// Specification for creating a new station via the mutation API.
+/// Specification for creating a new slot bank via the mutation API.
 ///
-/// Wraps `StationConfig` with placement and network information.
-/// Belt connections to station slots can reference the pending station
-/// via `BeltEndpointRef::pending_port`.
+/// Wraps `SlotBankConfig` with placement and consumer-network
+/// information. Belt connections to a bank's slots can reference the
+/// pending bank via `BeltEndpointRef::pending_port`.
 ///
-/// The drone-count slice
-/// (`local_drones` / `global_drones`) lives here as top-level fields
-/// — `StationConfig` (substrate-only) does not carry them. Same
-/// precedent as `coordinates` / `network_id`:
-/// they ride on `StationSpec` so the wire `AddStation` op carries the
-/// data, but the storage column lives on
-/// `factory_drone::SegmentStationSpatialIndex`. The paired commit API
-/// (`SpatialSim::commit_segment_batch_paired`) pre-extracts the
-/// drone-count fields into its `add_seeds` before driving core's commit.
+/// The consumer transport slice (`local_drones` / `global_drones`)
+/// lives here as top-level fields — `SlotBankConfig` (substrate-only)
+/// does not carry them. Same precedent as `coordinates` / `network_id`:
+/// they ride on `SlotBankSpec` so the wire `AddSlotBank` op carries the
+/// data, but the storage column lives on the consumer's spatial index.
+/// The paired commit API (`SpatialSim::commit_segment_batch_paired`)
+/// pre-extracts these consumer fields into its `add_seeds` before
+/// driving core's commit.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotBankSpec {
-    /// Station configuration (slots, slot-limit-config-id). No energy
+    /// Slot-bank configuration (slots, slot-limit-config-id). No energy
     /// fields (GH #191): trip energy is a segment `PowerBufferArrays`
     /// row the embedder composes (`AddPowerBuffer` + world-tier attach)
-    /// and links via the spatial `SetStationPowerSource` op.
+    /// and links via the spatial power-source op.
     pub config: SlotBankConfig,
-    /// 2D coordinates for distance-based drone matching.
+    /// 2D coordinates for distance-based matching.
     pub coordinates: GlobalPosition,
-    /// Drone network this station belongs to.
+    /// The consumer network this bank belongs to.
     pub network_id: DroneNetworkId,
-    /// Local drone configuration (same global position transport).
-    /// Spatial-side storage; rides on `StationSpec` so the
-    /// wire `AddStation` op carries the data.
+    /// Local-mode transport configuration (same global position).
+    /// Consumer-side storage; rides on `SlotBankSpec` so the wire
+    /// `AddSlotBank` op carries the data.
     pub local_drones: DroneModeConfig,
-    /// Global drone configuration (cross-position transport).
+    /// Global-mode transport configuration (cross-position).
     pub global_drones: DroneModeConfig,
 }
 
 impl SlotBankSpec {
-    /// Sets the number of local drones (Local-mode convenience).
+    /// Sets the local-mode transport count (Local-mode convenience).
     pub fn with_drones(mut self, count: u16) -> Self {
         self.local_drones.drone_count = count;
         self
     }
 
-    /// Sets the local drone configuration.
+    /// Sets the local-mode transport configuration.
     pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
         self.local_drones = config;
         self
     }
 
-    /// Sets the global drone configuration.
+    /// Sets the global-mode transport configuration.
     pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
         self.global_drones = config;
         self
     }
 
-    /// Returns the total number of drones (local + global) configured
-    /// for this station.
+    /// Returns the total transport count (local + global) configured for
+    /// this bank.
     pub fn total_drones(&self) -> u16 {
         self.local_drones.drone_count + self.global_drones.drone_count
     }
@@ -2168,7 +2166,7 @@ pub(crate) enum PendingOperation {
         router: BuilderRouterRef,
         cascade: bool,
     },
-    /// Remove a station (cascade = remove connected edges across every slot).
+    /// Remove a slot bank (cascade = remove connected edges across every slot).
     RemoveSlotBank {
         bank: BuilderSlotBankRef,
         cascade: bool,
@@ -2250,7 +2248,7 @@ pub(crate) enum PendingOperation {
         belt: BuilderBeltRef,
         target: RouterPortSlot,
     },
-    /// Add a new station.
+    /// Add a new slot bank.
     AddSlotBank {
         pending_id: PendingSlotBankId,
         spec: SlotBankSpec,
@@ -2349,7 +2347,7 @@ pub(crate) enum PendingOperation {
         factory: BuilderFactoryRef,
         port: u8,
     },
-    /// Set or clear the `item_type` on one slot of a station. Rebuilds the
+    /// Set or clear the `item_type` on one slot of a slot bank. Rebuilds the
     /// `BufferFilter` on every connected belt buffer, displacing any
     /// incompatible items into `CommitResult::item_loss.slots`.
     SetSlotItemType {
@@ -2365,7 +2363,7 @@ pub(crate) enum PendingOperation {
         slot: SlotId,
         mode: SlotMode,
     },
-    /// Replace the station's `slot_limit_config_id`. Walks every connected
+    /// Replace the slot bank's `slot_limit_config_id`. Walks every connected
     /// belt buffer and updates each one's stored config id so endpoint
     /// resolution sees the new config. Buffer contents are preserved
     /// (limits resolve at runtime; existing items drain naturally rather
@@ -2464,7 +2462,7 @@ pub(crate) enum PendingOperation {
         port: FactoryBufferPort,
         count: u16,
     },
-    /// Add items to a station slot. Wakes the station so it can
+    /// Add items to a slot. Wakes the slot bank so it can
     /// evaluate dispatch opportunities. Returns the new item count via
     /// `OpResult::SlotAddItems`.
     SlotAddItems {
@@ -2472,7 +2470,7 @@ pub(crate) enum PendingOperation {
         slot: SlotId,
         quantity: u16,
     },
-    /// Remove items from a station slot. Wakes the station so it can
+    /// Remove items from a slot. Wakes the slot bank so it can
     /// re-evaluate demand. Returns the count actually removed via
     /// `OpResult::SlotRemoveItems`.
     SlotRemoveItems {
@@ -2480,32 +2478,6 @@ pub(crate) enum PendingOperation {
         slot: SlotId,
         quantity: u16,
     },
-}
-
-/// How a `SetStationDroneCount` spatial wire op mutates the station's
-/// drone count for one [`TransportMode`](factory_types::TransportMode).
-///
-/// Public + rkyv-derivable so the wire
-/// `factory_drone_protocol::SpatialSegmentOp::SetStationDroneCount`
-/// variant can carry the same enum across the network. (The wire op
-/// itself lives on `factory-drone-protocol`'s `SpatialSegmentOp`;
-/// this enum stays on `factory-core` because it's a
-/// generic payload shape, not a wire op.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum DroneCountChange {
-    /// Absolute new total (matches the old immediate
-    /// `set_station_drone_count`). Fails with
-    /// `DroneError::InFlightDronesExceedCount` if the requested total
-    /// is below the in-flight count for `mode`.
-    Set(u16),
-    /// Add `count` to the current total. Infallible at apply time
-    /// (already-flying drones plus the increase always fit in the new
-    /// total).
-    Add(u16),
-    /// Remove `count` from the available (non-in-flight) pool. Fails
-    /// with `DroneError::InsufficientAvailableDrones` if `count`
-    /// exceeds the current available.
-    Remove(u16),
 }
 
 // =============================================================================
@@ -2559,7 +2531,7 @@ impl Default for SegmentMutationBatch {
 ///   reaches them via [`Deref`](std::ops::Deref), so callers continue to write
 ///   `m.add_factory(...)` etc.
 /// - **Immediate operations** (storage slot manipulation, factory buffer
-///   push/pull, station item changes, coordinate updates) execute
+///   push/pull, slot item changes, coordinate updates) execute
 ///   directly on the segment and are **not** reversible on drop.
 pub struct SegmentMutation<'a> {
     segment: &'a mut Segment,
@@ -2746,7 +2718,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Scheduled-apply counterpart of [`Self::commit_default`] —
-    /// applies under [`ApplyContext::Scheduled`] so station-slot retypes
+    /// applies under [`ApplyContext::Scheduled`] so slot retypes
     /// (item-type / mode) are accepted rather than rejected by the op-gate.
     ///
     /// Internal (test-only): the scheduled-mutation seam, not a casually
@@ -2818,22 +2790,22 @@ impl<'a> SegmentMutation<'a> {
     ) -> Result<CommitResult, CommitFailures> {
         let SegmentMutation { segment, batch } = self;
         // A bare (spatial-less)
-        // commit must not carry station adds or removals: (1) the
-        // spatial-owned `SegmentStationSpatialIndex` cannot mirror the
+        // commit must not carry bank adds or removals: (1) the
+        // consumer's spatial index cannot mirror the
         // adds; (2) `SpatialSim::consume_structural` (driven from
         // `commit_segment_batch_paired`'s tail drain) needs the
-        // spatial-side `station_index.network_id(sid)` lookup for the
+        // spatial-side per-bank `network_id` lookup for the
         // removals, which
-        // requires station_index entries to have been seeded.
-        // Station-bearing commits go through
-        // `factory_drone::SpatialSim::commit_segment_batch_paired`.
+        // requires those index entries to have been seeded.
+        // Bank-bearing commits go through
+        // `SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
         debug_assert!(
             batch.slot_bank_adds_iter().next().is_none()
                 && batch.slot_bank_removals_iter().next().is_none(),
             "bare SegmentMutation::commit / commit_default / Universe::commit_segment_batch \
              called with bank adds or removals — use \
-             SpatialSim::commit_segment_batch_paired so the spatial-side station_index can \
+             SpatialSim::commit_segment_batch_paired so the consumer's spatial index can \
              mirror coordinates/network_id/reservoir. The remove-side reason (spatial-side \
              network_id lookup in SpatialSim::consume_structural) is permanent; the add-side \
              reason (column-mirror seeding) is permanent."
@@ -2849,7 +2821,7 @@ impl<'a> SegmentMutation<'a> {
         }
     }
 
-    /// Bypasses the bare-commit station-op assertion that
+    /// Bypasses the bare-commit bank-op assertion that
     /// [`Self::commit`] enforces. Used by
     /// [`crate::world::Universe::commit_segment_batch_paired_internal`]
     /// (hence `factory_drone::SpatialSim::commit_segment_batch_paired` —
@@ -2857,10 +2829,10 @@ impl<'a> SegmentMutation<'a> {
     /// cannot construct a `SpatialSim`.
     ///
     /// **The bare-commit assertion's reasons still apply to this
-    /// bypass** — (1) column-mirror seeding for station adds
-    /// (`SegmentStationSpatialIndex::add` needs the spec data);
-    /// (2) `station_index.network_id(sid)` lookup at
-    /// `SpatialSim::consume_structural` time for station removes.
+    /// bypass** — (1) column-mirror seeding for bank adds
+    /// (the consumer's spatial-index add needs the spec data);
+    /// (2) the consumer's spatial-index `network_id(sid)` lookup at
+    /// `SpatialSim::consume_structural` time for bank removes.
     /// This bypass does
     /// NOT seed or update spatial-side state — it relies on callers
     /// to either be `SpatialSim::commit_segment_batch_paired` (the
@@ -2900,7 +2872,7 @@ impl<'a> SegmentMutation<'a> {
 
     /// `commit_default` counterpart of [`Self::commit_no_assert`] — an
     /// unlimited slot-limit registry + the bare-commit assertion
-    /// bypass. Used by `factory-core` inline tests that queue station
+    /// bypass. Used by `factory-core` inline tests that queue bank
     /// ops but cannot construct a `factory_drone::SpatialSim`.
     #[allow(clippy::result_large_err)]
     pub fn commit_default_no_assert(self) -> Result<CommitResult, CommitFailures> {
@@ -2910,24 +2882,24 @@ impl<'a> SegmentMutation<'a> {
 }
 
 impl SegmentMutationBatch {
-    // === Station-batch accessors (closed-core boundary) ===
+    // === Slot-bank-batch accessors (closed-core boundary) ===
     //
     // These walk `self.pending` immutably (without consuming the batch)
     // so `SpatialSim::commit_segment_batch_paired` can pre-extract the
     // spatial seed data + the bare-`commit` `debug_assert` can detect
-    // station ops. `pending` is the only batch storage — the per-kind
+    // bank ops. `pending` is the only batch storage — the per-kind
     // decomposition happens later inside `commit_inner` via
     // `categorize_operations`, which walks `pending` in this same order.
 
     /// Iterates
     /// `(PendingSlotBankId, (coordinates, network_id, local_drones, global_drones))`
-    /// for each queued station add, in input (builder-call) order.
+    /// for each queued bank add, in input (builder-call) order.
     ///
     /// The tuple carries `local_drones` / `global_drones`
     /// (`DroneModeConfig`) alongside `(coordinates, network_id)`
     /// so `SpatialSim::commit_segment_batch_paired`'s add-mirror loop
-    /// can seed the reservoir + drone-count config columns
-    /// on `SegmentStationSpatialIndex`.
+    /// can seed the reservoir + transport-count config columns
+    /// on the consumer's spatial index.
     pub fn slot_bank_specs_by_pending_id(
         &self,
     ) -> impl Iterator<
@@ -2955,8 +2927,8 @@ impl SegmentMutationBatch {
         })
     }
 
-    /// Iterates queued station-add [`PendingSlotBankId`]s in the order
-    /// they index `CommitResult.added_stations` — `added_stations[i]`
+    /// Iterates queued bank-add [`PendingSlotBankId`]s in the order
+    /// they index `CommitResult.added_slot_banks` — `added_slot_banks[i]`
     /// holds the add whose `PendingSlotBankId.0 == i`, and builder-call
     /// order assigns ids `0, 1, 2, …`, so this is simply that order.
     pub fn slot_bank_pending_ids_in_order(&self) -> impl Iterator<Item = PendingSlotBankId> + '_ {
@@ -2966,7 +2938,7 @@ impl SegmentMutationBatch {
         })
     }
 
-    /// Iterates the [`BuilderSlotBankRef`] of each queued `RemoveStation`
+    /// Iterates the [`BuilderSlotBankRef`] of each queued `RemoveSlotBank`
     /// op, in input order — the paired API pre-snapshots `Existing`-ref
     /// `network_id`s before core's commit tombstones the slots.
     pub fn slot_bank_removals_iter(&self) -> impl Iterator<Item = BuilderSlotBankRef> + '_ {
@@ -2976,8 +2948,8 @@ impl SegmentMutationBatch {
         })
     }
 
-    /// Iterates one `()` per queued station add — for the bare-`commit`
-    /// symmetric `debug_assert` (station-add detection without caring
+    /// Iterates one `()` per queued bank add — for the bare-`commit`
+    /// symmetric `debug_assert` (bank-add detection without caring
     /// about the spec contents).
     pub fn slot_bank_adds_iter(&self) -> impl Iterator<Item = ()> + '_ {
         self.pending.iter().filter_map(|op| match op {
@@ -2995,14 +2967,14 @@ impl SegmentMutationBatch {
     /// `CommitResult` plus per-op failures (empty on full success).
     ///
     /// `context` is the op-gate: under [`ApplyContext::Direct`] a
-    /// station-slot retype op (item-type / mode) is rejected with
+    /// slot retype op (item-type / mode) is rejected with
     /// [`MutationError::ReconfigRequiresScheduling`] rather than applied —
     /// retypes must go through the scheduled pipeline so they
     /// get a reconfiguration lock + lead time first. Every
     /// other op kind ignores `context`. This is the universal choke point
     /// every commit path funnels through, so the gate closes them all.
     ///
-    /// The `apply_removal` station arm emits a bare
+    /// The `apply_removal` slot-bank arm emits a bare
     /// `StructuralEvent::PortRemoved(CorePort)`; the spatial-side
     /// consumer joins `port → network_id` at consume time.
     pub(crate) fn commit_inner(
@@ -3064,12 +3036,12 @@ impl SegmentMutationBatch {
         //
         // NB: this hook does NOT cover the "Immediate ..." methods on
         // `SegmentMutation` (storage_set_slot, factory_buffer_push,
-        // set_station_coords, etc.). Those operate outside the queue. They
+        // set_slot_bank_coords, etc.). Those operate outside the queue. They
         // are *intentionally* exempt — the post-shore-up `run_compiled`
         // reads storage contents and slot-limit configs fresh every tick
         // (`can_accept` / `take_items_of_type` see the user's edits
         // immediately), and never touches factory connection-buffer
-        // contents or station-slot state at all. So an immediate-op edit
+        // contents or slot state at all. So an immediate-op edit
         // either flows through the next compiled tick correctly, or
         // triggers a runtime decompile via `SourceInputDepleted` /
         // `ExitOutputBlocked` if it broke a recipe assumption. Net
@@ -3082,7 +3054,7 @@ impl SegmentMutationBatch {
         let mut routers_to_wake: Vec<RouterId> = Vec::new();
         let mut factories_to_wake: Vec<FactoryId> = Vec::new();
         // Track failed pending IDs for dependency propagation.
-        // Routers and stations are infallible today — make `mut` if that changes.
+        // Routers and slot banks are infallible today — make `mut` if that changes.
         let mut failed_factories: HashSet<PendingFactoryId> = HashSet::new();
         let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
         let failed_routers: HashSet<PendingRouterId> = HashSet::new();
@@ -3322,10 +3294,10 @@ impl SegmentMutationBatch {
                 ));
             }
         }
-        // Station slot reconfiguration (item_type / mode / slot_limit_config_id).
+        // Slot reconfiguration (item_type / mode / slot_limit_config_id).
         // Runs after edge_adds so newly-wired buffers are visible, after
         // recipe_ops to keep all "config-style" mutations adjacent, and
-        // before removals so a cascade can't tombstone the station mid-op.
+        // before removals so a cascade can't tombstone the slot bank mid-op.
         // Same dep_failed → resolve+is_valid silent-skip → apply shape
         // recipe_ops uses.
         for (op_index, op) in ops.slot_config_ops {
@@ -3340,7 +3312,7 @@ impl SegmentMutationBatch {
                 ));
                 continue;
             }
-            // Silently skip ops on stations removed earlier in the same batch.
+            // Silently skip ops on slot banks removed earlier in the same batch.
             let Some(sid) = slot_bank_ref.resolve(&result.added_slot_banks) else {
                 continue;
             };
@@ -3381,7 +3353,7 @@ impl SegmentMutationBatch {
         }
         // Storage slot reconfiguration (slot_limit_config_id, mode).
         // Same dep_failed → resolve+is_valid silent-skip → apply shape
-        // as the station counterpart above.
+        // as the slot-bank counterpart above.
         for (op_index, storage_op) in ops.storage_slot_ops {
             let storage_ref = storage_op.storage_ref();
             if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
@@ -3416,12 +3388,10 @@ impl SegmentMutationBatch {
                 ));
             }
         }
-        // There is no `station_drone_ops` bin —
-        // `SetStationDroneCount` is a
-        // `factory_drone_protocol::SpatialSegmentOp`. The spatial
-        // wire pipeline drives the apply directly via
-        // `SpatialSim::apply_station_drone_count_change`; no
-        // `PendingOperation` for it lands here.
+        // There is no transport-count op bin here — the consumer's
+        // transport-count op is a consumer-crate spatial segment op, not a
+        // core `PendingOperation`. The consumer's wire pipeline drives its
+        // apply directly; no `PendingOperation` for it lands here.
         // Storage item ops (pull + 5 write ops). Apply in
         // **wire order** within the bin — categorize_operations
         // pushed them in op_index order, so the natural iteration
@@ -3563,7 +3533,7 @@ impl SegmentMutationBatch {
             };
             result.op_results[op_index] = Some(OpResult::PowerBufferDrain(drained));
         }
-        // Station-slot item ops (add + remove) — apply in **wire order**
+        // Slot item ops (add + remove) — apply in **wire order**
         // within the bin, same shape as the storage_item_ops and
         // factory_buffer_item_ops loops above.
         for (op_index, op) in ops.slot_item_ops {
@@ -3572,7 +3542,7 @@ impl SegmentMutationBatch {
                 push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
-            // Silently skip ops on stations removed earlier in the same batch.
+            // Silently skip ops on slot banks removed earlier in the same batch.
             let Some(sid) = slot_bank_ref.resolve(&result.added_slot_banks) else {
                 continue;
             };
@@ -3873,7 +3843,7 @@ impl SegmentMutationBatch {
 
     /// Queues an edge (belt connection) to be added.
     ///
-    /// Each endpoint can be connected to a buffered node (factory, storage, station slot),
+    /// Each endpoint can be connected to a buffered node (factory, storage, slot),
     /// a router port, or left dangling. Returns a pending belt ID.
     pub fn add_edge(&mut self, spec: impl Into<BuilderPendingEdgeSpec>) -> PendingBeltId {
         let id =
@@ -3902,10 +3872,10 @@ impl SegmentMutationBatch {
         id
     }
 
-    /// Queues a station to be added.
+    /// Queues a slot bank to be added.
     ///
     /// Returns a pending ID that can be used in edge specifications to connect
-    /// belts to the station's slots via `BeltEndpointRef::pending_port`.
+    /// belts to the bank's slots via `BeltEndpointRef::pending_port`.
     pub fn add_slot_bank(&mut self, spec: SlotBankSpec) -> PendingSlotBankId {
         let id = PendingSlotBankId::from_position(Self::alloc_pending(
             &mut self.pending_slot_bank_count,
@@ -4264,9 +4234,9 @@ impl SegmentMutationBatch {
         self
     }
 
-    /// Queues a station for removal with cascade — every belt connected to
-    /// any of the station's slots is removed and its items reported under
-    /// `CommitResult::item_loss.belt_items`. Items held in the station's
+    /// Queues a slot bank for removal with cascade — every belt connected to
+    /// any of the bank's slots is removed and its items reported under
+    /// `CommitResult::item_loss.belt_items`. Items held in the bank's
     /// own slot buffers are reported under `item_loss.slots`.
     pub fn remove_slot_bank(&mut self, bank: impl Into<BuilderSlotBankRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveSlotBank {
@@ -4276,9 +4246,9 @@ impl SegmentMutationBatch {
         self
     }
 
-    /// Queues a station for removal without cascade — belts connected to
-    /// the station's slots are disconnected and left alive with dangling
-    /// endpoints. Items held in the station's own slot buffers are still
+    /// Queues a slot bank for removal without cascade — belts connected to
+    /// the bank's slots are disconnected and left alive with dangling
+    /// endpoints. Items held in the bank's own slot buffers are still
     /// reported under `item_loss.slots`.
     pub fn remove_slot_bank_only(&mut self, bank: impl Into<BuilderSlotBankRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveSlotBank {
@@ -4296,10 +4266,10 @@ impl SegmentMutationBatch {
     }
 
     // =========================================================================
-    // Station Slot Reconfiguration
+    // Slot Reconfiguration
     // =========================================================================
 
-    /// Queues a change to one station slot's `item_type`.
+    /// Queues a change to one slot's `item_type`.
     ///
     /// The implied `BufferFilter` (`Typed(t)` for `Some`, `RejectAll` for
     /// `None`) is rebuilt on every belt buffer connected to this slot.
@@ -4321,7 +4291,7 @@ impl SegmentMutationBatch {
         self
     }
 
-    /// Queues a change to one station slot's `SlotMode`.
+    /// Queues a change to one slot's `SlotMode`.
     ///
     /// Mode-only transitions that don't change the implied filter (e.g.
     /// `Supply { push_enabled: false }` → `Supply { push_enabled: true }`)
@@ -4343,10 +4313,10 @@ impl SegmentMutationBatch {
         self
     }
 
-    /// Queues a change to the station's `slot_limit_config_id`.
+    /// Queues a change to the slot bank's `slot_limit_config_id`.
     ///
-    /// The new config_id is written onto the station's `StationConfig` and
-    /// onto every belt buffer connected to any of the station's slots, so
+    /// The new config_id is written onto the bank's `SlotBankConfig` and
+    /// onto every belt buffer connected to any of the bank's slots, so
     /// hot-path slot-limit lookups see the new config without per-buffer
     /// refresh. Buffer contents are preserved (limits resolve at runtime;
     /// existing items drain naturally rather than being silently displaced
@@ -4376,7 +4346,7 @@ impl SegmentMutationBatch {
     /// (e.g., for tier upgrades).
     ///
     /// Storage belt-side connections wire as `BufferRef::Storage` rather
-    /// than via separate `ConnectionBuffer`s, so unlike the station
+    /// than via separate `ConnectionBuffer`s, so unlike the slot-bank
     /// counterpart no per-buffer field needs syncing — only the
     /// `Storage`'s own field updates. Buffer contents are preserved
     /// (limits resolve at runtime).
@@ -4653,12 +4623,12 @@ impl SegmentMutationBatch {
     }
 
     // =========================================================================
-    // Drone Queued Operations: none here — drone-count mutation is
-    // `factory-drone-protocol`'s wire op + apply pipeline. There are
-    // no builders for it on this batch; callers issue the spatial wire
-    // op via
-    // `factory_drone_protocol::mutation::apply_wire_spatial_segment_batch`
-    // (or, in production, route through the spatial mutation envelope).
+    // Consumer transport-count queued operations: none here — the
+    // consumer's transport-count mutation is the consumer crate's wire op
+    // + apply pipeline. There are no builders for it on this batch;
+    // callers issue the spatial wire op via the consumer crate's
+    // spatial-batch apply entry point (or, in production, route through
+    // the spatial mutation envelope).
     // =========================================================================
 
     /// Queues a storage pull. The pulled stacks land in
@@ -4972,7 +4942,7 @@ struct CategorizedOps {
     /// (push + pull). Filled in wire order; commit_inner iterates in
     /// that order. See `FactoryBufferItemOp` doc.
     factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)>,
-    /// Consolidated bin for the 2 station-slot item ops (add + remove).
+    /// Consolidated bin for the 2 slot item ops (add + remove).
     /// Filled in wire order; commit_inner iterates in that order. See
     /// `SlotItemOp` doc.
     slot_item_ops: Vec<(usize, SlotItemOp)>,
@@ -5526,7 +5496,7 @@ fn add_storage_to_segment(
     Ok(())
 }
 
-/// Adds a station to the segment. Infallible.
+/// Adds a slot bank to the segment. Infallible.
 fn add_slot_bank_to_segment(
     segment: &mut Segment,
     pending_id: PendingSlotBankId,
@@ -5534,8 +5504,8 @@ fn add_slot_bank_to_segment(
     result: &mut CommitResult,
 ) {
     // `spec.coordinates` / `spec.network_id` are mirrored
-    // into the spatial-owned `SegmentStationSpatialIndex` by
-    // `SpatialSim::commit_segment_batch_paired`; core's `add_station`
+    // into the consumer's spatial index by
+    // `SpatialSim::commit_segment_batch_paired`; core's `add_slot_bank`
     // does not take them.
     let slot_bank_ref = segment.add_slot_bank(spec.config);
     let generation = segment
@@ -6298,8 +6268,8 @@ fn apply_clear_factory_recipe_inner(
     Ok(())
 }
 
-/// Applies a station-slot reconfiguration (item_type / mode /
-/// slot_limit_config_id). Updates the `StationConfig` on the station,
+/// Applies a slot reconfiguration (item_type / mode /
+/// slot_limit_config_id). Updates the `SlotBankConfig` on the bank,
 /// then propagates the implied change to every connected belt buffer
 /// (filter rebuild + item displacement, or stored config_id update).
 ///
@@ -6379,7 +6349,7 @@ fn apply_slot_config_op(
                 // advertisement; the reverse direction makes the scrub a
                 // harmless no-op. Record the slot unconditionally on any
                 // real mode change; the spatial-side scrub is an
-                // idempotent `(station, slot)` retain.
+                // idempotent `(bank, slot)` retain.
                 result.slot_config_changes.push((sid, slot_id));
             }
             segment.mark_slot_bank_dirty(sid);
@@ -6395,7 +6365,7 @@ fn apply_slot_config_op(
                 .slot_banks_mut()
                 .set_slot_limit_config_id(sid, new_config_id)
                 .ok_or(MutationError::SlotBankNotFound(sid))?;
-            // Walk every belt buffer attached to ANY slot of this station
+            // Walk every belt buffer attached to ANY slot of this slot bank
             // and update its stored config_id.
             let slot_count = segment
                 .port_state()
@@ -6419,8 +6389,8 @@ fn apply_slot_config_op(
 }
 
 /// Rebuilds the `BufferFilter` on every belt buffer attached to one slot
-/// of a station. Items incompatible with the new filter are displaced into
-/// `result.item_loss.slots` keyed by the station's global id.
+/// of a slot bank. Items incompatible with the new filter are displaced into
+/// `result.item_loss.slots` keyed by the bank's global id.
 /// Belts feeding into the slot's input-side buffers are woken so they
 /// re-evaluate filter acceptance on the next tick.
 fn rebuild_slot_filters(
@@ -6435,8 +6405,8 @@ fn rebuild_slot_filters(
         return;
     }
 
-    // Resolve global station id once (for item_loss attribution); falls
-    // through with no displacement if the station is tombstoned (defensive
+    // Resolve global slot-bank id once (for item_loss attribution); falls
+    // through with no displacement if the slot bank is tombstoned (defensive
     // — the caller already guarded against that).
     let global = match segment
         .port_state()
@@ -6469,7 +6439,7 @@ fn rebuild_slot_filters(
             }
             ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => {
                 // Stack buffers belong to routers and never wire to
-                // station slots, so this arm is unreachable in practice.
+                // slots, so this arm is unreachable in practice.
             }
         }
     }
@@ -6505,7 +6475,7 @@ fn rebuild_slot_filters(
 /// Validates the new id against the registry first so an unregistered
 /// id surfaces as a `Direct` failure rather than corrupting the field.
 /// Storage belt-side connections wire as `BufferRef::Storage` directly,
-/// so unlike the station counterpart there are no per-buffer copies of
+/// so unlike the slot-bank counterpart there are no per-buffer copies of
 /// the id to walk and update — the field write + dirty mark is the
 /// whole apply.
 /// Applies a queued [`PendingOperation::StoragePull`] op: pulls items
@@ -6765,7 +6735,7 @@ fn apply_factory_buffer_pull(
 
 /// Applies a queued [`PendingOperation::SlotAddItems`] op:
 /// looks up the slot's current count, adds `quantity`, wakes the
-/// station, and writes `OpResult::SlotAddItems(new_count)` into
+/// slot bank, and writes `OpResult::SlotAddItems(new_count)` into
 /// `result.op_results[op_index]`.
 fn apply_slot_add_items(
     segment: &mut Segment,
@@ -6799,7 +6769,7 @@ fn apply_slot_add_items(
     // bools, non-destructively).
     // `SpatialSim::commit_segment_batch_paired` drains this Vec
     // inside its spatial-guard block AFTER the add-mirror loop so
-    // any same-batch Pending station's spatial slot exists before
+    // any same-batch Pending bank's spatial slot exists before
     // its wake fires (within the ambient
     // `wake_trace::current_tick` bucket).
     let observable = {
@@ -6817,7 +6787,7 @@ fn apply_slot_add_items(
 
 /// Applies a queued [`PendingOperation::SlotRemoveItems`] op:
 /// looks up the slot's current count, removes `min(quantity, count)`,
-/// wakes the station, and writes
+/// wakes the slot bank, and writes
 /// `OpResult::SlotRemoveItems(removed)` into
 /// `result.op_results[op_index]`.
 fn apply_slot_remove_items(
@@ -6830,7 +6800,7 @@ fn apply_slot_remove_items(
 ) {
     let sl = slot.0 as usize;
     let arrays = segment.port_state.slot_banks_mut();
-    // Skip (no `OpResult`) if the station or slot is gone.
+    // Skip (no `OpResult`) if the slot bank or slot is gone.
     if arrays
         .slot_bank(slot_bank_id)
         .and_then(|s| s.item_count(sl))
@@ -6838,12 +6808,12 @@ fn apply_slot_remove_items(
     {
         return;
     }
-    // External removal must respect outgoing drone reservations.
+    // External removal must respect outgoing trip reservations.
     // `remove_unreserved_items` clamps against `available_to_supply`
     // (= item_count - reserved_outgoing) and removes WITHOUT clearing the
-    // reservation, so a legal `SlotRemoveItems` can't drain cargo a
-    // drone has already committed to (which would over-deliver at
-    // pickup time). Drone pickup uses `remove_items`
+    // reservation, so a legal `SlotRemoveItems` can't drain cargo the
+    // transport agent has already committed to (which would over-deliver at
+    // pickup time). Trip pickup uses `remove_items`
     // (fulfil + clear) in `Segment::apply_due_port_effects`'s
     // `PortWithdraw` arm.
     let removed = arrays.remove_unreserved_items(slot_bank_id, slot, quantity);
@@ -6986,11 +6956,11 @@ fn apply_belt_modification(
 
 /// Applies a removal operation. Infallible (skips invalid IDs).
 ///
-/// The `RemovalOp::Station` arm emits
+/// The `RemovalOp::SlotBank` arm emits
 /// a carrier-clean `StructuralEvent::PortRemoved(CorePort)` — no
 /// `network_id` is carried. The spatial-side consumer
 /// (`SpatialSim::consume_structural`) joins `port → network_id` from
-/// its own `SegmentStationSpatialIndex` at consume time.
+/// its own spatial index at consume time.
 fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut CommitResult) {
     match removal_op {
         RemovalOp::Factory(factory_ref, cascade) => {
@@ -7396,8 +7366,8 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             }
 
             // Collect belts where either endpoint points at any of this
-            // station's slots. `GraphNode::Port` carries a `PortId`
-            // (`station` + `slot`); we match on the station id and ignore
+            // bank's slots. `GraphNode::Port` carries a `PortId`
+            // (`bank` + `slot`); we match on the bank id and ignore
             // the slot id so every connected slot is covered in one pass.
             let node_matches_slot_bank =
                 |node: GraphNode| -> bool { matches!(node, GraphNode::Port(p) if p.bank == id) };
@@ -7432,7 +7402,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             } else {
                 // Non-cascade: disconnect endpoints pointing to this
-                // station but leave belts alive with dangling ends. Wake
+                // slot bank but leave belts alive with dangling ends. Wake
                 // affected belts so they don't stay permanently asleep.
                 let next_tick = segment.current_tick + 1;
                 for belt_id in slot_bank_belts {
@@ -7463,7 +7433,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            // Collect items currently held in the station's slot buffers.
+            // Collect items currently held in the bank's slot buffers.
             // Slots with no configured item_type or zero item count are
             // skipped — there is nothing to displace.
             {
@@ -7489,26 +7459,26 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            // No power bookkeeping (GH #191): a station carries no core
+            // No power bookkeeping (GH #191): a slot bank carries no core
             // energy state — its trip-energy buffer is an independent
             // segment `PowerBufferArrays` row with its own lifecycle
             // (the spatial `power_source` link generation-decays).
 
             // Emit a carrier-clean `StructuralEvent::PortRemoved` for
-            // the removed station's port identity.
+            // the removed bank's port identity.
             // `SpatialSim::consume_structural` — driven from the tail
             // of `SpatialSim::commit_segment_batch_paired` —
             // joins `port → network_id` from its own
-            // `SegmentStationSpatialIndex` (the column-mirror's
+            // spatial index (the column-mirror's
             // `on_removed` is a no-op so the stale-but-correct value
-            // sits at `station_index[idx]`), then performs the
+            // sits at the spatial index's `[idx]` entry), then performs the
             // demander `pending_requests` clear *then* the
-            // drone-network cleanup, preserving the expiry-suppression
+            // consumer-network cleanup, preserving the expiry-suppression
             // invariant. The per-commit drain (immediately after the
             // add-mirror in `commit_segment_batch_paired`) means the
             // lookup happens before any subsequent commit can reuse
             // the slot, so the join can't land on a reused slot's new
-            // occupant. `slot` is 0: the cleanup keys on station +
+            // occupant. `slot` is 0: the cleanup keys on bank +
             // network only.
             let segment_id = segment.id();
             result
@@ -7521,9 +7491,9 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     },
                 }));
 
-            // Tombstone the station slot. `SlotBankArrays::remove_slot_bank`
-            // drops the per-station `SlotBank` heap and resets the cold
-            // `StationConfig` via `Default`, freeing `slots` in one step.
+            // Tombstone the slot bank. `SlotBankArrays::remove_slot_bank`
+            // drops the per-bank `SlotBank` heap and resets the cold
+            // `SlotBankConfig` via `Default`, freeing `slots` in one step.
             // remove_slot_bank folds in the cache-removal mark.
             segment
                 .port_state
@@ -8304,7 +8274,7 @@ fn fix_router_indices_after_insert(
     }
 }
 
-/// Resolves a BuilderBufferedNodeRef to a concrete NodeId (factory, storage, or station slot).
+/// Resolves a BuilderBufferedNodeRef to a concrete NodeId (factory, storage, or slot).
 fn resolve_buffered_node_ref(
     segment: &Segment,
     node_ref: BuilderBufferedNodeRef,
@@ -8424,10 +8394,10 @@ fn resolve_router_ref(
 
 /// Resolves the `(SlotLimitConfigId, BufferFilter)` pair to allocate (or
 /// re-derive when reconfiguring) a connection buffer attached to one slot of
-/// a station. Single source of truth so initial wiring and slot-reconfig
+/// a slot bank. Single source of truth so initial wiring and slot-reconfig
 /// mutations agree on what filter / config-id a slot's buffer should carry.
 ///
-/// - `config_id` falls back to `SlotLimitConfigId(0)` when the station is
+/// - `config_id` falls back to `SlotLimitConfigId(0)` when the slot bank is
 ///   tombstoned (preserving the existing wiring-time tolerance for stale
 ///   refs).
 /// - `filter` is `Typed(item_type)` when the slot has an item type set,
@@ -8450,11 +8420,11 @@ fn slot_buffer_params(
 }
 
 /// Collects every live `ConnectionBufferId` attached to one slot of a
-/// station. Both directions are included: belt edges that feed into the
+/// slot bank. Both directions are included: belt edges that feed into the
 /// slot (slot is the `to` endpoint, belt → InputItem buffer) and belt
 /// edges that drain out of the slot (slot is the `from` endpoint,
 /// OutputItem buffer → belt). Storage refs and router-side stack refs are
-/// not possible here because station slots wire only to `BufferRef::Buffer`.
+/// not possible here because slots wire only to `BufferRef::Buffer`.
 ///
 /// O(num_edges); used only on the cold reconfig / topology paths, not the
 /// per-tick hot path.
@@ -8674,8 +8644,8 @@ impl RecipeOp {
     }
 }
 
-/// Internal enum for tracking station slot reconfiguration operations.
-/// All three variants share the same dispatch shape: validate the station
+/// Internal enum for tracking slot reconfiguration operations.
+/// All three variants share the same dispatch shape: validate the slot bank
 /// One of the six storage item ops (pull + 5 write ops). Carried in
 /// the consolidated `CategorizedOps::storage_item_ops` bin so all six
 /// apply in **wire order** within a single batch — unlike the broader
@@ -8761,7 +8731,7 @@ impl FactoryBufferItemOp {
     }
 }
 
-/// One of the two station-slot item-count ops (add + remove). Carried
+/// One of the two slot item-count ops (add + remove). Carried
 /// in the consolidated `CategorizedOps::slot_item_ops` bin so
 /// add and remove apply in **wire order** within a single batch — same
 /// shape as `StorageItemOp` and `FactoryBufferItemOp` (the wire-order
@@ -8792,7 +8762,7 @@ impl SlotItemOp {
     }
 }
 
-/// ref, then update station config + (when needed) every connected belt
+/// ref, then update slot-bank config + (when needed) every connected belt
 /// buffer's filter or stored config_id.
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)] // all "Set*" because these are setters
@@ -8911,7 +8881,7 @@ fn collect_fluid_offline_reports(segment: &Segment, id: FactoryId, result: &mut 
 enum ResolvedEndpoint {
     Keep,
     Disconnect,
-    /// Connect to a buffered node (factory, storage, station slot).
+    /// Connect to a buffered node (factory, storage, slot).
     ConnectBuffered {
         node_id: NodeId,
         index: usize,
@@ -9319,13 +9289,13 @@ mod tests {
 
     #[test]
     fn test_remove_slot_bank_reports_slot_items() {
-        use crate::drone::{SlotBankConfig, SlotConfig};
+        use crate::port::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
 
-        // Add a one-slot supply station with no power (buffer won't charge).
+        // Add a one-slot supply bank with no power (buffer won't charge).
         const ITEM: ItemType = 42;
         let slot_bank_pending = {
             let mut mutation = segment.begin_mutation();
@@ -9352,7 +9322,7 @@ mod tests {
             slot_states[slot_bank_id.idx()].set_item_count(0, 37);
         }
 
-        // Remove the station.
+        // Remove the slot bank.
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.remove_slot_bank(slot_bank_id);
@@ -9380,14 +9350,14 @@ mod tests {
 
     #[test]
     fn test_remove_slot_bank_cascade_drops_connected_belts() {
-        use crate::drone::{SlotBankConfig, SlotConfig};
+        use crate::port::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
 
-        // Station with a supply slot and a belt pulling from it.
+        // Slot bank with a supply slot and a belt pulling from it.
         let slot_bank_pending = {
             let mut mutation = segment.begin_mutation();
             let bank = mutation.add_slot_bank(SlotBankSpec {
@@ -9415,7 +9385,7 @@ mod tests {
         let belt_id = BeltId::new(0);
         assert!(segment.belt_sleep_arrays().is_valid(belt_id));
 
-        // Cascade remove — the belt should be dropped alongside the station.
+        // Cascade remove — the belt should be dropped alongside the slot bank.
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.remove_slot_bank(slot_bank_id);
@@ -9430,7 +9400,7 @@ mod tests {
 
     #[test]
     fn test_remove_slot_bank_only_leaves_belts_dangling() {
-        use crate::drone::{SlotBankConfig, SlotConfig};
+        use crate::port::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
@@ -10134,11 +10104,11 @@ mod tests {
         );
     }
 
-    // `round_trip_item_flow_after_reconnection` lives in
-    // `crates/factory-drone/tests/mutation_round_trip.rs`: it drives
+    // `round_trip_item_flow_after_reconnection` lives in the consumer
+    // crate's mutation round-trip integration test: it drives
     // `SpatialSim::tick`, which a factory-core
     // in-`src` `#[cfg(test)]` module can't reach (`factory-core`
-    // carries no `factory-drone` edge, not even dev). That file
+    // carries no consumer-crate edge, not even dev). That file
     // duplicates the `empty_segment`/`TEST_CONFIG_ID` helpers it
     // shares with this `mod tests`; everything here is core/`Segment`
     // only.
@@ -10147,13 +10117,13 @@ mod tests {
     // Slot reconfiguration buffer-side propagation
     // =========================================================================
 
-    /// Helper: build a segment with one supply station for `item` and one
+    /// Helper: build a segment with one supply bank for `item` and one
     /// belt pulling out of slot 0 into a storage. Returns the segment plus
     /// the BufferRef::Buffer ConnectionBufferId on the slot's output side.
     fn segment_with_supply_slot_and_outbound_belt(
         item: factory_types::ItemType,
     ) -> (Segment, ConnectionBufferId) {
-        use crate::drone::{SlotBankConfig, SlotConfig};
+        use crate::port::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::DroneNetworkId;
 
@@ -10310,7 +10280,7 @@ mod tests {
     }
 
     /// The 0-lead op-gate at the universal commit choke point: a
-    /// station-slot retype (item-type / mode) is REJECTED under the `Direct`
+    /// slot retype (item-type / mode) is REJECTED under the `Direct`
     /// context with [`MutationError::ReconfigRequiresScheduling`] and does not
     /// mutate the slot, but is ACCEPTED under `Scheduled`. Retypes must be
     /// scheduled so they get a reconfiguration lock + lead
@@ -10383,7 +10353,7 @@ mod tests {
 
         let (mut segment, buf_id) = segment_with_supply_slot_and_outbound_belt(ITEM);
 
-        // Initial buffer config_id matches the station's.
+        // Initial buffer config_id matches the bank's.
         assert_eq!(
             segment
                 .connection_buffers
@@ -10407,7 +10377,7 @@ mod tests {
             "id swap must not displace items"
         );
 
-        // Both station and buffer reflect the new id.
+        // Both slot bank and buffer reflect the new id.
         assert_eq!(
             segment
                 .port_state()

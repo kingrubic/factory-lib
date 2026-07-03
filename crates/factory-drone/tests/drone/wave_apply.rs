@@ -24,9 +24,9 @@
 //!   clears a pending timed wake and lands the station awake before
 //!   demand-gen.
 
-use factory_core::drone::effect::{CoreEffect, CorePort};
-use factory_core::drone::{EnqueuedEffect, SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::effect::{CoreEffect, CorePort};
+use factory_core::port::{EnqueuedEffect, SlotBankConfig, SlotConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;

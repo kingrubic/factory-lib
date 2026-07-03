@@ -10,7 +10,7 @@
 //!   (`factory_client::pending_constructions`), which captures the spec
 //!   at submit time to draw the placeholder; and
 //! * the server-authoritative construction-request subsystem
-//!   (`factory-drone`), which stores the born-configured target
+//!   (the consumer (driver) crate), which stores the born-configured target
 //!   spec on its ghost entities.
 //!
 //! `rkyv` derives so the subsystem can serialize the spec into the
@@ -85,7 +85,7 @@ impl ConstructionSpec {
 
     /// Rebuild the born-configured `SegmentOp::Add*` this spec captures —
     /// the inverse of [`Self::from_op`]. The construction-request
-    /// subsystem (`factory-drone`) holds the spec on a ghost and
+    /// subsystem (the consumer (driver) crate) holds the spec on a ghost and
     /// replays this op through the normal server mutation pipeline when the
     /// build completes.
     pub fn to_add_op(&self) -> SegmentOp {

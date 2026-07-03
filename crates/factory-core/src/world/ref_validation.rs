@@ -68,7 +68,7 @@ pub(super) fn check_generation_parts<R: Copy>(
 /// The container's generation is lowered to `u16` via `Into`: the wire
 /// `claimed_generation` is a `u16` and stays one. For the default `u16`
 /// containers this is the reflexive identity; for a typed column (e.g.
-/// `SegmentStationArrays::Generation = StationGeneration`) it is the
+/// `SlotBankArrays::Generation = SlotBankGeneration`) it is the
 /// `#[repr(transparent)]` no-op unwrap. The bound lives here, not on the trait,
 /// so widening an individual sidecar to `u32` later stays possible.
 #[inline]
@@ -92,18 +92,18 @@ where
 }
 
 /// Validates the generation of a `DenseMap` slot against a parallel
-/// `Vec<u16>` sidecar. Used by the universe-level `PowerNetworkId` and
-/// `DroneNetworkId` validates, which don't have a `TombstonedArrays` impl
+/// `Vec<u16>` sidecar. Used by the universe-level `PowerNetworkId` and the
+/// consumer's network-id validates, which don't have a `TombstonedArrays` impl
 /// because their storage shape (DenseMap of structs + sibling generations
 /// vec) predates the bespoke-SoA umbrella.
 //
 // Currently only invoked by tests — the only `validate_*_ref`s that lean on
-// this helper (power_network / drone_network) don't have wire consumers
-// yet. The gate comes off when one does.
-// `pub` (not `pub(super)`) because
-// `factory_drone::SpatialSim::validate_drone_network_ref` (which owns
-// `drone_networks` / `drone_network_generations`) calls this
-// cross-crate. Re-exported from `factory_core::world` (see `world::mod`).
+// this helper (power_network / the consumer's network) don't have wire
+// consumers yet. The gate comes off when one does.
+// `pub` (not `pub(super)`) because the consumer's network-ref validate on
+// `factory_drone::SpatialSim` (which owns the consumer's network arrays +
+// generation sidecars) calls this cross-crate. Re-exported from
+// `factory_core::world` (see `world::mod`).
 #[inline]
 pub fn check_dense_map_generation<K, V, R>(
     map: &DenseMap<K, V>,

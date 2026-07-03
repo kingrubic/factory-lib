@@ -416,7 +416,7 @@ impl World {
         // Walk all segments' factories to recompute power bookkeeping.
         // Theoretical (registered) counts include ALL networked factories.
         // Online counts only include mid-cycle factories.
-        // Also includes station charging demand and active buffer charging demand.
+        // Also includes power-buffer charging demand and active buffer charging demand.
         for segment_arc in self.segments.values() {
             let seg = segment_arc.lock().expect("segment lock poisoned");
             let fa = seg.factory_arrays();

@@ -16,8 +16,8 @@
 //! these tests pin the construction half in isolation, keeping the bare
 //! mirror (which receives no logistics wire ops) hash-comparable.
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};

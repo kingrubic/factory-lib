@@ -5,14 +5,14 @@
 //! call. They wrap [`Universe`] (not [`World`] directly) because a number of
 //! per-world operations touch universe-level state: segment lifecycle mutates
 //! `segment_to_world` and `next_segment`; `connect_power_nodes` locks segments
-//! to sync factory state; fluid/factory/storage/station ops resolve handle
+//! to sync factory state; fluid/factory/storage/slot-bank ops resolve handle
 //! `SegmentId`s through the universe-wide mutex map.
 //!
 //! # World-mismatch validation
 //!
 //! Every method that takes a handle whose segment could in principle belong to
 //! a different world (`FactoryRef`, `BeltRef`, `RouterRef`, `StorageRef`,
-//! `StationRef`, `ConnectionBufferRef`, `FluidNetworkRef`, `FluidNodeRef`,
+//! `SlotBankRef`, `ConnectionBufferRef`, `FluidNetworkRef`, `FluidNodeRef`,
 //! `FluidTankRef`, `PassiveFluidSourceRef`, `PoweredEntityId`) validates
 //! membership via [`Universe::world_for_segment`] before delegating.
 //! [`PowerNetworkRef`] and [`PowerNodeRef`] already carry `world` explicitly
@@ -180,7 +180,7 @@ impl<'a> WorldRef<'a> {
         self.universe.router_count(segment)
     }
 
-    /// Number of stations in `segment`.
+    /// Number of slot banks in `segment`.
     pub fn slot_bank_count(&self, segment: SegmentId) -> Option<usize> {
         if !self.contains_segment(segment) {
             return None;
@@ -235,7 +235,7 @@ impl<'a> WorldRef<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Router / Storage / Station queries.
+    // Router / Storage / Slot-bank queries.
     // -------------------------------------------------------------------------
 
     pub fn router_info(&self, router: RouterRef) -> Option<RouterInfo> {
@@ -277,19 +277,18 @@ impl<'a> WorldRef<'a> {
         self.universe.storage_slot_limit_config_id(storage)
     }
 
-    // There is no `WorldRef::station_info` / `WorldRef::station_coords`:
-    // `coordinates` / `network_id` are spatial-side state on
-    // `factory_drone::SegmentStationSpatialIndex`, and the joined
-    // accessors live on `factory_drone::SpatialSim::{station_info,
-    // station_coords}`.
+    // There is no slot-bank spatial-info / coordinate accessor on
+    // `WorldRef`: `coordinates` / `network_id` are spatial-side state on
+    // a spatial-owned per-bank index, and the joined accessors live on
+    // `factory_drone::SpatialSim` (the consumer crate).
 
-    // There is no `WorldRef::station_energy_level`: a station carries
-    // no core energy state (GH #191) — read the linked segment
-    // `PowerBufferArrays` row's charge instead.
+    // There is no slot-bank energy-level accessor on `WorldRef`: a slot
+    // bank carries no core energy state (GH #191) — read the linked
+    // segment `PowerBufferArrays` row's charge instead.
 
-    // There is no `WorldRef::station_drone_counts`: drone counts are
-    // spatial-side state, and the joined accessor lives on
-    // `factory_drone::SpatialSim::station_drone_counts`.
+    // There is no per-bank consumer-count accessor on `WorldRef`:
+    // consumer counts are spatial-side state, and the joined accessor
+    // lives on `factory_drone::SpatialSim` (the consumer crate).
 
     // -------------------------------------------------------------------------
     // Power reads. Networks/nodes live per-world; `PowerNetworkRef` /
@@ -683,7 +682,7 @@ impl<'a> WorldMut<'a> {
     ///
     /// Closed-core primitive: on a spatial sim, prefer the paired removal API
     /// (`SpatialSim::remove_segment` / `factory-client`'s
-    /// `ClientWorldMut::remove_segment`) so the drone network is cleaned before
+    /// `ClientWorldMut::remove_segment`) so the consumer's network is cleaned before
     /// the core removal — see [`Universe::remove_segment`].
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         if !self.contains_segment(segment) {

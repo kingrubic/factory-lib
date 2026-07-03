@@ -11,7 +11,7 @@
 /// - `generations: Vec<G>` where `G` is the optional `generation = G` argument
 ///   (default `u16`). The element type is parametric so a column whose
 ///   stamp escapes onto a carrier/wire can be a `#[repr(transparent)]` newtype
-///   over `u16` (e.g. `StationGeneration`) — typed at 0 runtime cost. The
+///   over `u16` (e.g. `SlotBankGeneration`) — typed at 0 runtime cost. The
 ///   drift-threshold precondition still locks the on-wire generation
 ///   *width* at `u16` for every container.
 /// - `dead_count: usize`
@@ -41,8 +41,8 @@
 /// );
 /// // Opt a column into a typed generation newtype:
 /// impl_tombstoned_arrays!(
-///     SegmentStationArrays, StationId, narrow, u16,
-///     generation = StationGeneration, columns = [slot_states, configs]
+///     SlotBankArrays, SlotBankId, narrow, u16,
+///     generation = SlotBankGeneration, columns = [slot_states, configs]
 /// );
 /// ```
 macro_rules! impl_tombstoned_arrays {

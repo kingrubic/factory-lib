@@ -20,7 +20,8 @@
 
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::Universe;
-use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch};
+use factory_core::world::mutation::SegmentMutationBatch;
+use factory_drone::DroneCountChange;
 use factory_drone::mutation::{SpatialSegmentOp, StationWireRef, apply_wire_spatial_segment_batch};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;

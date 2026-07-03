@@ -23,8 +23,9 @@
 //!   double gate (owner-station generation + buffer generation)
 //!   no-ops a stale stamp.
 
-use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch};
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{SlotBankSpec, Universe};
+use factory_drone::DroneCountChange;
 use factory_drone::SpatialSim;
 use factory_drone::drone_coord::NetworkOutputs;
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
@@ -664,8 +665,8 @@ fn double_gate_aba_stale_buffer_or_replaced_owner_no_op() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
-            config: factory_core::drone::SlotBankConfig::new(
-                vec![factory_core::drone::SlotConfig::supply(ITEM_A, 100, false)],
+            config: factory_core::port::SlotBankConfig::new(
+                vec![factory_core::port::SlotConfig::supply(ITEM_A, 100, false)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(0, 0),

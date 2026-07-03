@@ -12,8 +12,8 @@ use super::super::common::{
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
-use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::port::{SlotBankConfig, SlotConfig};
 use factory_core::utils::wake_trace;
 use factory_core::world::mutation::SlotBankSpec;
 use factory_core::world::{ConstructionSpec, SegmentMutationBatch, Universe};

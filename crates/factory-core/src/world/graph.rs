@@ -21,7 +21,7 @@ pub enum GraphNode {
     Factory(FactoryId),
     /// A storage node (buffers items).
     Storage(StorageId),
-    /// A logistics port (station slot) for drone logistics (segment-local).
+    /// A logistics port (slot) for consumer logistics (segment-local).
     Port(PortId),
     /// A router node (redistributes items between belts).
     Router(RouterId),
@@ -85,9 +85,9 @@ impl GraphNode {
 /// priority/round-robin semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum GraphConnectionKind {
-    /// Regular input connection (for factories/storages/station slots).
+    /// Regular input connection (for factories/storages/slots).
     Input,
-    /// Regular output connection (for factories/storages/station slots).
+    /// Regular output connection (for factories/storages/slots).
     Output,
     /// Router priority input belt (processed first, in order).
     RouterPriorityInput,
@@ -215,7 +215,7 @@ impl GraphEndpoint {
 /// An edge in the segment graph, connecting a belt between two graph nodes.
 ///
 /// This is the unified edge type that can represent:
-/// - Node → Node connections (factories, storages, station slots)
+/// - Node → Node connections (factories, storages, slots)
 /// - Node → Router connections (router inputs)
 /// - Router → Node connections (router outputs)
 /// - Dangling belts (one or both endpoints unconnected)

@@ -1,8 +1,3 @@
-use crate::drone::config::SlotBankConfig;
-use crate::drone::{
-    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState, SlotBankInfo,
-    SlotInfo,
-};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -12,6 +7,11 @@ use crate::logistics::buffer::{BeltSource, BufferRef, ConnectionBuffer, Connecti
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltRunResult, BeltSleepArrays, RouterArrays, RouterInfo,
     SlotLimitConfigRegistry, StackSizeConfig, Storage, StorageArrays,
+};
+use crate::port::config::SlotBankConfig;
+use crate::port::{
+    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState, SlotBankInfo,
+    SlotInfo,
 };
 use crate::power::{PowerBufferArrays, PowerNetwork};
 use crate::production::FactoryArrays;
@@ -121,7 +121,7 @@ pub(super) struct BeltIoTopologyCacheEntry {
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Segment {
-    /// This segment's ID (for StationRef construction).
+    /// This segment's ID (for SlotBankRef construction).
     id: SegmentId,
     /// Belts in this segment. Belts are AoS since it's a factorio-style implementation.
     pub(super) belts: Vec<Belt>,
@@ -185,18 +185,18 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) order_dirty: bool,
 
-    // === Segment-Local Drone Logistics (for parallel execution) ===
-    /// Segment-local belt-coupled **core port endpoint**: station
+    // === Segment-Local Consumer Logistics (for parallel execution) ===
+    /// Segment-local belt-coupled **core port endpoint**: slot-bank
     /// storage + the generic effect-apply queue.
     ///
     /// `pub` (not `pub(super)`) because the `factory_drone::SpatialSim`
     /// cancel lane accesses this field directly cross-crate (disjoint
-    /// field borrow — `seg.port_state.station_arrays_mut()`).
+    /// field borrow — `seg.port_state.slot_banks_mut()`).
     pub port_state: SegmentPortState,
     // Segment-local **scheduler-facing** state (`SegmentSpatialState` =
-    // drone IPC queues + the pending-request reservation ledger) does
+    // consumer IPC queues + the pending-request reservation ledger) does
     // not live on `Segment` — it lives in `SpatialSim.segment_spatial`
-    // keyed by `SegmentId`, so the serialized `Segment` is drone-free.
+    // keyed by `SegmentId`, so the serialized `Segment` is consumer-free.
 
     // === Batch Execution (derived — rebuilt on deserialization) ===
     /// Pre-computed batch schedule for grouping independent components.
@@ -223,12 +223,12 @@ pub struct Segment {
     ///   `wake_upstream == became_non_full` is true at the per-slot
     ///   destructive consume).
     /// * `wake_slot_bank` (unconditional per call, sole caller
-    ///   `prepare_and_run_segment` for power-buffer-charged stations).
+    ///   `prepare_and_run_segment` for power-buffer-charged slot banks).
     ///
     /// **Drain**: `factory_drone::SpatialSim::post_core` calls
     /// `take_port_observables()` per segment before
     /// `generate_demand_requests` reads spatial `is_awake`, and
-    /// applies `spatial.station_index.wake(obs.port.port.station)`
+    /// applies the spatial-side slot-bank wake
     /// per event.
     ///
     /// Empty at every tick boundary by construction (filled in
@@ -262,11 +262,11 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     port_observables_drain_count: u8,
     /// The per-tick applied-withdraw log — one
-    /// `(StationId, StationGeneration)` record per `CoreEffect::PortWithdraw`
+    /// `(SlotBankId, SlotBankGeneration)` record per `CoreEffect::PortWithdraw`
     /// the wave-head [`Self::apply_due_port_effects`] applied. The record
-    /// is the withdrawn-from supplier station plus the ABA stamp the apply
-    /// arm already validated (`station_aba_ok`); the spatial addon
-    /// re-snapshots that station's capacity live in `post_core`, so the
+    /// is the withdrawn-from supplier slot bank plus the ABA stamp the apply
+    /// arm already validated (`slot_bank_aba_ok`); the spatial addon
+    /// re-snapshots that slot bank's capacity live in `post_core`, so the
     /// log carries only the identity, not captured field values. Sibling
     /// channel to [`Self::port_observables`] with the same lifecycle:
     /// filled during `run_closed_tick_core_wave` (the wave-head apply),
@@ -276,7 +276,7 @@ pub struct Segment {
     /// tick boundary by construction.
     ///
     /// Feeds the **advisory** supplier-cache freshness rebroadcast; the
-    /// ordering-critical signal is the post-Dispatch drone-count read
+    /// ordering-critical signal is the post-Dispatch transport-agent-count read
     /// (PUSH race surface), and the cargo over-commit gate is the
     /// commit-time reservation, not this channel.
     ///
@@ -468,13 +468,13 @@ pub struct Segment {
     /// Maps belt ID index to graph edge index for O(1) lookup.
     /// Indexed by `BeltId.idx()`. `NO_EDGE` sentinel means no edge for that belt slot.
     pub(super) belt_to_graph_edge: Vec<usize>,
-    /// Maps station slot to execution order index for O(1) wake bitmap lookup.
+    /// Maps slot to execution order index for O(1) wake bitmap lookup.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) slot_to_order_index: HashMap<(SlotBankId, SlotId), usize>,
-    /// Precomputed input belts for each station slot (belts that feed into slot).
+    /// Precomputed input belts for each slot (belts that feed into slot).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) slot_input_belts: HashMap<(SlotBankId, SlotId), Vec<BeltId>>,
-    /// Precomputed output belts for each station slot (belts that slot feeds into).
+    /// Precomputed output belts for each slot (belts that slot feeds into).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) slot_output_belts: HashMap<(SlotBankId, SlotId), Vec<BeltId>>,
 
@@ -627,7 +627,7 @@ impl PartialEq for Segment {
             // Fluid state
             && self.fluid_buffers == other.fluid_buffers
 
-            // Drone logistics state (port endpoint only; the
+            // Consumer logistics state (port endpoint only; the
             // scheduler-facing `SegmentSpatialState` lives on
             // `SpatialSim.segment_spatial`).
             && self.port_state == other.port_state
@@ -654,7 +654,7 @@ impl Segment {
     /// Factories and routers must be created with their respective arrays before calling this.
     /// The factory_arrays and router_arrays parameters should contain the execution state.
     ///
-    /// The segment_id is used for constructing StationRef when adding stations.
+    /// The segment_id is used for constructing SlotBankRef when adding slot banks.
     pub fn with_id(
         segment: SegmentId,
         belts: Vec<Belt>,
@@ -707,7 +707,7 @@ impl Segment {
             // Execution order (will be computed below)
             execution_order: Vec::new(),
             order_dirty: true,
-            // Segment-local drone logistics (port endpoint only; the
+            // Segment-local consumer logistics (port endpoint only; the
             // scheduler-facing spatial state lives on
             // `SpatialSim.segment_spatial`).
             port_state: SegmentPortState::new(),
@@ -802,7 +802,7 @@ impl Segment {
             compiled_completers: Vec::new(),
         };
 
-        // No scheduler state is seeded here — the drone-queues
+        // No scheduler state is seeded here — the consumer-queue
         // request-ID counter is seeded scheduler-side
         // (`SpatialSim::seed_segment_spatial_inner`) with the full
         // registered SegmentId (index + generation), so in-flight
@@ -817,7 +817,7 @@ impl Segment {
 
     /// Creates a new segment with a default ID of 0.
     ///
-    /// For explicit segment IDs (needed for StationRef construction), use `with_id`.
+    /// For explicit segment IDs (needed for SlotBankRef construction), use `with_id`.
     pub fn new(
         belts: Vec<Belt>,
         factory_arrays: FactoryArrays,
@@ -860,7 +860,7 @@ impl Segment {
         self.order_dirty = true;
 
         // Rebuild execution order, batch schedule, entity-to-belt indices,
-        // station slot adjacency, and belt topology caches
+        // slot adjacency, and belt topology caches
         self.recompute_execution_order();
     }
 
@@ -1063,7 +1063,7 @@ impl Segment {
     /// Disjoint field-borrow of the port state plus the segment-local
     /// consumer-agnostic power buffers (GH #191),
     /// segment id, and current tick — the inputs the `segment_state`
-    /// drone free fns take simultaneously. A single accessor performs
+    /// consumer free fns take simultaneously. A single accessor performs
     /// the disjoint borrow core-side so a cross-crate caller can drive
     /// them without a `&mut self` whole-borrow conflict.
     pub fn port_power_parts_mut(
@@ -1367,21 +1367,21 @@ impl Segment {
     }
 
     // =========================================================================
-    // Station Management (Segment-Local Drone Logistics)
+    // Slot-Bank Management (Segment-Local Consumer Logistics)
     // =========================================================================
 
-    /// Adds a station to this segment and returns its global ID.
+    /// Adds a slot bank to this segment and returns its global ID.
     ///
-    /// Pure port-endpoint add: since GH #191 a station carries no core
+    /// Pure port-endpoint add: since GH #191 a slot bank carries no core
     /// energy state — trip energy lives on a segment-local
     /// [`PowerBufferArrays`] row the spatial addon links via its
-    /// per-station `power_source` config (`SetStationPowerSource`), so
-    /// there is no power-consumer registration here.
+    /// per-bank `power_source` config (the slot-bank power-source wire
+    /// op), so there is no power-consumer registration here.
     pub(in crate::world) fn add_slot_bank(&mut self, config: SlotBankConfig) -> SlotBankRef {
-        // Add to station arrays with segment ID for StationRef construction.
+        // Add to slot-bank arrays with segment ID for SlotBankRef construction.
         // `coordinates` / `network_id` do not flow through core —
         // `SpatialSim::commit_segment_batch_paired` mirrors them
-        // into the spatial-owned `SegmentStationSpatialIndex`.
+        // into the spatial-owned per-segment spatial index.
         let local = self.port_state.add_slot_bank(self.id, config);
 
         SlotBankRef {
@@ -1391,10 +1391,10 @@ impl Segment {
     }
 
     // =========================================================================
-    // Drone Logistics
+    // Consumer Logistics
     // =========================================================================
     //
-    // `Segment` has no drone-scheduler methods and no `Segment` method
+    // `Segment` has no consumer-scheduler methods and no `Segment` method
     // names `SegmentSpatialState` (no `core -> spatial` edge). The
     // scheduler (`factory_drone::segment_spatial_state` free fns,
     // driven by `SpatialSim`) reaches this segment's port endpoint
@@ -1820,7 +1820,7 @@ impl Segment {
             }
             GraphNode::Router(rid) => router_arrays.wake(rid, tick, Some(cache_tracking)),
             GraphNode::Port(_) => {
-                // Station slots wake is handled separately
+                // Slot wakes are handled separately
             }
         }
     }
@@ -1874,7 +1874,7 @@ impl Segment {
         }
     }
 
-    /// Executes a station slot: drains input buffers into item_count,
+    /// Executes a slot: drains input buffers into item_count,
     /// fills output buffers from item_count, and wakes neighboring belts on transitions.
     pub(super) fn execute_port_slot(
         &mut self,
@@ -1884,7 +1884,7 @@ impl Segment {
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         self.batch_metrics.components_executed += 1;
-        // Slot drain/fill may move items; mark the station dirty for the cache.
+        // Slot drain/fill may move items; mark the slot bank dirty for the cache.
         self.mark_slot_bank_dirty(slot_bank_id);
 
         // Read config for this slot (capacity, item_type)
@@ -1905,7 +1905,7 @@ impl Segment {
         let slot_limit_config = slot_limit_registry.get(slot_limit_config_id);
 
         // Phase 1+2: Drain input buffers + fill output buffers in one pass.
-        // `execute_slot_transfer` looks the station's `SlotBank` up once
+        // `execute_slot_transfer` looks the `SlotBank` up once
         // and runs both phases over the borrow (rather than re-fetching per
         // phase like the separate `drain_input_buffers` / `fill_output_buffers`
         // helpers do).
@@ -1922,7 +1922,7 @@ impl Segment {
         self.wake_slot_neighbors(slot_bank_id, slot_id, current_tick);
     }
 
-    /// Wakes belt neighbors of a station slot based on transition flags.
+    /// Wakes belt neighbors of a slot based on transition flags.
     ///
     /// Checks the slot's `became_non_empty` / `became_non_full` transition flags,
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
@@ -1965,7 +1965,7 @@ impl Segment {
             }
         }
         if wake_upstream {
-            // Space opened in a slot → request a station wake for
+            // Space opened in a slot → request a slot-bank wake for
             // demand re-evaluation: push a [`PortObservable`] onto the
             // [`Segment::port_observables`] channel. The observable is
             // snapshot from the just-consumed slot state via
@@ -1978,7 +1978,7 @@ impl Segment {
             // to carry the authoritative transition state to the
             // consumer. The cache
             // dirty mark is already covered by `execute_port_slot`'s
-            // unconditional `self.mark_station_dirty(station_id)`.
+            // unconditional `self.mark_slot_bank_dirty(slot_bank_id)`.
             let observable = {
                 let segment_id = self.id();
                 let port = &self.port_state;
@@ -2000,10 +2000,10 @@ impl Segment {
         }
     }
 
-    /// Wakes the **output** belts of a supply station slot (cancel-lane
+    /// Wakes the **output** belts of a supply slot (cancel-lane
     /// seam, called cross-crate by `SpatialSim::cancel`).
     ///
-    /// When a drone flight is cancelled before its `Withdraw` fires,
+    /// When a flight is cancelled before its `Withdraw` fires,
     /// releasing the slot's `reserved_outgoing` raises
     /// `available_to_supply` from `0` → positive WITHOUT any raw
     /// `item_count` transition. The normal `became_non_empty`
@@ -2045,12 +2045,12 @@ impl Segment {
         }
     }
 
-    /// Requests a station wake for the current tick + marks the cache
+    /// Requests a slot-bank wake for the current tick + marks the cache
     /// dirty. The wake is recorded as a [`PortObservable`] push onto
     /// the `Segment.port_observables` channel. The observable
-    /// targets `SlotId(0)` — station-level wake (matches
-    /// [`crate::drone::CorePort`]'s `SlotId(0)` convention for
-    /// station-level identity). Transition
+    /// targets `SlotId(0)` — bank-level wake (matches
+    /// [`crate::port::CorePort`]'s `SlotId(0)` convention for
+    /// bank-level identity). Transition
     /// bits are `false` (this is an unconditional wake, not a
     /// transition-driven one) — the consumer wakes per observable
     /// regardless of bits. The cache dirty mark is made explicitly
@@ -2084,15 +2084,15 @@ impl Segment {
     /// drain. Cancel sweeps (`sweep_effects`) are addon `pre_core` work
     /// and therefore always complete before this drain.
     ///
-    /// Per-arm behavior (each substrate-only; the station-slot ABA
+    /// Per-arm behavior (each substrate-only; the slot-bank ABA
     /// gate validates `is_valid && generation == stamp` before any
     /// mutation — a mismatch is a silent skip, the NEW occupant's row
     /// must not be touched):
     /// * `PortWithdraw` — `remove_items` (items + `reserved_outgoing`
     ///   atomically; sets `became_non_full`) → push a
-    ///   `(station, generation)` record onto the per-tick applied log
+    ///   `(bank, generation)` record onto the per-tick applied log
     ///   (drained by the spatial addon's `post_core`, which re-snapshots
-    ///   the station's capacity live for the rebroadcast) → station cache
+    ///   the bank's capacity live for the rebroadcast) → slot-bank cache
     ///   dirty mark. **No wake.**
     /// * `PortDeposit` — `add_items` (sets `became_non_empty`) →
     ///   [`Self::wake_slot_bank`] (the same core wake the in-wave
@@ -2100,15 +2100,15 @@ impl Segment {
     ///   the spatial `is_awake` flip happens at the addon's `post_core`
     ///   observable drain, before demand-gen reads it). ABA skip
     ///   suppresses the deposit AND the wake. The demander-side
-    ///   reservation clear rides the drone-private
+    ///   reservation clear rides the consumer-private
     ///   `SchedulerEventKind::DeliveryCleanup` event, applied by the
     ///   spatial addon's `pre_core` scheduler-event drain — the
     ///   cleanup and this deposit touch disjoint saturating fields
     ///   (`reserved_incoming` vs `item_count`), so the
     ///   spatial-before-substrate order is state-equivalent.
     /// * `PowerBufferDrain` — **double**-generation-gated best-effort
-    ///   trip-energy debit (GH #191): the owner-station ABA gate
-    ///   (`station_aba_ok`, the #119 removed-owner discipline — a
+    ///   trip-energy debit (GH #191): the owner-bank ABA gate
+    ///   (`slot_bank_aba_ok`, the #119 removed-owner discipline — a
     ///   killed flight's future-stamped cancel can lose the race to
     ///   the dispatch-tick drain, and the owner gate no-ops it), then
     ///   the buffer's own generation gate + clamp
@@ -2144,7 +2144,7 @@ impl Segment {
                     if cp.segment != self.id {
                         continue;
                     }
-                    // Station-slot ABA defense. Skip silently if
+                    // Slot-bank ABA defense. Skip silently if
                     // the supplier was tombstoned (`!is_valid`) or
                     // reused (generation mismatch) since enqueue. Both
                     // predicates are required — a tombstoned-but-not-
@@ -2200,10 +2200,10 @@ impl Segment {
                     self.port_state
                         .slot_banks
                         .remove_items(st, cp.port.slot, qty);
-                    // Record only the supplier station + the ABA stamp
+                    // Record only the supplier slot bank + the ABA stamp
                     // just validated above. The spatial addon's
-                    // `post_core` re-snapshots this station's capacity
-                    // live (`broadcast_station_capacity`) — it does not
+                    // `post_core` re-snapshots this slot bank's capacity
+                    // live (the spatial capacity rebroadcast) — it does not
                     // replay any value captured here — so the log needs
                     // no observable, item, or slot, just the identity to
                     // rebroadcast and re-gate against.
@@ -2247,12 +2247,12 @@ impl Segment {
                     // scheduled and the deposit applying, committing would
                     // deliver `item` into a slot now holding a different
                     // type (an item-mix phantom). The ABA gate above already
-                    // handled station REMOVAL/reuse (silent skip); this guard
+                    // handled slot-bank REMOVAL/reuse (silent skip); this guard
                     // handles a still-live-but-RE-TYPED slot. On a bounce:
                     // do NOT `add_items`, do NOT wake — instead report on the
                     // transient `deposit_bounces` log so the spatial addon
                     // can redirect the cargo home (PUSH) or drop it (PULL).
-                    // The "drone owns its cargo in transit" model: a deposit
+                    // The "consumer owns its cargo in transit" model: a deposit
                     // is ATTEMPTED at apply against live slot state and
                     // BOUNCES on failure rather than fabricating items.
                     if qty > 0
@@ -2282,10 +2282,10 @@ impl Segment {
                     owner_generation,
                     amount,
                 } => {
-                    // Owner-station ABA gate FIRST (the #119
+                    // Owner-bank ABA gate FIRST (the #119
                     // removed-owner discipline): removed-owner cancels
-                    // are future-stamped (`removal +
-                    // drone_pipeline_delay`), so an owner removed after
+                    // are future-stamped (`removal +` the pipeline
+                    // delay), so an owner removed after
                     // enqueue can have its dispatch-tick drain fire
                     // before the cancel sweep arrives — without this
                     // gate a killed flight would spend buffer charge.
@@ -2319,7 +2319,7 @@ impl Segment {
     /// Cross-crate drain of the per-segment
     /// **tick-time** [`PortObservable`] log. Called by
     /// `factory_drone::SpatialSim::post_core` to apply tick-time
-    /// station wakes onto the spatial-owned `is_awake`. The
+    /// slot-bank wakes onto the spatial-owned `is_awake`. The
     /// counterpart commit-time channel rides
     /// `crate::world::mutation::CommitResult.port_observables` (a
     /// return-value Vec, drained synchronously inside
@@ -2350,7 +2350,7 @@ impl Segment {
                 "Segment::take_port_observables called {} times this orchestrator tick on \
                  segment {:?} — channel-ownership contract violated. At most one composition \
                  addon may drain `port_observables` per tick (see CompositionDriver / Addon \
-                 docs in factory-drone).",
+                 docs in the driver crate).",
                 self.port_observables_drain_count,
                 self.id
             );
@@ -2359,11 +2359,11 @@ impl Segment {
     }
 
     /// Cross-crate drain of the per-segment per-tick applied-withdraw
-    /// log (`(StationId, StationGeneration)` records) filled by the
+    /// log (`(SlotBankId, SlotBankGeneration)` records) filled by the
     /// wave-head [`Self::apply_due_port_effects`]. Called by
     /// `factory_drone::SpatialSim::post_core` to feed
     /// `segment_spatial_state::rebuild_pickup_broadcasts` — which dedups
-    /// the touched stations and re-advertises each one's capacity live
+    /// the touched slot banks and re-advertises each one's capacity live
     /// against post-Dispatch reservoir state.
     ///
     /// Returns the current Vec and replaces the field with an empty Vec
@@ -2384,7 +2384,7 @@ impl Segment {
                 "Segment::take_applied_port_withdraws called {} times this orchestrator tick \
                  on segment {:?} — channel-ownership contract violated. At most one \
                  composition addon may drain `applied_port_withdraws` per tick (see \
-                 CompositionDriver / Addon docs in factory-drone).",
+                 CompositionDriver / Addon docs in the driver crate).",
                 self.applied_port_withdraws_drain_count,
                 self.id
             );
@@ -2425,7 +2425,7 @@ impl Segment {
                 "Segment::take_deposit_bounces called {} times this orchestrator tick \
                  on segment {:?} — channel-ownership contract violated. At most one \
                  composition addon may drain `deposit_bounces` per tick (see \
-                 CompositionDriver / Addon docs in factory-drone).",
+                 CompositionDriver / Addon docs in the driver crate).",
                 self.deposit_bounces_drain_count,
                 self.id
             );
@@ -2458,7 +2458,7 @@ impl Segment {
                 "Segment::take_withdraw_bounces called {} times this orchestrator tick \
                  on segment {:?} — channel-ownership contract violated. At most one \
                  composition addon may drain `withdraw_bounces` per tick (see \
-                 CompositionDriver / Addon docs in factory-drone).",
+                 CompositionDriver / Addon docs in the driver crate).",
                 self.withdraw_bounces_drain_count,
                 self.id
             );
@@ -2479,7 +2479,7 @@ impl Segment {
     /// ([`Self::take_port_observables`] +
     /// [`Self::take_applied_port_withdraws`] +
     /// [`Self::take_deposit_bounces`] + [`Self::take_withdraw_bounces`] +
-    /// [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)).
+    /// [`SegmentPortState::drain_effects_at`](crate::port::SegmentPortState::drain_effects_at)).
     /// Invoked per-segment by `CompositionDriver::run` at tick start
     /// via
     /// [`crate::world::Universe::reset_per_tick_segment_drain_counters`].
@@ -2506,23 +2506,23 @@ impl Segment {
         self.port_observables.len()
     }
 
-    /// Returns the `factory-core`-owned half of a station's observable
-    /// state — every [`StationInfo`](crate::drone::StationInfo) field
+    /// Returns the `factory-core`-owned half of a slot bank's observable
+    /// state — every field of the full joined slot-bank info
     /// **except** `coordinates` / `network_id`
-    /// and the 4 drone count fields, which
-    /// all live on `factory_drone::SegmentStationSpatialIndex` under
+    /// and the 4 transport-agent count fields, which
+    /// all live on the spatial-owned per-segment spatial index under
     /// the closed-core boundary. `None` if the id is out of range or
     /// refers to a tombstoned slot.
     ///
-    /// `factory_drone::SpatialSim::station_info` joins this with the
-    /// spatial-side `coordinates` / `network_id` / 4 drone counts to
-    /// rebuild the full `StationInfo`.
+    /// The driver-side `factory_drone::SpatialSim` joins this with the
+    /// spatial-side `coordinates` / `network_id` / 4 agent counts to
+    /// rebuild the full joined info.
     ///
     /// Liveness is checked via the `is_alive` bitmap before any field
     /// reads — `arrays.config(id)` is a plain `Vec::get` that would
-    /// otherwise return a default-initialized `StationConfig` for a
+    /// otherwise return a default-initialized `SlotBankConfig` for a
     /// tombstoned-but-in-bounds slot, silently producing a "ghost"
-    /// `StationInfoCoreFields`.
+    /// core-fields record.
     pub fn slot_bank_info(&self, id: SlotBankId) -> Option<SlotBankInfo> {
         let arrays = self.port_state.slot_banks();
         if !arrays.is_valid(id) {
@@ -2543,9 +2543,10 @@ impl Segment {
         Some(SlotBankInfo { config, slots })
     }
 
-    // There is no `Segment::station_drone_counts` — the drone reservoir
-    // lives on `factory_drone::SegmentStationSpatialIndex`;
-    // the joined accessor lives on `factory_drone::SpatialSim::station_drone_counts`.
+    // There is no `Segment`-level slot-bank agent-count accessor — the
+    // transport-agent reservoir lives on the spatial-owned per-segment
+    // spatial index; the joined accessor lives on the driver-side
+    // `factory_drone::SpatialSim`.
 
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.
     ///
@@ -2583,7 +2584,7 @@ impl Segment {
         });
     }
 
-    /// Clears the per-tick dirty bitmaps for routers / storages / stations.
+    /// Clears the per-tick dirty bitmaps for routers / storages / slot banks.
     ///
     /// Called by `factory-client::ClientServices::sync_entities` after it
     /// has read the bitmaps and propagated dirty marks into the per-cache
@@ -2703,8 +2704,8 @@ impl Segment {
         self.cache_tracking.storage_dirty()
     }
 
-    /// Returns the bitmap of stations whose state changed this tick — dirty
-    /// signal for the client station cache.
+    /// Returns the bitmap of slot banks whose state changed this tick — dirty
+    /// signal for the client slot-bank cache.
     pub fn dirty_slot_banks_bitmap(&self) -> &PackedBitmap {
         self.cache_tracking.slot_bank_dirty()
     }
@@ -2735,13 +2736,13 @@ impl Segment {
         self.cache_tracking.storage_removed()
     }
 
-    /// Returns the bitmap of stations tombstoned this tick.
+    /// Returns the bitmap of slot banks tombstoned this tick.
     pub fn removed_slot_banks_bitmap(&self) -> &PackedBitmap {
         self.cache_tracking.slot_bank_removed()
     }
 
     /// Returns the bitmap of belts tombstoned this tick (direct removal or
-    /// cascade from removed factories / routers / storages / stations / fluid
+    /// cascade from removed factories / routers / storages / slot banks / fluid
     /// nodes).
     pub fn removed_belts_bitmap(&self) -> &PackedBitmap {
         self.cache_tracking.belt_removed()
@@ -2766,7 +2767,7 @@ impl Segment {
     // === Internal Dirty-Bitmap Mutators ===
     //
     // Centralised "what does dirty mean for entity X" helpers — every
-    // mutation/execution code path that changes router / storage / station
+    // mutation/execution code path that changes router / storage / slot-bank
     // state calls one of these instead of poking the bitmap directly.
     //
     // Each helper auto-resizes the bitmap to match the underlying SoA
@@ -2778,7 +2779,7 @@ impl Segment {
     // ignored (defensive — shouldn't happen if callers pass valid ids).
     //
     // Adders (`add_factory_to_segment`, `add_storage_to_segment`,
-    // `add_station_to_segment`, `add_router_to_segment` in `mutation.rs`)
+    // `add_slot_bank_to_segment`, `add_router_to_segment` in `mutation.rs`)
     // intentionally do NOT call `mark_*_dirty` for the freshly-added
     // entity. Initial cache population goes through the observation
     // eager-sync path (`ObservationMut::observe_*` → `sync_single_*` /
@@ -2829,30 +2830,30 @@ impl Segment {
         cache_tracking.mark_storage_dirty(storages_len, id);
     }
 
-    /// Marks a station dirty.
+    /// Marks a slot bank dirty.
     #[inline]
     pub(crate) fn mark_slot_bank_dirty(&mut self, id: SlotBankId) {
         self.cache_tracking
             .mark_slot_bank_dirty(self.port_state.slot_banks().len(), id);
     }
 
-    /// Marks a batch of stations dirty for client-cache sync.
+    /// Marks a batch of slot banks dirty for client-cache sync.
     ///
     /// **Permanent cross-cutting cache-update API** — the `pub`
-    /// cross-crate counterpart of `pub(crate) mark_station_dirty`.
+    /// cross-crate counterpart of `pub(crate) mark_slot_bank_dirty`.
     /// Wraps it with batched per-id calls; one `arena_len` read
     /// amortizes the indirection.
     ///
     /// **Why `pub`**: `cache_tracking` is cross-cutting client-cache
     /// infrastructure, not part of the substrate↔consumer state cut.
-    /// The bitmap data lives core-side (where the station entity
+    /// The bitmap data lives core-side (where the slot-bank entity
     /// identity lives); both core-internal mutations (slot ops, wakes
-    /// via `pub(crate) mark_station_dirty`) and cross-crate spatial
+    /// via `pub(crate) mark_slot_bank_dirty`) and cross-crate spatial
     /// mutations need to mark dirty when state the cache reads
     /// changes. The spatial-side callers:
-    /// `SpatialSim::apply_station_drone_count_change` (the spatial
+    /// `SpatialSim`'s agent-count-change applier (the spatial
     /// wire pipeline), and the per-flight cache-freshness pass —
-    /// `SpatialSim::pre_core` collects the owner station IDs from
+    /// `SpatialSim::pre_core` collects the owner slot-bank IDs from
     /// drained Dispatch / Return scheduler events and calls this once
     /// per segment.
     pub fn mark_slot_banks_dirty_batch(&mut self, ids: &[SlotBankId]) {

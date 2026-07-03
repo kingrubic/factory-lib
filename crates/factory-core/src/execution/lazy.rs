@@ -18,13 +18,13 @@ use factory_types::{BeltId, PortId};
 pub enum ExecutionStep {
     /// Advance items on a belt.
     Belt(BeltId),
-    /// Execute a graph node (factory, storage, router, or station slot).
+    /// Execute a graph node (factory, storage, router, or slot).
     Node(GraphNode),
 }
 
 impl ExecutionStep {
     /// Returns a unique ID for deterministic ordering within SCCs.
-    /// IDs are ordered: Belts < Routers < Factories < Storages < StationSlots
+    /// IDs are ordered: Belts < Routers < Factories < Storages < Ports
     pub fn ordering_key(&self) -> (u8, usize) {
         match self {
             ExecutionStep::Belt(id) => (0, id.idx()),
@@ -35,7 +35,7 @@ impl ExecutionStep {
                 bank: slot_bank_id,
                 slot: slot_id,
             })) => {
-                // Bit-pack station and slot IDs to avoid collision
+                // Bit-pack bank and slot IDs to avoid collision
                 (4, (slot_bank_id.0 as usize) << 32 | slot_id.0 as usize)
             }
         }

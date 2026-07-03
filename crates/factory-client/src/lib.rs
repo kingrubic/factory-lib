@@ -149,7 +149,6 @@ pub use factory_spatial;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
-pub use factory_core::drone::{DroneError, SlotInfo, StationInfo};
 pub use factory_core::fluid::{
     FluidConnectionMutationResult, FluidConnectionResult, FluidDisconnectionMutationResult,
     FluidDisconnectionResult, FluidFlushResult, FluidNetworkError, FluidNetworkStats,
@@ -159,6 +158,7 @@ pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
 };
+pub use factory_core::port::SlotInfo;
 pub use factory_core::power::{
     EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerError, PassiveConsumerInfo,
     PassiveGeneratorError, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
@@ -173,6 +173,7 @@ pub use factory_core::world::mutation::{
     SegmentMutationBatch,
 };
 pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError};
+pub use factory_drone::{DroneError, StationInfo};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;

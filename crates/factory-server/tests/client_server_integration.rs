@@ -4896,8 +4896,8 @@ mod overlay_abort {
     use super::*;
     use factory_client::FactoryBufferPort;
     use factory_client::overlay::OpPrediction;
-    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::Stack;
+    use factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_core::world::mutation::SlotBankSpec;
     use factory_core::world::{FactoryIdRef, SlotBankIdRef, StorageIdRef};
     use factory_spatial::{DroneModeConfig, GlobalPosition};
@@ -6200,8 +6200,8 @@ mod subscribe_protocol_tests {
 #[cfg(test)]
 mod world_removal_cascade_wire_routing {
     use super::*;
-    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
+    use factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_core::production::FactoryArrays;
     use factory_core::utils::builders::FactoryBuilder;
     use factory_core::world::graph::{
@@ -6641,8 +6641,8 @@ mod scheduler_pipeline_wire_lockstep {
         build_push_supplier_segment, build_two_world_drone_server,
     };
     use super::*;
-    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
+    use factory_core::port::{SlotBankConfig, SlotConfig};
     use factory_core::production::FactoryArrays;
     use factory_core::world::SlotBankIdRef;
     use factory_core::world::mutation::SlotBankSpec;
@@ -10953,10 +10953,10 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
         let net = s.add_drone_network();
         let mut batch = factory_core::world::mutation::SegmentMutationBatch::new();
         let pending = batch.add_slot_bank(factory_core::world::mutation::SlotBankSpec {
-            config: factory_core::drone::SlotBankConfig::new(
+            config: factory_core::port::SlotBankConfig::new(
                 vec![
-                    factory_core::drone::SlotConfig::demand(IRON, 200).with_min_batch_size(200),
-                    factory_core::drone::SlotConfig::demand(COPPER, 200).with_min_batch_size(200),
+                    factory_core::port::SlotConfig::demand(IRON, 200).with_min_batch_size(200),
+                    factory_core::port::SlotConfig::demand(COPPER, 200).with_min_batch_size(200),
                 ],
                 SlotLimitConfigId(0),
             ),
