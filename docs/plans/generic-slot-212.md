@@ -25,7 +25,7 @@ returns hits **only on the grep-gate allowlist** — everywhere else (identifier
 
 **Non-goals** (deliberately deferred — reviewers: do not flag these as gaps):
 - The client-addon architecture and the move of the client station subsystem (cache / overlay prediction / projections) into it. #212 is its prerequisite, not its vehicle.
-- Flattening the bank grouping out of core (rejected on evidence, §D1).
+- Flattening the bank grouping out of core (rejected for this workstream on evidence, §D1; filed as [#213](https://github.com/richkcho/factory-lib/issues/213) — sequenced after #212, co-designed with the client-addon/station-replication model).
 - Narrowing `StationSlotId`'s `u32` to `u16` (byte-format change; separate hygiene issue if ever).
 - Folding the renamed container into the `logistics` module next to `Storage` (kept as future cleanup; #212 moves `drone/` → `port/` only).
 - Any behavior change: no op semantics, no wake semantics, no scheduling change anywhere.
@@ -59,7 +59,7 @@ Load-bearing verified facts:
 
 ### D1. Rename, don't restructure: core keeps the two-level container
 
-The bank grouping **stays in core** under a generic name. The alternative — flatten to standalone per-segment slot entities and let `factory-drone` own the station→slot-set mapping — was rejected on the evidence in §2.1: it buys no behavioral capability (core already treats slots as independent graph nodes) and costs (a) a per-slot ABA generation regrain (every `CoreEffect` stamp, wire ref, and sidecar), (b) cross-tier atomic creation (a station's slots + the drone-side identity would have to appear atomically on both peers — a new #164-class divergence surface), (c) re-keying the spatial index, supplier cache, `FlightInfo` addressing, client caches, and reconfig locks. #212 is the *naming* half of the boundary; the structure is already right.
+The bank grouping **stays in core** under a generic name. The alternative — flatten to standalone per-segment slot entities and let `factory-drone` own the station→slot-set mapping — is a coherent *end-state* but a separate structural workstream, **filed as #213** (sequenced after #212, co-designed with the client-addon/station-replication model). For this workstream it was rejected on the evidence in §2.1: it buys no behavioral capability (core already treats slots as independent graph nodes) and costs (a) a per-slot ABA generation regrain (every `CoreEffect` stamp, wire ref, and sidecar), (b) cross-tier atomic creation (a station's slots + the drone-side identity would have to appear atomically on both peers — a new #164-class divergence surface), (c) re-keying the spatial index, supplier cache, `FlightInfo` addressing, client caches, and reconfig locks. #212 is the *naming* half of the boundary; the structure is already right.
 
 ### D2. The name set: `SlotBank` / `Slot`
 
@@ -183,12 +183,12 @@ plus the phase's own grep gate. For P0–P3 the parity goldens must pass **unmod
 
 1. Delete `SegmentStationArrays::demand_slots_needing` and `::supply_slots` (zero callers — re-verify with `rg` before deleting).
 2. Delete the dead `MutationError::StationDroneOperationFailed` variant (zero constructors workspace-wide, §2; `MutationError` is not rkyv-archived, so the deletion is byte-free — the failure *string* of the same name in `factory-drone/src/mutation.rs` is independent and stays). This unblocks the P3 `DroneError` move (D6).
-3. Fold the single-impl `StationSlotOps` trait into inherent methods on `SegmentStationArrays` (same signatures, minus the `Self::StationId` associated type — use `StationId` directly). Drop the `use ...StationSlotOps` at the two cross-crate call sites (`factory-drone`); delete the trait and its impl block.
+3. Fold the single-impl `StationSlotOps` trait into inherent methods on `SegmentStationArrays`. Executor note (settled at P0 time): 4 of the trait's 13 methods already exist as behavior-identical inherent methods — for those, just delete the trait defaults and keep the pre-existing inherent methods untouched; add only the trait-exclusive methods as inherent (`Self::StationId` → `StationId`); drop the trait's `station_idx` hook (dead once the trait is gone — inherent code uses `id.idx()` directly). Drop the `use ...StationSlotOps` at the cross-crate call sites (`factory-drone`); delete the trait and its impl block.
 4. No other changes.
 
 **Gate:** standard block; parity byte-identical; `rg 'StationSlotOps|demand_slots_needing|supply_slots|StationDroneOperationFailed' crates/factory-core/` → 0.
 
-**Review checklist (orchestrator):** diff is deletion + method-motion only; no signature drift (compare each folded method body byte-for-byte); no stray behavior edits.
+**Review checklist (orchestrator):** diff is deletion + method-motion only; the trait-exclusive methods are byte-identical moves; the 4 shadowed trait defaults are pure deletions — verify the surviving inherent methods really are behavior-identical to the deleted defaults (the defaults route through `slot_states().get(station_idx(id))`, the inherent ones index directly); no signature drift; no stray behavior edits.
 
 ### P1 — Slot-level renames: every identifier containing `StationSlot` (one session with P0)
 
