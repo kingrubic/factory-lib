@@ -12,8 +12,10 @@ the names match the substrate↔consumer split — the **driver**
 `factory-spatial` → `factory-drone` (+ `factory-spatial-protocol` →
 `factory-drone-protocol`), the drone wire enums (`FlightInfo`, `CancelOp`,
 …) moved into `factory-drone`, and the **substrate leaf**
-`factory-spatial-types` → `factory-spatial` (now holding only coords +
-`Fixed` + metric + `DroneModeConfig`).** This is the canonical
+`factory-spatial-types` → `factory-spatial` (now holding coords +
+`Fixed` + metric + `DroneModeConfig`, plus — since #212 P4 — the
+`TransportSeed` consumer seed + a `factory-types` dep for its
+`DroneNetworkId`).** This is the canonical
 crate-boundary / ownership reference for the factory-drone extraction.
 
 **The generic addon framework** — the two-hook `Addon` trait, the
@@ -24,6 +26,14 @@ crate-boundary / ownership reference for the factory-drone extraction.
 (the sole production `Addon`) and *how it uses* that framework; read the
 generic mechanics there and the drone-specific driver / phase / channel
 contract here.
+
+**Vocabulary (GH #212).** Core's substrate container is a `SlotBank` of
+`Slot`s (`factory-core/src/port/`); a **drone station** is *defined* as
+the drone-side composition `SpatialSim` layers over one core slot bank
+(coordinates, `network_id`, the drone reservoir, and the drone-count
+config, all carried consumer-side on `factory_spatial::TransportSeed` /
+`SegmentStationSpatialIndex`). *station* / *drone* are consumer
+vocabulary — core itself speaks only `SlotBank` / `Slot` / `Port`.
 
 **Maintenance clause:**
 when the spatial/core boundary, the `SpatialSim` driver shape /
@@ -38,7 +48,8 @@ this file in the same commit. It must stay true to the as-built tree.
                          factory-types  factory-spatial
                               │   ┌───────────┘  │  (leaf: spatial
                               │   │   ┌──────────┘   substrate — coords
-                              │   │   │              + Fixed + metric)
+                              │   │   │              + Fixed + metric
+                              │   │   │              + TransportSeed)
                               ▼   ▼   ▼
    ┌──────────────────── factory-core ───────────────────────┐
    │  CLOSED DETERMINISTIC SIM (no drone/scheduler):          │
@@ -47,7 +58,7 @@ this file in the same commit. It must stay true to the as-built tree.
    │  advance_tick/prepare_sync_bitmaps_all (pub); Segment     │
    │  {port_state} + port_power_parts_mut (pub port seam);     │
    │  CoreEffect/EnqueuedEffect/StructuralEvent/PortObservable │
-   │  (drone/effect.rs — generic two-lane seam vocab; the      │
+   │  (port/effect.rs — generic two-lane seam vocab; the       │
    │  cancel carriers CancelOp/CancelFlightRef live in         │
    │  factory_drone::messages, never read by core);            │
    │  structural_log + drain_structural_log (pub producer);    │

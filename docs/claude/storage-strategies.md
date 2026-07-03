@@ -23,7 +23,7 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 | Passive fluid source | `PassiveFluidSourceArrays` (SoA) | u16 | Hot | `fluid/sources.rs` |
 | Fluid network | `DenseMap<FluidNetworkId, FluidNetwork>` | `FluidNetworkId` u16 | Hot | `world/segment.rs` |
 | Fluid node graph | `BTreeMap`-backed `FluidNodeGraph` | `FluidNodeId` u16 (free-list reuse + `node_generations` sidecar) | Cold | `fluid/node_graph.rs` (via `define_node_graph!`) |
-| Station (segment-side) | `SegmentStationArrays` (SoA) | `StationId` u32 | Hot | `drone/station.rs` |
+| Slot bank (segment-side) | `SlotBankArrays` (SoA) | `SlotBankId` u16 | Hot | `port/slot_bank.rs` |
 | Power buffer (segment-side) | `PowerBufferArrays` (SoA) | `PowerBufferId` u16 (tombstone + generation sidecar) | Hot | `power/power_buffer.rs` |
 | Power network | `DenseMap<PowerNetworkId, PowerNetwork>` | `PowerNetworkId` u32 | Hot | `world/orchestrator.rs` |
 | Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic, no reuse) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
@@ -40,7 +40,7 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 Parallel `Vec<T>` columns with a shared `PackedBitmap` liveness bitmap and a `Vec<u16>` generation sidecar (per [id-generation.md](id-generation.md)). Lifecycle mutators are constrained by `TombstonedArrays` / `WakeableArrays` (`utils/soa_lifecycle.rs`) so every `add` / `remove` / `allocate` touches `is_alive`, `generations`, `free_list`, and `dead_count` atomically.
 
 - **When**: per-tick iteration over the full container, narrow IDs (u16) for cache pressure, fields naturally split into hot/warm/cold.
-- **Examples**: `FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `ConnectionBufferArrays`, `PowerBufferArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the universe-level power arrays.
+- **Examples**: `FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `ConnectionBufferArrays`, `PowerBufferArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SlotBankArrays`, the universe-level power arrays.
 - **Reclamation**: `compact_tail()` on each array trims trailing dead slots; min-first slot reuse (via the `allocate` path) keeps live entries packed at low indices so this is effective.
 
 ### `DenseMap<K, V>` with `allocate` (freelist reuse)

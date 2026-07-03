@@ -160,7 +160,7 @@ value and config ops on one entity compose in **one** replay. `DomainKey`
 |---|---|
 | `Storage(StorageId)` | 6 storage item ops (pull / set / take / move / split / push) + `SetStorageMode` + `SetStorageSlotLimitConfigId` |
 | `Factory(FactoryId)` | `FactoryBufferPush`/`Pull` (**all ports**) + `SetFactoryRecipe` + `ClearFactoryRecipe` + `ResizeFactoryBuffers` + `SetFactoryRecipeWithBuffers` |
-| `Station(StationId)` | `StationSlotAddItems`/`RemoveItems` (**all slots**) + `SetStationSlotItemType` + `SetStationSlotMode` + `SetStationSlotLimitConfigId` |
+| `Station(SlotBankId)` | `SlotAddItems`/`RemoveItems` (**all slots**) + `SetSlotItemType` + `SetSlotMode` + `SetSlotBankLimitConfigId` |
 
 **Port and slot are replay attributes, not keys** (the v1 design review's BLOCKING fix: a
 per-port buffer key couldn't compose with a whole-factory recipe op, so a bad projection
@@ -305,7 +305,7 @@ Eight construction kinds — the full set of `SegmentOp::Add*`:
 | `Factory` | `AddFactory { spec }` | `FactorySpec` |
 | `Storage` | `AddStorage { spec }` | `StorageSpec` |
 | `Router` | `AddRouter { spec }` | `RouterSpec` |
-| `Station` | `AddStation { spec }` | `StationSpec` |
+| `SlotBank` | `AddSlotBank { spec }` | `SlotBankSpec` |
 | `Belt` | `AddEdge { spec }` | `PendingEdgeSpec` |
 | `Tank` | `AddTank { node, capacity }` | `{ node, capacity }` |
 | `FluidNode` | `AddFluidNode` | `()` |
@@ -314,7 +314,7 @@ Eight construction kinds — the full set of `SegmentOp::Add*`:
 **Born configured.** Every spec carries the entity's full initial configuration —
 `FactorySpec` the recipe (`input_requirements`/`output_products`), filters, fluid I/O,
 research, `ticks_per_cycle`, buffer counts, power role; `StorageSpec` even
-`initial_contents` + `mode`; `StationSpec` the full `StationConfig`. The embedder renders a
+`initial_contents` + `mode`; `SlotBankSpec` the full `SlotBankConfig`. The embedder renders a
 fully-configured ghost from the captured spec for the entire pre-apply window with no extra
 machinery. This registry covers only the brief in-flight (apply-latency) window of a
 **submitted core `Add`**; long-lived ghosts that construction drones build out over time —
@@ -373,7 +373,7 @@ filter the batch by matching the result):
 | `Factory(FactoryIdRef)` | `RemoveFactory` |
 | `Storage(StorageIdRef)` | `RemoveStorage` |
 | `Router(RouterIdRef)` | `RemoveRouter` |
-| `Station(StationIdRef)` | `RemoveStation` |
+| `SlotBank(SlotBankIdRef)` | `RemoveSlotBank` |
 | `Belt(BeltIdRef)` | `RemoveBelt` |
 | `FluidNode(FluidNodeIdRef)` | `RemoveFluidNode` |
 | `Tank(FluidTankIdRef)` | `RemoveTank` |

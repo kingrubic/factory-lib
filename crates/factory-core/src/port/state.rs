@@ -1,9 +1,9 @@
 //! Segment-local port state.
 //!
 //! * [`SegmentPortState`] — the belt-coupled **core port endpoint**:
-//!   `slot_banks` (`SlotBank` inventory/transfer, agent-count
-//!   reservoirs, `SlotBankConfig`, power-consumer ids, the port's own
-//!   sleep/wake + tombstone bookkeeping) and the generic per-segment
+//!   `slot_banks` (`SlotBank` inventory/transfer, `SlotBankConfig`,
+//!   power-consumer ids, the port's own sleep/wake + tombstone
+//!   bookkeeping — the agent reservoir is consumer-side, not here) and the generic per-segment
 //!   `effect_apply_queue`. Lives in `factory-core` as
 //!   `Segment.port_state`.
 //! * Its scheduler-facing sibling `SegmentSpatialState` (in the

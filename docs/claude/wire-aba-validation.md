@@ -36,7 +36,7 @@ enum FactoryIdRef {
 }
 ```
 
-Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `StationIdRef`,
+Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `SlotBankIdRef`,
 `FluidNodeIdRef`, `FluidTankIdRef`, `PassiveFluidSourceIdRef`,
 `PowerNodeIdRef`, `EnergyBufferIdRef`, `PassiveConsumerIdRef`,
 `PassiveGeneratorIdRef`. `BufferedNodeRef`
@@ -66,7 +66,7 @@ pending one.)
   ([`CancelScheduledMutation`](../../crates/factory-protocol/src/lib.rs)), not
   removal. The resolver rejects every `Remove*` carrying a
   `PendingInScheduled` (in any of the eight Remove* variants:
-  `RemoveFactory`, `RemoveStorage`, `RemoveRouter`, `RemoveStation`,
+  `RemoveFactory`, `RemoveStorage`, `RemoveRouter`, `RemoveSlotBank`,
   `RemoveBelt`, `RemoveFluidNode`, `RemoveTank`,
   `RemovePassiveFluidSource`) with
   `SegmentMutationErrorKind::RemovalTargetsPending` *before* the rewrite

@@ -330,7 +330,7 @@ Two wire kinds:
 - **`FlightInfo`** — broadcast per flight to every client whose
   `assigned_worlds` contains the source or destination world. Carries
   `flight_id`, `request_id`, `network_id`, `src` and `dst`
-  (`StationRef`), `direction: FlightDirection` (Push | Pull),
+  (`SlotBankRef`), `direction: FlightDirection` (Push | Pull),
   `transport_mode` (Local | Global energy-cost axis), `item_type`,
   `quantity`, `src_slot`, `dst_slot`, `src_pos` and `dst_pos`
   (`GlobalPosition`), `energy_cost`, and three tick fields:

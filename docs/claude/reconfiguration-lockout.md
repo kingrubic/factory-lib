@@ -1,7 +1,7 @@
 # Reconfiguration Lockout
 
-Concurrent-actor gating around a **scheduled station-slot reconfiguration** — a slot
-retype (`SetStationSlotItemType`) or mode change (`SetStationSlotMode`). Landed
+Concurrent-actor gating around a **scheduled slot reconfiguration** — a slot
+retype (`SetSlotItemType`) or mode change (`SetSlotMode`). Landed
 across the #172 family and #174 around **one server-only lock structure**
 (`SpatialSim.reconfig_locks`). Today **two** gates read or write it: the
 `factory-core` op-gate (layer 1) and the `factory-server` player accept-gate
@@ -58,7 +58,7 @@ built — **everything here is server-side and server-only.**
 carries an `ApplyContext`:
 
 - **`Direct`** (every public/test/builder seam's default) — a batch containing
-  `SetStationSlotItemType` / `SetStationSlotMode` is **rejected**
+  `SetSlotItemType` / `SetSlotMode` is **rejected**
   (`MutationError::ReconfigRequiresScheduling`). Retypes MUST be scheduled, so they
   always get a lock + lead time.
 - **`Scheduled`** (set only by the wire executor
@@ -77,7 +77,7 @@ The store itself lives here and **stays** (it backs the layer-3 accept-gate):
 
 ```rust
 // SpatialSim — server-only, NOT serialized, NOT hashed (mirrors never hold one).
-reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>
+reconfig_locks: BTreeMap<(SlotBankRef, SlotId, ScheduledMutationHandle), ReconfigLock>
 struct ReconfigLock { apply_at_tick: Ticks }
 ```
 
@@ -148,13 +148,13 @@ reconfiguration conflict until #173 replicates the lock.
 
 | `SegmentOp` | Conflicts | Granularity |
 |---|---|---|
-| `SetStationSlotItemType` | yes | slot — same `(station, slot)` (config) |
-| `SetStationSlotMode` | yes | slot (config) |
-| `StationSlotAddItems` | yes | slot (content) — *the issue's "insert while retooling" case* |
-| `StationSlotRemoveItems` | yes | slot (content) |
-| `SetStationSlotLimitConfigId` | yes | station — any locked slot on the station |
-| `RemoveStation` | **no** | terminal; #172 cleans up the lock on removal anyway |
-| `AddStation` + all storage / factory / belt / fluid / router ops | no | different entity |
+| `SetSlotItemType` | yes | slot — same `(bank, slot)` (config) |
+| `SetSlotMode` | yes | slot (config) |
+| `SlotAddItems` | yes | slot (content) — *the issue's "insert while retooling" case* |
+| `SlotRemoveItems` | yes | slot (content) |
+| `SetSlotBankLimitConfigId` | yes | bank — any locked slot on the bank |
+| `RemoveSlotBank` | **no** | terminal; #172 cleans up the lock on removal anyway |
+| `AddSlotBank` + all storage / factory / belt / fluid / router ops | no | different entity |
 
 **Window.** A lock is "in progress" for the accept-gate while `apply_at_tick >
 current_tick` (scheduled, not yet applied). (This was **distinct** from the

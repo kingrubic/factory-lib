@@ -72,12 +72,12 @@ Field types use `*IdRef` wire references (generation-validated at ingress) unles
 | `AddFactory { spec }` | Add factory |
 | `AddStorage { spec }` | Add storage |
 | `AddRouter { spec }` | Add router |
-| `AddStation { spec }` | Add station |
+| `AddSlotBank { spec }` | Add slot bank |
 | `AddEdge { spec }` | Add belt edge |
 | `RemoveFactory { factory, cascade }` | Remove factory (optionally cascade belts) |
 | `RemoveStorage { storage, cascade }` | Remove storage |
 | `RemoveRouter { router, cascade }` | Remove router |
-| `RemoveStation { station, cascade }` | Remove station (cascades every slot) |
+| `RemoveSlotBank { bank, cascade }` | Remove slot bank (cascades every slot) |
 | `RemoveBelt { belt }` | Remove belt |
 | `SetFactoryRecipe { factory, recipe, ticks_per_cycle }` | Set recipe |
 | `ClearFactoryRecipe { factory }` | Clear recipe |
@@ -357,7 +357,7 @@ pub struct SegmentIdMappings {
     pub storages: Vec<(u16, StorageId, u16)>,
     pub routers: Vec<(u16, RouterId, u16)>,
     pub belts: Vec<(u16, BeltId, u16)>,
-    pub stations: Vec<(u16, StationId, u16)>,
+    pub slot_banks: Vec<(u16, SlotBankId, u16)>,
     pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,     // generation bumped on slot reuse
     pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
@@ -370,7 +370,7 @@ The `pending_index` is the 0-based index within the operations list for `Add*` o
 
 ## Cross-batch refs
 
-A submission can reference entities allocated by an earlier still-pending batch. Any `*IdRef` enum (`FactoryIdRef`, `BeltIdRef`, etc.) supports a `PendingInScheduled { handle, op_index }` variant; `BufferedNodeRef` carries parallel `ScheduledFactory` / `ScheduledStorage` / `ScheduledStationSlot` variants.
+A submission can reference entities allocated by an earlier still-pending batch. Any `*IdRef` enum (`FactoryIdRef`, `BeltIdRef`, etc.) supports a `PendingInScheduled { handle, op_index }` variant; `BufferedNodeRef` carries parallel `ScheduledFactory` / `ScheduledStorage` / `ScheduledPort` variants.
 
 At apply time every participant (server + every networked client) runs `factory_protocol::resolver::resolve_cross_batch_refs` against its own handle-mappings mirror before forwarding ops to the builder. The resolver rewrites `PendingInScheduled` refs to `Existing { id, generation }` in place; unresolvable refs surface as per-op `SegmentMutationErrorKind::UnresolvedHandle` failures and the containing op is filtered from the effective batch. Each participant then runs `collect_wire_validation_failures` to filter stale-generation refs — this pass is identical on server and client to preserve lockstep under slot-reuse races.
 

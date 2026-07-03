@@ -37,7 +37,7 @@ library and owns everything outside the sim.
   meshes, sprites, cameras, or view frustums.
 - **Spatial / AABB culling.** The library does not know where a factory is on
   the map. Positions **only** exist for: worlds (`WorldCoords`, used to
-  compute cross-world drone cost) and stations (`StationSpec.coordinates`, a
+  compute cross-world drone cost) and slot banks (`SlotBankSpec.seed.coordinates`, a
   `GlobalPosition` used for drone distance matching). Factories, belts,
   storages, routers, and connection buffers have no position in this library.
 - **Player state.** Players, inventories, character movement, combat,

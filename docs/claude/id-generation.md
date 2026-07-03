@@ -1,7 +1,7 @@
 # ID Generation Sidecar Pattern
 
 Most internal IDs in this library (`FactoryId`, `BeltId`, `RouterId`, `StorageId`,
-`ConnectionBufferId`, `StationId`, `FluidNetworkId`, `PowerNetworkId`,
+`ConnectionBufferId`, `SlotBankId`, `FluidNetworkId`, `PowerNetworkId`,
 `PowerNodeId`, `DroneNetworkId`) are **narrow newtypes** (u16, or u32 for
 universe-wide power IDs) with **no embedded generation counter**. Generation lives
 in a per-array **sidecar** alongside the SoA it indexes into. External entry
@@ -22,7 +22,7 @@ sidecar at the wire boundary.
 - A sidecar is a single generation column indexed in parallel. Reading it is one
   extra load, paid once at the wire ingress check. The element type is a distinct
   `#[repr(transparent)]` newtype over `u16` per container (`define_generation!`)
-  — `BeltGeneration`, `StationGeneration`, etc. — so the type system blocks
+  — `BeltGeneration`, `SlotBankGeneration`, etc. — so the type system blocks
   cross-wiring one container's stamp into another's validation, at zero runtime
   cost (byte-identical archive; lowered back to `u16` at wire ingress via
   `Into<u16>`). The two `DenseMap`-backed network sidecars
@@ -78,7 +78,7 @@ wire boundary, instead of silently indexing into an unrelated entity.
 | `RouterId` | `RouterArrays.generations` | `validate_router_ref` | yes |
 | `StorageId` | `StorageArrays.generations` | `validate_storage_ref` | yes |
 | `FactoryId` | `FactoryArrays.generations` | `validate_factory_ref` | yes |
-| `StationId` | `SegmentStationArrays.generations` | `validate_station_ref` | yes |
+| `SlotBankId` | `SlotBankArrays.generations` | `validate_slot_bank_ref` | yes |
 | `FluidTankId` | `FluidTankArrays.generations` | `validate_fluid_tank_ref` | yes |
 | `FluidNodeId` | `FluidNodeGraph.node_generations` (`BTreeMap`-graph parallel `Vec`) | `validate_fluid_node_ref` | yes |
 | `PassiveFluidSourceId` | `PassiveFluidSourceArrays.generations` | `validate_passive_fluid_source_ref` | yes |

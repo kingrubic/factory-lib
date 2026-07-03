@@ -19,6 +19,15 @@ changes — including any future consumer added under the same model —
 update this file in the same commit. The litmus is the rule future
 contributors apply when classifying new state.
 
+**Vocabulary (GH #212).** The substrate names its belt-coupled logistics
+container a **`SlotBank`** — a bank of typed single-stack **`Slot`**s with
+reserve/push/pull semantics (SoA `SlotBankArrays` in
+`factory-core/src/port/`); the seam endpoint is a **`Port`**
+(`PortId { bank, slot }`). *station* and *drone* are **consumer**
+vocabulary — a drone station is the drone-side composition a consumer
+layers over a core slot bank (see [`spatial-boundary.md`](spatial-boundary.md)).
+The historical work records (§7/§8) keep the names they shipped with.
+
 ## 1. The litmus
 
 A piece of state belongs in `factory-core` (the substrate) **iff**:
@@ -58,14 +67,14 @@ two-part test is the criterion the proxy was approximating.
 | Item | Part 1: read by core's tick? | Part 2: extraction contracts the seam? | Verdict |
 |---|---|---|---|
 | Belts (item positions, motion, fullness) | **Yes** — belt-flow loop every tick | **No** — would expand seam with belt internals | **substrate** |
-| Item slots (`StationSlotConfig`, `reserved_incoming`, fullness flags) | **Yes** — port/belt logic every tick | **No** — port concept itself would externalize | **substrate** |
+| Item slots (`SlotConfig`, `reserved_incoming`, fullness flags) | **Yes** — port/belt logic every tick | **No** — port concept itself would externalize | **substrate** |
 | Segment power buffer (`PowerBufferArrays` — charge/capacity/rate + charge math, GH #191) | **Yes** — wave-head fill from satisfaction every tick | **No** — power network would learn external-consumer concepts | **substrate** |
-| `StationConfig.{slots, slot_limit_config_id}` | **Yes** — read by port logic | **No** | **substrate** |
+| `SlotBankConfig.{slots, slot_limit_config_id}` | **Yes** — read by port logic | **No** | **substrate** |
 | Drone reservoir (`available_*_drones`, `in_flight_*_drones`) | **No** — only spatial reads (dispatch decisions) | **Yes** — `CoreEffect::StationDrone` *disappeared* with the cut | consumer |
 | Station-level `is_awake` / `wake_at_tick` | **No** — only spatial reads (demand-gen wake) | **Yes** | consumer |
 | `network_id` (drone-network membership) | **No** — only spatial reads | **Yes** | consumer |
 | `coordinates` (per-station storage) | **No** — only spatial reads (distance match) | **Yes** | consumer |
-| `StationConfig.{local_drones, global_drones}` (drone-count config) | **No** — only the conservation invariant reads it | **Yes** — invariant moved with reservoir | consumer |
+| Drone-count config (`local_drones` / `global_drones`, consumer-side on `TransportSeed`) | **No** — only the conservation invariant reads it | **Yes** — invariant moved with reservoir | consumer |
 | Station energy (buffer/reserve/consume; the pre-#191 `StationPowerBuffers`) | — | — | **re-classified & deleted** — GH #191 moved trip energy onto the consumer-agnostic segment buffer; the station-bound machinery (incl. `PortEnergyReserve` and core reservation state) was deleted, reservations went consumer-side (server ledger + flight stamps) |
 
 Belts and item slots correctly classify as substrate; the rest failed
@@ -89,8 +98,8 @@ the part-2 litmus enforces.
 
 ```
 PortReserve      { port, qty }                                         — reserve incoming capacity.        No wake.   In-place at schedule-time.
-PortDeposit      { port, station_generation, item, qty }               — add items.                        Wakes intrinsically.  Apply generation-gated.
-PortWithdraw     { port, station_generation, item, qty }               — remove items; record observable.  No wake.   Apply generation-gated.
+PortDeposit      { port, bank_generation, item, qty }                  — add items.                        Wakes intrinsically.  Apply generation-gated.
+PortWithdraw     { port, bank_generation, item, qty }                  — remove items; record observable.  No wake.   Apply generation-gated.
 PowerBufferDrain { buffer, buffer_generation, owner, owner_generation, amount }
                                                                        — debit a segment power buffer.     No wake.   Apply DOUBLE-generation-gated (buffer + owner), clamped best-effort.
 StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
@@ -99,7 +108,7 @@ StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
 **In-place vs queued.** `PortReserve` is the one
 in-place reservation variant: applied synchronously at schedule-time
 (demand-gen via
-[`SegmentPortState::apply_port_reserve`](../../crates/factory-core/src/drone/segment_state.rs)),
+[`SegmentPortState::apply_port_reserve`](../../crates/factory-core/src/port/state.rs)),
 never enqueued onto `effect_apply_queue`. The `EffectKind` tag set
 omits it — only the cancellable queued variants (`{EnergyWithdraw,
 Withdraw, Deposit}`) need cancel-lane sweep discriminants. **The queued
@@ -122,34 +131,34 @@ stamps. The drain itself is best-effort/clamped at apply; the cancel
 sweep un-queues a still-queued drain (nothing to release — nothing was
 reserved in core).
 
-**Station-slot ABA defense.** Each of the three queued variants
-carries a station generation stamp (`station_generation` on the item
+**Slot-bank ABA defense.** Each of the three queued variants
+carries a slot-bank generation stamp (`bank_generation` on the item
 pair; the `(owner, owner_generation)` half of `PowerBufferDrain`'s
 double gate — the drain additionally carries its committed
 `(buffer, buffer_generation)` target, stamped once at flight commit
 and never re-derived) captured at enqueue time from the target
-station's generation sidecar on `SegmentStationArrays` (the standard
+bank's generation sidecar on `SlotBankArrays` (the standard
 `TombstonedArrays` lifecycle).
 Apply (`Segment::apply_due_port_effects` — core-owned at the wave
 head) validates liveness AND
-generation (`SegmentStationArrays::station_aba_ok`) before any slot
+generation (`SlotBankArrays::slot_bank_aba_ok`) before any slot
 mutation; a mismatch (slot reused or tombstoned since enqueue) silently
 skips. The OLD occupant's slot state was zeroed at tombstone
-(`SegmentStationArrays::remove_station` resets `slot_states[idx] =
-StationSlots::default()`), so the OLD-side leak is benign; the
+(`SlotBankArrays::remove_slot_bank` resets `slot_states[idx] =
+SlotBank::default()`), so the OLD-side leak is benign; the
 generation gate is what keeps NEW's accounting untouched. Both
 `is_valid` AND generation are required — a tombstoned-but-not-yet-
 reused slot keeps its pre-tombstone generation (the bump happens on
 REUSE, not on tombstone), so generation alone would falsely match.
 Stamps are LOCAL captures by each peer in
 `SpatialSim::enqueue_flight_events` / `collect_flight_events` (inside
-the per-segment lock that owns the target station's `SegmentStationArrays`);
+the per-segment lock that owns the target bank's `SlotBankArrays`);
 lockstep peers agree because they apply mutations in the same order
 from the same authoritative wire. `PendingRequest` is unstamped — the
 `SpatialSim::consume_structural` retain on station removal closes
 the demander-side `pending_requests`-path ABA by construction.
 
-`crates/factory-core/src/drone/effect.rs` carries **no agent
+`crates/factory-core/src/port/effect.rs` carries **no agent
 vocabulary** (the pre-cut `CoreEffect::StationDrone`, with
 `StationDroneDir` and `mode: TransportMode`, is gone). The Out-side
 energy debit is the generic `PowerBufferDrain`; the Out-side
@@ -160,7 +169,7 @@ wake are spatial-internal events on
 field (kinds: `Dispatch { owner, station_generation, mode }` /
 `Return { owner, station_generation, mode }` /
 `DeliveryCleanup { demander }` — the Dispatch/Return stamps are the
-agent-side half of the station-slot ABA defense; `DeliveryCleanup` is
+agent-side half of the slot-bank ABA defense; `DeliveryCleanup` is
 the drone-private demander-side delivery cleanup, see §5 item 2).
 A bare drone return moves nothing in the substrate (no items, no
 energy), so its spatial-only event composition is value-preserving by
@@ -181,14 +190,14 @@ vocabulary:
 
 ```rust
 pub struct PortObservable {
-    pub port: CorePort,                           // (segment, station, slot)
-    pub station_present: bool,
+    pub port: CorePort,                           // (segment, bank, slot)
+    pub bank_present: bool,
     pub available: u16,
     pub push_enabled: bool,
     pub became_non_full: bool,
     pub became_non_empty: bool,
     // — no coordinates, no network_id, no drone counts, no energy
-    //   (buffer charge is addon-composed via the station's power_source
+    //   (buffer charge is addon-composed via the bank's power_source
     //    link at CapacityUpdate build; GH #191) —
 }
 ```
@@ -197,7 +206,7 @@ Each consumer maintains its **own per-station agent index**
 (`{coordinates, network_id, reservoir, ...}` for the drone consumer)
 and **joins** core's projection with its index by port id to form
 its scheduling input. As built: core's
-[`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
+[`factory_core::port::PortObservable`](../../crates/factory-core/src/port/effect.rs)
 is the pure-core projection. It rides two channels —
 `CommitResult.port_observables: Vec<PortObservable>` (commit-time) and
 `Segment.port_observables: Vec<PortObservable>` (tick-time); `SpatialSim`
@@ -269,14 +278,14 @@ The substrate↔consumer cut, made concrete:
    ┌─────────────────── factory-core (SUBSTRATE) ───────────────────┐
    │                                                                 │
    │   Belts, factories, routers, fluid networks, power networks     │
-   │   Port item slots (StationSlotConfig, reserved_incoming,        │
+   │   Port item slots (SlotConfig, reserved_incoming,               │
    │     became_non_*, slot state SoA)                               │
    │   Segment power buffers (PowerBufferArrays: charge/capacity/    │
    │     rate + node-derived membership; GH #191 — no reservation    │
    │     state, no consumer identity)                                │
    │   Item-graph & power-graph deterministic tick                   │
    │   global_ids (entity identity for replication)                  │
-   │   StationConfig::{slots, slot_limit_config_id}                  │
+   │   SlotBankConfig::{slots, slot_limit_config_id}                 │
    │   PortObservable producer + StructuralEvent log                 │
    │                                                                 │
    └─────────────────────────────────────────────────────────────────┘
@@ -287,8 +296,8 @@ The substrate↔consumer cut, made concrete:
    │   • drone reservoir (available_*, in_flight_*)                  │
    │   • is_awake, wake_at_tick (logistics-scheduling wake state)    │
    │   • network_id, coordinates                                     │
-   │   • DroneModeConfig (the ex-StationConfig drone-count slice;    │
-   │       type lives in factory-spatial)                      │
+   │   • DroneModeConfig (the drone-count config; type lives in     │
+   │       factory-spatial, seeded from TransportSeed)             │
    │   Scheduler: DroneNetwork / FlightArrays / SupplierCache /      │
    │              DroneQueues (on SpatialSim)                        │
    │   pending_requests, demand-gen, capacity broadcast              │
@@ -303,14 +312,15 @@ The substrate↔consumer cut, made concrete:
    └─────────────────────────────────────────────────────────────────┘
 ```
 
-`StationConfig` is split: the slot fields are core
-(factory-graph properties); the drone-count config lives with the
-reservoir (`DroneModeConfig` columns on the spatial index;
-`StationSpec` carries `local_drones` / `global_drones` as top-level
-fields so the wire `AddStation` op still ships the data), because the
+The station config is split: the slot fields are core
+(`SlotBankConfig` — factory-graph properties); the drone-count config
+lives with the reservoir (`DroneModeConfig` columns on the spatial
+index; `SlotBankSpec` carries `local_drones` / `global_drones` in its
+`seed` (`factory_spatial::TransportSeed`) so the wire `AddSlotBank` op
+still ships the data), because the
 conservation invariant `available + in_flight == drone_count`
 (`SegmentStationSpatialIndex::sanity_check_against_is_alive`) lives
-entirely consumer-side. Station **energy** left `StationConfig`
+entirely consumer-side. Station **energy** left the bank config
 altogether (GH #191): a station's power foot is a separately-composed
 segment power buffer, linked drone-side by the generation-stamped
 `power_source` claim (`SetStationPowerSource`, co-segment) — the
@@ -392,7 +402,7 @@ not the queue. `CompositionDriver` runs Addons in a fixed slice order;
 each Addon's `pre_core` hook (the decide/enqueue step) pushes
 its effects via standard
 `Vec::push` into the per-segment apply queue
-(`BTreeMap<Ticks, Vec<EnqueuedEffect>>` in `segment_state.rs`).
+(`BTreeMap<Ticks, Vec<EnqueuedEffect>>` in `port/state.rs`).
 The resulting inner-`Vec` interleaves consumers in deterministic
 order without any queue-level discriminator — the within-`Vec` push
 order is sufficient because the orchestrator guarantees a

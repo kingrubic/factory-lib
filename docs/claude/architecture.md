@@ -9,7 +9,7 @@ This models factory game logistics inspired by Satisfactory's splitter-based ite
 - **`power`**: Power generation and distribution between networks and segments
 - **`fluid`**: Fluid networks, node topology, buffers, tanks, and passive sources
 - **`execution`**: Lazy evaluation (sleep/wake), parallel execution, batch scheduling
-- **`drone`**: The **substrate half** of drone logistics that stays in core — station port/slot state (`drone/station.rs`), config types (`drone/config.rs`), the deferred effect seam (`drone/effect.rs`), per-segment port state (`drone/segment_state.rs`). The scheduler, flights (`flight.rs`), and queues (`queues.rs`) live in `factory-drone` (see [`spatial-boundary.md`](spatial-boundary.md))
+- **`port`**: The **substrate half** of the logistics subsystem that stays in core — slot-bank port/slot state (`port/slot_bank.rs`), config types (`port/config.rs`), the deferred effect seam (`port/effect.rs`), per-segment port state (`port/state.rs`). The drone scheduler, flights (`flight.rs`), and queues (`queues.rs`) live in `factory-drone` (see [`spatial-boundary.md`](spatial-boundary.md))
 - **`world`**: `Universe`/`World`/`Segment` orchestration and high-level simulation scheduling
 - **`utils`**: Utility builders and test helpers
 
@@ -71,7 +71,7 @@ Two families of bitmaps live on `Segment`:
 1. **Tick-aligned** — `sync_entities` runs once per segment after the sim tick (`SpatialSim::tick`) returns. Reads all bitmaps, propagates marks into per-cache `EntityCache::dirty` sets, drains via `sync_dirty_from_segment`, then clears the bitmaps via `Segment::clear_dirty_bitmaps`. `sync_entities` takes `&mut Segment` (not `&Segment`) so it can clear.
 2. **Same-frame** — `apply_commit_cache_effects_impl` (after every commit) and the direct `factory_buffer_push` / `_pull` wrappers call `apply_dirty_segment_effects`, which walks every cache-tracking bitmap immediately and syncs factory + fluid-buffer + router + storage + station + belt + tank caches plus prunes tombstoned observations. Bits are intentionally NOT cleared here — `sync_entities` clears later. This is the path that lets a player buffer push update the UI without waiting for the next tick.
 
-**`wake = mark dirty` contract.** Arena `wake()` / `remove()` methods on `FactoryArrays` / `RouterArrays` / `BeltSleepArrays` / `StorageArrays` / `FluidTankArrays` / `SegmentStationArrays` take `Option<&mut CacheTracking>` and fold the dirty mark into the operation when the schedule actually advances (or unconditionally for stations on `wake`, since their `is_awake` flag is opaque to the caller's intent). Each arena's impl picks the right field via the `WakeableArrays::mark_dirty_in_tracking` trait method (for shared `wake` defaults) or directly inside inherent methods. Adding a new wakeable arena requires only one impl of `mark_dirty_in_tracking`. Pass `None` for server-only builds, test code, or internal idempotent re-wakes that genuinely have no observable effect.
+**`wake = mark dirty` contract.** Arena `wake()` / `remove()` methods on `FactoryArrays` / `RouterArrays` / `BeltSleepArrays` / `StorageArrays` / `FluidTankArrays` / `SlotBankArrays` take `Option<&mut CacheTracking>` and fold the dirty mark into the operation when the schedule actually advances (or unconditionally for slot banks on `wake`, since their `is_awake` flag is opaque to the caller's intent). Each arena's impl picks the right field via the `WakeableArrays::mark_dirty_in_tracking` trait method (for shared `wake` defaults) or directly inside inherent methods. Adding a new wakeable arena requires only one impl of `mark_dirty_in_tracking`. Pass `None` for server-only builds, test code, or internal idempotent re-wakes that genuinely have no observable effect.
 
 **Pattern for new dirty signals.** When adding a new cache kind that needs dirty tracking:
 - Add a new `PackedBitmap` field to `CacheTracking` in `utils/cache_tracking.rs`.
@@ -157,7 +157,7 @@ Drone/logistics consumer state lives in the `factory-drone` crate (see [`spatial
     - `fluid_sources: PassiveFluidSourceArrays` (constant-rate fluid production)
     - `fluid_node_graph: FluidNodeGraph` (segment-local node topology + entity attachments)
 
-- **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(StationRef, StationSlotId)`, or `Router(RouterId)`
+- **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `Port(PortId)` (a slot-bank slot; `PortId { bank, slot }`), or `Router(RouterId)`
 - **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
 
 ## Threading and Parallelism
@@ -225,13 +225,13 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Fluid Networks | `DenseMap<FluidNetworkId, FluidNetwork>` | `world/segment.rs` (segment-owned) |
 | Fluid Tanks | `FluidTankArrays` | `fluid/tanks.rs` (segment-owned) |
 | Passive Fluid Sources | `PassiveFluidSourceArrays` | `fluid/sources.rs` (segment-owned) |
-| Station port state (segment) | `SegmentStationArrays` (slot config / `reserved_incoming` / `became_non_*` / power-consumer slot — *substrate*) | `factory-core/src/drone/station.rs` |
-| Slot State | `SlotStateArrays` | `factory-core/src/drone/station.rs` |
+| Slot-bank port state (segment) | `SlotBankArrays` (slot config / `reserved_incoming` / `became_non_*` / power-consumer slot — *substrate*) | `factory-core/src/port/slot_bank.rs` |
+| Slot state (per-bank SoA) | `SlotBank` (inner SoA of `SlotBankArrays`) | `factory-core/src/port/slot_bank.rs` |
 | Station spatial state (segment) | `SegmentStationSpatialIndex` (10 columns: coords / network_id / 2 wake / 4 reservoir / 2 drone-count config — *consumer*) | `factory-drone/src/segment_station_spatial_index.rs` |
 | Segment spatial state (per segment) | `SegmentSpatialState` (port state for spatial sim + `scheduler_apply_queue` + station spatial index) | `factory-drone/src/segment_spatial_state.rs` |
 | Flight (server-side, per network) | `FlightArrays` | `factory-drone/src/flight.rs` |
 | Drone Queues (segment-side outgoing IPC) | `DroneQueues` | `factory-drone/src/queues.rs` |
-| Per-segment apply queue (substrate effects) | `effect_apply_queue: BTreeMap<Ticks, Vec<EnqueuedEffect>>` | `factory-core/src/drone/segment_state.rs` (`SegmentPortState`) |
+| Per-segment apply queue (substrate effects) | `effect_apply_queue: BTreeMap<Ticks, Vec<EnqueuedEffect>>` | `factory-core/src/port/state.rs` (`SegmentPortState`) |
 | Per-segment apply queue (spatial scheduler events) | `scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>` (Dispatch / Return) | `factory-drone/src/segment_spatial_state.rs` |
 | Active Flight Registry (universe-scoped, render-only) | `active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` | `factory-drone/src/sim.rs` (`SpatialSim`) |
 | Storage | `StorageArrays` | `factory-core/src/logistics/storage.rs` |
@@ -253,7 +253,7 @@ Three storage shapes show up repeatedly. The choice between them is driven by wo
 
 ### Shapes we use
 
-**Bespoke tombstoned SoA** (`FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the five universe-level power arrays): per-tick iteration, u16 keys, `PackedBitmap` liveness, `Vec<u16> generations` sidecar for wire-ABA, per-type `remove`/`add` that touch all lifecycle fields atomically. This is the right pick when you iterate the whole container on the hot path and you want narrow ids for cache pressure.
+**Bespoke tombstoned SoA** (`FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SlotBankArrays`, the five universe-level power arrays): per-tick iteration, u16 keys, `PackedBitmap` liveness, `Vec<u16> generations` sidecar for wire-ABA, per-type `remove`/`add` that touch all lifecycle fields atomically. This is the right pick when you iterate the whole container on the hot path and you want narrow ids for cache pressure.
 
 **DenseMap with freelist reuse** (`power_networks`, `fluid_networks`, and `factory-drone`'s `drone_networks`): per-tick iteration keyed by id, AoS values (often `Arc<RwLock<_>>`), u32 keys, allocation goes through a `FluidNetAlloc` / `PowerNetAlloc` / `DroneNetAlloc` wrapper that pops from the free list and bumps the owner's `Vec<u16>` generation sidecar on reuse. Right when you want the Vec-backed iteration speed but the entity can't fit a flat SoA layout (networks own Arcs/locks/sub-graphs).
 
