@@ -555,62 +555,20 @@ impl StationSlots {
 }
 
 // =============================================================================
-// StationSlotOps Trait
+// Per-slot query / reserve helpers on SegmentStationArrays
 // =============================================================================
+//
+// Previously the default methods of a single-implementor slot-ops trait;
+// folded to inherent methods here. `station_slots` / `station_slots_mut`
+// (and the `slot_states` / `slot_states_mut` accessors they use) are the
+// inherent methods defined on the main `impl` block below.
 
-/// Trait for station types that provide slot operations.
-///
-/// This trait abstracts common slot operation methods for station array types.
-/// Implementors provide their station ID type and access to a slice of
-/// `StationSlots` (one per station), getting all slot query and mutation
-/// methods as defaults.
-///
-/// # Required Methods
-///
-/// Implementors must provide:
-/// - `station_idx(id)`: Convert station ID to usize for indexing
-/// - `slot_states()` / `slot_states_mut()`: Access to the per-station slot slice
-///
-/// # Default Implementations
-///
-/// All slot query and mutation methods are provided as defaults. The defaults
-/// index into the per-station slice by `station_idx` then delegate to the
-/// inner `StationSlots` method by `slot_idx`.
-pub trait StationSlotOps {
-    /// The station ID type.
-    type StationId: Copy;
-
-    /// Converts the station ID to a usize index.
-    fn station_idx(&self, id: Self::StationId) -> usize;
-
-    /// Returns the per-station slot slice.
-    fn slot_states(&self) -> &[StationSlots];
-
-    /// Returns the per-station slot slice (mutable).
-    fn slot_states_mut(&mut self) -> &mut [StationSlots];
-
-    // === Default Implementations ===
-
-    /// Returns a reference to one station's slots, or `None` if the station
-    /// index is out of bounds.
-    #[inline]
-    fn station_slots(&self, station_id: Self::StationId) -> Option<&StationSlots> {
-        self.slot_states().get(self.station_idx(station_id))
-    }
-
-    /// Returns a mutable reference to one station's slots, or `None` if the
-    /// station index is out of bounds.
-    #[inline]
-    fn station_slots_mut(&mut self, station_id: Self::StationId) -> Option<&mut StationSlots> {
-        let idx = self.station_idx(station_id);
-        self.slot_states_mut().get_mut(idx)
-    }
-
+impl SegmentStationArrays {
     /// Returns items available to supply for a slot.
     #[inline]
-    fn slot_available_to_supply(
+    pub fn slot_available_to_supply(
         &self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
     ) -> Option<u16> {
         self.station_slots(station_id)?
@@ -619,9 +577,9 @@ pub trait StationSlotOps {
 
     /// Returns space available to receive for a slot.
     #[inline]
-    fn slot_available_to_receive(
+    pub fn slot_available_to_receive(
         &self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         capacity: u16,
     ) -> Option<u16> {
@@ -631,9 +589,9 @@ pub trait StationSlotOps {
 
     /// Returns space needed for a slot.
     #[inline]
-    fn slot_space_needed(
+    pub fn slot_space_needed(
         &self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         capacity: u16,
     ) -> Option<u16> {
@@ -647,9 +605,9 @@ pub trait StationSlotOps {
     /// pending-request bookkeeping paired with it.
     #[inline]
     #[must_use]
-    fn slot_reserve_outgoing(
+    pub fn slot_reserve_outgoing(
         &mut self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         quantity: u16,
     ) -> bool {
@@ -664,9 +622,9 @@ pub trait StationSlotOps {
     /// [`slot_reserve_outgoing`](Self::slot_reserve_outgoing).
     #[inline]
     #[must_use]
-    fn slot_reserve_incoming(
+    pub fn slot_reserve_incoming(
         &mut self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         quantity: u16,
     ) -> bool {
@@ -679,9 +637,9 @@ pub trait StationSlotOps {
     /// Clears incoming reservation (after drone delivers). Returns `true`
     /// on success, `false` if the station or slot is gone.
     #[inline]
-    fn slot_clear_incoming_reservation(
+    pub fn slot_clear_incoming_reservation(
         &mut self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         quantity: u16,
     ) -> bool {
@@ -699,9 +657,9 @@ pub trait StationSlotOps {
     /// station/slot is a silent no-op (`false`). Outgoing analog of
     /// [`slot_clear_incoming_reservation`](Self::slot_clear_incoming_reservation).
     #[inline]
-    fn slot_clear_outgoing_reservation(
+    pub fn slot_clear_outgoing_reservation(
         &mut self,
-        station_id: Self::StationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         quantity: u16,
     ) -> bool {
@@ -713,12 +671,7 @@ pub trait StationSlotOps {
 
     /// Adds items to a station slot.
     #[inline]
-    fn slot_add_items(
-        &mut self,
-        station_id: Self::StationId,
-        slot_id: StationSlotId,
-        quantity: u16,
-    ) {
+    pub fn slot_add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
         if let Some(slots) = self.station_slots_mut(station_id) {
             slots.add_items(slot_id.idx(), quantity);
         }
@@ -1321,73 +1274,6 @@ impl SegmentStationArrays {
     // iterates via `0..station_arrays().len()` with an explicit
     // `is_valid` skip + `spatial.station_index.is_awake(id)` check.
 
-    /// Returns demand slots that need items (have space and are in demand mode).
-    /// Skips unconfigured slots.
-    pub fn demand_slots_needing(
-        &self,
-        station_id: StationId,
-    ) -> Vec<(StationSlotId, ItemType, u16)> {
-        let idx = station_id.idx();
-        let config = match self.configs.get(idx) {
-            Some(c) => c,
-            None => return vec![],
-        };
-        let slots = match self.slot_states.get(idx) {
-            Some(s) => s,
-            None => return vec![],
-        };
-
-        let mut result = Vec::new();
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-demand slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_demand() {
-                continue;
-            }
-            let available_space = slots
-                .available_to_receive(i, slot_config.capacity)
-                .expect("slot_states out of sync with configs");
-            if available_space >= slot_config.min_batch_size {
-                result.push((StationSlotId(i as u32), item_type, available_space));
-            }
-        }
-        result
-    }
-
-    /// Returns supply slots with available items.
-    /// Skips unconfigured slots.
-    pub fn supply_slots(&self, station_id: StationId) -> Vec<(StationSlotId, ItemType, u16)> {
-        let idx = station_id.idx();
-        let config = match self.configs.get(idx) {
-            Some(c) => c,
-            None => return vec![],
-        };
-        let slots = match self.slot_states.get(idx) {
-            Some(s) => s,
-            None => return vec![],
-        };
-
-        let mut result = Vec::new();
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-supply slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_supply() {
-                continue;
-            }
-            let available = slots
-                .available_to_supply(i)
-                .expect("slot_states out of sync with configs");
-            if available > 0 {
-                result.push((StationSlotId(i as u32), item_type, available));
-            }
-        }
-        result
-    }
-
     // -------------------------------------------------------------------------
     // Buffer Topology
     // -------------------------------------------------------------------------
@@ -1627,29 +1513,6 @@ impl SegmentStationArrays {
     #[cfg(not(feature = "sanity-check"))]
     #[inline]
     pub fn sanity_check(&self) {}
-}
-
-// =============================================================================
-// StationSlotOps Implementation for SegmentStationArrays
-// =============================================================================
-
-impl StationSlotOps for SegmentStationArrays {
-    type StationId = factory_types::StationId;
-
-    #[inline]
-    fn station_idx(&self, id: Self::StationId) -> usize {
-        id.idx()
-    }
-
-    #[inline]
-    fn slot_states(&self) -> &[StationSlots] {
-        &self.slot_states
-    }
-
-    #[inline]
-    fn slot_states_mut(&mut self) -> &mut [StationSlots] {
-        &mut self.slot_states
-    }
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::StationConfig;
 use super::effect::{CoreCorrelationId, CorePort, EffectKind, EnqueuedEffect, PortObservable};
-use super::station::{SegmentStationArrays, StationSlotOps};
+use super::station::SegmentStationArrays;
 
 /// Information about a demand slot that needs items.
 ///

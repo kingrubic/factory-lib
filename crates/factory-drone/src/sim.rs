@@ -20,7 +20,6 @@ use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
     CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
 };
-use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DepositBounce, DroneError, StationConfig, StationInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{

@@ -32,7 +32,6 @@ use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
 use factory_core::drone::effect::{CoreCorrelationId, CorePort};
 use factory_core::drone::segment_state::SegmentPortState;
-use factory_core::drone::station::StationSlotOps;
 use factory_core::utils::TombstonedArrays;
 
 // =============================================================================

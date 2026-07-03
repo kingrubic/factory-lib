@@ -59,9 +59,7 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
-use crate::drone::{
-    CorePort, DroneError, PortObservable, SlotMode, StationConfig, StructuralEvent,
-};
+use crate::drone::{CorePort, PortObservable, SlotMode, StationConfig, StructuralEvent};
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidNodeError,
     FluidNodeRemovalResult, PassiveFluidSourceError,
@@ -1206,13 +1204,6 @@ pub enum MutationError {
     /// generic error and rely on context to convey the cascade. New code
     /// is preferring this clearer shape.
     FluidTankDependencyFailed { pending: PendingFluidTankId },
-    /// A station drone-count change (set / add / remove) failed. The
-    /// underlying [`DroneError`] carries the specific cause (insufficient
-    /// available drones, in-flight overflow, etc.).
-    StationDroneOperationFailed {
-        station: StationId,
-        source: DroneError,
-    },
     /// A station-slot retype (item-type or mode change) was
     /// submitted on the `Direct` (0-lead) commit path. Slot retypes MUST be
     /// scheduled so they get a reconfiguration lock plus
@@ -1318,13 +1309,6 @@ impl std::fmt::Display for MutationError {
                     f,
                     "Fluid tank {:?} unavailable: its AddTank failed earlier in the batch",
                     pending,
-                )
-            }
-            Self::StationDroneOperationFailed { station, source } => {
-                write!(
-                    f,
-                    "Station {:?} drone operation failed: {}",
-                    station, source
                 )
             }
             Self::ReconfigRequiresScheduling { station, slot } => {
@@ -2527,7 +2511,7 @@ pub(crate) enum PendingOperation {
 pub enum DroneCountChange {
     /// Absolute new total (matches the old immediate
     /// `set_station_drone_count`). Fails with
-    /// [`DroneError::InFlightDronesExceedCount`] if the requested total
+    /// `DroneError::InFlightDronesExceedCount` if the requested total
     /// is below the in-flight count for `mode`.
     Set(u16),
     /// Add `count` to the current total. Infallible at apply time
@@ -2535,7 +2519,7 @@ pub enum DroneCountChange {
     /// total).
     Add(u16),
     /// Remove `count` from the available (non-in-flight) pool. Fails
-    /// with [`DroneError::InsufficientAvailableDrones`] if `count`
+    /// with `DroneError::InsufficientAvailableDrones` if `count`
     /// exceeds the current available.
     Remove(u16),
 }
