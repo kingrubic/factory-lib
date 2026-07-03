@@ -1,12 +1,12 @@
 # Entity-cap contract (#211) — implementation plan
 
-**Status: hardened for session execution; design LOCKED; codex design-review GO (6 rounds, §8). SEQUENCED AFTER #212** (user-ruled 2026-07-03) — run the §8 re-anchor pass when #212 lands, then S1.
-Issue of record: [#211](https://github.com/richkcho/factory-lib/issues/211); design umbrella:
-[#210](https://github.com/richkcho/factory-lib/issues/210). **Grounded at HEAD `ffb753d`
-(2026-07-03, post-#191)** — cite anchors are function names first, line numbers second; the
-tree is active, re-verify lines cheaply via the named functions. Ruling (user, 2026-07-02):
-the segment-local entity cap is a **gameplay-visible typed-error contract** — loud errors on
-every id-minting path, queryable headroom, **no avoidance machinery** (no id widening, no
+**Status: READY FOR S1.** Design LOCKED (D1–D17); codex constrained design-review **GO**
+(6 rounds, §8); the post-#212 **re-anchor pass is DONE** (2026-07-03) — vocabulary,
+anchors, and the protocol slot below are against **HEAD `782dfd6`** (post-#212 closeout).
+Cite anchors are function names first, line numbers second; if lines drift under parallel
+work, re-anchor by the named functions. Ruling (user, 2026-07-02): the segment-local
+entity cap is a **gameplay-visible typed-error contract** — loud errors on every
+id-minting path, queryable headroom, **no avoidance machinery** (no id widening, no
 auto-spillover, no cap raise).
 
 ## 1. Problem
@@ -14,12 +14,12 @@ auto-spillover, no cap raise).
 Segment-local id spaces are u16 with `u16::MAX` reserved as the `NONE` sentinel → **65,535
 usable slots (indices 0..=65,534) per entity type per segment**. Append branches mint
 unchecked — `FactoryArrays::add` appends `FactoryId::new(idx as u16)` with no bound
-(`production/factory.rs:999-1001`): the 65,536th concurrent factory mints the `NONE`
+(`production/factory.rs:998-1001`): the 65,536th concurrent factory mints the `NONE`
 sentinel; the next wraps to index 0 in release. Silent corruption. Every tombstoned
 container has the same shape (§3). Only `FluidNodeGraph` handles exhaustion deliberately —
-with a **panic** (`reuse_or_mint_node`, `fluid/node_graph.rs:259-270`). The universe lane
+with a **panic** (`reuse_or_mint_node`, `fluid/node_graph.rs:259`). The universe lane
 has the same wrap: `add_segment` mints `SegmentId::new(next_segment as u16, 0)` unchecked
-(`world/orchestrator.rs:778`), and `insert_segment` accepts `index == u16::MAX`
+(`world/orchestrator.rs:775`), and `insert_segment` (`:790`) accepts `index == u16::MAX`
 (`SegmentId::NONE` collision). Headroom is unreadable: `Segment::factory_count()` returns
 raw `len()` **including tombstones**; live counts are exposed nowhere, and the client
 facades have no count accessors at all.
@@ -31,18 +31,18 @@ facades have no count accessors at all.
   across `define_simple_id` types".
 - **D2 — `EntityKind` lives in `factory-types`** with rkyv derives, shared by the core
   error and the wire variant (protocol already depends on core/types; a types-leaf enum
-  avoids a parallel wire twin). Variants (core families only): `Factory, Belt, Router,
-  Storage, ConnectionBuffer, Station, PowerBuffer, FluidConsumerBuffer,
-  FluidProducerBuffer, FluidTank, FluidSource, FluidNode, FluidNetwork` (post-#212 the
-  `Station` family is renamed `SlotBank`/`Slot` — name the variant to match the landed
-  vocabulary at S1). No `Ghost` —
-  see D11. Verified: no existing enum fits (`FailureKind` at `mutation.rs:4970` is
-  Direct/DependencyFailed classification, not entity families).
-- **D3 — enforcement point: the `commit_inner` op arms** (`world/mutation.rs:3040`). All
-  public add paths funnel there (imperative batches, closure form, `SegmentBuilder`
-  → mutation specs, wire-op apply; see `compiled-mode.md` §Mutation hook). Failures are
-  **per-op** (`MutationError::EntityCapExceeded { kind: EntityKind }` → `CommitFailures`);
-  the batch continues; the segment stays valid.
+  avoids a parallel wire twin). Variants (core families only, matching the post-#212
+  vocabulary): `Factory, Belt, Router, Storage, ConnectionBuffer, SlotBank, PowerBuffer,
+  FluidConsumerBuffer, FluidProducerBuffer, FluidTank, FluidSource, FluidNode,
+  FluidNetwork`. No `Ghost` — see D11. Verified: no existing enum fits (`FailureKind` at
+  `mutation.rs:4841` is Direct/DependencyFailed classification, not entity families;
+  re-verified absent at `782dfd6`).
+- **D3 — enforcement point: the `commit_inner` op arms** (`world/mutation.rs:2927`). All
+  batch-mutation add paths funnel there (imperative batches, closure form,
+  `SegmentBuilder` → mutation specs, wire-op apply; see `compiled-mode.md` §Mutation
+  hook). Failures are **per-op** (`MutationError::EntityCapExceeded { kind: EntityKind }`
+  → `CommitFailures`); the batch continues; the segment stays valid. (The non-batch
+  ingresses are D15/D16.)
 - **D4 — validate-before-mutate per arm.** Multi-mint arms pre-check **all** their mints
   before touching state — no partially-applied op. The error names the **binding type**
   (connection buffers run ~2× factories and hit the cap first).
@@ -57,12 +57,11 @@ facades have no count accessors at all.
   append branch (NOT `sanity-check`-gated — must fire in all debug/test builds). Catches
   any future non-ingress caller.
 - **D7 — wire error: structured variant.** `SegmentMutationErrorKind::EntityCapExceeded
-  { kind: EntityKind }` (`factory-protocol/src/mutation.rs:903` enum) + the core→wire
-  conversion (same module, see the `StaleReference` conversions at `:1360-1400` for the
-  pattern) → **`PROTOCOL_VERSION` +1 at S2** (slot-relative: 45 as planned, 46 if #212's
-  P4 takes 45 first — see §8). The no-bump alternative
-  (fold into `InvalidOperation { reason: String }`) is REJECTED: remote embedders need a
-  structured kind for "entity limit" UI.
+  { kind: EntityKind }` (`factory-protocol/src/mutation.rs:901` enum) + the core→wire
+  conversion (same module; see its `StaleReference` conversions for the pattern) →
+  **`PROTOCOL_VERSION` 45→46** (45 = post-#212 P4). The no-bump alternative (fold into
+  `InvalidOperation { reason: String }`) is REJECTED: remote embedders need a structured
+  kind for "entity limit" UI.
 - **D8 — batch ordering stands.** The batch runs ADDS before REMOVES; same-batch removes
   free nothing for that batch's adds. Documented + tested as expected semantics — this
   ordering is load-bearing (#119 ABA tests). Do NOT "fix" it.
@@ -76,24 +75,26 @@ facades have no count accessors at all.
   on the world-ref facade — none exists today, S2 adds it; mirrors hold the same arrays,
   so no wire change).
 - **D11 — exemptions (verified, not hand-waved):** u32 id spaces are out of scope —
-  power/station/world ids, and **`GhostId.sequence: u32`** (`factory-drone/src/construction/mod.rs:177-186`
-  — per-segment u32 sequence + free-list + generations ⇒ practically inexhaustible; the
-  ghost lane needs **no guard and no headroom accessor**). `PortId`/slot ids ride their
-  owning station row. Cap-raise and avoidance machinery are out of scope by ruling.
+  power/world ids, the u32 `SlotBankId`/`SlotId` family, and **`GhostId.sequence: u32`**
+  (`factory-drone/src/construction/mod.rs` — per-segment u32 sequence + free-list +
+  generations ⇒ practically inexhaustible; the ghost lane needs **no guard and no
+  headroom accessor**). Cap-raise and avoidance machinery are out of scope by ruling.
+  *(Note: `SlotBankArrays` rows are u32-id'd (`SlotBankId`), but the slot **connection
+  buffers** they reference are u16 `ConnectionBufferId`s — those are guarded at the
+  minting arms per §3.)*
 - **D12 — fluid node mints become fallible.** `reuse_or_mint_node`'s panic is replaced by
   a typed error propagated through the (already-fallible) mutation arms that mint nodes
-  (`AddFluidNode`, `ConnectFluidNodes`, `ConnectFluidInput/Output` implicit-node path);
-  the `should_panic` test (`mint_panics_when_id_space_exhausted`, `node_graph.rs:683`)
-  becomes a typed-error test. Direct-API callers (`connect_factory_fluid_ports`) surface
-  the same error through their existing `Result`s.
+  (`AddFluidNode`, `ConnectFluidInput/Output` implicit-node path) and the D15 direct
+  APIs; the `should_panic` test (`mint_panics_when_id_space_exhausted`) becomes a
+  typed-error test. Direct-API callers (`connect_factory_fluid_ports`) surface the same
+  error through their existing `Result`s.
 - **D13 — fluid-network lane: arm-level bounded pre-check; allocator seams stay
   infallible.** `NetworkIdAllocator::allocate` is infallible by design and stays so —
   instead, every op/API that can **materialize** fluid networks pre-checks a bounded,
-  pre-mutation-computable worst case against `fluid_networks` headroom: a
-  node-add materializes exactly 1 (the singleton network); remove ≤ degree(node);
-  disconnect ≤ 2; connect materializes 0 (merge). Two mint paths, both covered: the graph
-  path via
-  `FluidNetAlloc` (`node_graph.rs:38-58`) and the direct public path
+  pre-mutation-computable worst case against `fluid_networks` headroom: node-add
+  materializes exactly 1 (the singleton network); remove ≤ degree(node); disconnect ≤ 2;
+  connect materializes 0 (merge). Two mint paths, both covered: the graph path via
+  `FluidNetAlloc` (`node_graph.rs:38`) and the direct public path
   `Universe::add_fluid_network` (`fluid_api.rs:1582`) → `Segment::allocate_fluid_network`
   (`segment.rs:1123`), which gets the same typed check. `debug_assert!` backstops inside
   both allocate paths (D6). *(Reshaped in review round 1 — the original "guard
@@ -105,23 +106,22 @@ facades have no count accessors at all.
 - **D15 — the direct fluid-API ingress family (review r2).** D3's funnel claim does NOT
   hold for fluid: the public `Universe` fluid APIs route directly to the segment,
   bypassing `commit_inner` (`world/fluid_api.rs`): `add_fluid_network` (`:1582`),
-  `add_fluid_node` (`:1896`), `connect_fluid_nodes` (`:1969`), `add_tank` (`:2094`),
-  `add_passive_fluid_source` (`:2181`), `attach_passive_fluid_source` (`:2232`),
-  `connect_fluid_input` (`:2311`) / `connect_fluid_output` (`:2365`) (implicit-node mints
-  at `:1322`/`:1402`), `connect_factory_fluid_ports` (`:2425` — mints **2 nodes + 2
-  singleton networks** at `:2443,:2449` before merging), `attach_fluid_input_to_network`
-  (`:2761`). Each minting API pre-checks its FULL worst-case mint set **before any
-  mutation** (typed error from the existing `Result` surface; **zero partial
-  materialization**). **Insert-with-explicit-id rule (review r4):** APIs that *install* a
-  caller-supplied local id — `Universe::insert_fluid_network` (`fluid_api.rs:1597` →
-  `Segment::insert_fluid_network` `segment.rs:1105`, `DenseMap::insert`), and any future
-  `insert_*` — validate `index < SEGMENT_LOCAL_ID_CAP` (rejects the `NONE` sentinel and
-  over-cap installs) with a typed error, mirroring `insert_segment`'s D9 check.
-  (`insert_power_network` is u32/world-tier — D11 exempt.) S3's sweep includes
+  `add_fluid_node`, `connect_fluid_nodes`, `add_tank`, `add_passive_fluid_source`,
+  `attach_passive_fluid_source`, `connect_fluid_input` / `connect_fluid_output`
+  (implicit-node mints at `:1322`/`:1402`), `connect_factory_fluid_ports` (`:2425` —
+  mints **2 nodes + 2 singleton networks** at `:2443,:2449` before merging),
+  `attach_fluid_input_to_network`. Each minting API pre-checks its FULL worst-case mint
+  set **before any mutation** (typed error from the existing `Result` surface; **zero
+  partial materialization**). **Insert-with-explicit-id rule (review r4):** APIs that
+  *install* a caller-supplied local id — `Universe::insert_fluid_network`
+  (`fluid_api.rs:1597` → `Segment::insert_fluid_network` `segment.rs:1105`,
+  `DenseMap::insert`), and any future `insert_*` — validate
+  `index < SEGMENT_LOCAL_ID_CAP` (rejects the `NONE` sentinel and over-cap installs)
+  with a typed error, mirroring `insert_segment`'s D9 check. S3's sweep includes
   `git grep "pub fn insert_" -- crates/factory-core/src/world/`. S3 owns the family
-  audit + guards. Fluid node⇒network coupling:
-  `add_node` returns `(FluidNodeId, FluidNetworkId)` — every node add also mints a
-  singleton network (`node_graph.rs:232-254`).
+  audit + guards. Fluid node⇒network coupling: `add_node` returns
+  `(FluidNodeId, FluidNetworkId)` — every node add also mints a singleton network
+  (`node_graph.rs:232`).
 - **D17 — the raw `&mut Segment` accessor lane and the contract boundary (review r5).**
   `Universe::segment` exposes `Arc<Mutex<Segment>>`, and public `_mut` accessors reach
   raw container `add`s outside every guarded ingress. Resolution in two parts:
@@ -129,18 +129,18 @@ facades have no count accessors at all.
   **core-internal only** (verified: no users outside `factory-core`) → **demote to
   `pub(crate)`** in S3, closing that route with zero churn; S1's sweep additionally greps
   `pub fn \w+_mut` on `Segment` and classifies every public `&mut` container accessor
-  (demote if internal-only, else addon-seam). (2) `port_state_mut` →
-  `station_arrays_mut` is the **addon substrate seam** (used by `factory-drone`; part of
-  the spatial-boundary architecture) and CANNOT be demoted — it stays backstopped by the
-  D6 `debug_assert!`s, and narrowing it is **GH #159's** existing remit (file-don't-fold:
-  S3 leaves a comment on #159 noting the entity-cap contract's residual dependency).
-  **Contract boundary, stated explicitly (goes into the S4 distill):** the typed-error
-  contract covers the *sanctioned mutation ingresses* — `commit_inner` arms, the direct
-  fluid APIs (D15), insert/attach lanes (D9/D14/D16), and constructors (D16). The raw
-  addon seam is internal surface: loud in debug via D6, out of the release-typed contract
-  until #159 narrows it.
+  (demote if internal-only, else addon-seam). (2) `port_state_mut` (`segment.rs:1059`) →
+  `SegmentPortState`'s slot-bank surface (`port/segment_state.rs`) is the **addon
+  substrate seam** (used by `factory-drone`; part of the spatial-boundary architecture)
+  and CANNOT be demoted — it stays backstopped by the D6 `debug_assert!`s, and narrowing
+  it is **GH #159's** existing remit (file-don't-fold: residual comment posted on #159 at
+  plan time). **Contract boundary, stated explicitly (goes into the S4 distill):** the
+  typed-error contract covers the *sanctioned mutation ingresses* — `commit_inner` arms,
+  the direct fluid APIs (D15), insert/attach lanes (D9/D14/D16), and constructors (D16).
+  The raw addon seam is internal surface: loud in debug via D6, out of the release-typed
+  contract until #159 narrows it.
 - **D16 — the detached-Segment construction lane (review r3).** `Segment::with_id` /
-  `Segment::new` (`world/segment.rs:657,821`) are public constructors taking
+  `Segment::new` (`world/segment.rs:658,821`) are public constructors taking
   caller-supplied collections (`Vec<Belt>`, `FactoryArrays`, `RouterArrays`,
   `Vec<Storage>`, `ConnectionBufferArrays`); the internal
   `belt_sleep_arrays.add`/`storage_arrays.add` loops wrap past the cap. No external crate
@@ -148,71 +148,75 @@ facades have no count accessors at all.
   minimal two-layer fold, no fallibility churn: (1) release-mode `assert!` (NOT
   `debug_assert!`) in `with_id`/`new` that every supplied collection is ≤ cap — loud at
   the corruption point, cold path; (2) **typed** validation in `insert_segment_internal`
-  (`orchestrator.rs:804`) — a new `AddSegmentError::EntityCapExceeded { kind }` rejecting
+  (`orchestrator.rs:806`) — a new `AddSegmentError::EntityCapExceeded { kind }` rejecting
   attachment of any over-cap container (O(#containers) `len` reads; covers `with_id` and
   every other route into a `Universe`, present and future). Restore stays exempt-by-
   construction (D9) but flows through the same check for free.
 
-## 3. Op → mint map (complete; verified at `ffb753d`)
+## 3. Op → mint map (complete; review-verified; re-anchored at `782dfd6`)
 
 Every id-minting `commit_inner` arm and what it mints. This table IS the S2 worklist.
 
 | Op arm | Mints | Anchors |
 |---|---|---|
-| `AddFactory` (`mutation.rs:2161`) | `FactoryId` ×1 + `ConnectionBufferId` ×N (N = max(io, recipe slots); `allocate_input_item`/`allocate_output_item` at `:5473,5480`) + `FluidConsumerId`/`FluidProducerId` ×M from `FactoryFluidParams` | `factory.rs:967`; `buffer.rs` allocate fns; `fluid/buffers.rs:190,683` |
-| `AddStorage` (`:2166`) | `StorageId` ×1 | `add_storage_to_segment`, `:5548` |
-| `AddEdge` (`:2171`) | `BeltId` ×1 (`Segment::add_belt` → `BeltSleepArrays::add`, `segment.rs:970`) + **endpoint buffers minted by endpoint resolution**: `allocate_buffer_for_node` (station-slot buffers, `station.rs:1426,1441`) and router stacks when preallocation is exhausted (`claim_preallocated_buffer` → `unwrap_or_else(allocate_*_stack)`) | factory endpoints reference existing buffers — no mint. Pre-count = belt + worst-case endpoint allocations from *current* preallocation state |
-| `ReconnectEdge` / `connect_dangling_end` (**added in review r1**) | endpoint buffers via `allocate_buffer_for_node` + router-stack fallback mints | `apply_resolved_reconnect`, `mutation.rs:~7750-7810` |
-| `AddRouter` (`:2176`) | `RouterId` ×1 + stack `ConnectionBufferId`s ×Σ(spec port counts) — **pre-allocated at add**, stored in `RouterArrays::preallocated_buffers` (**corrected in review r1**) | `add_router_to_segment`, `:5895-5928` |
-| `AddPowerBuffer` (`:2183`, **new in #191**) | `PowerBufferId` ×1 | `power_buffer_arrays.add(capacity, charge_rate)`, `:3161`; container `power/power_buffer.rs:82` (free-list `:113,143`) |
-| `AddStation` (`:2286`) | station row **only** — slot buffers are minted by edge/reconnect endpoint resolution, not here (**corrected in review r1**) | `add_station_to_segment`, `:5583`; `SegmentStationArrays::add` `station.rs:905` |
-| `AddFluidNode` (`:2293`) | `FluidNodeId` ×1 **+ singleton `FluidNetworkId` ×1** (node⇒network coupling, **corrected in review r2**) | `add_node`, `node_graph.rs:232-254`; `reuse_or_mint_node` `:259` |
-| `ConnectFluidNodes` (`:2304`) | **no mints** — connect = merge (may release a network) (**corrected in review r2**) | shared macro `utils/node_graph.rs` |
-| `RemoveFluidNode` / `DisconnectFluidNodes` (**added in review r2**) | fresh `FluidNetworkId`s via component recompute: remove ≤ degree(node), disconnect ≤ 2 — conservative pre-mutation bounds; S3 confirms exact re-mint-vs-reuse | `remove_node` → `recompute_networks_for_components_returning_ids`, `node_graph.rs:301,341`; `disconnect_nodes`, `utils/node_graph.rs:218,423` |
-| `AddTank` (`:2318`) | `FluidTankId` ×1 | `tanks.rs:67` (free-list `:46,68`) |
-| `AddPassiveFluidSource` (`:2329`) | `PassiveFluidSourceId` ×1 | `sources.rs:71` (free-list `:47,72`) |
-| `ConnectFluidInput` (`:2359`) / `ConnectFluidOutput` (`:2373`) | `FluidConsumerId`/`FluidProducerId` + **implicit `FluidNodeId` + singleton `FluidNetworkId`** on the implicit-node path | `fluid/buffers.rs:190,683`; implicit mints `fluid_api.rs:1322,1402` |
+| `AddFactory` (`mutation.rs:2094`) | `FactoryId` ×1 + `ConnectionBufferId` ×N (N = max(io, recipe slots); `allocate_input_item`/`allocate_output_item`, `:5337`+) + `FluidConsumerId`/`FluidProducerId` ×M from `FactoryFluidParams` | `factory.rs:967`; `buffer.rs` allocate fns; `fluid/buffers.rs` add_consumer/add_producer |
+| `AddStorage` (`:2099`) | `StorageId` ×1 | `add_storage_to_segment`, `:5412` |
+| `AddEdge` (`:2104`) | `BeltId` ×1 (`Segment::add_belt` → `BeltSleepArrays::add`, `segment.rs:960`) + **endpoint buffers minted by endpoint resolution**: `allocate_buffer_for_node` (slot-bank slot buffers, `port/slot_bank.rs:1263,1278`) and router stacks when preallocation is exhausted (`claim_preallocated_buffer` → `unwrap_or_else(allocate_*_stack)`) | factory endpoints reference existing buffers — no mint. Pre-count = belt + worst-case endpoint allocations from *current* preallocation state |
+| `ReconnectEdge` / `connect_dangling_end` (**added in review r1**) | endpoint buffers via `allocate_buffer_for_node` + router-stack fallback mints | `apply_resolved_reconnect`, `mutation.rs:7601` (`:7632` fallback) |
+| `AddRouter` (`:2109`) | `RouterId` ×1 + stack `ConnectionBufferId`s ×Σ(spec port counts) — **pre-allocated at add**, stored in `RouterArrays::preallocated_buffers` (**corrected in review r1**) | `add_router_to_segment`, `:5764` (stack alloc `:5785`) |
+| `AddPowerBuffer` (`:2116`, new in #191) | `PowerBufferId` ×1 | `power_buffer_arrays.add(capacity, charge_rate)`, `:3048`; container `power/power_buffer.rs` |
+| `AddSlotBank` (`:2219`; **was `AddStation` pre-#212**) | slot-bank row **only** — slot connection buffers are minted by edge/reconnect endpoint resolution, not here (**corrected in review r1**) | `add_slot_bank_to_segment`, `:5447`; `SlotBankArrays::add`, `port/slot_bank.rs:820` (row id is u32 `SlotBankId` — D11-exempt itself; the arm still pre-checks nothing here unless the seed mints u16 ids — S2 verifies the seed stays mint-free) |
+| `AddFluidNode` (`:2226`) | `FluidNodeId` ×1 **+ singleton `FluidNetworkId` ×1** (node⇒network coupling, **corrected in review r2**) | `add_node`, `node_graph.rs:232`; `reuse_or_mint_node` `:259` |
+| `ConnectFluidNodes` (`:2237`) | **no mints** — connect = merge (may release a network) (**corrected in review r2**) | shared macro `utils/node_graph.rs` |
+| `RemoveFluidNode` / `DisconnectFluidNodes` (**added in review r2**) | fresh `FluidNetworkId`s via component recompute: remove ≤ degree(node), disconnect ≤ 2 — conservative pre-mutation bounds; S3 confirms exact re-mint-vs-reuse | `remove_node` → `recompute_networks_for_components_returning_ids`, `node_graph.rs:301`; `disconnect_nodes`, `utils/node_graph.rs:218` |
+| `AddTank` (`:2251`) | `FluidTankId` ×1 | `tanks.rs` add (free-list) |
+| `AddPassiveFluidSource` (`:2262`) | `PassiveFluidSourceId` ×1 | `sources.rs` add (free-list) |
+| `ConnectFluidInput` (`:2292`) / `ConnectFluidOutput` (`:2306`) | `FluidConsumerId`/`FluidProducerId` + **implicit `FluidNodeId` + singleton `FluidNetworkId`** on the implicit-node path | `fluid/buffers.rs` add_consumer/add_producer; implicit mints `fluid_api.rs:1322,1402` |
+| **Recipe ops `Resize`/`ResizeFluid`** | grow mints `ConnectionBufferId`s / fluid buffer ids (easy to miss — not an `Add*` op) | allocate cluster at `mutation.rs:8434-8512` |
 | **Direct fluid APIs (bypass `commit_inner` — D15, added in review r2)** | per-API worst-case sets; `connect_factory_fluid_ports` = 2 nodes + 2 networks | `fluid_api.rs` family, see D15 |
-| **Detached-Segment constructors (D16, added in review r3)** | caller-supplied collections appended via `BeltSleepArrays::add`/`StorageArrays::add` loops | `Segment::with_id`/`new`, `segment.rs:657,821`; guarded by constructor `assert!` + typed attach-time check in `insert_segment_internal` |
-| **Recipe ops `Resize`/`ResizeFluid`** | grow mints `ConnectionBufferId`s / fluid buffer ids (easy to miss — not an `Add*` op) | allocate cluster at `mutation.rs:8571-8603` |
+| **Detached-Segment constructors (D16, added in review r3)** | caller-supplied collections appended via `BeltSleepArrays::add`/`StorageArrays::add` loops | `Segment::with_id`/`new`, `segment.rs:658,821`; guarded by constructor `assert!` + typed attach-time check in `insert_segment_internal` |
 
-Out of the map by D11: ghost ops (u32 sequence), power/station/world u32 ids.
+Out of the map by D11: ghost ops (u32 sequence), power/world u32 ids, `SlotBankId`/`SlotId`
+(u32 post-#212).
 **S1 closes the sweep**: `rg "::new\(\s*\w+\s+as u16" crates/factory-core/src crates/factory-drone/src`
-+ audit every container in `storage-strategies.md`'s inventory; any newly-found mint site
-gets a row here and an arm guard in S2.
++ audit every container in `storage-strategies.md`'s inventory + grep `pub fn \w+_mut` on
+`Segment` (D17 classification); any newly-found mint site gets a row here and an arm
+guard in S2.
 
 ## 4. Session breakdown (one Opus session ≈ one commit, each ends green through the full pre-commit gate)
 
 **S1 — capacity substrate (no behavior change).**
 `factory-types`: `SEGMENT_LOCAL_ID_CAP` + `EntityKind` (rkyv derives). `factory-core`:
 `has_capacity()`/`live_count()` on the §3 containers (+ `FluidNodeGraph` node headroom +
-`FluidNetAlloc`); `debug_assert!` backstops in every append branch;
-`Segment::entity_counts()`; raw-vs-live doc-comments; run the §3 sweep and update the map
-if anything surfaces. Tests: accessor unit tests at boundary states (crate-internal
-construction in `src/tests/<domain>/`), reuse-vs-append `has_capacity` truth table.
+the two fluid-network allocate paths); `debug_assert!` backstops in every append branch;
+`Segment::entity_counts()`; raw-vs-live doc-comments; run the §3 sweep (incl. the D17
+`_mut`-accessor classification) and update the map if anything surfaces. Tests: accessor
+unit tests at boundary states (crate-internal construction in `src/tests/<domain>/`),
+reuse-vs-append `has_capacity` truth table.
 Acceptance: zero behavior change (full test suite green unchanged; no golden movement).
 Commit: `feat(#211): S1 — capacity substrate (cap const, EntityKind, live-count/has-capacity, debug_assert backstops)`.
 
 **S2 — core ingress guard + wire + facade.**
 Per-arm pre-checks in `commit_inner` per §3 (incl. recipe-resize and the multi-mint
-counting for `AddFactory`/`AddStation`/`AddEdge`); `MutationError::EntityCapExceeded`;
-wire variant + conversion + `PROTOCOL_VERSION` 44→45; facade `segment_entity_counts`.
-Tests: per-arm boundary failure (typed, per-op, batch continues), multi-mint atomicity
-(op needing 3 buffers with 2 remaining → whole op fails, nothing minted), adds-before-
-removes semantics, wire round-trip of the new variant, failure reaches
-`operation_failures`. Acceptance: below-cap behavior bit-identical (parity binary run
-explicitly, no re-record). Commit: `feat(#211): S2 — entity-cap guard at the mutation ingress (PROTOCOL +1)`.
+counting for `AddFactory`/`AddEdge`/`AddRouter`; verify the `AddSlotBank` seed stays
+mint-free); `MutationError::EntityCapExceeded`; wire variant + conversion +
+`PROTOCOL_VERSION` 45→46; facade `segment_entity_counts`. Tests: per-arm boundary
+failure (typed, per-op, batch continues), multi-mint atomicity (op needing 3 buffers with
+2 remaining → whole op fails, nothing minted), adds-before-removes semantics, wire
+round-trip of the new variant, failure reaches `operation_failures`. Acceptance:
+below-cap behavior bit-identical (parity binary run explicitly, no re-record). Commit:
+`feat(#211): S2 — entity-cap guard at the mutation ingress (PROTOCOL 46)`.
 
 **S3 — fringe lanes: fluid nodes/networks (both ingresses), segment ids, construction round-trip.**
 D12 fluid-node fallible mint (replace the `should_panic` test); D13 arm-level bounded
 network pre-checks (corrected bounds, pitfall 14); **D15 direct fluid-API family audit +
 entry guards** (zero-partial-materialization tests, e.g. `connect_factory_fluid_ports` at
-networks-cap−1 → typed error, no nodes/networks leaked); D14
-`AddSegmentError::IdSpaceExhausted` + `insert_segment` NONE-rejection; **D16
-detached-Segment lane** (constructor `assert!`s + typed `insert_segment_internal`
+networks-cap−1 → typed error, no nodes/networks leaked; insert-with-explicit-id
+validation); D14 `AddSegmentError::IdSpaceExhausted` + `insert_segment` NONE-rejection;
+**D16 detached-Segment lane** (constructor `assert!`s + typed `insert_segment_internal`
 attach check + tests); **D17 raw-accessor lane** (demote `fluid_tanks_mut`/
-`fluid_sources_mut` to `pub(crate)`; classify any other public `_mut` container accessor
-per the S1 sweep; #159 residual comment already posted at plan time).
+`fluid_sources_mut` to `pub(crate)`; act on the S1 classification; #159 residual comment
+already posted at plan time).
 Construction integration test: a construction drone's born-config Add against a full
 segment fails at apply and lands in the **existing** `GhostBuildFailed` surface (no new
 spatial wire variant expected; if one proves necessary, bump `SPATIAL_PROTOCOL` and note
@@ -222,8 +226,9 @@ here). Acceptance: all lanes typed, no panics reachable via public API. Commit:
 **S4 — matrix closure + distill + prune.**
 Remaining §6 rows; final sweep re-run proving no unchecked mint remains; docs distill —
 capacity-contract paragraph into `architecture.md` (hierarchy section), `api-guide.md`
-quick-ref, `id-generation.md` (the `NONE` sentinel is *why* the cap is 65,535); update
-the #210 umbrella "Decided so far"; **prune this plan**; close #211. Commit:
+quick-ref, `id-generation.md` (the `NONE` sentinel is *why* the cap is 65,535; include
+the D17 contract-boundary statement); update the #210 umbrella "Decided so far";
+**prune this plan**; close #211. Commit:
 `feat(#211): S4 — cap test matrix + capacity-contract distill; prune plan`.
 
 ## 5. Executor pitfalls (read before starting any session)
@@ -232,8 +237,9 @@ the #210 umbrella "Decided so far"; **prune this plan**; close #211. Commit:
    before append; the 65,535th entity (index 65,534) must SUCCEED; the 65,536th fails.
 2. **Adds-before-removes is load-bearing** (#119 slot-reuse ABA tests) — do not reorder or
    special-case; a same-batch remove not freeing headroom is *correct*.
-3. **Pre-count multi-mint arms** (factory buffers from the spec's recipe/io shape; station
-   slot buffers; edge router-endpoint stacks) **before any mutation** — no partial arm.
+3. **Pre-count multi-mint arms** (factory buffers from the spec's recipe/io shape; edge
+   endpoint buffers incl. slot-bank slot buffers; router-stack fallbacks) **before any
+   mutation** — no partial arm.
 4. **Recipe `Resize`/`ResizeFluid` mint buffers** — not `Add*`-named; easy to miss.
 5. **Never gate the free-list reuse branch** — reuse at cap must keep working (test it).
 6. **Compiled segments decompile before ops apply** (non-empty batch → `TopologyChanged`)
@@ -244,13 +250,14 @@ the #210 umbrella "Decided so far"; **prune this plan**; close #211. Commit:
 8. **Belts have two parallel containers** (`belts: Vec<Belt>` + `BeltSleepArrays`); the id
    authority is `BeltSleepArrays::add` — guard the arm, keep the Vec sync untouched.
 9. **Hot loop untouched** — checks live in mutation apply only; nothing in `run()` paths.
-10. **The tree is active** (power-area churn 2026-07-03; #212 slot work may follow) —
-    rebase first, re-anchor by function name, never assume the plan's line numbers.
+10. **The tree may carry parallel-session work** — rebase first, re-anchor by function
+    name, never assume the plan's line numbers.
 11. **`debug_assert!` plain, not `sanity-check`-gated** (backstops must fire in every
     debug/test build).
 12. **Ghost lane is exempt by design** (u32 sequence, D11) — do not add a ghost guard or
     accessor; the construction test in S3 exercises the *core* AddFactory guard through
-    the bridge, not a ghost-side check.
+    the bridge, not a ghost-side check. Same for the u32 `SlotBankId`/`SlotId` rows —
+    only their u16 slot *connection buffers* are guarded.
 13. **Router buffer preallocation vs edge claims:** `AddRouter` mints Σ(spec port counts)
     stack buffers up front; edge/reconnect arms **claim** preallocated buffers first and
     allocate only on exhaustion. The edge-family pre-check must count worst-case *new*
@@ -282,43 +289,39 @@ measured ≈ 2.3s; keep boundary tests at the arrays level for speed).
 
 ## 7. Versions / parity / gates
 
-`PROTOCOL_VERSION` **+1 at S2** (next free slot — see §8 sequencing). **No core `SAVE`
-bump** (no state-shape change).
-`SPATIAL_PROTOCOL` expected unchanged (S3 verifies). Parity: byte-identical expected at
-every session; no golden re-records; S2 runs the parity binary explicitly (pitfall 7).
-Perf: one branch per add op on the mutation path.
+`PROTOCOL_VERSION` **45→46** (S2; 45 = post-#212 P4). **No core `SAVE` bump** (no
+state-shape change; SAVE is 40 post-#212). `SPATIAL_PROTOCOL` expected unchanged at 40
+(S3 verifies). Parity: byte-identical expected at every session; no golden re-records;
+S2 runs the parity binary explicitly (pitfall 7). Perf: one branch per add op on the
+mutation path.
 
 ## 8. Coordination / review
 
-- **Sequencing (user-ruled 2026-07-03): #212 (generic Slot) lands FIRST.** Its P0–P3
-  rename the station vocabulary this plan anchors to (`SegmentStationArrays` →
-  `SlotBankArrays`, `AddStation` → `AddSlotBank`, `StationSlot*` → `Slot*`, module
-  `drone/` → `port/`), and its P4 bumps `PROTOCOL_VERSION` + `SAVE`/`SPATIAL` 39→40.
-  **Re-anchor pass before S1** (checklist): (a) rename the §3 `AddStation` row + every
-  `station.rs` anchor to the landed vocabulary; (b) pick the `EntityKind` variant name to
-  match (D2); (c) take the next free `PROTOCOL_VERSION` at S2 (46 if #212 took 45);
-  (d) re-verify §3 line anchors by function name (they WILL have shifted). #212 is
-  rename-only (no behavior change per its plan), so the review verdict here stands — no
-  re-review unless #212 deviated semantically. Don't interleave the two workstreams
-  (both touch the add path + wire ingress).
+- **Sequencing: RESOLVED.** #212 (generic Slot) landed and closed 2026-07-03
+  (`AddStation`→`AddSlotBank`, `drone/`→`port/`, `SegmentStationArrays`→`SlotBankArrays`
+  with u32 `SlotBankId`/`SlotId` ids, `StationSpec`→`SlotBankSpec{config, seed}`;
+  PROTOCOL 45 / SAVE 40 / SPATIAL 40). The §8 re-anchor checklist was run against
+  `782dfd6`: §3 rows renamed + line-refreshed, D2's variant is `SlotBank`, the slot-bank
+  row family moved to u32 (D11-exempt; its u16 slot buffers stay guarded), protocol slot
+  is 46. #212 was rename-only — the review verdict stands, no re-review.
 - **Review history:** codex constrained design-review (per `docs/claude/design-review.md`),
   gpt-5.5 high effort. **Round 1 (2026-07-03): NO-GO, 5 BLOCKING** — all verified real vs
   HEAD and folded: (1) `AddRouter` also mints per-spec-port stack buffers; (2)
-  `ReconnectEdge`/`connect_dangling_end` mint path missing from the map; (3) station slot
-  buffers mint at endpoint resolution, not `AddStation`; (4) `Universe::add_fluid_network`
-  is a second network mint path bypassing `FluidNetAlloc`; (5) infallible
-  `NetworkIdAllocator` couldn't surface a typed error → D13 reshaped to arm-level bounded
-  pre-checks. **Round 2 (2026-07-03): NO-GO, 2 BLOCKING** — both verified vs HEAD and
-  folded: (1) network minting happens on node-add (singleton per node) and
-  remove/disconnect (component recompute), NOT connect — §3 rows + D13 bounds corrected,
-  `RemoveFluidNode`/`DisconnectFluidNodes` rows added; (2) the **direct fluid-API family
-  bypasses `commit_inner`** (`connect_factory_fluid_ports` mints 2 nodes + 2 networks
-  mid-path) → new D15: entry-point guards with full-set pre-checks, zero partial
-  materialization. **Round 3 (2026-07-03): NO-GO, 1 BLOCKING (r3)** — verified vs HEAD and
-  folded: public `Segment::with_id`/`new` accept caller-supplied over-cap collections and
-  wrap in the constructor append loops → new D16 (release `assert!` in the constructors +
-  typed `AddSegmentError::EntityCapExceeded` at `insert_segment_internal` attach).
-  **Round 4 (2026-07-03): NO-GO, 1 BLOCKING** — verified vs HEAD and folded:
+  `ReconnectEdge`/`connect_dangling_end` mint path missing from the map; (3) slot-bank
+  slot buffers mint at endpoint resolution, not the bank-add arm; (4)
+  `Universe::add_fluid_network` is a second network mint path bypassing `FluidNetAlloc`;
+  (5) infallible `NetworkIdAllocator` couldn't surface a typed error → D13 reshaped to
+  arm-level bounded pre-checks. **Round 2 (2026-07-03): NO-GO, 2 BLOCKING** — both
+  verified vs HEAD and folded: (1) network minting happens on node-add (singleton per
+  node) and remove/disconnect (component recompute), NOT connect — §3 rows + D13 bounds
+  corrected, `RemoveFluidNode`/`DisconnectFluidNodes` rows added; (2) the **direct
+  fluid-API family bypasses `commit_inner`** (`connect_factory_fluid_ports` mints 2 nodes
+  + 2 networks mid-path) → new D15: entry-point guards with full-set pre-checks, zero
+  partial materialization. **Round 3 (2026-07-03): NO-GO, 1 BLOCKING** — verified vs HEAD
+  and folded: public `Segment::with_id`/`new` accept caller-supplied over-cap collections
+  and wrap in the constructor append loops → new D16 (release `assert!` in the
+  constructors + typed `AddSegmentError::EntityCapExceeded` at `insert_segment_internal`
+  attach). **Round 4 (2026-07-03): NO-GO, 1 BLOCKING** — verified vs HEAD and folded:
   `Universe::insert_fluid_network` installs a caller-supplied id (can install the `NONE`
   sentinel) → D15 gains the general **insert-with-explicit-id rule** (validate
   `index < cap`, typed; sweep for `pub fn insert_*`). **Round 5 (2026-07-03): NO-GO, 1
