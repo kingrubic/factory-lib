@@ -1,6 +1,6 @@
 //! Tests for station mutation API, query APIs, and incremental drone management.
 
-use factory_core::drone::{SlotMode, StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, SlotMode, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -15,8 +15,8 @@ use factory_drone::mutation::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationRef,
-    StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotId, SlotLimitConfigId, StationId,
+    StationRef, StorageId, StorageRef, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -70,7 +70,7 @@ fn build_source_segment(
 fn supply_station_spec(item: ItemType) -> StationSpec {
     StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(item, 100, true)],
+            vec![SlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(0, 0),
@@ -83,10 +83,7 @@ fn supply_station_spec(item: ItemType) -> StationSpec {
 /// Helper to create a demand station spec.
 fn demand_station_spec(item: ItemType) -> StationSpec {
     StationSpec {
-        config: StationConfig::new(
-            vec![StationSlotConfig::demand(item, 100)],
-            SlotLimitConfigId(0),
-        ),
+        config: StationConfig::new(vec![SlotConfig::demand(item, 100)], SlotLimitConfigId(0)),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         local_drones: DroneModeConfig::new(2),
@@ -157,7 +154,7 @@ fn add_station_with_belt_to_pending_slot() {
         // Connect factory output 0 → station slot 0 via belt
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
-            to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            to: BeltEndpointRef::pending_port(station, SlotId(0)),
             belt_length: 1280,
             belt_speed: 128,
         });
@@ -190,8 +187,8 @@ fn station_info_returns_correct_data() {
         batch.add_station(StationSpec {
             config: StationConfig::new(
                 vec![
-                    StationSlotConfig::supply(ITEM_A, 50, true),
-                    StationSlotConfig::demand(ITEM_B, 80),
+                    SlotConfig::supply(ITEM_A, 50, true),
+                    SlotConfig::demand(ITEM_B, 80),
                 ],
                 SlotLimitConfigId(0),
             ),
@@ -455,11 +452,11 @@ fn station_drone_counts_matches_config() {
 }
 
 // =========================================================================
-// Write: station_slot_add_items / station_slot_remove_items
+// Write: slot_add_items / slot_remove_items
 // =========================================================================
 
 #[test]
-fn station_slot_add_and_remove_items() {
+fn slot_add_and_remove_items() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -476,16 +473,12 @@ fn station_slot_add_and_remove_items() {
         segment: segment_id,
         local: StationId::new(0),
     };
-    let slot = StationSlotId(0);
+    let slot = SlotId(0);
 
     // Add 10 items
-    let new_count = super::super::common::station_slot_add_items_via_queue(
-        &mut universe,
-        station_ref,
-        slot,
-        10,
-    )
-    .unwrap();
+    let new_count =
+        super::super::common::slot_add_items_via_queue(&mut universe, station_ref, slot, 10)
+            .unwrap();
     assert_eq!(new_count, 10);
 
     // Verify via station_info
@@ -493,13 +486,9 @@ fn station_slot_add_and_remove_items() {
     assert_eq!(info.slots[0].item_count, 10);
 
     // Remove 3
-    let removed = super::super::common::station_slot_remove_items_via_queue(
-        &mut universe,
-        station_ref,
-        slot,
-        3,
-    )
-    .unwrap();
+    let removed =
+        super::super::common::slot_remove_items_via_queue(&mut universe, station_ref, slot, 3)
+            .unwrap();
     assert_eq!(removed, 3);
 
     // Verify count is now 7
@@ -508,7 +497,7 @@ fn station_slot_add_and_remove_items() {
 }
 
 #[test]
-fn station_slot_add_items_saturates_at_u16_max() {
+fn slot_add_items_saturates_at_u16_max() {
     // Regression for the unchecked-add path that diverged from the
     // overlay predictor's saturating semantics. Two adds whose sum
     // overflows u16 (debug panic / release wrap) must now saturate.
@@ -528,24 +517,16 @@ fn station_slot_add_items_saturates_at_u16_max() {
         segment: segment_id,
         local: StationId::new(0),
     };
-    let slot = StationSlotId(0);
+    let slot = SlotId(0);
 
-    let first = super::super::common::station_slot_add_items_via_queue(
-        &mut universe,
-        station_ref,
-        slot,
-        60_000,
-    )
-    .unwrap();
+    let first =
+        super::super::common::slot_add_items_via_queue(&mut universe, station_ref, slot, 60_000)
+            .unwrap();
     assert_eq!(first, 60_000);
 
-    let second = super::super::common::station_slot_add_items_via_queue(
-        &mut universe,
-        station_ref,
-        slot,
-        60_000,
-    )
-    .unwrap();
+    let second =
+        super::super::common::slot_add_items_via_queue(&mut universe, station_ref, slot, 60_000)
+            .unwrap();
     assert_eq!(second, u16::MAX, "second add must saturate, not panic/wrap");
 
     let info = spatial.station_info(&universe, station_ref).unwrap();
@@ -553,7 +534,7 @@ fn station_slot_add_items_saturates_at_u16_max() {
 }
 
 #[test]
-fn station_slot_remove_items_clamps_to_available() {
+fn slot_remove_items_clamps_to_available() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -570,18 +551,13 @@ fn station_slot_remove_items_clamps_to_available() {
         segment: segment_id,
         local: StationId::new(0),
     };
-    let slot = StationSlotId(0);
+    let slot = SlotId(0);
 
     // Add 5 items then try to remove 20
-    super::super::common::station_slot_add_items_via_queue(&mut universe, station_ref, slot, 5)
-        .unwrap();
-    let removed = super::super::common::station_slot_remove_items_via_queue(
-        &mut universe,
-        station_ref,
-        slot,
-        20,
-    )
-    .unwrap();
+    super::super::common::slot_add_items_via_queue(&mut universe, station_ref, slot, 5).unwrap();
+    let removed =
+        super::super::common::slot_remove_items_via_queue(&mut universe, station_ref, slot, 20)
+            .unwrap();
     assert_eq!(removed, 5);
 
     // Slot should be empty
@@ -873,7 +849,7 @@ fn station_info_returns_none_for_tombstoned_station() {
 }
 
 #[test]
-fn station_slot_ops_return_none_for_invalid_slot() {
+fn slot_config_ops_return_none_for_invalid_slot() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -893,19 +869,14 @@ fn station_slot_ops_return_none_for_invalid_slot() {
 
     // Slot 5 doesn't exist (station has only slot 0)
     assert!(
-        super::super::common::station_slot_add_items_via_queue(
-            &mut universe,
-            station_ref,
-            StationSlotId(5),
-            1,
-        )
-        .is_none()
+        super::super::common::slot_add_items_via_queue(&mut universe, station_ref, SlotId(5), 1,)
+            .is_none()
     );
     assert!(
-        super::super::common::station_slot_remove_items_via_queue(
+        super::super::common::slot_remove_items_via_queue(
             &mut universe,
             station_ref,
-            StationSlotId(5),
+            SlotId(5),
             1,
         )
         .is_none()
@@ -917,7 +888,7 @@ fn station_slot_ops_return_none_for_invalid_slot() {
 // =========================================================================
 
 #[test]
-fn belt_to_station_slot_transfers_items() {
+fn belt_to_slot_transfers_items() {
     let (mut universe, mut spatial, world, power_node, _cfg) = setup_world();
 
     // Build segment with just a factory (no storage connection sharing the output).
@@ -931,10 +902,7 @@ fn belt_to_station_slot_transfers_items() {
     let result = {
         let mut batch = SegmentMutationBatch::new();
         let station = batch.add_station(StationSpec {
-            config: StationConfig::new(
-                vec![StationSlotConfig::demand(ITEM_A, 100)],
-                SlotLimitConfigId(0),
-            ),
+            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0)),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::default(),
@@ -943,7 +911,7 @@ fn belt_to_station_slot_transfers_items() {
 
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
-            to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            to: BeltEndpointRef::pending_port(station, SlotId(0)),
             belt_length: 1280,
             belt_speed: 128,
         });
@@ -976,7 +944,7 @@ fn belt_to_station_slot_transfers_items() {
 }
 
 #[test]
-fn station_slot_to_belt_to_storage_transfers_items() {
+fn slot_to_belt_to_storage_transfers_items() {
     let (mut universe, mut spatial, world, _power_node, cfg) = setup_world();
 
     // Build a segment with just a storage (no factories producing items).
@@ -990,7 +958,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
         let mut batch = SegmentMutationBatch::new();
         let station = batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+                vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(0, 0),
@@ -1000,7 +968,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
         });
 
         batch.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            from: BeltEndpointRef::pending_port(station, SlotId(0)),
             to: BeltEndpointRef::storage(StorageId::new(0)),
             belt_length: 1280,
             belt_speed: 128,
@@ -1022,12 +990,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
     };
 
     // Pre-fill station slot with items.
-    super::super::common::station_slot_add_items_via_queue(
-        &mut universe,
-        station_ref,
-        StationSlotId(0),
-        50,
-    );
+    super::super::common::slot_add_items_via_queue(&mut universe, station_ref, SlotId(0), 50);
 
     // Run enough ticks for the belt to carry items to storage.
     for _ in 0..200 {
@@ -1064,7 +1027,7 @@ fn manual_add_items_wakes_downstream_belt() {
         let mut batch = SegmentMutationBatch::new();
         let station = batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+                vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(0, 0),
@@ -1074,7 +1037,7 @@ fn manual_add_items_wakes_downstream_belt() {
         });
 
         batch.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            from: BeltEndpointRef::pending_port(station, SlotId(0)),
             to: BeltEndpointRef::storage(StorageId::new(0)),
             belt_length: 1280,
             belt_speed: 128,
@@ -1105,12 +1068,7 @@ fn manual_add_items_wakes_downstream_belt() {
     assert_eq!(items_before, 0, "No items should be in storage yet");
 
     // Manually add items — this should wake the downstream belt.
-    super::super::common::station_slot_add_items_via_queue(
-        &mut universe,
-        station_ref,
-        StationSlotId(0),
-        30,
-    );
+    super::super::common::slot_add_items_via_queue(&mut universe, station_ref, SlotId(0), 30);
 
     // Run enough ticks for belt to carry items to storage.
     for _ in 0..200 {
@@ -1129,7 +1087,7 @@ fn manual_add_items_wakes_downstream_belt() {
 // =========================================================================
 
 #[test]
-fn set_station_slot_item_type_updates_config() {
+fn set_slot_item_type_updates_config() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -1155,7 +1113,7 @@ fn set_station_slot_item_type_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
         // Swap item_type from A to B. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1167,12 +1125,12 @@ fn set_station_slot_item_type_updates_config() {
             .config
             .item_type,
         Some(ITEM_B),
-        "set_station_slot_item_type must update the slot's stored item_type"
+        "set_slot_item_type must update the slot's stored item_type"
     );
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), None);
+        batch.set_slot_item_type(StationId::new(0), SlotId(0), None);
         // Clear item_type entirely. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1188,7 +1146,7 @@ fn set_station_slot_item_type_updates_config() {
 }
 
 #[test]
-fn set_station_slot_mode_updates_config() {
+fn set_slot_mode_updates_config() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -1215,7 +1173,7 @@ fn set_station_slot_mode_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
+        batch.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Demand);
         // Flip to Demand. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1230,7 +1188,7 @@ fn set_station_slot_mode_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
+        batch.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Disabled);
         // Disable the slot. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1248,10 +1206,10 @@ fn set_station_slot_mode_updates_config() {
 /// `Direct` retype routed via `commit_segment_batch_paired` is rejected
 /// (the gate lives in core's universal `commit_inner`, which the paired path
 /// funnels through), and does not mutate the slot. The scheduled paired
-/// entry accepts it — covered by `set_station_slot_item_type_updates_config`
+/// entry accepts it — covered by `set_slot_item_type_updates_config`
 /// and the supplier-cache invalidation tests.
 #[test]
-fn set_station_slot_retype_rejected_under_direct_paired_commit() {
+fn set_slot_retype_rejected_under_direct_paired_commit() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -1272,7 +1230,7 @@ fn set_station_slot_retype_rejected_under_direct_paired_commit() {
     // Direct paired retype: rejected by the op-gate (retypes must be scheduled).
     let failures = {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
         spatial
             .commit_segment_batch_paired(&mut universe, segment_id, batch)
             .expect("segment present")
@@ -1299,7 +1257,7 @@ fn set_station_slot_retype_rejected_under_direct_paired_commit() {
 }
 
 #[test]
-fn set_station_slot_limit_config_id_updates_station_config() {
+fn set_slot_bank_limit_config_id_updates_station_config() {
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -1328,7 +1286,7 @@ fn set_station_slot_limit_config_id_updates_station_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_limit_config_id(StationId::new(0), new_cfg);
+        batch.set_slot_bank_limit_config_id(StationId::new(0), new_cfg);
         universe.commit_segment_batch(segment_id, batch)
     }
     .unwrap()
@@ -1341,12 +1299,12 @@ fn set_station_slot_limit_config_id_updates_station_config() {
             .config
             .slot_limit_config_id,
         new_cfg,
-        "set_station_slot_limit_config_id must update the StationConfig field"
+        "set_slot_bank_limit_config_id must update the StationConfig field"
     );
 }
 
 #[test]
-fn set_station_slot_item_type_unknown_station_silent_skip() {
+fn set_slot_item_type_unknown_station_silent_skip() {
     // When a station is removed earlier in the same batch, the reconfig
     // op silently skips (matching the recipe-op cascade pattern).
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
@@ -1374,7 +1332,7 @@ fn set_station_slot_item_type_unknown_station_silent_skip() {
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
         // Intentionally the DIRECT path: the op-gate sits *after* the
         // station `is_valid` check, so a retype on a tombstoned station
         // silent-skips before the gate can fire — no rejection, `is_ok()`.

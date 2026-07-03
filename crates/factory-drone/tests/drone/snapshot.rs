@@ -3,7 +3,7 @@
 //! Tests that drone systems (networks, flights, stations) survive
 //! snapshot serialization and that execution continues identically.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
@@ -19,8 +19,8 @@ use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
-    StorageId, WorldId,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotId, SlotLimitConfigId, StationId, StorageId,
+    WorldId,
 };
 
 use super::super::common::add_linked_power_buffer;
@@ -149,7 +149,7 @@ fn build_supplier_segment(
         .expect("supplier segment add should succeed");
 
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(output, 100, false)],
+        vec![SlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -161,7 +161,7 @@ fn build_supplier_segment(
         global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending, SlotId(0), initial_items);
     }
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -203,7 +203,7 @@ fn build_demander_segment(
     let mut batch = SegmentMutationBatch::new();
     for (item_type, coords) in demand_items {
         let demander_config = StationConfig::new(
-            vec![StationSlotConfig::demand(*item_type, 100)],
+            vec![SlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         );
         batch.add_station(StationSpec {

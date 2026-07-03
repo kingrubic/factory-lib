@@ -28,18 +28,18 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ItemType, SegmentId, StationId, StationRef, StationSlotId, WorldId};
+use factory_types::{ItemType, SegmentId, SlotId, StationId, StationRef, WorldId};
 
 use super::super::common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment_with_drones,
     build_drone_push_supplier_segment, build_drone_supplier_segment,
-    build_drone_zero_drone_demander_segment, station_slot_add_items_via_queue,
+    build_drone_zero_drone_demander_segment, slot_add_items_via_queue,
 };
 
 const ITEM: ItemType = 1;
 
 /// Slot `item_count` for a station (0 if absent/tombstoned).
-fn slot_count(universe: &Universe, seg: SegmentId, station: StationId, slot: StationSlotId) -> u16 {
+fn slot_count(universe: &Universe, seg: SegmentId, station: StationId, slot: SlotId) -> u16 {
     let seg_arc = universe.segment(seg).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
@@ -679,10 +679,10 @@ fn build_two_demander_pair(
     // push flight at 50 — the supplier's 100 stock then splits into TWO
     // flights (50 to each demander) instead of one full-batch flight.
     for dem in [dem_a, dem_b] {
-        station_slot_add_items_via_queue(
+        slot_add_items_via_queue(
             &mut universe,
             StationRef::new(dem, StationId::new(0)),
-            StationSlotId(0),
+            SlotId(0),
             50,
         );
     }
@@ -771,7 +771,7 @@ fn two_carry_homes_same_bucket_stay_lockstep_across_peers() {
 
     // Drive well past the carry-home apply (return leg): the two redirects
     // enqueue + fire; the mirror must never diverge.
-    let sup_before = slot_count(&su, sup, StationId::new(0), StationSlotId(0));
+    let sup_before = slot_count(&su, sup, StationId::new(0), SlotId(0));
     for _ in 0..80 {
         lockstep(&mut su, &mut ss, &mut cu, &mut cs);
         assert!(
@@ -781,7 +781,7 @@ fn two_carry_homes_same_bucket_stay_lockstep_across_peers() {
         );
     }
     // Both carried home (conserved): the supplier regained the two cargos.
-    let sup_after = slot_count(&su, sup, StationId::new(0), StationSlotId(0));
+    let sup_after = slot_count(&su, sup, StationId::new(0), SlotId(0));
     assert!(
         sup_after > sup_before,
         "the two carry-home redirects landed back at the supplier (conserved)",

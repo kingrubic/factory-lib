@@ -149,7 +149,7 @@ pub use factory_spatial;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
-pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
+pub use factory_core::drone::{DroneError, SlotInfo, StationInfo};
 pub use factory_core::fluid::{
     FluidConnectionMutationResult, FluidConnectionResult, FluidDisconnectionMutationResult,
     FluidDisconnectionResult, FluidFlushResult, FluidNetworkError, FluidNetworkStats,
@@ -3150,8 +3150,8 @@ fn pair_matches(
         (OpPrediction::StoragePushStacks(p), OpResult::StoragePushStacks(a)) => p == a,
         (OpPrediction::FactoryBufferPush(p), OpResult::FactoryBufferPush(a)) => p == a,
         (OpPrediction::FactoryBufferPull(p), OpResult::FactoryBufferPull(a)) => p == a,
-        (OpPrediction::StationSlotAddItems(p), OpResult::StationSlotAddItems(a)) => p == a,
-        (OpPrediction::StationSlotRemoveItems(p), OpResult::StationSlotRemoveItems(a)) => p == a,
+        (OpPrediction::SlotAddItems(p), OpResult::SlotAddItems(a)) => p == a,
+        (OpPrediction::SlotRemoveItems(p), OpResult::SlotRemoveItems(a)) => p == a,
         // Cross-variant pairing: predicted one kind, authoritative
         // is another. Treat as mismatch so the shape change is
         // visible (this should be impossible without a bug).

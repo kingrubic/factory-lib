@@ -6,7 +6,7 @@
 //! `set_station_coords` API — `StationSpec.coordinates` is the only
 //! place a station's location is set.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
@@ -41,7 +41,7 @@ fn setup_world_with_drone_network() -> (Universe, SpatialSim, WorldId) {
 fn supply_station(item: ItemType, coords: GlobalPosition) -> StationSpec {
     StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(item, 100, true)],
+            vec![SlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
         ),
         coordinates: coords,

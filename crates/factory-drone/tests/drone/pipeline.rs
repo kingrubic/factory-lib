@@ -11,7 +11,7 @@
 //! flight-commit ingress paths (server batched `enqueue_outputs` vs
 //! client per-flight `enqueue_flight_events`).
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
@@ -21,8 +21,8 @@ use factory_drone::policy::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo, PendingRequest, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotLimitConfigId, StationId, StationRef, StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
+    SlotLimitConfigId, StationId, StationRef, TransportMode,
 };
 
 const ITEM: factory_types::ItemType = 1;
@@ -45,7 +45,7 @@ fn add_demander_segment(
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
+            vec![SlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
         ),
         coordinates: coords,
@@ -120,7 +120,7 @@ fn build_pipeline_pair_with_delay(
         let mut batch = SegmentMutationBatch::new();
         let pending = batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::supply(ITEM, 200, true)],
+                vec![SlotConfig::supply(ITEM, 200, true)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(0, 0),
@@ -128,7 +128,7 @@ fn build_pipeline_pair_with_delay(
             local_drones: DroneModeConfig::new(supplier_drones),
             global_drones: DroneModeConfig::default(),
         });
-        batch.station_slot_add_items(pending, StationSlotId(0), 200);
+        batch.slot_add_items(pending, SlotId(0), 200);
         spatial
             .commit_segment_batch_paired(&mut universe, id, batch)
             .unwrap()
@@ -177,11 +177,7 @@ fn pending_reserved_total(spatial: &SpatialSim, segment: SegmentId) -> u16 {
 
 /// The demander slot-0 `reserved_incoming` (same shape as the
 /// belt_station_integration.rs / wave_apply.rs read helpers).
-fn station_slot_reserved_incoming(
-    universe: &Universe,
-    segment_id: SegmentId,
-    station_idx: u16,
-) -> u16 {
+fn slot_reserved_incoming(universe: &Universe, segment_id: SegmentId, station_idx: u16) -> u16 {
     universe
         .segment(segment_id)
         .unwrap()
@@ -468,10 +464,10 @@ fn duplicate_aged_out_cancel_is_idempotent() {
     // passes and demand-gen issues the request at all.
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         crate::common::setup_two_segment_pair(2000, 0);
-    crate::common::station_slot_add_items_via_queue(
+    crate::common::slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         100,
     );
 
@@ -493,7 +489,7 @@ fn duplicate_aged_out_cancel_is_idempotent() {
     // matches the ledger — the release observations below are
     // non-vacuous (the ledger-removal assert alone could not see a
     // reservation-release regression).
-    let reserved_before = station_slot_reserved_incoming(&universe, demander_seg, 0);
+    let reserved_before = slot_reserved_incoming(&universe, demander_seg, 0);
     assert!(
         reserved_before > 0,
         "pending demand must hold a reserved_incoming reservation"
@@ -534,7 +530,7 @@ fn duplicate_aged_out_cancel_is_idempotent() {
     // gated on the pending-entry removal — lookup returns None ⇒
     // short-circuit) or a saturating underflow leaves it below.
     assert_eq!(
-        station_slot_reserved_incoming(&universe, demander_seg, 0),
+        slot_reserved_incoming(&universe, demander_seg, 0),
         pending_reserved_total(&spatial, demander_seg),
         "slot reservation must equal the pending ledger after cancel + duplicate"
     );
@@ -544,7 +540,7 @@ fn duplicate_aged_out_cancel_is_idempotent() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_slot_reserved_incoming(&universe, demander_seg, 0),
+        slot_reserved_incoming(&universe, demander_seg, 0),
         pending_reserved_total(&spatial, demander_seg),
         "slot reservation stays ledger-conserved after the duplicate no-ops"
     );
@@ -658,7 +654,7 @@ fn seed_pending(
                 station_id: StationId::new(0),
                 submitted_at: submitted,
                 deadline: base_deadline,
-                slot_id: StationSlotId(0),
+                slot_id: SlotId(0),
                 reserved_quantity: 1,
             },
         );
@@ -690,8 +686,8 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
         transport_mode: TransportMode::Local,
         item_type: ITEM,
         quantity: 1,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(10, 0),
         energy_cost: 0,
@@ -733,8 +729,8 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
         transport_mode: TransportMode::Local,
         item_type: ITEM,
         quantity: 1,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(10, 0),
         dst_pos: GlobalPosition::at_origin(0, 0),
         energy_cost: 0,
@@ -967,8 +963,8 @@ fn outgoing_cargo_rejection_composes_flagged_cancel() {
         transport_mode: TransportMode::Local,
         item_type: ITEM,
         quantity: 250,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(10, 0),
         energy_cost: 0,

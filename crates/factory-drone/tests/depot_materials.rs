@@ -16,7 +16,7 @@
 //! these tests pin the construction half in isolation, keeping the bare
 //! mirror (which receives no logistics wire ops) hash-comparable.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
@@ -29,8 +29,8 @@ use factory_drone::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId,
-    StationId, StationRef, StationSlotId, Ticks, WorldId,
+    ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId, SlotId,
+    StationId, StationRef, Ticks, WorldId,
 };
 
 const IRON: ItemType = 101;
@@ -75,8 +75,8 @@ fn setup(
 
     let station_config = StationConfig::new(
         vec![
-            StationSlotConfig::demand(IRON, capacity).with_min_batch_size(capacity),
-            StationSlotConfig::demand(COPPER, capacity).with_min_batch_size(capacity),
+            SlotConfig::demand(IRON, capacity).with_min_batch_size(capacity),
+            SlotConfig::demand(COPPER, capacity).with_min_batch_size(capacity),
         ],
         factory_types::SlotLimitConfigId(0),
     );
@@ -89,8 +89,8 @@ fn setup(
         global_drones: DroneModeConfig::default(),
     });
     if stock > 0 {
-        batch.station_slot_add_items(pending, StationSlotId(0), stock);
-        batch.station_slot_add_items(pending, StationSlotId(1), stock);
+        batch.slot_add_items(pending, SlotId(0), stock);
+        batch.slot_add_items(pending, SlotId(1), stock);
     }
     spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)
@@ -208,7 +208,7 @@ fn retype_slot(
     item: ItemType,
 ) {
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_item_type(station.local, StationSlotId(slot), Some(item));
+    batch.set_slot_item_type(station.local, SlotId(slot), Some(item));
     // Slot retypes are Scheduled-only (the #172 op-gate); the scheduled
     // paired commit is the between-tick position a wire retype applies at.
     spatial
@@ -297,8 +297,8 @@ fn material_gate_blocks_until_stocked_then_reserves_and_picks_up() {
 
     // Stock both slots; the next decider pass dispatches.
     let mut batch = SegmentMutationBatch::new();
-    batch.station_slot_add_items(station.local, StationSlotId(0), 10);
-    batch.station_slot_add_items(station.local, StationSlotId(1), 10);
+    batch.slot_add_items(station.local, SlotId(0), 10);
+    batch.slot_add_items(station.local, SlotId(1), 10);
     spatial
         .commit_segment_batch_paired(&mut universe, segment, batch)
         .unwrap()
@@ -349,7 +349,7 @@ fn same_tick_dispatches_share_the_slot_budget() {
 
     // Restock; the skipped ghost dispatches next pass.
     let mut batch = SegmentMutationBatch::new();
-    batch.station_slot_add_items(station.local, StationSlotId(0), 10);
+    batch.slot_add_items(station.local, SlotId(0), 10);
     spatial
         .commit_segment_batch_paired(&mut universe, segment, batch)
         .unwrap()
@@ -470,7 +470,7 @@ fn partial_line_bounce_deposits_debited_lines_back_at_return() {
             assert_eq!(deposit_backs.len(), 1, "exactly the debited line");
             assert_eq!(deposit_backs[0].item, IRON);
             assert_eq!(deposit_backs[0].qty, 4);
-            assert_eq!(deposit_backs[0].slot, StationSlotId(0));
+            assert_eq!(deposit_backs[0].slot, SlotId(0));
             assert_eq!(
                 *deposit_at_tick, *return_tick,
                 "return is strictly future here ⇒ tick_later picks it"
@@ -1227,8 +1227,8 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
         let net = mirror.add_drone_network();
         let station_config = StationConfig::new(
             vec![
-                StationSlotConfig::demand(IRON, 200).with_min_batch_size(200),
-                StationSlotConfig::demand(COPPER, 200).with_min_batch_size(200),
+                SlotConfig::demand(IRON, 200).with_min_batch_size(200),
+                SlotConfig::demand(COPPER, 200).with_min_batch_size(200),
             ],
             factory_types::SlotLimitConfigId(0),
         );
@@ -1240,8 +1240,8 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
         });
-        batch.station_slot_add_items(pending, StationSlotId(0), 20);
-        batch.station_slot_add_items(pending, StationSlotId(1), 20);
+        batch.slot_add_items(pending, SlotId(0), 20);
+        batch.slot_add_items(pending, SlotId(1), 20);
         mirror
             .commit_segment_batch_paired(&mut mirror_universe, seg_id, batch)
             .unwrap()

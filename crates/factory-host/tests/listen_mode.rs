@@ -9,7 +9,7 @@
 //! cache layer via the bitmap-driven sync wired through `ListenHost::tick`.
 
 use factory_client::SlotLimitConfig;
-use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_client::factory_core::drone::{SlotConfig, StationConfig};
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::utils::TombstonedArrays;
@@ -1112,7 +1112,7 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
     // (SegmentOp::AddStation). Public-API-only setup.
     let station_spec = StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(ItemType::from(1u16), 100, true)],
+            vec![SlotConfig::supply(ItemType::from(1u16), 100, true)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(0, 0),

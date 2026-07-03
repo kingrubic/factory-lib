@@ -25,7 +25,7 @@
 //!   demand-gen.
 
 use factory_core::drone::effect::{CoreEffect, CorePort};
-use factory_core::drone::{EnqueuedEffect, StationConfig, StationSlotConfig};
+use factory_core::drone::{EnqueuedEffect, SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
@@ -38,20 +38,20 @@ use factory_drone::SpatialSim;
 use factory_drone::{CancelFlightRef, CancelOp, FlightDirection};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotLimitConfigId, StationGeneration,
-    StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER, TransportMode,
+    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotId, SlotLimitConfigId,
+    StationGeneration, StationId, StationRef, StorageId, StorageRef, TICK_NEVER, TransportMode,
 };
 
 use super::super::common::{
-    ITEM_A, buffer_charge, setup_two_segment_pair, station_slot_add_items_via_queue,
-    synthetic_flight, synthetic_powered_flight,
+    ITEM_A, buffer_charge, setup_two_segment_pair, slot_add_items_via_queue, synthetic_flight,
+    synthetic_powered_flight,
 };
 
 // =========================================================================
 // Local read helpers (same shapes as belt_station_integration.rs)
 // =========================================================================
 
-fn station_slot_items(universe: &Universe, segment_id: SegmentId, station_idx: u16) -> u16 {
+fn slot_items(universe: &Universe, segment_id: SegmentId, station_idx: u16) -> u16 {
     universe
         .segment(segment_id)
         .unwrap()
@@ -63,11 +63,7 @@ fn station_slot_items(universe: &Universe, segment_id: SegmentId, station_idx: u
         .unwrap_or(0)
 }
 
-fn station_slot_reserved_outgoing(
-    universe: &Universe,
-    segment_id: SegmentId,
-    station_idx: u16,
-) -> u16 {
+fn slot_reserved_outgoing(universe: &Universe, segment_id: SegmentId, station_idx: u16) -> u16 {
     universe
         .segment(segment_id)
         .unwrap()
@@ -140,7 +136,7 @@ fn deposit_effect(
                 segment,
                 port: PortId {
                     station: StationId::new(station_idx),
-                    slot: StationSlotId(0),
+                    slot: SlotId(0),
                 },
             },
             station_generation: generation,
@@ -164,7 +160,7 @@ fn withdraw_effect(
                 segment,
                 port: PortId {
                     station: StationId::new(station_idx),
-                    slot: StationSlotId(0),
+                    slot: SlotId(0),
                 },
             },
             station_generation: generation,
@@ -199,17 +195,14 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
     {
         let mut batch = SegmentMutationBatch::new();
         let station = batch.add_station(StationSpec {
-            config: StationConfig::new(
-                vec![StationSlotConfig::demand(ITEM_A, 100)],
-                SlotLimitConfigId(0),
-            ),
+            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0)),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::new(0),
             global_drones: DroneModeConfig::default(),
         });
         batch.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            from: BeltEndpointRef::pending_port(station, SlotId(0)),
             to: BeltEndpointRef::storage(StorageId::new(0)),
             belt_length: 1280,
             belt_speed: 128,
@@ -238,13 +231,13 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
     // pull from the slot.
     spatial.tick(&mut universe);
     assert_eq!(
-        station_slot_items(&universe, segment_id, 0),
+        slot_items(&universe, segment_id, 0),
         0,
         "deposit must not apply before its due tick"
     );
     spatial.tick(&mut universe);
 
-    let items_after_due_tick = station_slot_items(&universe, segment_id, 0);
+    let items_after_due_tick = slot_items(&universe, segment_id, 0);
     assert!(
         items_after_due_tick < 10,
         "the belt must observe the wave-head deposit in its same-tick run \
@@ -274,10 +267,10 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
 fn aba_skipped_withdraw_records_no_applied_entry() {
     let (mut universe, _spatial, supplier_seg, _demander_seg, _power_source) =
         setup_two_segment_pair(2000, 2);
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -352,10 +345,10 @@ fn double_take_applied_port_withdraws_trips_assert() {
 fn exact_tick_cancel_sweeps_both_queues_before_apply() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, power_source) =
         setup_two_segment_pair(2000, 4);
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         100,
     );
 
@@ -375,7 +368,7 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
     );
     spatial.enqueue_flight_events(&universe, &flight);
     assert_eq!(
-        station_slot_reserved_outgoing(&universe, supplier_seg, 0),
+        slot_reserved_outgoing(&universe, supplier_seg, 0),
         5,
         "flight commit reserved the outgoing cargo"
     );
@@ -410,12 +403,12 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
 
     // Substrate: withdraw never applied, outgoing reservation released.
     assert_eq!(
-        station_slot_items(&universe, supplier_seg, 0),
+        slot_items(&universe, supplier_seg, 0),
         100,
         "the swept PortWithdraw must not apply (cancel runs before the wave drain)"
     );
     assert_eq!(
-        station_slot_reserved_outgoing(&universe, supplier_seg, 0),
+        slot_reserved_outgoing(&universe, supplier_seg, 0),
         0,
         "cancel released the outgoing reservation"
     );
@@ -476,10 +469,10 @@ fn past_stamped_cancel_trips_stale_key_assert() {
 fn same_tick_converted_requeue_applies_this_tick() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 2);
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -570,7 +563,7 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
+                vec![SlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(0, 0),
@@ -583,10 +576,10 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
             .unwrap()
             .unwrap();
     }
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(segment_id, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         60,
     );
 
@@ -630,7 +623,7 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
     // proof the deposit wake reached `is_awake` before this tick's
     // demand-gen.
     assert_eq!(
-        station_slot_items(&universe, segment_id, 0),
+        slot_items(&universe, segment_id, 0),
         61,
         "the deposit applied at the wave head"
     );

@@ -4,7 +4,7 @@
 //! the power network: online while filling, offline once full, and
 //! un-reported when the segment is removed.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
@@ -70,7 +70,7 @@ fn setup_station_with_charging_buffer(
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let station_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_A, 100, false)],
+        vec![SlotConfig::supply(ITEM_A, 100, false)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();

@@ -118,7 +118,7 @@ pub mod effect;
 pub mod segment_state;
 pub mod station;
 
-pub use station::{StationInfo, StationInfoCoreFields, StationSlotInfo};
+pub use station::{SlotInfo, StationInfo, StationInfoCoreFields};
 
 /// Error types for drone station operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +211,7 @@ use factory_types::SegmentId;
 // factory_spatial::DroneModeConfig` explicitly; there is
 // intentionally no re-export from `factory_core::drone`, keeping the
 // substrate↔consumer boundary explicit at the import line.
-pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};
+pub use config::{DisplacedItems, SlotConfig, SlotConfigParams, SlotMode, StationConfig};
 pub use effect::{
     CoreCorrelationId, CoreEffect, CorePort, DepositBounce, EffectKind, EnqueuedEffect,
     PortObservable, StructuralEvent,

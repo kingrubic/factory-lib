@@ -4,7 +4,7 @@
 
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    RequestId, SegmentId, StationRef, StationSlotId, Ticks, TransportMode,
+    RequestId, SegmentId, SlotId, StationRef, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -41,7 +41,7 @@ pub struct FlightRequest {
     /// Slot at the owner station involved in the cargo move (the supplier
     /// slot for `Push`, the demander slot for `Pull`). The far-side slot is
     /// carried only on the wire (`FlightInfo.dst_slot`), never stored.
-    pub owner_slot: StationSlotId,
+    pub owner_slot: SlotId,
     pub arrival_tick: Ticks,
     pub travel_ticks: Ticks,
     pub network_id: DroneNetworkId,
@@ -125,7 +125,7 @@ pub struct FlightCleanupEntry {
     /// `DroneNetwork` deliberately exposes no flight-row accessor, so this
     /// (with `item_type`/`quantity`) is captured here for the
     /// `SpatialSim` carry-home composer.
-    pub owner_slot: StationSlotId,
+    pub owner_slot: SlotId,
     /// Item type carried (`FlightInfo.item_type`) — carry-home / drop data.
     pub item_type: ItemType,
     /// Quantity carried (`FlightInfo.quantity`) — carry-home / drop data.
@@ -216,7 +216,7 @@ pub struct FlightArrays {
     /// far-side slot rides only on the wire (`FlightInfo.dst_slot`) and is
     /// never stored — the sole storage reader is the carry-home redirect,
     /// which returns cargo to the owner.
-    owner_slots: Vec<StationSlotId>,
+    owner_slots: Vec<SlotId>,
     /// Network this flight belongs to.
     network_ids: Vec<DroneNetworkId>,
     /// Transport mode used for this flight (Local or Global).
@@ -706,7 +706,7 @@ mod tests {
             far_station: station(0, 1),
             item_type: 1,
             quantity: 100,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 10,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
@@ -734,7 +734,7 @@ mod tests {
             far_station: station(0, 1),
             item_type: 1,
             quantity: 100,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 10,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
@@ -751,7 +751,7 @@ mod tests {
             far_station: station(0, 3),
             item_type: 2,
             quantity: 200,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 20,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
@@ -774,7 +774,7 @@ mod tests {
             far_station: station(0, 1),
             item_type: 1,
             quantity: 100,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 5,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
@@ -788,7 +788,7 @@ mod tests {
             far_station: station(0, 2),
             item_type: 2,
             quantity: 200,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 10,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
@@ -802,7 +802,7 @@ mod tests {
             far_station: station(0, 3),
             item_type: 3,
             quantity: 300,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 15,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
@@ -830,7 +830,7 @@ mod tests {
             far_station: station(0, 1),
             item_type: 1,
             quantity: 100,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 10,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
@@ -865,7 +865,7 @@ mod tests {
             far_station: station(0, 1),
             item_type: 1,
             quantity: 10,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 5,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
@@ -880,7 +880,7 @@ mod tests {
             far_station: station(0, 2),
             item_type: 2,
             quantity: 20,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 5,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
@@ -906,7 +906,7 @@ mod tests {
             far_station: station(0, 1),
             item_type: 1,
             quantity: 10,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 5,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
@@ -921,7 +921,7 @@ mod tests {
             far_station: station(0, 2),
             item_type: 2,
             quantity: 20,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 5,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
@@ -951,7 +951,7 @@ mod tests {
             far_station: station(0, 2),
             item_type: 1,
             quantity: 5,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 10,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
@@ -990,7 +990,7 @@ mod tests {
             far_station: supplier,
             item_type: 1,
             quantity: 3,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 100,
             travel_ticks: 8,
             network_id: DroneNetworkId(0),
@@ -1027,7 +1027,7 @@ mod tests {
             far_station: dest,
             item_type: 1,
             quantity: 1,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 100,
             travel_ticks: 4,
             network_id: DroneNetworkId(0),
@@ -1064,7 +1064,7 @@ mod tests {
             far_station: dest,
             item_type: 1,
             quantity: 1,
-            owner_slot: StationSlotId(0),
+            owner_slot: SlotId(0),
             arrival_tick: 50,
             travel_ticks: 4,
             network_id: DroneNetworkId(0),

@@ -44,20 +44,20 @@
 //!    `segment_spatial_state.rs` (covers TS1-TS2).
 //!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_drone::{FlightDirection, FlightDisposition};
 use factory_drone::{NetworkOutputs, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, PowerBufferGeneration, PowerBufferId, SegmentId, StationId, StationRef,
-    StationSlotId, TransportMode,
+    DroneNetworkId, PowerBufferGeneration, PowerBufferId, SegmentId, SlotId, StationId, StationRef,
+    TransportMode,
 };
 
 use super::super::common::{
     ITEM_A, ITEM_B, add_linked_power_buffer, buffer_charge, setup_two_segment_pair,
-    station_slot_add_items_via_queue, synthetic_flight, synthetic_powered_flight,
+    slot_add_items_via_queue, synthetic_flight, synthetic_powered_flight,
 };
 
 /// Re-add a station at the same slot index (= StationId::new(0)) by
@@ -94,9 +94,9 @@ fn replace_station_at_slot(
 
     // Commit 2: add only. Now the free_list has idx 0; add reuses it.
     let slot_config = if is_supplier {
-        StationSlotConfig::supply(ITEM_A, 100, false)
+        SlotConfig::supply(ITEM_A, 100, false)
     } else {
-        StationSlotConfig::demand(ITEM_A, 100)
+        SlotConfig::demand(ITEM_A, 100)
     };
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -129,10 +129,10 @@ fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: Statio
 /// enqueues its substrate/spatial effects (the ABA scenario would then
 /// be vacuous).
 fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         universe,
         StationRef::new(seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         items,
     );
 }
@@ -572,11 +572,9 @@ fn t4_item_withdraw_skipped_on_aba() {
     {
         let seg_arc = universe.segment(supplier_seg).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.port_state_mut().station_arrays_mut().add_items(
-            StationId::new(0),
-            StationSlotId(0),
-            50,
-        );
+        seg.port_state_mut()
+            .station_arrays_mut()
+            .add_items(StationId::new(0), SlotId(0), 50);
     }
     let pre_count = station_item_count(&universe, supplier_seg, StationId::new(0));
     assert_eq!(pre_count, 50, "NEW supplier pre-loaded with 50 items");
@@ -615,11 +613,9 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
     {
         let seg_arc = universe.segment(supplier_seg).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.port_state_mut().station_arrays_mut().add_items(
-            StationId::new(0),
-            StationSlotId(0),
-            100,
-        );
+        seg.port_state_mut()
+            .station_arrays_mut()
+            .add_items(StationId::new(0), SlotId(0), 100);
     }
 
     let current = universe.current_tick();
@@ -1155,7 +1151,7 @@ fn build_reused_supplier_peer() -> (
         let mut seg = seg_arc.lock().unwrap();
         seg.port_state_mut().station_arrays_mut().add_items(
             StationId::new(0),
-            StationSlotId(0),
+            SlotId(0),
             ABA_ITEMS,
         );
     }
@@ -1399,10 +1395,10 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     let drone_net = DroneNetworkId(0);
 
     // Seed OLD supplier with items, then reserve 30 against flight_A.
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         100,
     );
     let current = universe.current_tick();
@@ -1434,10 +1430,10 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     // wrong-row release is observable in non-sanity builds. (No energy
     // seeding needed since #191 — the ingress takes no energy
     // reservation, and an unpowered synthetic flight enqueues no drain.)
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
     let flight_b = synthetic_flight(
@@ -1523,7 +1519,7 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     // before the decided flight enqueues). Config changes; physical stock
     // stays.
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
@@ -1602,7 +1598,7 @@ fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() 
 
     // Re-type the slot ITEM_A→ITEM_B AFTER enqueue but BEFORE dispatch.
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)

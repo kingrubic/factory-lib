@@ -291,8 +291,8 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   kind tag; no inlined `FlightInfo`). rkyv layout change only —
 ///   simulation behavior is byte-identical (wake_traj unchanged).
 /// - `2`: factory-drone Step 3 — station-slot re-typed to a generic
-///   `PortId { station, slot }` newtype: `NodeId::StationSlot(StationId,
-///   StationSlotId)` / `GraphNode::StationSlot(..)` → `::Port(PortId)`
+///   `PortId { station, slot }` newtype: `NodeId::Port(StationId,
+///   SlotId)` / `GraphNode::Port(..)` → `::Port(PortId)`
 ///   and `CorePort { segment, station, slot }` → `{ segment, port:
 ///   PortId }`. rkyv layout change only (save format + `EnqueuedEffect`
 ///   shape) — simulation behavior is byte-identical (wake_traj
@@ -367,7 +367,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   7a-i index). Two transitional core→spatial write-channels
 ///   (`CommitResult.stations_woken` for commit-time mutation-apply
 ///   helpers; `Segment.pending_station_wakes` `#[rkyv(with = Skip)]`
-///   scratch for the per-tick `wake_station_slot_neighbors` +
+///   scratch for the per-tick `wake_slot_neighbors` +
 ///   `wake_station` paths) thread the writes; `SpatialSim::commit_segment_
 ///   batch_paired` + `SpatialSim::post_core` drain them. Both retired
 ///   by #106. `UniverseSnapshot` segments lose two more SoA columns;

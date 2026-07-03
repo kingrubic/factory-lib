@@ -231,7 +231,7 @@ fn drone_parallel_trajectory_matches_sequential() {
 #[test]
 fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
     use factory_drone::CapacityUpdate;
-    use factory_types::{DroneNetworkId, StationId, StationRef, StationSlotId};
+    use factory_types::{DroneNetworkId, SlotId, StationId, StationRef};
 
     let mut observed = Vec::new();
     for thread_count in [1usize, 4] {
@@ -244,7 +244,7 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
         let key_station = StationRef::new(supplier_seg, StationId::new(0));
         let mk = |available: u16| CapacityUpdate {
             supplier: key_station,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: ITEM,
             available,
             network_id: DroneNetworkId(0),
@@ -295,7 +295,7 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
             .supplier_cache(DroneNetworkId(0))
             .expect("segment 2's net-0 sub-cache exists (it has a net-0 demander)")
             .find_supplier(ITEM, 1, GlobalPosition::at_origin(30, 0), &registry)
-            .filter(|c| c.station == key_station && c.slot == StationSlotId(0))
+            .filter(|c| c.station == key_station && c.slot == SlotId(0))
             .expect("staged supplier entry must be present in the demander's cache");
         assert_eq!(
             entry.available, 3,

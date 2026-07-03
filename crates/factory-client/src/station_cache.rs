@@ -12,7 +12,7 @@
 //! incur zero memory and zero per-tick cost.
 
 use factory_core::drone::config::StationConfig;
-use factory_core::drone::{StationInfo, StationSlotInfo};
+use factory_core::drone::{SlotInfo, StationInfo};
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::segment::Segment;
 use factory_drone::SegmentSpatialState;
@@ -60,7 +60,7 @@ impl StationCacheEntry {
     // `PowerBufferArrays` row (render surfaces for buffer charge are
     // the #191 P2 entity-cache work, combat's battery).
 
-    pub fn slots(&self) -> &[StationSlotInfo] {
+    pub fn slots(&self) -> &[SlotInfo] {
         &self.info.slots
     }
 

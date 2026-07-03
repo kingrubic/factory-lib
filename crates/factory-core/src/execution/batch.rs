@@ -6,7 +6,7 @@
 //! - Organizing execution into topological layers
 
 use crate::execution::ExecutionStep;
-use factory_types::{BeltId, FactoryId, RouterId, StationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, RouterId, SlotId, StationId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 /// Classification for batch execution (set at runtime each tick).
@@ -62,7 +62,7 @@ pub struct BatchLayer {
     /// Storage IDs in this layer
     pub storages: Vec<StorageId>,
     /// Station slot IDs in this layer (segment-local station + slot pairs)
-    pub station_slots: Vec<(StationId, StationSlotId)>,
+    pub station_slots: Vec<(StationId, SlotId)>,
     /// Stable execution order for this layer (mix of batches + scalars)
     pub steps: Vec<BatchStep>,
 }
@@ -81,7 +81,7 @@ pub enum BatchStep {
     /// Execute a storage (passive, but tracked for completeness).
     Storage(StorageId),
     /// Execute a station slot (buffer drain/fill + wake propagation).
-    StationSlot(StationId, StationSlotId),
+    Port(StationId, SlotId),
     /// Execute an SCC block by index.
     SccBlock(usize),
 }
@@ -106,7 +106,7 @@ pub struct SccBlock {
     pub factory_batches: Vec<BatchGroup<FactoryId>>,
     pub router_batches: Vec<BatchGroup<RouterId>>,
     pub storages: Vec<StorageId>,
-    pub station_slots: Vec<(StationId, StationSlotId)>,
+    pub station_slots: Vec<(StationId, SlotId)>,
 }
 
 /// Pre-computed batch schedule for a segment.
@@ -141,7 +141,7 @@ pub enum BatchType {
     Factory,
     Storage,
     /// Station slot for drone logistics
-    StationSlot,
+    Port,
     /// Component is in an SCC that runs linearly
     LinearScc,
 }

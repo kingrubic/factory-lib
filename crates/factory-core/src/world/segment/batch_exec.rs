@@ -272,8 +272,8 @@ impl Segment {
                 }
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
-            BatchStep::StationSlot(station_id, slot_id) => {
-                self.execute_station_slot(
+            BatchStep::Port(station_id, slot_id) => {
+                self.execute_port_slot(
                     station_id,
                     slot_id,
                     ctx.current_tick,
@@ -331,8 +331,8 @@ impl Segment {
                     }
                 }
                 BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
-                BatchStep::StationSlot(station_id, slot_id) => {
-                    self.execute_station_slot(
+                BatchStep::Port(station_id, slot_id) => {
+                    self.execute_port_slot(
                         station_id,
                         slot_id,
                         ctx.current_tick,
@@ -647,7 +647,7 @@ impl Segment {
                     current_tick,
                 );
 
-                // Wake target extraction from topology cache (already filters StationSlot).
+                // Wake target extraction from topology cache (already filters Port).
                 let cache = self
                     .belt_io_topology_cache
                     .get(belt_id.idx())

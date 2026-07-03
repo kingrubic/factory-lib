@@ -31,7 +31,7 @@ use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotLimitConfigId, StationId, StationRef, StationSlotId, TransportMode,
+    SlotId, SlotLimitConfigId, StationId, StationRef, TransportMode,
 };
 
 use super::super::common::{self, buffer_charge};
@@ -60,10 +60,10 @@ fn setup_supplier_demander(
 ) {
     let (mut universe, spatial, supplier_seg, demander_seg, power_source) =
         common::setup_two_segment_pair(supplier_energy, 8);
-    common::station_slot_add_items_via_queue(
+    common::slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         100,
     );
     (universe, spatial, supplier_seg, demander_seg, power_source)
@@ -476,8 +476,8 @@ fn pull_flight_against_unlinked_owner_rejected_at_commit() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 1,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(100, 0),
         dst_pos: GlobalPosition::at_origin(0, 0),
         energy_cost: 250,
@@ -665,9 +665,7 @@ fn double_gate_aba_stale_buffer_or_replaced_owner_no_op() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: factory_core::drone::StationConfig::new(
-                vec![factory_core::drone::StationSlotConfig::supply(
-                    ITEM_A, 100, false,
-                )],
+                vec![factory_core::drone::SlotConfig::supply(ITEM_A, 100, false)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(0, 0),

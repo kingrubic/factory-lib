@@ -725,7 +725,7 @@ mod tests {
         use factory_spatial::GlobalPosition;
         use factory_types::{
             DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-            StationId, StationRef, StationSlotId, TransportMode,
+            SlotId, StationId, StationRef, TransportMode,
         };
 
         let src = StationRef::new(SegmentId::new(7, 3), StationId(11));
@@ -740,8 +740,8 @@ mod tests {
             transport_mode: TransportMode::Local,
             item_type: 42,
             quantity: 13,
-            src_slot: StationSlotId(0),
-            dst_slot: StationSlotId(1),
+            src_slot: SlotId(0),
+            dst_slot: SlotId(1),
             src_pos: GlobalPosition::at_origin(0, 0),
             dst_pos: GlobalPosition::at_origin(50, 0),
             energy_cost: 100,
@@ -758,7 +758,7 @@ mod tests {
                 correlation: RequestId::new(2, 5, 99),
                 origin_seg: SegmentId::new(7, 3),
                 station: StationId(11),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 item: 42,
                 qty: 13,
                 station_generation: factory_types::StationGeneration::ZERO,
@@ -824,8 +824,8 @@ mod tests {
         use factory_spatial::GlobalPosition;
         use factory_types::WorldId;
         use factory_types::{
-            DroneNetworkId, FlightId, ScheduledMutationHandle, SegmentId, StationId, StationRef,
-            StationSlotId,
+            DroneNetworkId, FlightId, ScheduledMutationHandle, SegmentId, SlotId, StationId,
+            StationRef,
         };
         let st = SpatialTick {
             tick: 64,
@@ -839,7 +839,7 @@ mod tests {
             // field's round-trip.
             capacity_updates: Arc::from(vec![CapacityUpdate {
                 supplier: StationRef::new(SegmentId::new(3, 0), StationId::new(1)),
-                slot_id: StationSlotId(0),
+                slot_id: SlotId(0),
                 item_type: 7,
                 available: 42,
                 network_id: DroneNetworkId(1),
@@ -888,7 +888,7 @@ mod tests {
                     deposit_at_tick: 66,
                     deposit_backs: vec![factory_drone::MaterialDepositBack {
                         correlation: factory_types::RequestId::new(3, 0, 11),
-                        slot: factory_types::StationSlotId(2),
+                        slot: factory_types::SlotId(2),
                         item: 42,
                         qty: 5,
                     }],
@@ -973,7 +973,7 @@ mod tests {
                 deposit_at_tick: 66,
                 deposit_backs: vec![factory_drone::MaterialDepositBack {
                     correlation: factory_types::RequestId::new(3, 0, 11),
-                    slot: factory_types::StationSlotId(2),
+                    slot: factory_types::SlotId(2),
                     item: 42,
                     qty: 5,
                 }],

@@ -4074,7 +4074,7 @@ mod station_sidecar_tests {
     //! The `NotFound` branch catches stale refs to tombstoned slots and
     //! the `Mismatch` branch catches stale refs to reused slots.
     use super::*;
-    use crate::drone::config::{StationConfig, StationSlotConfig};
+    use crate::drone::config::{SlotConfig, StationConfig};
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{SegmentId, SlotLimitConfigId, StationId, StationRef};
@@ -4094,8 +4094,8 @@ mod station_sidecar_tests {
     fn test_station_config() -> StationConfig {
         StationConfig::new(
             vec![
-                StationSlotConfig::supply(1, 100, false),
-                StationSlotConfig::demand(2, 100),
+                SlotConfig::supply(1, 100, false),
+                SlotConfig::demand(2, 100),
             ],
             SlotLimitConfigId(0),
         )

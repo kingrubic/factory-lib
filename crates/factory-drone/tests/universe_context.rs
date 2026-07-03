@@ -41,7 +41,7 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
     use factory_drone::{FlightDirection, FlightInfo};
     use factory_spatial::GlobalPosition;
     use factory_types::{
-        DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
+        DroneNetworkId, FlightId, RequestId, SegmentId, SlotId, StationId, StationRef,
         TransportMode,
     };
     let src = StationRef::new(SegmentId::new(0, 0), StationId(1));
@@ -56,8 +56,8 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
         transport_mode: TransportMode::Local,
         item_type: 7,
         quantity: 2,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(10, 0),
         energy_cost: 5,

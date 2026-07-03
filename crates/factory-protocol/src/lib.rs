@@ -591,7 +591,7 @@ pub struct UnsubscribeWorld {
 ///   `docs/plans/addon-decouple-182.md` §8.
 /// - `38`: #186 phase 1 — new `WithdrawEnergy` `SegmentOp` variant changes the
 ///   `SegmentOp` rkyv archive shape. The op debits unreserved energy from a
-///   station's energy buffer (the energy analog of `StationSlotRemoveItems`).
+///   station's energy buffer (the energy analog of `SlotRemoveItems`).
 ///   `factory_core::world::SAVE_VERSION` unchanged (a transient wire op, never
 ///   persisted); `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (a core wire op, no spatial payload).

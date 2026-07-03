@@ -630,7 +630,7 @@ define_ref_type!(PowerBufferRef, PowerBufferId);
 #[rkyv(derive(Hash, PartialEq, Eq))]
 pub struct PortId {
     pub station: StationId,
-    pub slot: StationSlotId,
+    pub slot: SlotId,
 }
 
 /// Identifies a node in a segment's topology graph.
@@ -1496,10 +1496,10 @@ impl DroneNetworkId {
 }
 
 define_simple_id!(FlightId, u32);
-define_simple_id!(StationSlotId, u32);
+define_simple_id!(SlotId, u32);
 define_simple_id!(TransportCostConfigId, u32);
 
-impl StationSlotId {
+impl SlotId {
     /// Creates a new station slot ID.
     #[inline]
     pub const fn new(idx: u32) -> Self {

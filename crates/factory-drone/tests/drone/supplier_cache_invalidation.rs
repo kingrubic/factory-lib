@@ -19,11 +19,11 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{DroneNetworkId, ItemType, SegmentId, StationId, StationRef, StationSlotId};
+use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotId, StationId, StationRef};
 
 use super::super::common::{
     ITEM_A, ITEM_B, add_power_network_in, build_drone_demander_segment,
-    build_drone_supplier_segment, station_slot_add_items_via_queue,
+    build_drone_supplier_segment, slot_add_items_via_queue,
 };
 
 /// An item type neither supplied nor relevant to matching — used for the
@@ -71,7 +71,7 @@ fn tick_until_cached(
     panic!("supplier for item {item} not cached on segment {seg:?} after {max_ticks} ticks");
 }
 
-/// Re-typing a supply slot's item (`SetStationSlotItemType`) through
+/// Re-typing a supply slot's item (`SetSlotItemType`) through
 /// the paired commit scrubs the slot's stale advertisement from **every**
 /// per-segment cache — the supplier's own and the replicated copy on an
 /// unrelated segment — and the stale key never returns (the carrier scrub
@@ -121,7 +121,7 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
 
     // Re-type the supply slot A→B via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
@@ -148,7 +148,7 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
         segment: supplier_seg,
         local: StationId::new(0),
     };
-    station_slot_add_items_via_queue(&mut universe, supplier_station, StationSlotId(0), 100);
+    slot_add_items_via_queue(&mut universe, supplier_station, SlotId(0), 100);
     tick_until_cached(&mut spatial, &mut universe, observer_seg, ITEM_B, 30);
     assert!(
         !cache_has_item_supplier(&spatial, observer_seg, ITEM_A),
@@ -272,7 +272,7 @@ fn world_removal_scrubs_surviving_segment_caches() {
     );
 }
 
-/// Via `SetStationSlotMode`: flipping a supply slot off Supply
+/// Via `SetSlotMode`: flipping a supply slot off Supply
 /// (Supply→Demand) strands its advertisement (the slot stops
 /// broadcasting), so the scrub must drop it from every per-segment cache
 /// — and, with no re-advertise, it stays gone. Exercises the `SetMode`
@@ -314,7 +314,7 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
 
     // Flip the supply slot to Demand via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
+    batch.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Demand);
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
@@ -403,7 +403,7 @@ fn mirror_world_removal_scrubs_surviving_segment_caches() {
 /// never-dropped registry entry.
 #[test]
 fn backfill_skips_station_removed_before_network() {
-    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::drone::{SlotConfig, StationConfig};
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
     use factory_core::world::StationSpec;
@@ -438,7 +438,7 @@ fn backfill_skips_station_removed_before_network() {
     let net = DroneNetworkId(0);
     let mut add = SegmentMutationBatch::new();
     add.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::at_origin(7, 0),
         network_id: net,
         local_drones: DroneModeConfig::new(1),

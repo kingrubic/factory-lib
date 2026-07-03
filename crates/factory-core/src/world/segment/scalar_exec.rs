@@ -95,7 +95,7 @@ impl Segment {
                 station: station_id,
                 slot: slot_id,
             }) => {
-                self.execute_station_slot(station_id, slot_id, current_tick, slot_limit_registry);
+                self.execute_port_slot(station_id, slot_id, current_tick, slot_limit_registry);
             }
             NodeId::Router(_) => {
                 // Routers are executed separately via run_routers, not through run_node_scalar

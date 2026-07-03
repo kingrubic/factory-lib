@@ -22,11 +22,11 @@ use factory_drone::{CancelFlightRef, CancelOp};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
+    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, SlotId, StationId, StationRef,
     TransportMode,
 };
 
-use super::super::common::{self, station_slot_add_items_via_queue};
+use super::super::common::{self, slot_add_items_via_queue};
 
 const ITEM_A: ItemType = 1;
 
@@ -61,10 +61,10 @@ fn setup_with_items(items: u16) -> (Universe, SpatialSim, SegmentId, SegmentId) 
     let (mut universe, spatial, supplier_seg, demander_seg, _power_source) =
         common::setup_two_segment_pair(1000, 8);
     if items > 0 {
-        station_slot_add_items_via_queue(
+        slot_add_items_via_queue(
             &mut universe,
             StationRef::new(supplier_seg, StationId::new(0)),
-            StationSlotId(0),
+            SlotId(0),
             items,
         );
     }
@@ -334,10 +334,10 @@ fn stale_cache_overcommit_skips_and_leaves_charge_untouched() {
     // Only 5 items, but the flight wants 10 (the belt "drained" the rest).
     let (mut universe, mut spatial, supplier_seg, demander_seg, power_source) =
         common::setup_two_segment_pair(1000, 8);
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         5,
     );
     assert_eq!(
@@ -387,7 +387,7 @@ fn stale_cache_overcommit_skips_and_leaves_charge_untouched() {
     );
 }
 
-/// An external `StationSlotRemoveItems` must respect a live outgoing
+/// An external `SlotRemoveItems` must respect a live outgoing
 /// reservation — it can remove at most `available_to_supply` and must NOT
 /// clear `reserved_outgoing` (else committed drone cargo is drained,
 /// recreating over-delivery).
@@ -403,7 +403,7 @@ fn external_remove_respects_reservation() {
     // Externally remove 40 — clamps to available (20), leaving the 30
     // reserved items + the reservation intact.
     let mut batch = SegmentMutationBatch::new();
-    batch.station_slot_remove_items(StationId::new(0), StationSlotId(0), 40);
+    batch.slot_remove_items(StationId::new(0), SlotId(0), 40);
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -458,8 +458,8 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 5,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(100, 0),
         dst_pos: GlobalPosition::at_origin(0, 0),
         energy_cost: 50,

@@ -45,7 +45,7 @@ use std::rc::Rc;
 use common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
 };
-use factory_core::drone::{CoreEffect, CorePort, EnqueuedEffect, StationConfig, StationSlotConfig};
+use factory_core::drone::{CoreEffect, CorePort, EnqueuedEffect, SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
@@ -56,8 +56,8 @@ use factory_drone::composition::{Addon, CompositionDriver};
 use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, ItemType, PortId, Power, RequestId, SegmentId, SlotLimitConfigId, StationId,
-    StationSlotId, Ticks,
+    DroneNetworkId, ItemType, PortId, Power, RequestId, SegmentId, SlotId, SlotLimitConfigId,
+    StationId, Ticks,
 };
 
 const ITEM: ItemType = 1;
@@ -418,7 +418,7 @@ impl Addon for EnqueuingAddon {
                         segment: self.segment,
                         port: PortId {
                             station: StationId::NONE,
-                            slot: StationSlotId(0),
+                            slot: SlotId(0),
                         },
                     },
                     // Stamp value doesn't matter for this test
@@ -1031,7 +1031,7 @@ impl Addon for PostCoreSameTickEnqueuingAddon {
                         segment: self.segment,
                         port: PortId {
                             station: StationId::NONE,
-                            slot: StationSlotId(0),
+                            slot: SlotId(0),
                         },
                     },
                     station_generation: StationGeneration::ZERO,
@@ -1138,7 +1138,7 @@ fn slot_item_count(
     universe: &Universe,
     segment: SegmentId,
     station: StationId,
-    slot: StationSlotId,
+    slot: SlotId,
 ) -> u16 {
     universe
         .segment_arc(segment)
@@ -1241,7 +1241,7 @@ fn same_tick_deposit_applies_in_both_slice_orders() {
 struct SlotObservingAddon {
     segment: SegmentId,
     station: StationId,
-    slot: StationSlotId,
+    slot: SlotId,
     pre_core_seen: Vec<u16>,
     post_core_seen: Vec<u16>,
 }
@@ -1282,7 +1282,7 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
             let mut batch = SegmentMutationBatch::new();
             batch.add_station(StationSpec {
                 config: StationConfig::new(
-                    vec![StationSlotConfig::demand(ITEM, 100)],
+                    vec![SlotConfig::demand(ITEM, 100)],
                     SlotLimitConfigId(0),
                 ),
                 coordinates: GlobalPosition::at_origin(0, 0),
@@ -1296,7 +1296,7 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
                 .unwrap();
         }
         let station = StationId::new(0);
-        let slot = StationSlotId(0);
+        let slot = SlotId(0);
 
         // Stage a deposit due at the tick about to be processed.
         {
@@ -1386,7 +1386,7 @@ fn stale_scheduler_event_below_drain_tick_trips_assert() {
             kind: SchedulerEventKind::DeliveryCleanup {
                 demander: PortId {
                     station: StationId::NONE,
-                    slot: StationSlotId(0),
+                    slot: SlotId(0),
                 },
             },
         },

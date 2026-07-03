@@ -14,13 +14,12 @@ use crate::messages::CapacityUpdate;
 use crate::transport::TransportDistance;
 use factory_spatial::{Fixed, GlobalPosition};
 use factory_types::{
-    CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode, tick_is_after,
-    tick_later,
+    CompactEnergy, ItemType, SlotId, StationRef, Ticks, TransportMode, tick_is_after, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Slot-scoped cached capacity for one supplier `(ItemType, StationRef,
-/// StationSlotId)` row.
+/// SlotId)` row.
 ///
 /// Only the per-slot cargo datum lives here; the station-scoped freshness
 /// fields (drones / energy) live once in [`StationMeta`], joined at lookup
@@ -89,7 +88,7 @@ pub struct SupplierCandidate {
     /// Supplier station.
     pub station: StationRef,
     /// Supplier slot.
-    pub slot: StationSlotId,
+    pub slot: SlotId,
     /// Quantity available to supply at the slot.
     pub available: u16,
     /// Whether the slot has push mode enabled.
@@ -130,7 +129,7 @@ pub struct SupplierCache {
     /// (`fulfill_demand` in `network.rs`), so any save/load that zeroed it
     /// would produce divergent dispatch decisions during the window before
     /// the next `CAPACITY_BROADCAST_INTERVAL`.
-    rows: BTreeMap<(ItemType, StationRef, StationSlotId), SlotCapacity>,
+    rows: BTreeMap<(ItemType, StationRef, SlotId), SlotCapacity>,
     /// Map: StationRef → [`StationMeta`] — the station-scoped sidecar.
     /// Created by the first update that names the station (the decrement
     /// helpers no-op when the meta is absent — a matched supplier always
@@ -175,7 +174,7 @@ impl SupplierCache {
     fn candidate(
         &self,
         station: StationRef,
-        slot: StationSlotId,
+        slot: SlotId,
         row: &SlotCapacity,
         coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
@@ -542,7 +541,7 @@ impl SupplierCache {
         &mut self,
         item_type: ItemType,
         supplier: StationRef,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
         stamp: Ticks,
     ) {
@@ -627,11 +626,7 @@ impl SupplierCache {
     /// revisits the old key. Retaining on the `(station, slot)` key
     /// components drops the stale row whatever its (now-unknown) old item
     /// type was.
-    pub fn drop_supplier_slot_entries(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-    ) -> usize {
+    pub fn drop_supplier_slot_entries(&mut self, station: StationRef, slot: SlotId) -> usize {
         let before = self.rows.len();
         self.rows
             .retain(|(_, s, sl), _| !(*s == station && *sl == slot));
@@ -707,7 +702,7 @@ mod tests {
     /// registry.
     fn make_capacity_update(
         supplier: StationRef,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         item_type: ItemType,
         available: u16,
         _coordinates: GlobalPosition,
@@ -740,7 +735,7 @@ mod tests {
     ) -> CapacityUpdate {
         CapacityUpdate {
             supplier: st,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 42,
             available,
             network_id: DroneNetworkId(0),
@@ -774,7 +769,7 @@ mod tests {
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             100,
             GlobalPosition::at_origin(10, 0),
@@ -786,7 +781,7 @@ mod tests {
             .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(candidate.station, make_station(0, 0));
-        assert_eq!(candidate.slot, StationSlotId(0));
+        assert_eq!(candidate.slot, SlotId(0));
         assert_eq!(candidate.available, 100);
         assert_eq!(candidate.coordinates, GlobalPosition::at_origin(10, 0));
     }
@@ -797,7 +792,7 @@ mod tests {
         cache.apply_updates(&[
             make_capacity_update(
                 make_station(0, 0),
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 GlobalPosition::at_origin(100, 0),
@@ -805,7 +800,7 @@ mod tests {
             ),
             make_capacity_update(
                 make_station(1, 0),
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 50,
                 GlobalPosition::at_origin(10, 0),
@@ -830,7 +825,7 @@ mod tests {
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             10,
             GlobalPosition::at_origin(10, 0),
@@ -855,7 +850,7 @@ mod tests {
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             100,
             GlobalPosition::at_origin(10, 0),
@@ -866,7 +861,7 @@ mod tests {
         // A fresh (later-tick) zero snapshot removes the row outright.
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             0,
             GlobalPosition::at_origin(10, 0),
@@ -881,7 +876,7 @@ mod tests {
         cache.apply_updates(&[
             make_capacity_update(
                 make_station(0, 0),
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 GlobalPosition::at_origin(10, 0),
@@ -889,7 +884,7 @@ mod tests {
             ),
             make_capacity_update(
                 make_station(0, 0),
-                StationSlotId(1),
+                SlotId(1),
                 42,
                 200,
                 GlobalPosition::at_origin(10, 0),
@@ -904,14 +899,14 @@ mod tests {
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             100,
             GlobalPosition::at_origin(10, 0),
             0,
         )]);
 
-        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 30, 1);
+        cache.decrement_capacity(42, make_station(0, 0), SlotId(0), 30, 1);
 
         let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         let candidate = cache
@@ -930,7 +925,7 @@ mod tests {
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             50,
             GlobalPosition::at_origin(10, 0),
@@ -940,7 +935,7 @@ mod tests {
 
         // Decrement by exactly 50: the row is KEPT at zero as a stamped
         // tombstone, not removed — a removed row would lose its stamp.
-        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 50, 1);
+        cache.decrement_capacity(42, make_station(0, 0), SlotId(0), 50, 1);
         assert_eq!(cache.len(), 1, "the zeroed row is kept as a tombstone");
         let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         assert!(
@@ -956,14 +951,14 @@ mod tests {
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             30,
             GlobalPosition::at_origin(10, 0),
             0,
         )]);
 
-        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 100, 1);
+        cache.decrement_capacity(42, make_station(0, 0), SlotId(0), 100, 1);
         // Saturated to zero, kept as a tombstone.
         assert_eq!(cache.len(), 1);
         let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
@@ -979,7 +974,7 @@ mod tests {
     /// to mirror into the `find_*` registry.
     fn make_capacity_update_with_global(
         supplier: StationRef,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         item_type: ItemType,
         available: u16,
         _coordinates: GlobalPosition,
@@ -1007,7 +1002,7 @@ mod tests {
             GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             100,
             supplier_coords,
@@ -1034,7 +1029,7 @@ mod tests {
             GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             100,
             supplier_coords,
@@ -1063,7 +1058,7 @@ mod tests {
         // the network's job, not the cache's).
         cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
-            StationSlotId(0),
+            SlotId(0),
             42,
             100,
             supplier_coords,
@@ -1095,7 +1090,7 @@ mod tests {
         cache.apply_updates(&[
             make_capacity_update_with_global(
                 make_station(0, 0),
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 same_world_coords,
@@ -1104,7 +1099,7 @@ mod tests {
             ),
             make_capacity_update_with_global(
                 make_station(1, 0),
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 cross_world_coords,
@@ -1135,7 +1130,7 @@ mod tests {
     fn base_push_capacity_update() -> CapacityUpdate {
         CapacityUpdate {
             supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 0,
             available: 0,
             network_id: DroneNetworkId(0),
@@ -1319,7 +1314,7 @@ mod tests {
         cache.apply_updates(&[
             make_capacity_update(
                 removed_supplier,
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 GlobalPosition::at_origin(0, 0),
@@ -1327,7 +1322,7 @@ mod tests {
             ),
             make_capacity_update(
                 removed_supplier,
-                StationSlotId(1),
+                SlotId(1),
                 7,
                 50,
                 GlobalPosition::at_origin(0, 0),
@@ -1335,7 +1330,7 @@ mod tests {
             ),
             make_capacity_update(
                 surviving_supplier,
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 GlobalPosition::at_origin(10, 0),
@@ -1375,7 +1370,7 @@ mod tests {
         cache.apply_updates(&[
             make_capacity_update(
                 station,
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 GlobalPosition::at_origin(0, 0),
@@ -1383,7 +1378,7 @@ mod tests {
             ),
             make_capacity_update(
                 station,
-                StationSlotId(1),
+                SlotId(1),
                 7,
                 50,
                 GlobalPosition::at_origin(0, 0),
@@ -1391,7 +1386,7 @@ mod tests {
             ),
             make_capacity_update(
                 other_station,
-                StationSlotId(0),
+                SlotId(0),
                 42,
                 100,
                 GlobalPosition::at_origin(10, 0),
@@ -1400,7 +1395,7 @@ mod tests {
         ]);
         assert_eq!(cache.len(), 3);
 
-        let dropped = cache.drop_supplier_slot_entries(station, StationSlotId(0));
+        let dropped = cache.drop_supplier_slot_entries(station, SlotId(0));
         assert_eq!(dropped, 1, "exactly the (station, slot 0) row drops");
         assert_eq!(cache.len(), 2);
 
@@ -1414,7 +1409,7 @@ mod tests {
         assert!(
             cache
                 .find_supplier(7, 1, GlobalPosition::at_origin(0, 0), &registry)
-                .is_some_and(|c| c.station == station && c.slot == StationSlotId(1)),
+                .is_some_and(|c| c.station == station && c.slot == SlotId(1)),
             "the station's sibling slot is untouched (meta retained)"
         );
         assert!(
@@ -1431,7 +1426,7 @@ mod tests {
         );
 
         assert_eq!(
-            cache.drop_supplier_slot_entries(station, StationSlotId(0)),
+            cache.drop_supplier_slot_entries(station, SlotId(0)),
             0,
             "re-dropping an already-scrubbed slot reports zero"
         );
@@ -1527,7 +1522,7 @@ mod tests {
         // meta): inserts the row but must not overwrite the anticipated
         // station drone count.
         cache.apply_updates(&[CapacityUpdate {
-            slot_id: StationSlotId(1),
+            slot_id: SlotId(1),
             ..cap(st, 50, 2, 1000, 7)
         }]);
 
@@ -1551,7 +1546,7 @@ mod tests {
         let st = make_station(0, 0);
         cache.apply_updates(&[cap(st, 50, 2, 1000, 5)]);
 
-        cache.decrement_capacity(42, st, StationSlotId(0), 50, 6); // stamp -> 6
+        cache.decrement_capacity(42, st, SlotId(0), 50, 6); // stamp -> 6
         assert_eq!(cache.len(), 1, "zeroed row kept as a stamped tombstone");
         assert!(
             available_of(&cache, st).is_none(),
@@ -1574,7 +1569,7 @@ mod tests {
         );
 
         // Decrement again, then a fresh zero snapshot removes the row.
-        cache.decrement_capacity(42, st, StationSlotId(0), 30, 7);
+        cache.decrement_capacity(42, st, SlotId(0), 30, 7);
         assert_eq!(cache.len(), 1);
         cache.apply_updates(&[cap(st, 0, 2, 1000, 8)]);
         assert_eq!(
@@ -1591,7 +1586,7 @@ mod tests {
         let mut cache = SupplierCache::new();
         let st = make_station(0, 0);
         cache.apply_updates(&[cap(st, 10, 2, 1000, 5)]);
-        cache.decrement_capacity(42, st, StationSlotId(0), 10, 6); // zero tombstone
+        cache.decrement_capacity(42, st, SlotId(0), 10, 6); // zero tombstone
 
         let registry = coord_registry(&[(st, cap_coords())]);
         assert!(
@@ -1622,7 +1617,7 @@ mod tests {
             .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(c.station, st);
-        assert_eq!(c.slot, StationSlotId(0));
+        assert_eq!(c.slot, SlotId(0));
         assert_eq!(c.available, 80); // row
         assert_eq!(c.available_local_drones, 3); // meta
         assert_eq!(c.available_energy, 777); // meta
@@ -1673,8 +1668,8 @@ mod tests {
 
         let mut cache = SupplierCache::new();
         cache.apply_updates(&[
-            make_capacity_update(same, StationSlotId(0), 42, 100, same_coords, 0),
-            make_capacity_update(cross, StationSlotId(0), 7, 100, cross_coords, 0),
+            make_capacity_update(same, SlotId(0), 42, 100, same_coords, 0),
+            make_capacity_update(cross, SlotId(0), 7, 100, cross_coords, 0),
         ]);
         let registry = coord_registry(&[(same, same_coords), (cross, cross_coords)]);
 

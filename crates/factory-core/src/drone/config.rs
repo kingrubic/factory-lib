@@ -1,6 +1,6 @@
 //! Configuration types for drone logistics stations.
 //!
-//! Station configuration (`StationConfig`, `StationSlotConfig`) defines
+//! Station configuration (`StationConfig`, `SlotConfig`) defines
 //! per-station structure. The drone-count slice (`DroneModeConfig`)
 //! lives in `factory-spatial` (closed-core
 //! boundary: consumer-domain — only the spatial scheduler
@@ -32,7 +32,7 @@ pub enum SlotMode {
 /// Configuration for a station slot.
 /// Used when configuring an unconfigured slot or reconfiguring an existing slot.
 #[derive(Debug, Clone)]
-pub struct SlotConfiguration {
+pub struct SlotConfigParams {
     /// Item type filter for this slot.
     pub item_type: ItemType,
     /// Mode: supply, demand, or disabled.
@@ -45,7 +45,7 @@ pub struct SlotConfiguration {
     pub max_batch_size: u16,
 }
 
-impl SlotConfiguration {
+impl SlotConfigParams {
     /// Creates a supply slot configuration.
     pub fn supply(item_type: ItemType, capacity: u16, push_enabled: bool) -> Self {
         Self {
@@ -102,7 +102,7 @@ pub struct DisplacedItems {
 
 /// Immutable configuration for a station slot.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct StationSlotConfig {
+pub struct SlotConfig {
     /// Item type filter. None = unconfigured (rejects all items).
     pub item_type: Option<ItemType>,
     /// Maximum number of items this slot can hold.
@@ -115,7 +115,7 @@ pub struct StationSlotConfig {
     pub max_batch_size: u16,
 }
 
-impl StationSlotConfig {
+impl SlotConfig {
     /// Creates an unconfigured slot with the given capacity.
     /// Unconfigured slots reject all items and do not participate in drone logistics.
     pub fn unconfigured(capacity: u16) -> Self {
@@ -228,14 +228,14 @@ impl StationSlotConfig {
 #[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationConfig {
     /// Slot configurations for this station.
-    pub slots: Vec<StationSlotConfig>,
+    pub slots: Vec<SlotConfig>,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
 }
 
 impl StationConfig {
     /// Creates a new station configuration with the given slots.
-    pub fn new(slots: Vec<StationSlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
+    pub fn new(slots: Vec<SlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             slots,
             slot_limit_config_id,

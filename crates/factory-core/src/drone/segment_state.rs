@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use factory_types::{PortId, SegmentId, StationId, StationSlotId, Ticks};
+use factory_types::{PortId, SegmentId, SlotId, StationId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::StationConfig;
@@ -32,7 +32,7 @@ use super::station::SegmentStationArrays;
 /// `factory_drone::segment_spatial_state::generate_demand_requests`
 /// cross-crate.
 pub struct DemandSlotInfo {
-    pub slot_id: StationSlotId,
+    pub slot_id: SlotId,
     pub item_type: factory_types::ItemType,
     pub available: u16,
     pub min_batch_size: u16,
@@ -434,7 +434,7 @@ impl SegmentPortState {
     /// [`crate::drone::station::StationSlots::became_non_empty_at`] —
     /// the intra-core belt-wake path still owns the destructive
     /// `check_and_clear_transitions` consume contract. The caller
-    /// (`wake_station_slot_neighbors` post-consume) overrides these
+    /// (`wake_slot_neighbors` post-consume) overrides these
     /// fields from its just-consumed `(wake_downstream, wake_upstream)`
     /// locals when those represent the authoritative transition state.
     // `pub`: the `factory_drone::segment_spatial_state` demand-gen /
@@ -443,7 +443,7 @@ impl SegmentPortState {
         &self,
         segment: SegmentId,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
     ) -> PortObservable {
         let port = CorePort {
             segment,
@@ -528,7 +528,7 @@ impl SegmentPortState {
                 continue;
             }
 
-            let slot_id = StationSlotId(slot_idx as u32);
+            let slot_id = SlotId(slot_idx as u32);
             if let Some(available) = self
                 .station_arrays
                 .slot_available_to_receive(station_id, slot_id, slot_config.capacity)

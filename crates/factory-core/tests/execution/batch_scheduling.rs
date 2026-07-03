@@ -473,7 +473,7 @@ fn test_layer_steps_preserve_order() {
                         batch_idx
                     );
                 }
-                BatchStep::Storage(_) | BatchStep::StationSlot(_, _) | BatchStep::Scalar(_) => {
+                BatchStep::Storage(_) | BatchStep::Port(_, _) | BatchStep::Scalar(_) => {
                     // Individual steps are always valid
                 }
             }
@@ -616,7 +616,7 @@ fn test_batch_locations_are_valid() {
                     loc.batch_idx
                 );
             }
-            BatchType::StationSlot => {
+            BatchType::Port => {
                 assert!(
                     loc.layer_idx < schedule.layers.len(),
                     "Component {} has invalid layer_idx {} (only {} layers)",
@@ -626,7 +626,7 @@ fn test_batch_locations_are_valid() {
                 );
                 assert!(
                     loc.batch_idx < schedule.layers[loc.layer_idx].station_slots.len(),
-                    "Component {} has invalid station_slot batch_idx {}",
+                    "Component {} has invalid port batch_idx {}",
                     idx,
                     loc.batch_idx
                 );

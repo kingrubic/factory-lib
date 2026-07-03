@@ -16,7 +16,7 @@
 //!   station of a network is removed, the next capacity scatter drops that
 //!   network's sub-cache (so it cannot linger in the per-world hash).
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{StationSpec, Universe};
@@ -102,10 +102,7 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
-            config: StationConfig::new(
-                vec![StationSlotConfig::demand(ITEM_Y, 100)],
-                SlotLimitConfigId(0),
-            ),
+            config: StationConfig::new(vec![SlotConfig::demand(ITEM_Y, 100)], SlotLimitConfigId(0)),
             coordinates: GlobalPosition::at_origin(10, 0),
             network_id: net_b,
             local_drones: DroneModeConfig::default(),

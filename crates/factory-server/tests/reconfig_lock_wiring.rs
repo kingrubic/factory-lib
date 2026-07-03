@@ -5,7 +5,7 @@
 //! scheduled-mutation lifecycle: scheduling a station-slot retype installs one,
 //! cancel and apply remove it, and a cross-batch retype reference is rejected.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
@@ -18,8 +18,8 @@ use factory_server::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, ItemType, PowerNodeRef, ScheduledMutationHandle, SegmentId, StationGeneration,
-    StationId, StationSlotId, Ticks, WorldId,
+    DroneNetworkId, ItemType, PowerNodeRef, ScheduledMutationHandle, SegmentId, SlotId,
+    StationGeneration, StationId, Ticks, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -57,8 +57,8 @@ fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
     batch.add_station(StationSpec {
         config: StationConfig::new(
             vec![
-                StationSlotConfig::supply(ITEM_A, 100, true),
-                StationSlotConfig::supply(ITEM_A, 100, true),
+                SlotConfig::supply(ITEM_A, 100, true),
+                SlotConfig::supply(ITEM_A, 100, true),
             ],
             cfg,
         ),
@@ -82,9 +82,9 @@ fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
 
 /// An `External`-ref supplier retype `ITEM_A → ITEM_B` on slot 0.
 fn retype_op() -> SegmentOp {
-    SegmentOp::SetStationSlotItemType {
+    SegmentOp::SetSlotItemType {
         station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
-        slot: StationSlotId(0),
+        slot: SlotId(0),
         item_type: Some(ITEM_B),
     }
 }
@@ -98,7 +98,7 @@ fn supplier_slot_item_type(server: &DedicatedServer, seg: SegmentId) -> Option<I
         .unwrap()
         .port_state()
         .station_arrays()
-        .slot_item_type(StationId::new(0), StationSlotId(0))
+        .slot_item_type(StationId::new(0), SlotId(0))
 }
 
 #[test]
@@ -166,11 +166,11 @@ fn applying_scheduled_retype_prunes_lock_and_retypes_slot() {
 #[test]
 fn cross_batch_reconfig_ref_is_rejected_with_no_partial_install() {
     let (mut server, world, seg_id) = server_with_supply_station();
-    let cross_batch_op = SegmentOp::SetStationSlotItemType {
+    let cross_batch_op = SegmentOp::SetSlotItemType {
         // References a station created by another scheduled batch — cannot be
         // locked before this batch's accept.
         station: StationIdRef::pending_in_scheduled(ScheduledMutationHandle(999), 0),
-        slot: StationSlotId(0),
+        slot: SlotId(0),
         item_type: Some(ITEM_B),
     };
 
@@ -268,9 +268,9 @@ fn client_disconnect_removes_reconfig_lock() {
 /// An `External`-ref item insertion on `slot` — a player content op that
 /// conflicts with a pending reconfiguration on that slot.
 fn add_items_op(slot: u32) -> SegmentOp {
-    SegmentOp::StationSlotAddItems {
+    SegmentOp::SlotAddItems {
         station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
-        slot: StationSlotId(slot),
+        slot: SlotId(slot),
         quantity: 5,
     }
 }

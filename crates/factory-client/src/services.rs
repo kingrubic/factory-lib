@@ -1371,11 +1371,11 @@ impl ClientServices {
     /// [`EntityCache::sync_dirty_from_segment`].
     ///
     /// Station state changes are mutation- and execution-driven (slot
-    /// add/remove via mutation, slot drain/fill during `execute_station_slot`).
-    /// `execute_station_slot` marks every visited station dirty
+    /// add/remove via mutation, slot drain/fill during `execute_port_slot`).
+    /// `execute_port_slot` marks every visited station dirty
     /// unconditionally — slightly over-approximating, since it fires for
     /// idle slots too, but tightening would require finer-grained hooks
-    /// inside `execute_station_slot`.
+    /// inside `execute_port_slot`.
     pub fn sync_stations(
         &mut self,
         segment: &Segment,
@@ -1949,7 +1949,7 @@ impl<'a> OverlayCacheView<'a> {
 
     /// Returns the cached [`StationCacheEntry`] for `(segment, station)`,
     /// or `None` if the station isn't observed. Used by
-    /// `predict_station_slot_add_items` / `predict_station_slot_remove_items`
+    /// `predict_slot_add_items` / `predict_slot_remove_items`
     /// to look up the cached per-slot item count.
     pub(crate) fn observed_station(
         &self,

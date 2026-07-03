@@ -17,9 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::cache::SupplierCache;
 use crate::messages::{CapacityUpdate, DemandRequest, DispatchFailure};
-use factory_types::{
-    DroneNetworkId, RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
-};
+use factory_types::{DroneNetworkId, RequestId, SegmentId, SlotId, StationId, StationRef, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Interval between capacity broadcasts (in ticks).
@@ -43,7 +41,7 @@ pub struct PendingRequest {
     /// tick.
     pub deadline: Ticks,
     /// The slot this request is for.
-    pub slot_id: StationSlotId,
+    pub slot_id: SlotId,
     /// How many items were reserved for this request.
     pub reserved_quantity: u16,
 }
@@ -260,7 +258,7 @@ impl DroneQueues {
     pub fn scrub_capacity_carriers_for_slot(
         &mut self,
         supplier: StationRef,
-        slot: StationSlotId,
+        slot: SlotId,
     ) -> usize {
         let before = self.pending_capacity.len() + self.outgoing_capacity.len();
         self.pending_capacity
@@ -376,7 +374,7 @@ mod tests {
     fn capacity_update(tick: Ticks) -> CapacityUpdate {
         CapacityUpdate {
             supplier: station(0),
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 1,
             available: 10,
             network_id: DroneNetworkId(0),
@@ -393,7 +391,7 @@ mod tests {
             request_id: RequestId::new(0, 0, id),
             network_id: DroneNetworkId(0),
             demander: station(0),
-            demander_slot: StationSlotId(0),
+            demander_slot: SlotId(0),
             item_type: 1,
             quantity: 5,
             min_batch: 1,
@@ -544,7 +542,7 @@ mod tests {
         );
     }
 
-    fn cap_for(supplier: StationRef, slot: StationSlotId) -> CapacityUpdate {
+    fn cap_for(supplier: StationRef, slot: SlotId) -> CapacityUpdate {
         CapacityUpdate {
             supplier,
             slot_id: slot,
@@ -569,9 +567,9 @@ mod tests {
         let a = station(0);
         let b = station(1);
         let batch = [
-            cap_for(a, StationSlotId(0)),
-            cap_for(a, StationSlotId(1)),
-            cap_for(b, StationSlotId(0)),
+            cap_for(a, SlotId(0)),
+            cap_for(a, SlotId(1)),
+            cap_for(b, SlotId(0)),
         ];
         // Stage an identical batch into `pending` (push + swap) and
         // `outgoing` (push) so both buffers hold all three updates.
@@ -585,7 +583,7 @@ mod tests {
 
         // By-slot: drops (a, slot 0) from pending AND outgoing.
         assert_eq!(
-            q.scrub_capacity_carriers_for_slot(a, StationSlotId(0)),
+            q.scrub_capacity_carriers_for_slot(a, SlotId(0)),
             2,
             "(a, slot 0) dropped from both buffers"
         );
@@ -594,7 +592,7 @@ mod tests {
         assert!(
             outgoing
                 .iter()
-                .all(|u| !(u.supplier == a && u.slot_id == StationSlotId(0))),
+                .all(|u| !(u.supplier == a && u.slot_id == SlotId(0))),
             "the scrubbed slot is gone from outgoing"
         );
 
@@ -628,7 +626,7 @@ mod tests {
             request_id: RequestId::new(0, 0, id),
             network_id: DroneNetworkId(0),
             demander,
-            demander_slot: StationSlotId(0),
+            demander_slot: SlotId(0),
             item_type: 1,
             quantity: 5,
             min_batch: 1,

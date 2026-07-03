@@ -1,7 +1,7 @@
 use crate::drone::config::StationConfig;
 use crate::drone::{
-    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState,
-    StationInfoCoreFields, StationSlotInfo,
+    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState, SlotInfo,
+    StationInfoCoreFields,
 };
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
@@ -23,8 +23,8 @@ use crate::utils::{CacheTracking, TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, DenseId, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId,
-    StationGeneration, StationId, StationRef, StationSlotId, StorageId, Ticks,
+    BeltId, DenseId, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId, SlotId,
+    StationGeneration, StationId, StationRef, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -219,7 +219,7 @@ pub struct Segment {
     /// `SpatialSim::pre_core` sanity-check.
     ///
     /// **Tick-time push sites (2)**:
-    /// * `wake_station_slot_neighbors` upstream branch (only when
+    /// * `wake_slot_neighbors` upstream branch (only when
     ///   `wake_upstream == became_non_full` is true at the per-slot
     ///   destructive consume).
     /// * `wake_station` (unconditional per call, sole caller
@@ -470,13 +470,13 @@ pub struct Segment {
     pub(super) belt_to_graph_edge: Vec<usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) station_slot_to_order_index: HashMap<(StationId, StationSlotId), usize>,
+    pub(super) slot_to_order_index: HashMap<(StationId, SlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) station_slot_input_belts: HashMap<(StationId, StationSlotId), Vec<BeltId>>,
+    pub(super) slot_input_belts: HashMap<(StationId, SlotId), Vec<BeltId>>,
     /// Precomputed output belts for each station slot (belts that slot feeds into).
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) station_slot_output_belts: HashMap<(StationId, StationSlotId), Vec<BeltId>>,
+    pub(super) slot_output_belts: HashMap<(StationId, SlotId), Vec<BeltId>>,
 
     // === Pre-computed Belt Endpoint Flags (derived — rebuilt on deserialization) ===
     /// Cached bitmap: belt at index `bid.idx()` has an input source.
@@ -641,7 +641,7 @@ impl PartialEq for Segment {
         // - router_to_upstream_belts, router_to_downstream_belts (cached)
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
         // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
-        // - station_slot_* maps (cached topology)
+        // - slot_* maps (cached topology)
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
         // - compiled_state (compilation is deterministic given same input state)
@@ -777,9 +777,9 @@ impl Segment {
             // Unified graph representation
             graph_edges,
             belt_to_graph_edge,
-            station_slot_to_order_index: HashMap::new(),
-            station_slot_input_belts: HashMap::new(),
-            station_slot_output_belts: HashMap::new(),
+            slot_to_order_index: HashMap::new(),
+            slot_input_belts: HashMap::new(),
+            slot_output_belts: HashMap::new(),
             // Belt endpoint caches (rebuilt in recompute_execution_order)
             belt_has_input_cache: PackedBitmap::new(belt_count),
             belt_has_output_cache: PackedBitmap::new(belt_count),
@@ -1876,10 +1876,10 @@ impl Segment {
 
     /// Executes a station slot: drains input buffers into item_count,
     /// fills output buffers from item_count, and wakes neighboring belts on transitions.
-    pub(super) fn execute_station_slot(
+    pub(super) fn execute_port_slot(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         current_tick: Ticks,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
@@ -1919,17 +1919,17 @@ impl Segment {
         );
 
         // Phase 3: Wake neighboring belts on state transitions
-        self.wake_station_slot_neighbors(station_id, slot_id, current_tick);
+        self.wake_slot_neighbors(station_id, slot_id, current_tick);
     }
 
     /// Wakes belt neighbors of a station slot based on transition flags.
     ///
     /// Checks the slot's `became_non_empty` / `became_non_full` transition flags,
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
-    pub(super) fn wake_station_slot_neighbors(
+    pub(super) fn wake_slot_neighbors(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         current_tick: Ticks,
     ) {
         let si = station_id.0 as usize;
@@ -1951,7 +1951,7 @@ impl Segment {
         let key = (station_id, slot_id);
         let next_tick = current_tick + 1;
 
-        if wake_downstream && let Some(belts) = self.station_slot_output_belts.get(&key) {
+        if wake_downstream && let Some(belts) = self.slot_output_belts.get(&key) {
             let belt_sleep_arrays = &mut self.belt_sleep_arrays;
             let cache_tracking = &mut self.cache_tracking;
             for &belt_id in belts {
@@ -1977,7 +1977,7 @@ impl Segment {
             // just-consumed `(wake_upstream, wake_downstream)` locals
             // to carry the authoritative transition state to the
             // consumer. The cache
-            // dirty mark is already covered by `execute_station_slot`'s
+            // dirty mark is already covered by `execute_port_slot`'s
             // unconditional `self.mark_station_dirty(station_id)`.
             let observable = {
                 let segment_id = self.id();
@@ -1989,7 +1989,7 @@ impl Segment {
             };
             self.port_observables.push(observable);
 
-            if let Some(belts) = self.station_slot_input_belts.get(&key) {
+            if let Some(belts) = self.slot_input_belts.get(&key) {
                 let belt_sleep_arrays = &mut self.belt_sleep_arrays;
                 let cache_tracking = &mut self.cache_tracking;
                 for &belt_id in belts {
@@ -2007,7 +2007,7 @@ impl Segment {
     /// releasing the slot's `reserved_outgoing` raises
     /// `available_to_supply` from `0` → positive WITHOUT any raw
     /// `item_count` transition. The normal `became_non_empty`
-    /// downstream-belt wake in `Self::wake_station_slot_neighbors`
+    /// downstream-belt wake in `Self::wake_slot_neighbors`
     /// (driven by raw empty→non-empty) therefore does NOT fire, so a
     /// sleeping output belt would never learn the freed cargo is
     /// pushable — a silent stall. The cancel path calls this after a
@@ -2016,21 +2016,21 @@ impl Segment {
     /// spuriously wakes belts that were not blocked.
     ///
     /// Body mirrors the `wake_downstream` branch of
-    /// `Self::wake_station_slot_neighbors` verbatim (full belts are
+    /// `Self::wake_slot_neighbors` verbatim (full belts are
     /// skipped — they can't pull anything anyway). A slot with no output
     /// belt is a no-op (this path sets no transition flags, so none are
     /// left behind spuriously). Disjoint field borrows:
-    /// `station_slot_output_belts` / `belts` (read) vs `belt_sleep_arrays`
+    /// `slot_output_belts` / `belts` (read) vs `belt_sleep_arrays`
     /// / `cache_tracking` / `batch_metrics` (write).
     pub fn wake_supply_slot_output_belts(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         current_tick: Ticks,
     ) {
         let key = (station_id, slot_id);
         let next_tick = current_tick + 1;
-        if let Some(belts) = self.station_slot_output_belts.get(&key) {
+        if let Some(belts) = self.slot_output_belts.get(&key) {
             let belt_sleep_arrays = &mut self.belt_sleep_arrays;
             let cache_tracking = &mut self.cache_tracking;
             for &belt_id in belts {
@@ -2048,8 +2048,8 @@ impl Segment {
     /// Requests a station wake for the current tick + marks the cache
     /// dirty. The wake is recorded as a [`PortObservable`] push onto
     /// the `Segment.port_observables` channel. The observable
-    /// targets `StationSlotId(0)` — station-level wake (matches
-    /// [`crate::drone::CorePort`]'s `StationSlotId(0)` convention for
+    /// targets `SlotId(0)` — station-level wake (matches
+    /// [`crate::drone::CorePort`]'s `SlotId(0)` convention for
     /// station-level identity). Transition
     /// bits are `false` (this is an unconditional wake, not a
     /// transition-driven one) — the consumer wakes per observable
@@ -2060,7 +2060,7 @@ impl Segment {
         let observable = {
             let segment_id = self.id();
             let port = &self.port_state;
-            port.snapshot_port_observable(segment_id, station_id, StationSlotId(0))
+            port.snapshot_port_observable(segment_id, station_id, SlotId(0))
         };
         self.port_observables.push(observable);
     }
@@ -2541,8 +2541,8 @@ impl Segment {
         let config = arrays.config(id)?.clone();
 
         let station_slots = arrays.station_slots(id);
-        let slots: Vec<StationSlotInfo> = (0..config.slots.len())
-            .map(|i| StationSlotInfo {
+        let slots: Vec<SlotInfo> = (0..config.slots.len())
+            .map(|i| SlotInfo {
                 config: config.slots[i].clone(),
                 item_count: station_slots.and_then(|s| s.item_count(i)).unwrap_or(0),
                 reserved_outgoing: station_slots

@@ -60,8 +60,7 @@ use factory_core::logistics::{
 use factory_core::production::{FactoryBufferInfo, FactoryBufferPort, Recipe};
 use factory_protocol::ScheduledMutationHandle;
 use factory_types::{
-    FactoryId, ItemBatch, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
-    StorageId,
+    FactoryId, ItemBatch, ItemType, SegmentId, SlotId, SlotLimitConfigId, StationId, StorageId,
 };
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
@@ -97,8 +96,8 @@ pub struct RequestKey {
 /// recipe reshapes the very buffers the value ops target), so they must
 /// compose in one replay — keyed by `Factory(FactoryId)`, with the port
 /// a replay attribute. A station's per-slot value ops
-/// (`StationSlotAddItems`/`RemoveItems`) AND its slot-config ops
-/// (`SetStationSlotItemType`/`Mode`, `SetStationSlotLimitConfigId`) share
+/// (`SlotAddItems`/`RemoveItems`) AND its slot-config ops
+/// (`SetSlotItemType`/`Mode`, `SetSlotBankLimitConfigId`) share
 /// state, so they compose under `Station(StationId)` with the slot a
 /// replay attribute. `Storage(StorageId)` was already entity-grain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,8 +137,8 @@ pub enum OpPrediction {
     StoragePushStacks(Vec<Stack>),
     FactoryBufferPush(u16),
     FactoryBufferPull(Option<Stack>),
-    StationSlotAddItems(u16),
-    StationSlotRemoveItems(u16),
+    SlotAddItems(u16),
+    SlotRemoveItems(u16),
 }
 
 /// Resolved input parameters for a predicted op, carried alongside
@@ -253,36 +252,36 @@ pub enum PendingOpInputs {
         target_inputs: usize,
         target_outputs: usize,
     },
-    StationSlotAddItems {
+    SlotAddItems {
         station_id: StationId,
-        slot: StationSlotId,
+        slot: SlotId,
         quantity: u16,
     },
-    StationSlotRemoveItems {
+    SlotRemoveItems {
         station_id: StationId,
-        slot: StationSlotId,
+        slot: SlotId,
         quantity: u16,
     },
     /// Config op: set a station slot's item-type filter. No return value
     /// (config-class). Replayed into the projected `StationInfo` so the
     /// new filter shows (and later same-slot value ops compose against
-    /// the new config). Mirrors core `set_station_slot_item_type`.
-    SetStationSlotItemType {
+    /// the new config). Mirrors core `set_slot_item_type`.
+    SetSlotItemType {
         station_id: StationId,
-        slot: StationSlotId,
+        slot: SlotId,
         item_type: Option<ItemType>,
     },
     /// Config op: set a station slot's mode (supply/demand). No return
-    /// value. Mirrors core `set_station_slot_mode`.
-    SetStationSlotMode {
+    /// value. Mirrors core `set_slot_mode`.
+    SetSlotMode {
         station_id: StationId,
-        slot: StationSlotId,
+        slot: SlotId,
         mode: SlotMode,
     },
     /// Config op: set a station's slot-limit config id (station-level,
     /// all slots). No return value. Mirrors core
-    /// `set_station_slot_limit_config_id`.
-    SetStationSlotLimitConfigId {
+    /// `set_slot_bank_limit_config_id`.
+    SetSlotBankLimitConfigId {
         station_id: StationId,
         config_id: SlotLimitConfigId,
     },
@@ -1090,7 +1089,7 @@ pub fn project_factory_recipe<'a>(
 // - remove_items: `removed = quantity.min(count)`.
 //
 // `StationCacheEntry::slots()` exposes both `item_count` and
-// `capacity` directly via `StationSlotInfo`, so a `from_observed_*`
+// `capacity` directly via `SlotInfo`, so a `from_observed_*`
 // constructor would be ceremony — we duplicate the two-line
 // arithmetic (see `docs/claude/overlay.md`).
 
@@ -1103,37 +1102,37 @@ pub fn project_factory_recipe<'a>(
 /// (`count + quantity`); remove clamps against
 /// `available = item_count - reserved_outgoing` (a supply slot's items
 /// committed to a drone flight are NOT externally removable —
-/// `apply_station_slot_remove_items`). `reserved_outgoing` is never
+/// `apply_slot_remove_items`). `reserved_outgoing` is never
 /// mutated by an overlay op (the drone reserve/release is a
 /// server-authoritative sync, not a client-predicted op), so the cached
 /// value is the correct clamp basis at every step. Saturating arithmetic
 /// handles `count < reserved` (⇒ 0 removed, matching the server).
 fn apply_station_op(info: &mut StationInfo, prior: &PendingOp) {
     match &prior.op_inputs {
-        PendingOpInputs::StationSlotAddItems { slot, quantity, .. } => {
+        PendingOpInputs::SlotAddItems { slot, quantity, .. } => {
             if let Some(s) = info.slots.get_mut(slot.0 as usize) {
                 s.item_count = s.item_count.saturating_add(*quantity);
             }
         }
-        PendingOpInputs::StationSlotRemoveItems { slot, quantity, .. } => {
+        PendingOpInputs::SlotRemoveItems { slot, quantity, .. } => {
             if let Some(s) = info.slots.get_mut(slot.0 as usize) {
                 let available = s.item_count.saturating_sub(s.reserved_outgoing);
                 s.item_count = s.item_count.saturating_sub((*quantity).min(available));
             }
         }
-        PendingOpInputs::SetStationSlotItemType {
+        PendingOpInputs::SetSlotItemType {
             slot, item_type, ..
         } => {
             if let Some(s) = info.slots.get_mut(slot.0 as usize) {
                 s.config.item_type = *item_type;
             }
         }
-        PendingOpInputs::SetStationSlotMode { slot, mode, .. } => {
+        PendingOpInputs::SetSlotMode { slot, mode, .. } => {
             if let Some(s) = info.slots.get_mut(slot.0 as usize) {
                 s.config.mode = *mode;
             }
         }
-        PendingOpInputs::SetStationSlotLimitConfigId { config_id, .. } => {
+        PendingOpInputs::SetSlotBankLimitConfigId { config_id, .. } => {
             info.config.slot_limit_config_id = *config_id;
         }
         // Storage / factory priors never appear on a Station-keyed prior
@@ -1153,14 +1152,14 @@ fn build_replayed_station(cached: &StationInfo, priors: &[&PendingOp]) -> Statio
     info
 }
 
-/// Predict `station_slot_add_items` on `slot` against the cached station
+/// Predict `slot_add_items` on `slot` against the cached station
 /// plus priors. Returns the new item count after the add. Mirrors the
 /// sim path's unchecked `count + quantity` (no capacity clamp at apply
 /// time).
-pub fn predict_station_slot_add_items(
+pub fn predict_slot_add_items(
     cached: &StationInfo,
     priors: &[&PendingOp],
-    slot: StationSlotId,
+    slot: SlotId,
     quantity: u16,
 ) -> u16 {
     let info = build_replayed_station(cached, priors);
@@ -1172,14 +1171,14 @@ pub fn predict_station_slot_add_items(
     count.saturating_add(quantity)
 }
 
-/// Predict `station_slot_remove_items` on `slot` against the cached
+/// Predict `slot_remove_items` on `slot` against the cached
 /// station plus priors. Returns the count actually removed, clamped
 /// against `available = item_count - reserved_outgoing` (mirrors the sim
 /// path's `quantity.min(available_to_supply)`).
-pub fn predict_station_slot_remove_items(
+pub fn predict_slot_remove_items(
     cached: &StationInfo,
     priors: &[&PendingOp],
-    slot: StationSlotId,
+    slot: SlotId,
     quantity: u16,
 ) -> u16 {
     let info = build_replayed_station(cached, priors);

@@ -25,12 +25,10 @@ use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    StationId, StationRef, StationSlotId, TransportMode,
+    SlotId, StationId, StationRef, TransportMode,
 };
 
-use super::super::common::{
-    ITEM_A, ITEM_B, setup_two_segment_pair, station_slot_add_items_via_queue,
-};
+use super::super::common::{ITEM_A, ITEM_B, setup_two_segment_pair, slot_add_items_via_queue};
 
 /// Slot-0 `item_count` for a station (0 if absent).
 fn slot_count(universe: &Universe, seg: SegmentId, station: StationId) -> u16 {
@@ -49,7 +47,7 @@ fn slot_type(universe: &Universe, seg: SegmentId, station: StationId) -> Option<
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
         .station_arrays()
-        .slot_item_type(station, StationSlotId(0))
+        .slot_item_type(station, SlotId(0))
 }
 
 /// Re-type station-0 slot-0 on `seg` to `item` via the scheduled
@@ -57,7 +55,7 @@ fn slot_type(universe: &Universe, seg: SegmentId, station: StationId) -> Option<
 /// apply-context lets the op through and applies it synchronously).
 fn retype_slot0(universe: &mut Universe, spatial: &mut SpatialSim, seg: SegmentId, item: ItemType) {
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(item));
+    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(item));
     spatial
         .commit_segment_batch_paired_scheduled(universe, seg, batch)
         .unwrap()
@@ -81,10 +79,10 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     // Supplier (owner for PUSH) seeded with 50 ITEM_A.
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -103,8 +101,8 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: 200,
@@ -152,7 +150,7 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
         "redirect targets the owner segment"
     );
     assert_eq!(op.station, StationId::new(0));
-    assert_eq!(op.slot, StationSlotId(0));
+    assert_eq!(op.slot, SlotId(0));
     assert_eq!(op.item, ITEM_A);
     assert_eq!(op.qty, 7);
     assert_eq!(
@@ -189,10 +187,10 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
 fn push_redirect_survives_save_restore_in_window() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -209,8 +207,8 @@ fn push_redirect_survives_save_restore_in_window() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: 200,
@@ -264,10 +262,10 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
     let (mut universe, mut spatial, owner_seg, supplier_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     // Seed the far supplier (PULL pickup endpoint) with 50 ITEM_A.
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -286,8 +284,8 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: 200,
@@ -342,10 +340,10 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
 fn push_redirect_rebounce_when_owner_also_retyped_drops() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -363,8 +361,8 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: 200,
@@ -442,10 +440,10 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     // Supplier seeded with 50 ITEM_A; two flights of 7 each pick up 14.
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         &mut universe,
         StationRef::new(supplier_seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -463,8 +461,8 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: 200,
@@ -502,7 +500,7 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
     assert_eq!(redirects[1].correlation, flight_hi.request_id);
     // Both target the same owner bucket.
     assert!(redirects.iter().all(|op| op.origin_seg == supplier_seg
-        && op.slot == StationSlotId(0)
+        && op.slot == SlotId(0)
         && op.at_tick == return_tick));
     assert_eq!(
         slot_count(&universe, supplier_seg, StationId::new(0)),

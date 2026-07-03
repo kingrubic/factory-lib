@@ -171,7 +171,7 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
         match n {
             BufferedNodeRef::ScheduledFactory { handle, .. }
             | BufferedNodeRef::ScheduledStorage { handle, .. }
-            | BufferedNodeRef::ScheduledStationSlot { handle, .. } => out.push(*handle),
+            | BufferedNodeRef::ScheduledPort { handle, .. } => out.push(*handle),
             _ => {}
         }
     }
@@ -216,11 +216,11 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             | SegmentOp::StoragePushStacks { storage, .. } => push_storage(storage, out),
             SegmentOp::RemoveRouter { router, .. } => push_router(router, out),
             SegmentOp::RemoveStation { station, .. }
-            | SegmentOp::SetStationSlotItemType { station, .. }
-            | SegmentOp::SetStationSlotMode { station, .. }
-            | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-            | SegmentOp::StationSlotAddItems { station, .. }
-            | SegmentOp::StationSlotRemoveItems { station, .. } => push_station(station, out),
+            | SegmentOp::SetSlotItemType { station, .. }
+            | SegmentOp::SetSlotMode { station, .. }
+            | SegmentOp::SetSlotBankLimitConfigId { station, .. }
+            | SegmentOp::SlotAddItems { station, .. }
+            | SegmentOp::SlotRemoveItems { station, .. } => push_station(station, out),
             SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
                 push_belt(belt, out)
             }
@@ -288,7 +288,7 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
             n,
             BufferedNodeRef::ScheduledFactory { .. }
                 | BufferedNodeRef::ScheduledStorage { .. }
-                | BufferedNodeRef::ScheduledStationSlot { .. }
+                | BufferedNodeRef::ScheduledPort { .. }
         )
     }
     fn endpoint_has_cb(ep: &BeltEndpointRef) -> bool {
@@ -332,11 +332,11 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         | SegmentOp::StoragePushStacks { storage, .. } => is_cb_storage(storage),
         SegmentOp::RemoveRouter { router, .. } => is_cb_router(router),
         SegmentOp::RemoveStation { station, .. }
-        | SegmentOp::SetStationSlotItemType { station, .. }
-        | SegmentOp::SetStationSlotMode { station, .. }
-        | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-        | SegmentOp::StationSlotAddItems { station, .. }
-        | SegmentOp::StationSlotRemoveItems { station, .. } => is_cb_station(station),
+        | SegmentOp::SetSlotItemType { station, .. }
+        | SegmentOp::SetSlotMode { station, .. }
+        | SegmentOp::SetSlotBankLimitConfigId { station, .. }
+        | SegmentOp::SlotAddItems { station, .. }
+        | SegmentOp::SlotRemoveItems { station, .. } => is_cb_station(station),
         SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             is_cb_belt(belt)
         }
@@ -612,11 +612,11 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 StationIdRef
             );
         }
-        SegmentOp::SetStationSlotItemType { station, .. }
-        | SegmentOp::SetStationSlotMode { station, .. }
-        | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-        | SegmentOp::StationSlotAddItems { station, .. }
-        | SegmentOp::StationSlotRemoveItems { station, .. } => {
+        SegmentOp::SetSlotItemType { station, .. }
+        | SegmentOp::SetSlotMode { station, .. }
+        | SegmentOp::SetSlotBankLimitConfigId { station, .. }
+        | SegmentOp::SlotAddItems { station, .. }
+        | SegmentOp::SlotRemoveItems { station, .. } => {
             rewrite_ref!(
                 station,
                 WireRefKind::Station,
@@ -958,7 +958,7 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
                 }
             }
         }
-        BufferedNodeRef::ScheduledStationSlot {
+        BufferedNodeRef::ScheduledPort {
             handle,
             op_index,
             slot,
@@ -972,7 +972,7 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
                 |m: &SegmentIdMappings| m.stations.as_slice(),
             ) {
                 Ok((id, generation)) => {
-                    *node = BufferedNodeRef::ExistingStationSlot {
+                    *node = BufferedNodeRef::ExistingPort {
                         id,
                         slot,
                         generation: StationGeneration::from_raw(generation),

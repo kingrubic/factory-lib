@@ -3,7 +3,7 @@
 //! Stations are universe-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
-use super::config::{SlotMode, StationConfig, StationSlotConfig};
+use super::config::{SlotConfig, SlotMode, StationConfig};
 use crate::logistics::buffer::ConnectionBufferArrays;
 use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
@@ -11,8 +11,8 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ConnectionBufferId, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationGeneration,
-    StationId, StationRef, StationSlotId,
+    ConnectionBufferId, DroneNetworkId, ItemType, SegmentId, SlotId, SlotLimitConfigId,
+    StationGeneration, StationId, StationRef,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -35,7 +35,7 @@ pub struct StationInfo {
     /// Drone network ID.
     pub network_id: DroneNetworkId,
     /// Per-slot state.
-    pub slots: Vec<StationSlotInfo>,
+    pub slots: Vec<SlotInfo>,
     /// Available local drones.
     pub available_local_drones: u16,
     /// In-flight local drones.
@@ -48,9 +48,9 @@ pub struct StationInfo {
 
 /// Observed state of a single station slot.
 #[derive(Debug, Clone)]
-pub struct StationSlotInfo {
+pub struct SlotInfo {
     /// Slot configuration (item type, mode, capacity, min batch).
-    pub config: StationSlotConfig,
+    pub config: SlotConfig,
     /// Current item count in this slot.
     pub item_count: u16,
     /// Items reserved for outgoing drone trips.
@@ -76,7 +76,7 @@ pub struct StationInfoCoreFields {
     /// Station configuration.
     pub config: StationConfig,
     /// Per-slot state.
-    pub slots: Vec<StationSlotInfo>,
+    pub slots: Vec<SlotInfo>,
 }
 
 // =============================================================================
@@ -260,7 +260,7 @@ impl StationSlots {
     /// Adds items to a slot. Saturates at `u16::MAX` so a malformed wire
     /// op can't trigger a debug-mode arithmetic panic / release-mode wrap.
     /// Mirrors the overlay predictor's `saturating_add` (see
-    /// `factory-client::overlay::predict_station_slot_add_items`).
+    /// `factory-client::overlay::predict_slot_add_items`).
     #[inline]
     pub fn add_items(&mut self, slot_idx: usize, quantity: u16) {
         if let Some(slot) = self.item_counts.get_mut(slot_idx) {
@@ -566,11 +566,7 @@ impl StationSlots {
 impl SegmentStationArrays {
     /// Returns items available to supply for a slot.
     #[inline]
-    pub fn slot_available_to_supply(
-        &self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-    ) -> Option<u16> {
+    pub fn slot_available_to_supply(&self, station_id: StationId, slot_id: SlotId) -> Option<u16> {
         self.station_slots(station_id)?
             .available_to_supply(slot_id.idx())
     }
@@ -580,7 +576,7 @@ impl SegmentStationArrays {
     pub fn slot_available_to_receive(
         &self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         capacity: u16,
     ) -> Option<u16> {
         self.station_slots(station_id)?
@@ -592,7 +588,7 @@ impl SegmentStationArrays {
     pub fn slot_space_needed(
         &self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         capacity: u16,
     ) -> Option<u16> {
         self.station_slots(station_id)?
@@ -608,7 +604,7 @@ impl SegmentStationArrays {
     pub fn slot_reserve_outgoing(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
     ) -> bool {
         match self.station_slots_mut(station_id) {
@@ -625,7 +621,7 @@ impl SegmentStationArrays {
     pub fn slot_reserve_incoming(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
     ) -> bool {
         match self.station_slots_mut(station_id) {
@@ -640,7 +636,7 @@ impl SegmentStationArrays {
     pub fn slot_clear_incoming_reservation(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
     ) -> bool {
         match self.station_slots_mut(station_id) {
@@ -660,7 +656,7 @@ impl SegmentStationArrays {
     pub fn slot_clear_outgoing_reservation(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
     ) -> bool {
         match self.station_slots_mut(station_id) {
@@ -671,7 +667,7 @@ impl SegmentStationArrays {
 
     /// Adds items to a station slot.
     #[inline]
-    pub fn slot_add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
+    pub fn slot_add_items(&mut self, station_id: StationId, slot_id: SlotId, quantity: u16) {
         if let Some(slots) = self.station_slots_mut(station_id) {
             slots.add_items(slot_id.idx(), quantity);
         }
@@ -733,7 +729,7 @@ pub struct SegmentStationArrays {
     // (`CommitResult::port_observables` for the per-op apply helpers
     // in `world/mutation.rs`) and tick-time
     // (`Segment::port_observables` for the per-tick
-    // `wake_station_slot_neighbors` + `wake_station` sites);
+    // `wake_slot_neighbors` + `wake_station` sites);
     // `SpatialSim::commit_segment_batch_paired` / `post_core` drain
     // them respectively.
     //
@@ -1022,7 +1018,7 @@ impl SegmentStationArrays {
     /// re-typed to B between the decision and the withdraw — otherwise the
     /// pickup removes B and the flight delivers it as A.
     #[inline]
-    pub fn slot_item_type(&self, id: StationId, slot: StationSlotId) -> Option<ItemType> {
+    pub fn slot_item_type(&self, id: StationId, slot: SlotId) -> Option<ItemType> {
         self.configs
             .get(id.idx())
             .and_then(|cfg| cfg.slots.get(slot.0 as usize))
@@ -1037,7 +1033,7 @@ impl SegmentStationArrays {
     /// responsible for rebuilding filters via the connection-buffer pool.
     ///
     /// `pub(crate)`: the only sanctioned way to retype a slot is the
-    /// scheduled mutation API (`SetStationSlotItemType` through the wire /
+    /// scheduled mutation API (`SetSlotItemType` through the wire /
     /// scheduled commit path), which the core op-gate forces to be
     /// scheduled-only (`Direct` retypes are rejected). A mid-flight supplier
     /// retype is made safe by the withdraw-bounce backstop (the drone
@@ -1047,7 +1043,7 @@ impl SegmentStationArrays {
     pub(crate) fn set_slot_item_type(
         &mut self,
         id: StationId,
-        slot: StationSlotId,
+        slot: SlotId,
         item_type: Option<ItemType>,
     ) -> Option<Option<ItemType>> {
         let cfg = self.configs.get_mut(id.idx())?;
@@ -1069,7 +1065,7 @@ impl SegmentStationArrays {
     pub(crate) fn set_slot_mode(
         &mut self,
         id: StationId,
-        slot: StationSlotId,
+        slot: SlotId,
         mode: SlotMode,
     ) -> Option<SlotMode> {
         let cfg = self.configs.get_mut(id.idx())?;
@@ -1120,7 +1116,7 @@ impl SegmentStationArrays {
     /// Convenience: item count for a station slot by raw `usize` indices.
     ///
     /// Returns `None` if either index is out of range. Callers holding
-    /// typed `StationId` / `StationSlotId` values should prefer
+    /// typed `StationId` / `SlotId` values should prefer
     /// [`Self::station_slots`] followed by the per-slot accessors on
     /// `StationSlots`.
     #[inline]
@@ -1158,7 +1154,7 @@ impl SegmentStationArrays {
     /// Sets the `became_non_empty` transition flag when the slot's
     /// **available-to-supply** count (`item_count - reserved_outgoing`) rises
     /// from `0` to positive — not raw `item_count`. That flag drives the
-    /// downstream output-belt wake in `Segment::wake_station_slot_neighbors`,
+    /// downstream output-belt wake in `Segment::wake_slot_neighbors`,
     /// and a belt can only pull *unreserved* cargo (the supply that
     /// `fill_output_buffers_into` exposes). For an unreserved slot
     /// (`reserved_outgoing == 0`) `available == item_count`, so this matches
@@ -1166,7 +1162,7 @@ impl SegmentStationArrays {
     /// drone-supplier slot whose cargo is committed to a flight — this is the
     /// ADD-side half of the belt-wake pairing (the cancel-release half is
     /// `SpatialSim::cancel` → `Segment::wake_supply_slot_output_belts`).
-    pub fn add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
+    pub fn add_items(&mut self, station_id: StationId, slot_id: SlotId, quantity: u16) {
         let sl = slot_id.idx();
         if let Some(slots) = self.slot_states.get_mut(station_id.idx())
             && sl < slots.slot_count()
@@ -1182,7 +1178,7 @@ impl SegmentStationArrays {
     /// Removes items from a station slot (for pickup by drones).
     /// Also clears the corresponding outgoing reservation.
     /// Sets the `became_non_full` transition flag if the slot was at capacity.
-    pub fn remove_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
+    pub fn remove_items(&mut self, station_id: StationId, slot_id: SlotId, quantity: u16) {
         let si = station_id.idx();
         let sl = slot_id.idx();
         let capacity = self
@@ -1211,7 +1207,7 @@ impl SegmentStationArrays {
     pub fn release_outgoing_reservation(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
     ) {
         if let Some(slots) = self.slot_states.get_mut(station_id.idx()) {
@@ -1240,7 +1236,7 @@ impl SegmentStationArrays {
     pub fn remove_unreserved_items(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         quantity: u16,
     ) -> u16 {
         let si = station_id.idx();
@@ -1289,7 +1285,7 @@ impl SegmentStationArrays {
     pub fn add_slot_input_buffer(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         buf_id: ConnectionBufferId,
     ) {
         let sl = slot_id.idx();
@@ -1304,7 +1300,7 @@ impl SegmentStationArrays {
     pub fn add_slot_output_buffer(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         buf_id: ConnectionBufferId,
     ) {
         let sl = slot_id.idx();
@@ -1327,7 +1323,7 @@ impl SegmentStationArrays {
     pub fn drain_input_buffers(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         capacity: u16,
         buffers: &mut ConnectionBufferArrays,
     ) {
@@ -1348,7 +1344,7 @@ impl SegmentStationArrays {
     pub fn fill_output_buffers(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         capacity: u16,
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
@@ -1370,7 +1366,7 @@ impl SegmentStationArrays {
     pub fn execute_slot_transfer(
         &mut self,
         station_id: StationId,
-        slot_id: StationSlotId,
+        slot_id: SlotId,
         capacity: u16,
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
@@ -1667,7 +1663,7 @@ mod tests {
     // SegmentStationArrays Tests
     // =========================================================================
 
-    use super::super::config::StationSlotConfig;
+    use super::super::config::SlotConfig;
     use factory_types::{SegmentId, SlotLimitConfigId};
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots.
@@ -1675,8 +1671,8 @@ mod tests {
     /// lives on `factory_drone::SegmentStationSpatialIndex`. Tests that need
     /// drone-count semantics live alongside the spatial-side methods.
     fn simple_config(slot_count: usize) -> StationConfig {
-        let slots: Vec<StationSlotConfig> = (0..slot_count)
-            .map(|_| StationSlotConfig::unconfigured(100))
+        let slots: Vec<SlotConfig> = (0..slot_count)
+            .map(|_| SlotConfig::unconfigured(100))
             .collect();
         StationConfig::new(slots, SlotLimitConfigId(0))
     }

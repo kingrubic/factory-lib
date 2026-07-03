@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use factory_addon_types::{AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_client::NetworkedClient;
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -36,7 +36,7 @@ use factory_protocol::CancelScheduledMutation;
 use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
-use factory_types::StationSlotId;
+use factory_types::SlotId;
 use factory_types::{
     DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationGeneration,
     StationId, StationRef, TransportMode, WorldId,
@@ -117,7 +117,7 @@ fn setup(num_clients: usize) -> Setup {
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+            vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(0, 0),
@@ -654,7 +654,7 @@ fn awaiting_resync_schedule_rejected() {
 // just-applied Segment op (apply order: Universe → Segment →
 // SpatialSegment → PowerTopology, per `execute_tick_impl` at
 // `factory-server/src/lib.rs:3460-3494`). Verify by scheduling BOTH a
-// Segment-family op (StationSlotAddItems) AND a SpatialSegment-family
+// Segment-family op (SlotAddItems) AND a SpatialSegment-family
 // op (SetStationDroneCount) on the SAME station, in the SAME tick.
 // Both must apply: the Segment phase adds items, the SpatialSegment
 // phase adds drones, end state has both mutations visible.
@@ -675,19 +675,19 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
     let mut s = setup(1);
     let (client_handle, _) = s.clients[0];
 
-    // Segment-family op: StationSlotAddItems on slot 0 of the test
+    // Segment-family op: SlotAddItems on slot 0 of the test
     // station. The setup spec at `setup()` configured slot 0 as
-    // `StationSlotConfig::supply(ITEM_A, 100, true)`, so adding items
+    // `SlotConfig::supply(ITEM_A, 100, true)`, so adding items
     // is well-defined.
     let segment_req = SegmentMutationRequest {
         request_id: 100,
         segment_id: s.segment_id,
-        operations: vec![SegmentOp::StationSlotAddItems {
+        operations: vec![SegmentOp::SlotAddItems {
             station: StationIdRef::External {
                 id: s.station_ref.local,
                 generation: StationGeneration::from_raw(s.station_generation),
             },
-            slot: StationSlotId(0),
+            slot: SlotId(0),
             quantity: 17,
         }],
     };
@@ -739,7 +739,7 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
         .expect("slot 0 present");
     assert_eq!(
         item_count, 17,
-        "Segment-family StationSlotAddItems must have applied (Universe → Segment phase)"
+        "Segment-family SlotAddItems must have applied (Universe → Segment phase)"
     );
 
     // SpatialSegment-family op applied: drone count went from 2 to 5.

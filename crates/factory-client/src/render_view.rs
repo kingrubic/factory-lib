@@ -111,9 +111,9 @@ impl<'a> RenderView<'a> {
     ///
     /// Returns the full **new** [`StationInfo`] after folding every
     /// in-flight overlay op on the `Station` domain over the cached base
-    /// state: per-slot `StationSlotAddItems`/`RemoveItems` plus the
-    /// config ops (`SetStationSlotItemType`, `SetStationSlotMode`,
-    /// `SetStationSlotLimitConfigId`) — so a slot's item count, item-type
+    /// state: per-slot `SlotAddItems`/`RemoveItems` plus the
+    /// config ops (`SetSlotItemType`, `SetSlotMode`,
+    /// `SetSlotBankLimitConfigId`) — so a slot's item count, item-type
     /// filter, mode, and the station's slot-limit config all reflect the
     /// player's not-yet-applied mutations. The renderer draws this; the
     /// authoritative [`Self::station_cache`] read still gives the **old**

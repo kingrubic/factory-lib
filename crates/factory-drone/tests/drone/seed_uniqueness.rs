@@ -25,7 +25,7 @@
 //!    two demand, the sim runs well past `DEMAND_REQUEST_TIMEOUT`,
 //!    and no debug_assert fires.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
@@ -35,7 +35,7 @@ use factory_core::world::mutation::{
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    BeltDistance, BeltSpeed, ItemType, SlotLimitConfigId, StationId, StationSlotId, StorageId,
+    BeltDistance, BeltSpeed, ItemType, SlotId, SlotLimitConfigId, StationId, StorageId,
 };
 
 use super::super::common::add_linked_power_buffer;
@@ -132,7 +132,7 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
         &mut spatial,
         &mut universe,
         supply_seg_id,
-        StationSlotConfig::supply(ITEM_X, STATION_CAPACITY, true),
+        SlotConfig::supply(ITEM_X, STATION_CAPACITY, true),
         StorageId::new(0),
         /* belt_storage_to_slot */ true,
         drone_net,
@@ -154,7 +154,7 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
         &mut spatial,
         &mut universe,
         demand_seg_1_id,
-        StationSlotConfig::demand(ITEM_X, STATION_CAPACITY),
+        SlotConfig::demand(ITEM_X, STATION_CAPACITY),
         StorageId::new(0),
         /* belt_storage_to_slot */ false,
         drone_net,
@@ -172,7 +172,7 @@ fn multi_demander_supply_demand_does_not_trip_safety_net() {
         &mut spatial,
         &mut universe,
         demand_seg_2_id,
-        StationSlotConfig::demand(ITEM_X, STATION_CAPACITY),
+        SlotConfig::demand(ITEM_X, STATION_CAPACITY),
         StorageId::new(0),
         /* belt_storage_to_slot */ false,
         drone_net,
@@ -222,7 +222,7 @@ fn add_station_with_drones(
     spatial: &mut SpatialSim,
     universe: &mut Universe,
     seg_id: factory_types::SegmentId,
-    slot_config: StationSlotConfig,
+    slot_config: SlotConfig,
     storage_id: StorageId,
     belt_storage_to_slot: bool,
     drone_net: factory_types::DroneNetworkId,
@@ -240,11 +240,11 @@ fn add_station_with_drones(
     let (from, to) = if belt_storage_to_slot {
         (
             BeltEndpointRef::storage(storage_id),
-            BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            BeltEndpointRef::pending_port(station, SlotId(0)),
         )
     } else {
         (
-            BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            BeltEndpointRef::pending_port(station, SlotId(0)),
             BeltEndpointRef::storage(storage_id),
         )
     };
@@ -285,7 +285,7 @@ fn seed_supply_station_items(
     batch.storage_push_stacks(StorageId::new(0), vec![Stack::new(ITEM_X, count)]);
     // Also push items into the supplier's station slot 0 so it has
     // something to broadcast immediately.
-    batch.station_slot_add_items(StationId::new(0), StationSlotId(0), count);
+    batch.slot_add_items(StationId::new(0), SlotId(0), count);
     universe
         .commit_segment_batch(seg_id, batch)
         .expect("segment exists")

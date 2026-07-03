@@ -6,8 +6,8 @@
 use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    RequestId, SegmentId, StationGeneration, StationId, StationRef, StationSlotId, Ticks,
-    TransportMode, WorldId,
+    RequestId, SegmentId, SlotId, StationGeneration, StationId, StationRef, Ticks, TransportMode,
+    WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -126,10 +126,10 @@ pub struct FlightInfo {
     pub quantity: u16,
     /// Slot at `src` involved in the cargo move (supplier slot for
     /// Push, demander slot for Pull).
-    pub src_slot: StationSlotId,
+    pub src_slot: SlotId,
     /// Slot at `dst` involved in the cargo move (demander slot for
     /// Push, supplier slot for Pull).
-    pub dst_slot: StationSlotId,
+    pub dst_slot: SlotId,
     /// Cached coordinate of the src station for renderer interpolation.
     pub src_pos: GlobalPosition,
     /// Cached coordinate of the dst station for renderer interpolation.
@@ -180,7 +180,7 @@ pub struct CapacityUpdate {
     /// The supplier station broadcasting this capacity.
     pub supplier: StationRef,
     /// Which slot at the station has this capacity.
-    pub slot_id: StationSlotId,
+    pub slot_id: SlotId,
     /// The type of item available.
     pub item_type: ItemType,
     /// Quantity available for pickup.
@@ -233,7 +233,7 @@ pub struct DemandRequest {
     /// The demanding station.
     pub demander: StationRef,
     /// Which slot at the demander needs items.
-    pub demander_slot: StationSlotId,
+    pub demander_slot: SlotId,
     /// Type of item requested.
     pub item_type: ItemType,
     /// Quantity requested.
@@ -356,7 +356,7 @@ mod tests {
                 segment: SegmentId::new(0, 0),
                 local: StationId::new(1),
             },
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 42,
             available: 100,
             network_id: DroneNetworkId(0),
@@ -394,8 +394,8 @@ mod tests {
             transport_mode: TransportMode::Global,
             item_type: 17,
             quantity: 25,
-            src_slot: StationSlotId(0),
-            dst_slot: StationSlotId(1),
+            src_slot: SlotId(0),
+            dst_slot: SlotId(1),
             src_pos: GlobalPosition::at_origin(0, 0),
             dst_pos: GlobalPosition::at_origin(50, 0),
             energy_cost: 333,
@@ -592,7 +592,7 @@ pub struct BouncedRedeposit {
     /// The owner station (`FlightInfo.src.local`).
     pub station: StationId,
     /// The owner slot the cargo returns to (`FlightInfo.src_slot`).
-    pub slot: StationSlotId,
+    pub slot: SlotId,
     /// Item type carried home.
     pub item: ItemType,
     /// Quantity carried home (unreserved overflow deposit — saturates

@@ -7,7 +7,7 @@ use crate::execution::{BatchSchedule, ExecutionStep};
 use crate::logistics::buffer::BufferRef;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, PortId, RouterId, StationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, PortId, RouterId, SlotId, StationId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::graph_algorithms::{analyze_scc_dag, tarjan_scc};
@@ -83,7 +83,7 @@ impl Segment {
         }
 
         // Add station slots discovered from graph_edges (they're sparse, so scan edges)
-        let mut seen_station_slots: HashSet<(StationId, StationSlotId)> = HashSet::new();
+        let mut seen_station_slots: HashSet<(StationId, SlotId)> = HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
                 && let GraphNode::Port(PortId {
@@ -146,8 +146,8 @@ impl Segment {
     }
 
     /// Rebuilds the station slot index for O(1) lookup from slot ID to execution order index.
-    pub(super) fn rebuild_station_slot_index(&mut self) {
-        self.station_slot_to_order_index.clear();
+    pub(super) fn rebuild_slot_index(&mut self) {
+        self.slot_to_order_index.clear();
 
         for (idx, step) in self.execution_order.iter().enumerate() {
             if let ExecutionStep::Node(GraphNode::Port(PortId {
@@ -155,8 +155,7 @@ impl Segment {
                 slot: slot_id,
             })) = step
             {
-                self.station_slot_to_order_index
-                    .insert((*global_id, *slot_id), idx);
+                self.slot_to_order_index.insert((*global_id, *slot_id), idx);
             }
         }
     }
@@ -256,12 +255,12 @@ impl Segment {
 
     /// Derives station slot adjacency maps from graph_edges.
     ///
-    /// Populates `station_slot_input_belts` and `station_slot_output_belts` for O(1)
+    /// Populates `slot_input_belts` and `slot_output_belts` for O(1)
     /// lookup of belts connected to each station slot. Only topology data is rebuilt;
     /// station slot runtime state is preserved.
-    pub(super) fn derive_station_slot_adjacency(&mut self) {
-        self.station_slot_input_belts.clear();
-        self.station_slot_output_belts.clear();
+    pub(super) fn derive_port_adjacency(&mut self) {
+        self.slot_input_belts.clear();
+        self.slot_output_belts.clear();
         self.port_state.station_arrays_mut().clear_buffer_topology();
 
         for edge in &self.graph_edges {
@@ -272,7 +271,7 @@ impl Segment {
                     slot: slot_id,
                 }) = to.node()
             {
-                self.station_slot_input_belts
+                self.slot_input_belts
                     .entry((station_id, slot_id))
                     .or_default()
                     .push(edge.belt);
@@ -289,7 +288,7 @@ impl Segment {
                     slot: slot_id,
                 }) = from.node()
             {
-                self.station_slot_output_belts
+                self.slot_output_belts
                     .entry((station_id, slot_id))
                     .or_default()
                     .push(edge.belt);
@@ -316,7 +315,7 @@ impl Segment {
         self.compute_router_belt_indices();
 
         // Refresh station slot adjacency (topology may have changed)
-        self.derive_station_slot_adjacency();
+        self.derive_port_adjacency();
 
         // Build adjacency list for the dependency graph
         // Vertices: all components (nodes, belts, routers)
@@ -330,7 +329,7 @@ impl Segment {
         let Some(analysis) = analyze_scc_dag(&graph, &sccs) else {
             // Empty graph - clear everything
             self.execution_order.clear();
-            self.rebuild_station_slot_index();
+            self.rebuild_slot_index();
             self.rebuild_belt_topology_caches();
             self.batch_schedule = BatchSchedule::default();
             self.order_dirty = false;
@@ -354,7 +353,7 @@ impl Segment {
         self.execution_order = new_execution_order;
 
         // Rebuild station slot index for O(1) lookup (must be after execution_order is set)
-        self.rebuild_station_slot_index();
+        self.rebuild_slot_index();
 
         // Build order_to_batch mapping (must be after execution_order is finalized)
         let order_to_batch =

@@ -13,7 +13,7 @@
 //! world ends up with its drone counters restored after the flight's
 //! re-queued return processes.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
@@ -29,8 +29,8 @@ use factory_drone::{FlightStatus, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
-    StorageId, Ticks, TransportMode, WorldId,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotId, SlotLimitConfigId, StationId, StorageId,
+    Ticks, TransportMode, WorldId,
 };
 
 use super::super::common::{TEST_CFG, add_linked_power_buffer};
@@ -138,7 +138,7 @@ fn build_push_supplier_segment(
     // PUSH-enabled supplier: push_enabled=true so the supplier dispatches.
     // owner = src = supplier in this direction.
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_X, 100, true)],
+        vec![SlotConfig::supply(ITEM_X, 100, true)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -150,7 +150,7 @@ fn build_push_supplier_segment(
         global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending, SlotId(0), initial_items);
     }
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -192,10 +192,8 @@ fn build_demander_segment(
 
     // #191: no linked power buffer — the demander owns no drones (PUSH
     // receiver only; the supplier pays the trip energy).
-    let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(ITEM_X, 100)],
-        SlotLimitConfigId(0),
-    );
+    let demander_config =
+        StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0));
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: demander_config,

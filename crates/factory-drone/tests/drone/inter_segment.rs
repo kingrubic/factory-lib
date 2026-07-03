@@ -7,7 +7,7 @@
 //!
 //! Each segment has its own power network.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
@@ -24,8 +24,8 @@ use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    StationSlotId, StorageId, WorldId,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotId, SlotLimitConfigId, StationId, StationRef,
+    StorageId, WorldId,
 };
 
 use super::super::common::add_linked_power_buffer;
@@ -298,7 +298,7 @@ fn build_producer_segment_with_supplier(
     // Add supplier station for the produced output (+ initial items in the
     // same paired batch so the pending station ref resolves).
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(output, 100, false)],
+        vec![SlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -310,7 +310,7 @@ fn build_producer_segment_with_supplier(
         global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending_supplier, SlotId(0), initial_items);
     }
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -359,7 +359,7 @@ fn build_demander_segment(
     let mut batch = SegmentMutationBatch::new();
     for (item_type, coords) in demand_items {
         let demander_config = StationConfig::new(
-            vec![StationSlotConfig::demand(*item_type, 100)],
+            vec![SlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         );
         batch.add_station(StationSpec {
@@ -632,7 +632,7 @@ fn build_push_supplier_segment(
     // Add push-enabled supplier station (+ initial items in the same
     // paired batch so the pending station ref resolves).
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(item_type, 100, true)],
+        vec![SlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     ); // push_enabled = true
     let mut batch = SegmentMutationBatch::new();
@@ -644,7 +644,7 @@ fn build_push_supplier_segment(
         global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending_supplier, SlotId(0), initial_items);
     }
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -694,7 +694,7 @@ fn build_demander_segment_with_drones(
     let mut batch = SegmentMutationBatch::new();
     for (item_type, coords) in demand_items {
         let demander_config = StationConfig::new(
-            vec![StationSlotConfig::demand(*item_type, 100)],
+            vec![SlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         );
         batch.add_station(StationSpec {
@@ -755,7 +755,7 @@ fn build_demander_segment_with_capacity(
         .expect("capacity demander segment add should succeed");
 
     let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(item_type, slot_capacity)],
+        vec![SlotConfig::demand(item_type, slot_capacity)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -783,7 +783,7 @@ fn build_demander_segment_with_capacity(
 }
 
 /// Helper to get item count from a station slot.
-fn get_station_slot_items(
+fn get_slot_items(
     universe: &Universe,
     segment_id: SegmentId,
     station_idx: u16,
@@ -862,7 +862,7 @@ fn pull_mode_multi_segment_transfer() {
     }
 
     // Demander should have received items via pull (demander-initiated transfer)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
         "Demander should have received items via pull mode, got {}",
@@ -870,7 +870,7 @@ fn pull_mode_multi_segment_transfer() {
     );
 
     // Supplier should have fewer items
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     assert!(
         supplier_items < 50,
         "Supplier should have sent items, remaining: {}",
@@ -949,12 +949,12 @@ fn remove_segment_cleans_drone_network_no_item_creation() {
     }
     assert!(dispatched, "a pull flight should have dispatched");
     assert_eq!(
-        get_station_slot_items(&universe, demander_seg, 0, 0),
+        get_slot_items(&universe, demander_seg, 0, 0),
         0,
         "no delivery should have completed yet (pull is still Outbound)",
     );
     assert!(
-        get_station_slot_items(&universe, supplier_seg, 0, 0) > 0,
+        get_slot_items(&universe, supplier_seg, 0, 0) > 0,
         "supplier still stocked at removal, so its cache entry advertises supply",
     );
 
@@ -971,7 +971,7 @@ fn remove_segment_cleans_drone_network_no_item_creation() {
         spatial.tick(&mut universe);
     }
 
-    let demander_after = get_station_slot_items(&universe, demander_seg, 0, 0);
+    let demander_after = get_slot_items(&universe, demander_seg, 0, 0);
     assert_eq!(
         demander_after, 0,
         "after its only supplier's segment was removed, the demander must \
@@ -1026,14 +1026,14 @@ fn flight_timing_verification() {
     // Track exact tick of first delivery + tick when supplier fleet refills.
     let mut first_delivery_tick: Option<u32> = None;
     let mut fleet_refilled_tick: Option<u32> = None;
-    let initial_supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let initial_supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     let mut prev_demander_items = 0;
 
     // Run a full round-trip plus margin: 70 + scheduling overhead.
     for tick in 0..120 {
         spatial.tick(&mut universe);
 
-        let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+        let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
         if demander_items > prev_demander_items && first_delivery_tick.is_none() {
             first_delivery_tick = Some(tick);
         }
@@ -1075,7 +1075,7 @@ fn flight_timing_verification() {
 
     // And actual items must have been moved off the supplier — proves a real
     // round trip, not just dispatch + cancel.
-    let supplier_remaining = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_remaining = get_slot_items(&universe, seg_0_id, 0, 0);
     assert!(
         supplier_remaining < initial_supplier_items,
         "Supplier inventory must drop after delivery (had {initial_supplier_items}, \
@@ -1112,13 +1112,11 @@ fn bidirectional_transfers_between_segments() {
     // demander station for ITEM_B + the supplier's initial items, all in
     // one paired batch so the pending station ref resolves.
     let supplier_a_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        vec![SlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     );
-    let demander_b_config = StationConfig::new(
-        vec![StationSlotConfig::demand(ITEM_B, 100)],
-        SlotLimitConfigId(0),
-    );
+    let demander_b_config =
+        StationConfig::new(vec![SlotConfig::demand(ITEM_B, 100)], SlotLimitConfigId(0));
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier_a = batch.add_station(StationSpec {
         config: supplier_a_config,
@@ -1134,7 +1132,7 @@ fn bidirectional_transfers_between_segments() {
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending_supplier_a, StationSlotId(0), 30);
+    batch.slot_add_items(pending_supplier_a, SlotId(0), 30);
     spatial
         .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
         .expect("segment 0 present")
@@ -1167,13 +1165,11 @@ fn bidirectional_transfers_between_segments() {
     // Add supplier station for ITEM_B (push enabled) + demander station for
     // ITEM_A + the supplier's initial items, all in one paired batch.
     let supplier_b_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_B, 100, true)],
+        vec![SlotConfig::supply(ITEM_B, 100, true)],
         SlotLimitConfigId(0),
     );
-    let demander_a_config = StationConfig::new(
-        vec![StationSlotConfig::demand(ITEM_A, 100)],
-        SlotLimitConfigId(0),
-    );
+    let demander_a_config =
+        StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0));
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier_b = batch.add_station(StationSpec {
         config: supplier_b_config,
@@ -1189,7 +1185,7 @@ fn bidirectional_transfers_between_segments() {
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending_supplier_b, StationSlotId(0), 30);
+    batch.slot_add_items(pending_supplier_b, SlotId(0), 30);
     spatial
         .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
         .expect("segment 1 present")
@@ -1212,9 +1208,9 @@ fn bidirectional_transfers_between_segments() {
     }
 
     // Segment 0's demander for B should have received items from Segment 1's supplier
-    let seg0_demander_b_items = get_station_slot_items(&universe, seg_0_id, 1, 0);
+    let seg0_demander_b_items = get_slot_items(&universe, seg_0_id, 1, 0);
     // Segment 1's demander for A should have received items from Segment 0's supplier
-    let seg1_demander_a_items = get_station_slot_items(&universe, seg_1_id, 1, 0);
+    let seg1_demander_a_items = get_slot_items(&universe, seg_1_id, 1, 0);
 
     assert!(
         seg0_demander_b_items > 0,
@@ -1288,7 +1284,7 @@ fn distance_based_routing_across_segments() {
     }
 
     // Demander should have received items
-    let demander_items = get_station_slot_items(&universe, seg_2_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_2_id, 0, 0);
     assert!(
         demander_items > 0,
         "Demander should have received items, got {}",
@@ -1296,8 +1292,8 @@ fn distance_based_routing_across_segments() {
     );
 
     // The closer supplier (Segment 0) should have been used first
-    let close_supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
-    let far_supplier_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let close_supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
+    let far_supplier_items = get_slot_items(&universe, seg_1_id, 0, 0);
 
     // Close supplier should have fewer items (used more/first)
     // OR far supplier should still have all its items
@@ -1376,9 +1372,9 @@ fn multiple_drone_networks_isolation() {
     }
 
     // Network 0 demander should receive ITEM_A
-    let net0_demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let net0_demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     // Network 1 demander should receive ITEM_B
-    let net1_demander_items = get_station_slot_items(&universe, seg_3_id, 0, 0);
+    let net1_demander_items = get_slot_items(&universe, seg_3_id, 0, 0);
 
     assert!(
         net0_demander_items > 0,
@@ -1392,8 +1388,8 @@ fn multiple_drone_networks_isolation() {
     );
 
     // Verify suppliers were used
-    let net0_supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
-    let net1_supplier_items = get_station_slot_items(&universe, seg_2_id, 0, 0);
+    let net0_supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
+    let net1_supplier_items = get_slot_items(&universe, seg_2_id, 0, 0);
 
     assert!(
         net0_supplier_items < 30,
@@ -1463,7 +1459,7 @@ fn supplier_drains_through_drone_pipeline() {
         "Supplier should start with 2 drones"
     );
     assert_eq!(
-        get_station_slot_items(&universe, seg_0_id, 0, 0),
+        get_slot_items(&universe, seg_0_id, 0, 0),
         100,
         "Setup: supplier should hold 100 items"
     );
@@ -1475,7 +1471,7 @@ fn supplier_drains_through_drone_pipeline() {
     let mut prev_demander = 0u16;
     for tick in 0..600 {
         spatial.tick(&mut universe);
-        let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+        let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
         if demander_items > prev_demander && first_delivery_tick.is_none() {
             first_delivery_tick = Some(tick);
         }
@@ -1496,12 +1492,12 @@ fn supplier_drains_through_drone_pipeline() {
     // After 600 ticks, the supplier should have fully drained — proves the
     // pipeline cleared all 100 items, not just the first batch.
     assert_eq!(
-        get_station_slot_items(&universe, seg_0_id, 0, 0),
+        get_slot_items(&universe, seg_0_id, 0, 0),
         0,
         "Supplier should be drained after 600 ticks"
     );
     assert_eq!(
-        get_station_slot_items(&universe, seg_1_id, 0, 0),
+        get_slot_items(&universe, seg_1_id, 0, 0),
         100,
         "Demander should have received all 100 items"
     );
@@ -1545,7 +1541,7 @@ fn energy_depletion_mid_operation() {
     // Station with a limited linked energy buffer (+ initial items in the
     // same paired batch so the pending station ref resolves).
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        vec![SlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -1556,7 +1552,7 @@ fn energy_depletion_mid_operation() {
         local_drones: DroneModeConfig::new(5), // lots of drones
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending_supplier, StationSlotId(0), 100);
+    batch.slot_add_items(pending_supplier, SlotId(0), 100);
     spatial
         .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
         .expect("segment 0 present")
@@ -1589,10 +1585,10 @@ fn energy_depletion_mid_operation() {
     }
 
     // Demander should have received some items (energy allowed some trips)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
 
     // With limited energy, not all items should transfer
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
 
     // Some transfer should have occurred
     assert!(
@@ -1648,7 +1644,7 @@ fn demander_capacity_saturation() {
     }
 
     // Demander should have received some items
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
         "Demander should have received items, got {}",
@@ -1656,7 +1652,7 @@ fn demander_capacity_saturation() {
     );
 
     // With limited capacity and many ticks, transfers should have occurred
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     let items_transferred = 100 - supplier_items;
     assert!(
         items_transferred > 0,
@@ -1708,7 +1704,7 @@ fn min_batch_size_threshold() {
         .unwrap();
     let demander_config = StationConfig::new(
         vec![
-            StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(10), // min_batch = 10
+            SlotConfig::demand(ITEM_A, 100).with_min_batch_size(10), // min_batch = 10
         ],
         SlotLimitConfigId(0),
     );
@@ -1739,18 +1735,18 @@ fn min_batch_size_threshold() {
     }
 
     // No transfer should occur (below threshold)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
-    let _supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
+    let _supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
 
     // Note: The actual behavior depends on implementation
     // If min_batch enforces that supplier must have >= min_batch, no transfer
     // If not enforced on supplier side, some transfer may occur
 
     // Add more items to supplier and verify transfer starts
-    super::super::common::station_slot_add_items_via_queue(
+    super::super::common::slot_add_items_via_queue(
         &mut universe,
         StationRef::new(seg_0_id, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         20,
     );
 
@@ -1764,7 +1760,7 @@ fn min_batch_size_threshold() {
     }
 
     // Now transfer should occur
-    let demander_items_after = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items_after = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items_after > demander_items,
         "Transfer should occur after adding items above threshold: before={}, after={}",
@@ -1800,8 +1796,8 @@ fn multi_slot_station_transfers() {
         .unwrap();
     let multi_supply_config = StationConfig::new(
         vec![
-            StationSlotConfig::supply(ITEM_A, 100, true), // Slot 0: supply ITEM_A
-            StationSlotConfig::supply(ITEM_B, 100, true), // Slot 1: supply ITEM_B
+            SlotConfig::supply(ITEM_A, 100, true), // Slot 0: supply ITEM_A
+            SlotConfig::supply(ITEM_B, 100, true), // Slot 1: supply ITEM_B
         ],
         SlotLimitConfigId(0),
     );
@@ -1813,8 +1809,8 @@ fn multi_slot_station_transfers() {
         local_drones: DroneModeConfig::new(4),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending_supplier, StationSlotId(0), 30);
-    batch.station_slot_add_items(pending_supplier, StationSlotId(1), 30);
+    batch.slot_add_items(pending_supplier, SlotId(0), 30);
+    batch.slot_add_items(pending_supplier, SlotId(1), 30);
     spatial
         .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
         .expect("segment 0 present")
@@ -1843,8 +1839,8 @@ fn multi_slot_station_transfers() {
         .unwrap();
     let multi_demand_config = StationConfig::new(
         vec![
-            StationSlotConfig::demand(ITEM_A, 100), // Slot 0: demand ITEM_A
-            StationSlotConfig::demand(ITEM_B, 100), // Slot 1: demand ITEM_B
+            SlotConfig::demand(ITEM_A, 100), // Slot 0: demand ITEM_A
+            SlotConfig::demand(ITEM_B, 100), // Slot 1: demand ITEM_B
         ],
         SlotLimitConfigId(0),
     );
@@ -1875,8 +1871,8 @@ fn multi_slot_station_transfers() {
     }
 
     // Both slots should have received items
-    let demander_slot0_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
-    let demander_slot1_items = get_station_slot_items(&universe, seg_1_id, 0, 1);
+    let demander_slot0_items = get_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_slot1_items = get_slot_items(&universe, seg_1_id, 0, 1);
 
     assert!(
         demander_slot0_items > 0,
@@ -1890,8 +1886,8 @@ fn multi_slot_station_transfers() {
     );
 
     // Supplier slots should have fewer items
-    let supplier_slot0_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
-    let supplier_slot1_items = get_station_slot_items(&universe, seg_0_id, 0, 1);
+    let supplier_slot0_items = get_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_slot1_items = get_slot_items(&universe, seg_0_id, 0, 1);
 
     assert!(
         supplier_slot0_items < 30,
@@ -1976,10 +1972,10 @@ fn production_to_drone_to_consumption_chain() {
 
     // Now add items to supplier station (simulating belt transfer from storage)
     if storage_items > 0 {
-        super::super::common::station_slot_add_items_via_queue(
+        super::super::common::slot_add_items_via_queue(
             &mut universe,
             StationRef::new(seg_0_id, StationId::new(0)),
-            StationSlotId(0),
+            SlotId(0),
             storage_items.min(20) as u16,
         );
     }
@@ -1992,7 +1988,7 @@ fn production_to_drone_to_consumption_chain() {
     }
 
     // Demander should have received items that were produced by factories
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
         "Demander should have received factory-produced items, got {}",
@@ -2031,7 +2027,7 @@ fn constrained_buffer_charge_still_allows_transfers() {
         .add_segment(&mut universe, world, segment_0)
         .unwrap();
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        vec![SlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -2042,7 +2038,7 @@ fn constrained_buffer_charge_still_allows_transfers() {
         local_drones: DroneModeConfig::new(3),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending_supplier, StationSlotId(0), 50);
+    batch.slot_add_items(pending_supplier, SlotId(0), 50);
     spatial
         .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
         .expect("segment 0 present")
@@ -2076,7 +2072,7 @@ fn constrained_buffer_charge_still_allows_transfers() {
 
     // Even with the constrained backing, some transfers should occur
     // while the seeded charge lasts.
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
 
     assert!(
         demander_items > 0,
@@ -2123,7 +2119,7 @@ fn build_global_supplier_segment(
         .expect("global supplier segment add should succeed");
 
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(item_type, 100, true)],
+        vec![SlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -2135,7 +2131,7 @@ fn build_global_supplier_segment(
         global_drones: DroneModeConfig::new(drones.global_drones),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending_supplier, SlotId(0), initial_items);
     }
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -2184,7 +2180,7 @@ fn build_global_demander_segment(
         .expect("global demander segment add should succeed");
 
     let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(item_type, 100)],
+        vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -2261,7 +2257,7 @@ fn cross_global_position_transfer_requires_global_drones() {
     }
 
     // Items should have been transferred via global transport (cross-global-position)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
         "Cross-global-position transfer should work with global drones, got {}",
@@ -2269,7 +2265,7 @@ fn cross_global_position_transfer_requires_global_drones() {
     );
 
     // Supplier should have fewer items
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     assert!(
         supplier_items < 50,
         "Supplier should have sent items via global transport, remaining: {}",
@@ -2326,7 +2322,7 @@ fn cross_global_position_transfer_fails_without_global_drones() {
     }
 
     // No transfer should occur (local drones can't cross global positions)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert_eq!(
         demander_items, 0,
         "Cross-global-position transfer should fail without global drones, got {}",
@@ -2334,7 +2330,7 @@ fn cross_global_position_transfer_fails_without_global_drones() {
     );
 
     // Supplier should still have all items
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     assert_eq!(
         supplier_items, 50,
         "Supplier should retain all items (no valid transport), remaining: {}",
@@ -2394,7 +2390,7 @@ fn same_global_position_prefers_local_over_global() {
     }
 
     // Items should have been transferred
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
         "Same-global-position transfer should work with local drones, got {}",
@@ -2451,7 +2447,7 @@ fn no_global_fallback_for_local_trips() {
         .add_segment(&mut universe, world, segment_0)
         .unwrap();
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        vec![SlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -2462,7 +2458,7 @@ fn no_global_fallback_for_local_trips() {
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::new(2),
     });
-    batch.station_slot_add_items(pending_supplier, StationSlotId(0), 50);
+    batch.slot_add_items(pending_supplier, SlotId(0), 50);
     spatial
         .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
         .expect("segment 0 present")
@@ -2491,10 +2487,8 @@ fn no_global_fallback_for_local_trips() {
     let seg_1_id = spatial
         .add_segment(&mut universe, world, segment_1)
         .unwrap();
-    let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(ITEM_A, 100)],
-        SlotLimitConfigId(0),
-    );
+    let demander_config =
+        StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0));
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: demander_config,
@@ -2522,7 +2516,7 @@ fn no_global_fallback_for_local_trips() {
     }
 
     // No transfer: local is too expensive, and local trips don't fall back to global
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert_eq!(
         demander_items, 0,
         "Local trips should not fall back to global transport, got {}",
@@ -2595,9 +2589,9 @@ fn mixed_fleet_cross_and_same_global_position() {
     }
 
     // Get final item counts
-    let same_dim_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
-    let cross_dim_items = get_station_slot_items(&universe, seg_2_id, 0, 0);
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let same_dim_items = get_slot_items(&universe, seg_1_id, 0, 0);
+    let cross_dim_items = get_slot_items(&universe, seg_2_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     let total_received = same_dim_items + cross_dim_items;
     let total_sent = 100 - supplier_items;
 
@@ -2677,7 +2671,7 @@ fn global_fixed_travel_time() {
         let mut prev = 0u16;
         for tick in 0..120 {
             spatial.tick(&mut universe);
-            let now = get_station_slot_items(&universe, seg_1_id, 0, 0);
+            let now = get_slot_items(&universe, seg_1_id, 0, 0);
             if now > prev {
                 return Some(tick);
             }
@@ -2791,7 +2785,7 @@ fn global_drone_returns_to_global_pool() {
     }
 
     // Items should have transferred
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(demander_items > 0, "Transfer should have occurred");
 
     // Global drone should be back in the global pool
@@ -2856,7 +2850,7 @@ fn build_global_push_supplier_segment(
 
     // Push-enabled supplier with global drones
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(item_type, 100, true)],
+        vec![SlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     ); // push_enabled
     let mut batch = SegmentMutationBatch::new();
@@ -2868,7 +2862,7 @@ fn build_global_push_supplier_segment(
         global_drones: DroneModeConfig::new(drones.global_drones),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending_supplier, SlotId(0), initial_items);
     }
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -2919,7 +2913,7 @@ fn build_no_drone_demander_segment(
     // flight owner, so it needs no linked power buffer (#191): the PUSH
     // supplier pays the trip energy.
     let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(item_type, 100)],
+        vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -2980,7 +2974,7 @@ fn cross_global_position_push_with_global_drones() {
     }
 
     // Demander should have received items via cross-global-position PUSH
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
         "Cross-global-position PUSH should deliver items via global transport, got {}",
@@ -2988,7 +2982,7 @@ fn cross_global_position_push_with_global_drones() {
     );
 
     // Supplier should have sent items
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     assert!(
         supplier_items < 50,
         "Supplier should have sent items via cross-global-position PUSH, remaining: {}",
@@ -3037,7 +3031,7 @@ fn cross_global_position_push_fails_without_global_drones() {
     }
 
     // No transfer should occur (local drones can't cross global positions)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let demander_items = get_slot_items(&universe, seg_1_id, 0, 0);
     assert_eq!(
         demander_items, 0,
         "Cross-global-position PUSH should fail without global drones, got {}",
@@ -3045,7 +3039,7 @@ fn cross_global_position_push_fails_without_global_drones() {
     );
 
     // Supplier should still have all items
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let supplier_items = get_slot_items(&universe, seg_0_id, 0, 0);
     assert_eq!(
         supplier_items, 50,
         "Supplier should retain all items (no valid transport), remaining: {}",
@@ -3124,7 +3118,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM_A, SLOT_CAPACITY)],
+            vec![SlotConfig::demand(ITEM_A, SLOT_CAPACITY)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(50, 0),
@@ -3134,7 +3128,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
     });
     batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM_B, SLOT_CAPACITY)],
+            vec![SlotConfig::demand(ITEM_B, SLOT_CAPACITY)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(50, 100),
@@ -3183,8 +3177,8 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
     }
 
     // Both demand stations must have received items from their respective networks.
-    let items_a = get_station_slot_items(&universe, seg_2_id, 0, 0);
-    let items_b = get_station_slot_items(&universe, seg_2_id, 1, 0);
+    let items_a = get_slot_items(&universe, seg_2_id, 0, 0);
+    let items_b = get_slot_items(&universe, seg_2_id, 1, 0);
 
     assert!(
         items_a > 0,
@@ -3196,8 +3190,8 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
     );
 
     // Suppliers must have dispatched items (not stuck due to cross-network confusion).
-    let remaining_a = get_station_slot_items(&universe, seg_0_id, 0, 0);
-    let remaining_b = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let remaining_a = get_slot_items(&universe, seg_0_id, 0, 0);
+    let remaining_b = get_slot_items(&universe, seg_1_id, 0, 0);
 
     assert!(
         remaining_a < INITIAL_ITEMS,
@@ -3368,7 +3362,7 @@ fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
     //    The equality assert catches this race in release builds; the Q0
     //    debug_assert! catches it in debug builds. Bidirectional
     //    regression gate.
-    let supplier_remaining = get_station_slot_items(&universe, supplier_seg, 0, 0);
+    let supplier_remaining = get_slot_items(&universe, supplier_seg, 0, 0);
     let supplier_sent: u32 =
         (initial_supplier_items as u32).saturating_sub(supplier_remaining as u32);
     assert!(

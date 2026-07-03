@@ -1256,7 +1256,7 @@ pub fn validate_compilation_eligibility(
     //        factory (under-determined recipe-quantity attribution);
     //      - multiple external storage edges feeding the same factory slot
     //        (ambiguous storage→recipe-item mapping).
-    //    `StationSlot` edges are treated as internal here: compiled mode does
+    //    `Port` edges are treated as internal here: compiled mode does
     //    not yet drain/fill drone station slots, so a station-fed executed
     //    factory must be all-internal on that side or the segment is rejected.
     let (io_errors, external_outputs, external_inputs) =

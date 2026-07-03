@@ -6,7 +6,7 @@
 //! `crates/factory-drone/tests/drone/station_mutation.rs` cover the
 //! pub `SpatialSim::apply_station_drone_count_change` seam directly.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
@@ -62,7 +62,7 @@ fn setup_world() -> (
 fn supply_station_spec() -> StationSpec {
     StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+            vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(0, 0),
@@ -489,7 +489,7 @@ fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
 fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
     use factory_core::drone::DroneError;
     use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-    use factory_types::{PortId, RequestId, StationGeneration, StationSlotId};
+    use factory_types::{PortId, RequestId, SlotId, StationGeneration};
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -504,7 +504,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
         let mut s = arc.lock().expect("spatial lock");
         let owner = PortId {
             station: StationId::new(0),
-            slot: StationSlotId(0),
+            slot: SlotId(0),
         };
         s.enqueue_scheduler_event(
             10,
@@ -569,7 +569,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
 fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor() {
     use factory_core::drone::DroneError;
     use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-    use factory_types::{PortId, RequestId, StationGeneration, StationSlotId};
+    use factory_types::{PortId, RequestId, SlotId, StationGeneration};
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -588,7 +588,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
                 kind: SchedulerEventKind::Dispatch {
                     owner: PortId {
                         station: StationId::new(0),
-                        slot: StationSlotId(0),
+                        slot: SlotId(0),
                     },
                     station_generation: StationGeneration::ZERO,
                     mode: TransportMode::Local,

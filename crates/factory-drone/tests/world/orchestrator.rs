@@ -9,7 +9,7 @@
 //! - Drone logistics
 
 use super::super::common::{add_linked_power_buffer, run_checked, run_checked_multi};
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
@@ -17,8 +17,8 @@ use factory_core::world::mutation::{FactorySpec, SegmentMutationBatch, StationSp
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId,
-    SlotLimitConfigId, StationSlotId, TICK_NEVER,
+    DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId, SlotId,
+    SlotLimitConfigId, TICK_NEVER,
 };
 
 // =========================================================================
@@ -844,7 +844,7 @@ fn drone_logistics_end_to_end() {
 
     // Create supplier station at origin with items (using segment-local API)
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(1, 100, false)],
+        vec![SlotConfig::supply(1, 100, false)],
         SlotLimitConfigId(0),
     );
     let supplier_global_id = {
@@ -877,18 +877,16 @@ fn drone_logistics_end_to_end() {
     );
 
     // Add items to supplier
-    super::super::common::station_slot_add_items_via_queue(
+    super::super::common::slot_add_items_via_queue(
         &mut universe,
         supplier_global_id,
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
     // Create demander station at (30, 40) - distance 50
-    let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(1, 100)],
-        SlotLimitConfigId(0),
-    );
+    let demander_config =
+        StationConfig::new(vec![SlotConfig::demand(1, 100)], SlotLimitConfigId(0));
     let demander_global_id = {
         let mut batch = SegmentMutationBatch::new();
         let pending = batch.add_station(StationSpec {
@@ -1009,7 +1007,7 @@ fn segment_local_capacity_broadcasting() {
     // Add a supplier station to segment 0 using segment-local API
     let item_type = 42;
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(item_type, 100, false)],
+        vec![SlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     );
 
@@ -1035,10 +1033,10 @@ fn segment_local_capacity_broadcasting() {
     };
 
     // Add some items to the supplier slot
-    super::super::common::station_slot_add_items_via_queue(
+    super::super::common::slot_add_items_via_queue(
         &mut universe,
         supplier_global_id,
-        StationSlotId(0),
+        SlotId(0),
         50,
     );
 
@@ -1051,7 +1049,7 @@ fn segment_local_capacity_broadcasting() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::demand(item_type + 1, 50)],
+                vec![SlotConfig::demand(item_type + 1, 50)],
                 SlotLimitConfigId(0),
             ),
             coordinates: GlobalPosition::at_origin(50, 50),
@@ -1123,7 +1121,7 @@ fn segment_local_capacity_broadcasting() {
         candidate.station.local, supplier_global_id.local,
         "Should find the correct supplier"
     );
-    assert_eq!(candidate.slot, StationSlotId(0));
+    assert_eq!(candidate.slot, SlotId(0));
     assert_eq!(
         candidate.available, 50,
         "Cached capacity should match supplier items"
@@ -1492,7 +1490,7 @@ fn setup_supplier_demander() -> (
     let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(1, 100, false)],
+        vec![SlotConfig::supply(1, 100, false)],
         SlotLimitConfigId(0),
     );
     let supplier_ref = {
@@ -1514,12 +1512,7 @@ fn setup_supplier_demander() -> (
             local,
         }
     };
-    super::super::common::station_slot_add_items_via_queue(
-        &mut universe,
-        supplier_ref,
-        StationSlotId(0),
-        50,
-    );
+    super::super::common::slot_add_items_via_queue(&mut universe, supplier_ref, SlotId(0), 50);
     // #191: charged trip-energy buffers for both stations (distance-50
     // round trips cost 200; the removal-regression tests need a flight
     // to actually dispatch).
@@ -1532,10 +1525,8 @@ fn setup_supplier_demander() -> (
         1000,
     );
 
-    let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(1, 100)],
-        SlotLimitConfigId(0),
-    );
+    let demander_config =
+        StationConfig::new(vec![SlotConfig::demand(1, 100)], SlotLimitConfigId(0));
     let demander_ref = {
         let mut batch = SegmentMutationBatch::new();
         let pending = batch.add_station(StationSpec {
@@ -1858,7 +1849,7 @@ fn demand_for_segment(
             segment,
             local: factory_types::StationId::new(0),
         },
-        demander_slot: StationSlotId(0),
+        demander_slot: SlotId(0),
         item_type: 42,
         quantity: 10,
         min_batch: 1,

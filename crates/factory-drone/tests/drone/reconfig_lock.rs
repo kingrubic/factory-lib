@@ -16,8 +16,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    ItemType, Power, ScheduledMutationHandle, SegmentId, StationId, StationRef, StationSlotId,
-    Ticks,
+    ItemType, Power, ScheduledMutationHandle, SegmentId, SlotId, StationId, StationRef, Ticks,
 };
 
 use super::super::common::{
@@ -95,12 +94,7 @@ fn reconfig_lock_lazy_pruned_after_apply_window() {
     spatial.tick(&mut universe);
 
     let a = universe.current_tick() + 3;
-    spatial.install_reconfig_lock(
-        supplier_ref(),
-        StationSlotId(0),
-        ScheduledMutationHandle(7),
-        a,
-    );
+    spatial.install_reconfig_lock(supplier_ref(), SlotId(0), ScheduledMutationHandle(7), a);
     assert_eq!(spatial.reconfig_lock_count(), 1);
 
     // Tick to A: the hand-off at that tick computes enqueue_tick = A + 1 > A
@@ -124,18 +118,8 @@ fn reconfig_lock_removed_by_handle_only() {
     let a = universe.current_tick() + 100; // far future — not pruned in this test
 
     // Two overlapping reconfigs on the SAME slot (legal, handle-scoped).
-    spatial.install_reconfig_lock(
-        supplier_ref(),
-        StationSlotId(0),
-        ScheduledMutationHandle(1),
-        a,
-    );
-    spatial.install_reconfig_lock(
-        supplier_ref(),
-        StationSlotId(0),
-        ScheduledMutationHandle(2),
-        a,
-    );
+    spatial.install_reconfig_lock(supplier_ref(), SlotId(0), ScheduledMutationHandle(1), a);
+    spatial.install_reconfig_lock(supplier_ref(), SlotId(0), ScheduledMutationHandle(2), a);
     assert_eq!(spatial.reconfig_lock_count(), 2);
 
     spatial.remove_reconfig_locks_for_handle(ScheduledMutationHandle(1));
@@ -156,12 +140,7 @@ fn reconfig_lock_removed_by_handle_only() {
 fn reconfig_lock_cleared_on_station_removal() {
     let (mut universe, mut spatial) = build_pull_pair(1, 1000, 8);
     let a = universe.current_tick() + 100;
-    spatial.install_reconfig_lock(
-        supplier_ref(),
-        StationSlotId(0),
-        ScheduledMutationHandle(1),
-        a,
-    );
+    spatial.install_reconfig_lock(supplier_ref(), SlotId(0), ScheduledMutationHandle(1), a);
     assert_eq!(spatial.reconfig_lock_count(), 1);
 
     let mut batch = SegmentMutationBatch::new();

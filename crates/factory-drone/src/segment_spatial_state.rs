@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 
 use factory_core::power::PowerBufferArrays;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, RequestId, SegmentId, StationGeneration, StationId, StationRef,
-    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
+    CompactEnergy, DroneNetworkId, RequestId, SegmentId, SlotId, StationGeneration, StationId,
+    StationRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -1186,7 +1186,7 @@ fn broadcast_station_capacity(
             continue;
         }
 
-        let slot_id = StationSlotId(slot_idx as u32);
+        let slot_id = SlotId(slot_idx as u32);
         let available = slots.available_to_supply_unchecked(slot_idx);
 
         let update = CapacityUpdate {
@@ -1212,7 +1212,7 @@ fn broadcast_station_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::drone::config::{StationConfig, StationSlotConfig};
+    use factory_core::drone::config::{SlotConfig, StationConfig};
     use factory_core::power::PowerBufferArrays;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{DroneNetworkId, SegmentId, SlotLimitConfigId, StationId};
@@ -1242,7 +1242,7 @@ mod tests {
         let mut power_buffer_arrays = PowerBufferArrays::new();
 
         let mut slot_config =
-            StationSlotConfig::demand(42, demand_capacity).with_min_batch_size(min_batch_size);
+            SlotConfig::demand(42, demand_capacity).with_min_batch_size(min_batch_size);
         if max_batch_size > 0 {
             slot_config = slot_config.with_max_batch_size(max_batch_size);
         }
@@ -1282,7 +1282,7 @@ mod tests {
         };
         let update = crate::messages::CapacityUpdate {
             supplier,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 42,
             available: 200,
             network_id: DroneNetworkId(0),
@@ -1547,8 +1547,8 @@ mod tests {
 
         let config = StationConfig::new(
             vec![
-                StationSlotConfig::supply(42, 1000, false),
-                StationSlotConfig::supply(43, 1000, false),
+                SlotConfig::supply(42, 1000, false),
+                SlotConfig::supply(43, 1000, false),
             ],
             SlotLimitConfigId(0),
         );
@@ -1572,10 +1572,8 @@ mod tests {
             .set_power_source(station_id, Some((buffer, generation)));
 
         // Seed both supply slots so `available_to_supply` is positive.
-        port.station_arrays
-            .add_items(station_id, StationSlotId(0), 800);
-        port.station_arrays
-            .add_items(station_id, StationSlotId(1), 600);
+        port.station_arrays.add_items(station_id, SlotId(0), 800);
+        port.station_arrays.add_items(station_id, SlotId(1), 600);
 
         (port, spatial, power_buffer_arrays, station_id)
     }

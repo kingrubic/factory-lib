@@ -4896,12 +4896,12 @@ mod overlay_abort {
     use super::*;
     use factory_client::FactoryBufferPort;
     use factory_client::overlay::OpPrediction;
-    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::drone::{SlotConfig, StationConfig};
     use factory_core::logistics::Stack;
     use factory_core::world::mutation::StationSpec;
     use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{DroneNetworkId, FactoryId, ItemType, StationId, StationSlotId, WorldId};
+    use factory_types::{DroneNetworkId, FactoryId, ItemType, SlotId, StationId, WorldId};
 
     const ITEM_X: ItemType = 7;
     const WORLD: WorldId = WorldId(0);
@@ -5037,10 +5037,7 @@ mod overlay_abort {
             client.spatial_mut().seed_segment_spatial(segment_id);
             let mut station_batch = SegmentMutationBatch::new();
             station_batch.add_station(StationSpec {
-                config: StationConfig::new(
-                    vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
-                    cfg,
-                ),
+                config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: client_drone_net,
                 local_drones: DroneModeConfig::new(2),
@@ -5080,10 +5077,7 @@ mod overlay_abort {
     ) {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
-            config: StationConfig::new(
-                vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
-                cfg,
-            ),
+            config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(2),
@@ -5179,24 +5173,24 @@ mod overlay_abort {
             .collect()
     }
 
-    /// `station_slot_add_items` round-trip: predicted new count matches
+    /// `slot_add_items` round-trip: predicted new count matches
     /// authoritative; overlay drops; no mismatch.
     #[test]
-    fn station_slot_add_items_round_trip() {
+    fn slot_add_items_round_trip() {
         let mut h = build_harness_with_station(1);
         observe_station(&mut h, 0);
 
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 25,
             },
         );
         match &predictions[0] {
-            Some(OpPrediction::StationSlotAddItems(new_count)) => assert_eq!(*new_count, 25),
+            Some(OpPrediction::SlotAddItems(new_count)) => assert_eq!(*new_count, 25),
             other => panic!("expected Predicted(25), got {other:?}"),
         }
         // min_apply_latency floor is 3: op submitted at tick 0 applies on the
@@ -5217,24 +5211,24 @@ mod overlay_abort {
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
 
-    /// `station_slot_remove_items` round-trip on an empty slot:
+    /// `slot_remove_items` round-trip on an empty slot:
     /// predicted 0 (clamped), authoritative 0, no mismatch.
     #[test]
-    fn station_slot_remove_items_empty_round_trip() {
+    fn slot_remove_items_empty_round_trip() {
         let mut h = build_harness_with_station(1);
         observe_station(&mut h, 0);
 
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotRemoveItems {
+            SegmentOp::SlotRemoveItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 5,
             },
         );
         match &predictions[0] {
-            Some(OpPrediction::StationSlotRemoveItems(removed)) => assert_eq!(*removed, 0),
+            Some(OpPrediction::SlotRemoveItems(removed)) => assert_eq!(*removed, 0),
             other => panic!("expected Predicted(0), got {other:?}"),
         }
         let all = tick_and_collect_all(&mut h);
@@ -5266,14 +5260,14 @@ mod overlay_abort {
             .request_segment(
                 segment,
                 vec![
-                    SegmentOp::StationSlotAddItems {
+                    SegmentOp::SlotAddItems {
                         station: station_ref_external(),
-                        slot: StationSlotId(0),
+                        slot: SlotId(0),
                         quantity: 30,
                     },
-                    SegmentOp::StationSlotRemoveItems {
+                    SegmentOp::SlotRemoveItems {
                         station: station_ref_external(),
-                        slot: StationSlotId(0),
+                        slot: SlotId(0),
                         quantity: 12,
                     },
                 ],
@@ -5281,13 +5275,13 @@ mod overlay_abort {
             .unwrap();
 
         match &ack.predictions[0] {
-            Some(OpPrediction::StationSlotAddItems(c)) => {
+            Some(OpPrediction::SlotAddItems(c)) => {
                 assert_eq!(*c, 30);
             }
             other => panic!("expected Predicted(30), got {other:?}"),
         }
         match &ack.predictions[1] {
-            Some(OpPrediction::StationSlotRemoveItems(removed)) => assert_eq!(*removed, 12),
+            Some(OpPrediction::SlotRemoveItems(removed)) => assert_eq!(*removed, 12),
             other => panic!("expected Predicted(12), got {other:?}"),
         }
 
@@ -5319,7 +5313,7 @@ mod overlay_abort {
     }
 
     /// In-batch mixed-kind across all three bins: storage_item_ops
-    /// (kind=0), factory_buffer_item_ops (kind=1), station_slot_item_ops
+    /// (kind=0), factory_buffer_item_ops (kind=1), slot_item_ops
     /// (kind=2). Disjoint domains; each prediction must independently
     /// match its bin's apply.
     #[test]
@@ -5351,10 +5345,10 @@ mod overlay_abort {
                         port: FactoryBufferPort::Input(0),
                         stack: Stack::new(ITEM_X, 4),
                     },
-                    // Bin 2: station_slot_item_ops.
-                    SegmentOp::StationSlotAddItems {
+                    // Bin 2: slot_item_ops.
+                    SegmentOp::SlotAddItems {
                         station: station_ref_external(),
-                        slot: StationSlotId(0),
+                        slot: SlotId(0),
                         quantity: 7,
                     },
                 ],
@@ -5371,7 +5365,7 @@ mod overlay_abort {
         ));
         assert!(matches!(
             &ack.predictions[2],
-            Some(OpPrediction::StationSlotAddItems(7)),
+            Some(OpPrediction::SlotAddItems(7)),
         ));
 
         for output in ack.outputs {
@@ -5406,9 +5400,9 @@ mod overlay_abort {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 7,
             },
         );
@@ -5453,9 +5447,9 @@ mod overlay_abort {
         let (request_id, predictions) = submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 7,
             },
         );
@@ -5510,9 +5504,9 @@ mod overlay_abort {
         submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 1,
             },
         );
@@ -5525,24 +5519,24 @@ mod overlay_abort {
         let (_, p_a) = submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotRemoveItems {
+            SegmentOp::SlotRemoveItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 1,
             },
         );
         let (_, p_b) = submit_one_op(
             &mut h,
             1,
-            SegmentOp::StationSlotRemoveItems {
+            SegmentOp::SlotRemoveItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 1,
             },
         );
         for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
             match pred {
-                Some(OpPrediction::StationSlotRemoveItems(removed)) => {
+                Some(OpPrediction::SlotRemoveItems(removed)) => {
                     assert_eq!(*removed, 1, "client {label} predicts removing 1");
                 }
                 other => panic!("client {label}: expected Predicted(1), got {other:?}"),
@@ -5593,9 +5587,9 @@ mod overlay_abort {
         submit_one_op(
             &mut h,
             0,
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 8,
             },
         );
@@ -5621,9 +5615,9 @@ mod overlay_abort {
         submit_one_op(
             &mut h,
             1,
-            SegmentOp::StationSlotRemoveItems {
+            SegmentOp::SlotRemoveItems {
                 station: station_ref_external(),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 quantity: 2,
             },
         );
@@ -6206,7 +6200,7 @@ mod subscribe_protocol_tests {
 #[cfg(test)]
 mod world_removal_cascade_wire_routing {
     use super::*;
-    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::drone::{SlotConfig, StationConfig};
     use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
     use factory_core::utils::builders::FactoryBuilder;
@@ -6221,8 +6215,8 @@ mod world_removal_cascade_wire_routing {
     use factory_spatial::{GlobalPosition, WorldCoords};
     use factory_types::{
         BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,
-        ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId, StationId,
-        StationSlotId, StorageId, Ticks, TransportMode,
+        ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SlotId, SlotLimitConfigId, StationId,
+        StorageId, Ticks, TransportMode,
     };
 
     pub(super) const ITEM_X: ItemType = 1;
@@ -6335,7 +6329,7 @@ mod world_removal_cascade_wire_routing {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
+                vec![SlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
                 SlotLimitConfigId(0),
             ),
             coordinates: coords,
@@ -6372,9 +6366,9 @@ mod world_removal_cascade_wire_routing {
         // paired path too (it handles non-station batches as a plain
         // core commit, no spatial mirror).
         let mut batch = SegmentMutationBatch::new();
-        batch.station_slot_add_items(
+        batch.slot_add_items(
             factory_core::world::StationIdRef::existing(station_local, StationGeneration::ZERO),
-            StationSlotId(0),
+            SlotId(0),
             SUPPLIER_INITIAL_ITEMS,
         );
         spatial
@@ -6394,10 +6388,7 @@ mod world_removal_cascade_wire_routing {
     ) {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
-            config: StationConfig::new(
-                vec![StationSlotConfig::demand(ITEM_X, 100)],
-                SlotLimitConfigId(0),
-            ),
+            config: StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0)),
             coordinates: coords,
             network_id: drone_network,
             local_drones: DroneModeConfig::default(),
@@ -6647,7 +6638,7 @@ mod scheduler_pipeline_wire_lockstep {
         build_push_supplier_segment, build_two_world_drone_server,
     };
     use super::*;
-    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::drone::{SlotConfig, StationConfig};
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
     use factory_core::world::StationIdRef;
@@ -6656,7 +6647,7 @@ mod scheduler_pipeline_wire_lockstep {
     use factory_drone_protocol::SpatialTick;
     use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
     use factory_types::{
-        DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationSlotId, Ticks, WorldId,
+        DroneNetworkId, SegmentId, SlotId, SlotLimitConfigId, StationId, Ticks, WorldId,
     };
 
     /// Wire-delivery counters for the non-vacuity asserts.
@@ -6934,7 +6925,7 @@ mod scheduler_pipeline_wire_lockstep {
                         // reused slot picks up generation 1.
                         spec: StationSpec {
                             config: StationConfig::new(
-                                vec![StationSlotConfig::demand(ITEM_X, 100)],
+                                vec![SlotConfig::demand(ITEM_X, 100)],
                                 SlotLimitConfigId(0),
                             ),
                             coordinates: GlobalPosition::at_origin(80, 0),
@@ -6952,9 +6943,9 @@ mod scheduler_pipeline_wire_lockstep {
                 let restock = SegmentMutationRequest {
                     request_id: 102,
                     segment_id: sup_seg,
-                    operations: vec![SegmentOp::StationSlotAddItems {
+                    operations: vec![SegmentOp::SlotAddItems {
                         station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
-                        slot: StationSlotId(0),
+                        slot: SlotId(0),
                         quantity: 100,
                     }],
                 };
@@ -7073,7 +7064,7 @@ mod scheduler_pipeline_wire_lockstep {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(
-                vec![StationSlotConfig::supply(ITEM_X, 100, false)], // push_enabled=false
+                vec![SlotConfig::supply(ITEM_X, 100, false)], // push_enabled=false
                 SlotLimitConfigId(0),
             ),
             coordinates: coords,
@@ -7089,9 +7080,9 @@ mod scheduler_pipeline_wire_lockstep {
         let station_local = result.added_stations[0].as_ref().unwrap().0;
 
         let mut batch = SegmentMutationBatch::new();
-        batch.station_slot_add_items(
+        batch.slot_add_items(
             StationIdRef::existing(station_local, StationGeneration::ZERO),
-            StationSlotId(0),
+            SlotId(0),
             SUPPLIER_INITIAL_ITEMS,
         );
         spatial
@@ -7115,10 +7106,7 @@ mod scheduler_pipeline_wire_lockstep {
     ) {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
-            config: StationConfig::new(
-                vec![StationSlotConfig::demand(ITEM_X, 100)],
-                SlotLimitConfigId(0),
-            ),
+            config: StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0)),
             coordinates: coords,
             network_id: drone_network,
             // N drones — the demander OWNS the drones ⇒ PULL owner.
@@ -10961,10 +10949,8 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
         let pending = batch.add_station(factory_core::world::mutation::StationSpec {
             config: factory_core::drone::StationConfig::new(
                 vec![
-                    factory_core::drone::StationSlotConfig::demand(IRON, 200)
-                        .with_min_batch_size(200),
-                    factory_core::drone::StationSlotConfig::demand(COPPER, 200)
-                        .with_min_batch_size(200),
+                    factory_core::drone::SlotConfig::demand(IRON, 200).with_min_batch_size(200),
+                    factory_core::drone::SlotConfig::demand(COPPER, 200).with_min_batch_size(200),
                 ],
                 SlotLimitConfigId(0),
             ),
@@ -10973,8 +10959,8 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
             local_drones: factory_spatial::DroneModeConfig::default(),
             global_drones: factory_spatial::DroneModeConfig::default(),
         });
-        batch.station_slot_add_items(pending, factory_types::StationSlotId(0), 20);
-        batch.station_slot_add_items(pending, factory_types::StationSlotId(1), 20);
+        batch.slot_add_items(pending, factory_types::SlotId(0), 20);
+        batch.slot_add_items(pending, factory_types::SlotId(1), 20);
         let result = s
             .commit_segment_batch_paired(u, segment_id, batch)
             .unwrap()
@@ -11045,12 +11031,12 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
         .schedule_server_mutation(
             world,
             segment_id,
-            vec![SegmentOp::SetStationSlotItemType {
+            vec![SegmentOp::SetSlotItemType {
                 station: factory_core::world::StationIdRef::existing(
                     station.local,
                     factory_types::StationGeneration::ZERO,
                 ),
-                slot: factory_types::StationSlotId(0),
+                slot: factory_types::SlotId(0),
                 item_type: Some(BOGUS),
             }],
             0,
@@ -11152,12 +11138,12 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
         .schedule_server_mutation(
             world,
             segment_id,
-            vec![SegmentOp::SetStationSlotItemType {
+            vec![SegmentOp::SetSlotItemType {
                 station: factory_core::world::StationIdRef::existing(
                     station.local,
                     factory_types::StationGeneration::ZERO,
                 ),
-                slot: factory_types::StationSlotId(0),
+                slot: factory_types::SlotId(0),
                 item_type: Some(IRON),
             }],
             0,

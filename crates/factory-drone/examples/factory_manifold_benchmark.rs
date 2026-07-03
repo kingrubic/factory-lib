@@ -53,7 +53,7 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack, StackSizeConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
@@ -66,8 +66,8 @@ use factory_core::world::mutation::{
 use factory_drone::{SpatialSim, TransportCostConfig};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId,
-    StationId, StationSlotId, StorageId, StorageRef,
+    BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotId,
+    SlotLimitConfigId, StationId, StorageId, StorageRef,
 };
 
 // =============================================================================
@@ -351,7 +351,7 @@ fn add_supply_station(
     let mut batch = SegmentMutationBatch::new();
     let station = batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(item, STATION_CAPACITY, true)],
+            vec![SlotConfig::supply(item, STATION_CAPACITY, true)],
             SlotLimitConfigId(0),
         ),
         coordinates: coords,
@@ -361,7 +361,7 @@ fn add_supply_station(
     });
     batch.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::storage(collection_storage_id),
-        to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+        to: BeltEndpointRef::pending_port(station, SlotId(0)),
         belt_length: SUPPLY_BELT_LEN,
         belt_speed: BELT_SPEED,
     });
@@ -395,7 +395,7 @@ fn add_demand_station(
     let mut batch = SegmentMutationBatch::new();
     let station = batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::demand(item, STATION_CAPACITY)],
+            vec![SlotConfig::demand(item, STATION_CAPACITY)],
             SlotLimitConfigId(0),
         ),
         coordinates: coords,
@@ -404,7 +404,7 @@ fn add_demand_station(
         global_drones: DroneModeConfig::default(),
     });
     batch.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+        from: BeltEndpointRef::pending_port(station, SlotId(0)),
         to: BeltEndpointRef::storage(demand_storage_id),
         belt_length: SUPPLY_BELT_LEN,
         belt_speed: BELT_SPEED,
@@ -429,14 +429,14 @@ fn seed_supply_station(
     station_local: StationId,
     count: u16,
 ) {
-    // PR6 dropped the immediate Universe::station_slot_add_items shim;
+    // PR6 dropped the immediate Universe::slot_add_items shim;
     // build a queued batch with the new SegmentMutationBatch builder.
     let mut batch = SegmentMutationBatch::new();
-    batch.station_slot_add_items(station_local, StationSlotId(0), count);
+    batch.slot_add_items(station_local, SlotId(0), count);
     universe
         .commit_segment_batch(seg_id, batch)
         .expect("segment exists")
-        .expect("station_slot_add_items should succeed");
+        .expect("slot_add_items should succeed");
 }
 
 /// Pre-seeds a demand storage with items to bootstrap production without waiting for drones.

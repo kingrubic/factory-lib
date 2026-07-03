@@ -20,7 +20,7 @@
 //! tests completing under `--features sanity-check` without panicking is
 //! itself the proof the skip is clean.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
@@ -28,8 +28,8 @@ use factory_core::world::{StationSpec, Universe};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim, WithdrawBounceSweep};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotLimitConfigId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
+    SlotLimitConfigId, StationId, StationRef, Ticks, TransportMode,
 };
 
 /// Reads a station's scheduled `wake_at_tick` off the spatial station index
@@ -82,7 +82,7 @@ fn build_demander_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
+            vec![SlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(10, 0),
@@ -121,7 +121,7 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
     // owner-absent scenario.
     let pending = batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::supply(ITEM, 200, false)],
+            vec![SlotConfig::supply(ITEM, 200, false)],
             SlotLimitConfigId(0),
         ),
         coordinates: GlobalPosition::at_origin(10, 0),
@@ -129,7 +129,7 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
         local_drones: DroneModeConfig::new(0),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending, StationSlotId(0), 200);
+    batch.slot_add_items(pending, SlotId(0), 200);
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -170,8 +170,8 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
         transport_mode: TransportMode::Local,
         item_type: ITEM,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(10, 0),
         energy_cost: 100,
@@ -240,8 +240,8 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         transport_mode: TransportMode::Local,
         item_type: ITEM,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(10, 0),
         energy_cost: 100,
@@ -299,8 +299,8 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         transport_mode: TransportMode::Local,
         item_type: ITEM,
         quantity: 7,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(10, 0),
         energy_cost: 100,

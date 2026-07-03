@@ -2409,7 +2409,7 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
 /// state-after observation, not a queue-content check.
 #[test]
 fn bundle_replay_dropped_by_tick_cursor() {
-    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::drone::{SlotConfig, StationConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_drone::{FlightDirection, FlightInfo};
@@ -2417,7 +2417,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     use factory_spatial::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId,
-        StationId, StationRef, StationSlotId, TransportMode,
+        SlotId, StationId, StationRef, TransportMode,
     };
 
     const ITEM_X: ItemType = 1;
@@ -2427,7 +2427,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let drone_net = client.add_drone_network();
     let coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
-    let station_cfg = StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg);
+    let station_cfg = StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], cfg);
 
     // A station-bearing bare
     // `commit_default` panics. Build the segment empty, attach it
@@ -2474,8 +2474,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_X,
         quantity: 5,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: coords,
         dst_pos: coords,
         energy_cost: 0,
@@ -2660,7 +2660,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// is the clean signal.)
 #[test]
 fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
-    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::drone::{SlotConfig, StationConfig};
     use factory_client::factory_core::utils::TombstonedArrays;
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::{SegmentMutationBatch, StationIdRef};
@@ -2673,8 +2673,8 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     use factory_protocol::ScheduledMutationOrigin;
     use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
-        FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, StationId, StationRef,
-        StationSlotId, Ticks, TransportMode,
+        FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SlotId, StationId,
+        StationRef, Ticks, TransportMode,
     };
 
     const ITEM_X: ItemType = 1;
@@ -2687,7 +2687,7 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     let supplier_coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
     let demander_coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(100, 0));
 
-    let supplier_supply_slot = || StationSlotConfig::supply(ITEM_X, 100, false);
+    let supplier_supply_slot = || SlotConfig::supply(ITEM_X, 100, false);
     let supplier_spec = || StationSpec {
         config: StationConfig::new(vec![supplier_supply_slot()], cfg),
         coordinates: supplier_coords,
@@ -2726,7 +2726,7 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
-            config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg),
+            config: StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], cfg),
             coordinates: demander_coords,
             network_id: drone_net,
             local_drones: DroneModeConfig::new(0),
@@ -2814,8 +2814,8 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
         transport_mode: TransportMode::Local,
         item_type: ITEM_X,
         quantity: 0,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: supplier_coords,
         dst_pos: demander_coords,
         energy_cost: 0,
@@ -3055,11 +3055,11 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     // mirrors; only the scheduler is gated off) — then unsubscribes
     // world A and asserts world B's cache drops the now-removed
     // supplier.
-    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::drone::{SlotConfig, StationConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
-    use factory_types::{ItemType, StationSlotId};
+    use factory_types::{ItemType, SlotId};
 
     const ITEM_A: ItemType = 1; // supplied in world A
     const ITEM_C: ItemType = 3; // inert demand in world B (never matched)
@@ -3094,13 +3094,13 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
         .unwrap();
     let mut supply_batch = SegmentMutationBatch::new();
     let pending = supply_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
-    supply_batch.station_slot_add_items(pending, StationSlotId(0), 100);
+    supply_batch.slot_add_items(pending, SlotId(0), 100);
     client
         .world_mut(world_a)
         .unwrap()
@@ -3119,7 +3119,7 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
         .unwrap();
     let mut demand_batch = SegmentMutationBatch::new();
     demand_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_C, 100)], cfg),
+        config: StationConfig::new(vec![SlotConfig::demand(ITEM_C, 100)], cfg),
         coordinates: GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(2),
@@ -3211,11 +3211,11 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
     // cascade before the scrub for non-mirrors, exactly as the
     // `UniverseOp::RemoveWorld` apply path does; without it this test
     // panics on the assert.
-    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::drone::{SlotConfig, StationConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_spatial::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
-    use factory_types::{ItemType, StationSlotId};
+    use factory_types::{ItemType, SlotId};
 
     const ITEM_A: ItemType = 1;
 
@@ -3232,13 +3232,13 @@ fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
     let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0)),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(2),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending, StationSlotId(0), 100);
+    batch.slot_add_items(pending, SlotId(0), 100);
     client
         .world_mut(world)
         .unwrap()
@@ -4364,7 +4364,7 @@ fn projected_factory_no_inflight_recipe_uses_base() {
 //
 // `RenderView::projected_station` folds the `Station(StationId)` domain's
 // in-flight overlay ops over the cached `StationInfo`: per-slot add/remove
-// value ops compose with the whole-station config ops (SetStationSlotItemType /
+// value ops compose with the whole-station config ops (SetSlotItemType /
 // Mode / LimitConfigId). Render-only.
 // =============================================================================
 
@@ -4379,7 +4379,7 @@ fn setup_station_projection_client(
     factory_types::StationId,
     SlotLimitConfigId,
 ) {
-    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::drone::{SlotConfig, StationConfig};
     use factory_client::factory_core::utils::builders::SegmentBuilder;
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
@@ -4405,7 +4405,7 @@ fn setup_station_projection_client(
         .unwrap();
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(1, 1000, false)], cfg),
+        config: StationConfig::new(vec![SlotConfig::supply(1, 1000, false)], cfg),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(2),
@@ -4421,7 +4421,7 @@ fn setup_station_projection_client(
     let station_id = factory_types::StationId::new(0);
     if initial_items > 0 {
         let mut batch = SegmentMutationBatch::new();
-        batch.station_slot_add_items(station_id, factory_types::StationSlotId(0), initial_items);
+        batch.slot_add_items(station_id, factory_types::SlotId(0), initial_items);
         client
             .world_mut(world_id)
             .unwrap()
@@ -4445,7 +4445,7 @@ fn ext_station(id: factory_types::StationId) -> factory_client::factory_core::wo
 fn projected_station_reflects_add_and_remove() {
     let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(100);
     let world_id = WorldId(0);
-    let slot = factory_types::StationSlotId(0);
+    let slot = factory_types::SlotId(0);
 
     // Compose an add then a remove: 100 + 20 - 50 = 70.
     client
@@ -4455,12 +4455,12 @@ fn projected_station_reflects_add_and_remove() {
         .request_segment(
             segment_id,
             vec![
-                SegmentOp::StationSlotAddItems {
+                SegmentOp::SlotAddItems {
                     station: ext_station(station_id),
                     slot,
                     quantity: 20,
                 },
-                SegmentOp::StationSlotRemoveItems {
+                SegmentOp::SlotRemoveItems {
                     station: ext_station(station_id),
                     slot,
                     quantity: 50,
@@ -4495,7 +4495,7 @@ fn projected_station_reflects_config_ops() {
 
     let (mut client, segment_id, station_id, cfg) = setup_station_projection_client(0);
     let world_id = WorldId(0);
-    let slot = factory_types::StationSlotId(0);
+    let slot = factory_types::SlotId(0);
     // A second slot-limit config to retype the station to.
     let cfg2 = client.add_slot_limit_config(SlotLimitConfig::new(50));
 
@@ -4506,17 +4506,17 @@ fn projected_station_reflects_config_ops() {
         .request_segment(
             segment_id,
             vec![
-                SegmentOp::SetStationSlotItemType {
+                SegmentOp::SetSlotItemType {
                     station: ext_station(station_id),
                     slot,
                     item_type: Some(9),
                 },
-                SegmentOp::SetStationSlotMode {
+                SegmentOp::SetSlotMode {
                     station: ext_station(station_id),
                     slot,
                     mode: SlotMode::Demand,
                 },
-                SegmentOp::SetStationSlotLimitConfigId {
+                SegmentOp::SetSlotBankLimitConfigId {
                     station: ext_station(station_id),
                     config_id: cfg2,
                 },
@@ -4584,7 +4584,7 @@ fn projection_does_not_affect_state_hash_station() {
 
     let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(100);
     let world_id = WorldId(0);
-    let slot = factory_types::StationSlotId(0);
+    let slot = factory_types::SlotId(0);
 
     let hash_before = client.universe().world_state_hash(world_id);
     client
@@ -4594,12 +4594,12 @@ fn projection_does_not_affect_state_hash_station() {
         .request_segment(
             segment_id,
             vec![
-                SegmentOp::StationSlotRemoveItems {
+                SegmentOp::SlotRemoveItems {
                     station: ext_station(station_id),
                     slot,
                     quantity: 30,
                 },
-                SegmentOp::SetStationSlotMode {
+                SegmentOp::SetSlotMode {
                     station: ext_station(station_id),
                     slot,
                     mode: SlotMode::Demand,
@@ -4624,7 +4624,7 @@ fn station_config_op_reconfig_rejected_snaps_back() {
 
     let (mut client, segment_id, station_id, _cfg) = setup_station_projection_client(0);
     let world_id = WorldId(0);
-    let slot = factory_types::StationSlotId(0);
+    let slot = factory_types::SlotId(0);
 
     let request_id = client
         .world_mut(world_id)
@@ -4632,7 +4632,7 @@ fn station_config_op_reconfig_rejected_snaps_back() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![SegmentOp::SetStationSlotMode {
+            vec![SegmentOp::SetSlotMode {
                 station: ext_station(station_id),
                 slot,
                 mode: SlotMode::Demand,
@@ -4662,7 +4662,7 @@ fn station_config_op_reconfig_rejected_snaps_back() {
         request_id,
         handle,
         segment_id,
-        operations: vec![SegmentOp::SetStationSlotMode {
+        operations: vec![SegmentOp::SetSlotMode {
             station: ext_station(station_id),
             slot,
             mode: SlotMode::Demand,

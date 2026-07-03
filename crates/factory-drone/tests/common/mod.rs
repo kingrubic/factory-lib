@@ -3,7 +3,7 @@
 //! Several helpers here (`TEST_CFG`, `add_power_network_in`,
 //! `build_test_slot_limit_registry`, `count_items`, `with_segment`,
 //! `setup_powered_world*`, `slot_cfg`, `ITEM_A`/`ITEM_B`,
-//! `station_slot_*_via_queue`) are body-equivalent siblings of
+//! `slot_*_via_queue`) are body-equivalent siblings of
 //! helpers in `factory-core/tests/common/mod.rs`. Sibling copies are
 //! by design — Rust does not let one test crate import another test
 //! crate's `tests/common/`, so the cross-crate split forces two
@@ -19,7 +19,7 @@
 mod belt_checker;
 pub use belt_checker::*;
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
     SlotLimitConfigRegistry, Storage, StorageMode,
@@ -38,7 +38,7 @@ use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId, ITEM_SIZE,
     ItemType, Power, PowerBufferGeneration, PowerBufferId, PowerNetworkRef, PowerNodeRef,
-    RequestId, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId,
+    RequestId, SegmentId, SlotId, SlotLimitConfigId, StationId, StationRef, StorageId,
     TransportMode, WorldId,
 };
 
@@ -203,7 +203,7 @@ pub fn build_drone_supplier_segment(
         .expect("supplier segment add should succeed");
 
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(item_type, 100, false)],
+        vec![SlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     );
     let _ = power_net; // stations no longer name power networks (#191)
@@ -216,7 +216,7 @@ pub fn build_drone_supplier_segment(
         global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending, SlotId(0), initial_items);
     }
     let cr = spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -297,7 +297,7 @@ pub fn build_drone_demander_segment_with_drones(
         .expect("demander segment add should succeed");
 
     let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(item_type, 100)],
+        vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
@@ -414,7 +414,7 @@ pub fn build_drone_push_supplier_segment(
     // PUSH-enabled supplier: push_enabled=true so the supplier (= owner =
     // `src`) initiates the flight on its own drones.
     let supplier_config = StationConfig::new(
-        vec![StationSlotConfig::supply(item_type, 100, true)],
+        vec![SlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     );
     let _ = power_net; // stations no longer name power networks (#191)
@@ -427,7 +427,7 @@ pub fn build_drone_push_supplier_segment(
         global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
-        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
+        batch.slot_add_items(pending, SlotId(0), initial_items);
     }
     let cr = spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -476,7 +476,7 @@ pub fn build_drone_zero_drone_demander_segment(
         .expect("zero-drone demander segment add should succeed");
 
     let demander_config = StationConfig::new(
-        vec![StationSlotConfig::demand(item_type, 100)],
+        vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
     let _ = power_net; // the station itself no longer names a power network (#191)
@@ -601,7 +601,7 @@ fn setup_two_segment_pair_impl(
 
     let mut supply_batch = SegmentMutationBatch::new();
     supply_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(supplier_drones),
@@ -614,7 +614,7 @@ fn setup_two_segment_pair_impl(
 
     let mut demand_batch = SegmentMutationBatch::new();
     demand_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)], cfg),
+        config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
         coordinates: GlobalPosition::at_origin(100, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(0),
@@ -710,8 +710,8 @@ pub fn synthetic_flight(
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost,
@@ -776,48 +776,48 @@ pub fn buffer_charge(universe: &Universe, seg_id: SegmentId, buffer: PowerBuffer
 // helper modules across crates, so this crate keeps its own copy for
 // the drone integration tests (`tests/drone/**`).
 
-/// Test helper: queue + commit a single `station_slot_add_items`.
-/// Returns `Some(new_count)` from `OpResult::StationSlotAddItems`, or
+/// Test helper: queue + commit a single `slot_add_items`.
+/// Returns `Some(new_count)` from `OpResult::SlotAddItems`, or
 /// `None` if the op was silently skipped (invalid station / out-of-range
 /// slot).
-pub fn station_slot_add_items_via_queue(
+pub fn slot_add_items_via_queue(
     universe: &mut Universe,
     station: StationRef,
-    slot: StationSlotId,
+    slot: SlotId,
     quantity: u16,
 ) -> Option<u16> {
     let mut batch = SegmentMutationBatch::new();
-    batch.station_slot_add_items(station.local, slot, quantity);
+    batch.slot_add_items(station.local, slot, quantity);
     let commit = universe
         .commit_segment_batch(station.segment, batch)
         .expect("segment exists")
-        .expect("station_slot_add_items should not fail at commit level");
+        .expect("slot_add_items should not fail at commit level");
     match commit.op_results.into_iter().next().flatten() {
-        Some(OpResult::StationSlotAddItems(new_count)) => Some(new_count),
+        Some(OpResult::SlotAddItems(new_count)) => Some(new_count),
         None => None,
-        other => panic!("expected OpResult::StationSlotAddItems, got {other:?}"),
+        other => panic!("expected OpResult::SlotAddItems, got {other:?}"),
     }
 }
 
-/// Test helper: queue + commit a single `station_slot_remove_items`.
-/// Returns `Some(removed)` from `OpResult::StationSlotRemoveItems`, or
+/// Test helper: queue + commit a single `slot_remove_items`.
+/// Returns `Some(removed)` from `OpResult::SlotRemoveItems`, or
 /// `None` if the op was silently skipped.
-pub fn station_slot_remove_items_via_queue(
+pub fn slot_remove_items_via_queue(
     universe: &mut Universe,
     station: StationRef,
-    slot: StationSlotId,
+    slot: SlotId,
     quantity: u16,
 ) -> Option<u16> {
     let mut batch = SegmentMutationBatch::new();
-    batch.station_slot_remove_items(station.local, slot, quantity);
+    batch.slot_remove_items(station.local, slot, quantity);
     let commit = universe
         .commit_segment_batch(station.segment, batch)
         .expect("segment exists")
-        .expect("station_slot_remove_items should not fail at commit level");
+        .expect("slot_remove_items should not fail at commit level");
     match commit.op_results.into_iter().next().flatten() {
-        Some(OpResult::StationSlotRemoveItems(removed)) => Some(removed),
+        Some(OpResult::SlotRemoveItems(removed)) => Some(removed),
         None => None,
-        other => panic!("expected OpResult::StationSlotRemoveItems, got {other:?}"),
+        other => panic!("expected OpResult::SlotRemoveItems, got {other:?}"),
     }
 }
 

@@ -49,7 +49,7 @@
 
 use factory_types::{
     CompactEnergy, ItemType, PortId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    StationGeneration, StationId, StationSlotId,
+    SlotId, StationGeneration, StationId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -331,7 +331,7 @@ pub struct DepositBounce {
     /// segment is the one this log lives on).
     pub station: StationId,
     /// The demander slot the deposit targeted.
-    pub slot: StationSlotId,
+    pub slot: SlotId,
 }
 
 /// Generic core→spatial port-lifecycle event.

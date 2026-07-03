@@ -27,8 +27,8 @@ use factory_drone::{DemandExpired, FlightDirection, FlightDisposition, FlightInf
 use factory_drone::{FlightStatus, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    StationId, StationRef, StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
+    StationId, StationRef, TransportMode,
 };
 
 fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) -> FlightInfo {
@@ -48,8 +48,8 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         transport_mode: TransportMode::Local,
         item_type: 1,
         quantity: 10,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(50, 0),
         energy_cost: 100,
@@ -457,7 +457,7 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
 
     let cap = CapacityUpdate {
         supplier,
-        slot_id: StationSlotId(0),
+        slot_id: SlotId(0),
         item_type: 42,
         available: 100,
         network_id: DroneNetworkId(0),
@@ -473,7 +473,7 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
         request_id: RequestId::new(0, 0, 1),
         network_id: DroneNetworkId(0),
         demander,
-        demander_slot: StationSlotId(0),
+        demander_slot: SlotId(0),
         item_type: 42,
         quantity: 10,
         min_batch: 1,
@@ -553,7 +553,7 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
     // Supplier broadcasts: lots of cargo, ONE local drone, ample energy.
     let cap = CapacityUpdate {
         supplier,
-        slot_id: StationSlotId(0),
+        slot_id: SlotId(0),
         item_type,
         available: 100,
         network_id: DroneNetworkId(0),
@@ -570,7 +570,7 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
         request_id: RequestId::new(0, 0, 1),
         network_id: DroneNetworkId(0),
         demander: demander1,
-        demander_slot: StationSlotId(0),
+        demander_slot: SlotId(0),
         item_type,
         quantity: 10,
         min_batch: 1,
@@ -633,7 +633,7 @@ fn demander_reservation_blocks_pull_over_scheduling() {
     network.ingest_capacity_updates(&[
         CapacityUpdate {
             supplier: supplier_a,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: item,
             available: 100,
             network_id: DroneNetworkId(0),
@@ -645,7 +645,7 @@ fn demander_reservation_blocks_pull_over_scheduling() {
         },
         CapacityUpdate {
             supplier: supplier_b,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: item,
             available: 100,
             network_id: DroneNetworkId(0),
@@ -673,8 +673,8 @@ fn demander_reservation_blocks_pull_over_scheduling() {
         available_energy: 10_000,
     };
     network.ingest_demand_requests(&[
-        make_demand(RequestId::new(0, 0, 1), StationSlotId(0)),
-        make_demand(RequestId::new(0, 0, 2), StationSlotId(1)),
+        make_demand(RequestId::new(0, 0, 1), SlotId(0)),
+        make_demand(RequestId::new(0, 0, 2), SlotId(1)),
     ]);
 
     let flights = network.schedule_trips(&cost_config, 1);

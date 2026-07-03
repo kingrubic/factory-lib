@@ -24,7 +24,7 @@ use factory_core::utils::DenseMap;
 use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
+    RequestId, SegmentId, SlotId, StationId, StationRef, Ticks, TransportCostConfigId,
     TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -56,7 +56,7 @@ pub struct CarryHomeRedeposit {
     /// Owner/supplier station.
     pub station: StationId,
     /// Supplier slot the cargo returns to (`FlightInfo.src_slot`).
-    pub slot: StationSlotId,
+    pub slot: SlotId,
     /// Item type carried home.
     pub item: ItemType,
     /// Quantity carried home.
@@ -472,7 +472,7 @@ impl DroneNetwork {
     /// from the config-change scrub at commit time, when a supply
     /// slot's item type or mode changes and its old item-keyed row would
     /// otherwise strand.
-    pub fn drop_supplier_slot(&mut self, station: StationRef, slot: StationSlotId) -> usize {
+    pub fn drop_supplier_slot(&mut self, station: StationRef, slot: SlotId) -> usize {
         self.supplier_cache
             .drop_supplier_slot_entries(station, slot)
     }
@@ -1172,7 +1172,7 @@ mod tests {
             request_id: RequestId::from_segment(demander.segment, sequence),
             network_id,
             demander,
-            demander_slot: StationSlotId(0),
+            demander_slot: SlotId(0),
             item_type: 42,
             quantity: 10,
             min_batch: 1,
@@ -1186,7 +1186,7 @@ mod tests {
     fn capacity(network_id: DroneNetworkId, supplier: StationRef) -> CapacityUpdate {
         CapacityUpdate {
             supplier,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 42,
             available: 100,
             network_id,
@@ -1364,7 +1364,7 @@ mod tests {
         let registry = coord_registry(&[(supplier, supplier_coords)]);
         let push_supplier = |tick: Ticks, drones: u16, energy: CompactEnergy| CapacityUpdate {
             supplier,
-            slot_id: StationSlotId(0),
+            slot_id: SlotId(0),
             item_type: 42,
             available: 100,
             network_id: net_id,

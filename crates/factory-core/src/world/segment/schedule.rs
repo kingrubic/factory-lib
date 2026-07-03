@@ -9,7 +9,7 @@ use crate::execution::{
     SccBlock, partition_into_batches,
 };
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, PortId, RouterId, StationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, PortId, RouterId, SlotId, StationId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::Segment;
@@ -46,8 +46,7 @@ impl Segment {
         let mut layer_routers: Vec<Vec<RouterId>> = vec![vec![]; num_layers];
         let mut layer_factories: Vec<Vec<FactoryId>> = vec![vec![]; num_layers];
         let mut layer_storages: Vec<Vec<StorageId>> = vec![vec![]; num_layers];
-        let mut layer_station_slots: Vec<Vec<(StationId, StationSlotId)>> =
-            vec![vec![]; num_layers];
+        let mut layer_station_slots: Vec<Vec<(StationId, SlotId)>> = vec![vec![]; num_layers];
         let mut layer_step_order: Vec<Vec<LayerStep>> = vec![vec![]; num_layers];
 
         // Track which SCCs have been added as blocks
@@ -412,7 +411,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>),
             Router(RouterId, Option<usize>),
             Storage(StorageId),
-            StationSlot(StationId, StationSlotId),
+            Port(StationId, SlotId),
         }
 
         let classified: Vec<StepKind> = order
@@ -429,7 +428,7 @@ impl Segment {
                 ExecutionStep::Node(GraphNode::Port(PortId {
                     station: station_id,
                     slot: slot_id,
-                })) => StepKind::StationSlot(*station_id, *slot_id),
+                })) => StepKind::Port(*station_id, *slot_id),
             })
             .collect();
 
@@ -541,8 +540,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::StationSlot(station_id, slot_id) => {
-                    steps.push(BatchStep::StationSlot(station_id, slot_id));
+                StepKind::Port(station_id, slot_id) => {
+                    steps.push(BatchStep::Port(station_id, slot_id));
                     i += 1;
                 }
             }
@@ -593,7 +592,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>), // (id, batch_idx)
             Router(RouterId, Option<usize>),   // (id, batch_idx)
             Storage(StorageId),
-            StationSlot(StationId, StationSlotId),
+            Port(StationId, SlotId),
             SccBlock(usize),
         }
 
@@ -614,7 +613,7 @@ impl Segment {
                     ExecutionStep::Node(GraphNode::Port(PortId {
                         station: station_id,
                         slot: slot_id,
-                    })) => StepKind::StationSlot(*station_id, *slot_id),
+                    })) => StepKind::Port(*station_id, *slot_id),
                 },
                 LayerStep::SccBlock(idx) => StepKind::SccBlock(*idx),
             })
@@ -737,8 +736,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::StationSlot(station_id, slot_id) => {
-                    steps.push(BatchStep::StationSlot(station_id, slot_id));
+                StepKind::Port(station_id, slot_id) => {
+                    steps.push(BatchStep::Port(station_id, slot_id));
                     i += 1;
                 }
                 StepKind::SccBlock(idx) => {
@@ -835,7 +834,7 @@ impl Segment {
                 if let Some(&order_idx) = step_to_order.get(&step) {
                     order_to_batch[order_idx] = BatchLocation {
                         layer_idx,
-                        batch_type: BatchType::StationSlot,
+                        batch_type: BatchType::Port,
                         batch_idx: idx,
                         idx_in_batch: 0,
                     };
@@ -889,7 +888,7 @@ impl Segment {
                             order_to_batch[order_idx] = scc_location(step_idx);
                         }
                     }
-                    BatchStep::StationSlot(station_id, slot_id) => {
+                    BatchStep::Port(station_id, slot_id) => {
                         let step = ExecutionStep::Node(GraphNode::Port(PortId {
                             station: *station_id,
                             slot: *slot_id,

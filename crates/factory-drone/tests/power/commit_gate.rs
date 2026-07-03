@@ -23,12 +23,12 @@ use factory_core::production::FactoryArrays;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
-use factory_core::{drone::config::StationConfig, drone::config::StationSlotConfig};
+use factory_core::{drone::config::SlotConfig, drone::config::StationConfig};
 use factory_drone::{FlightInfo, NetworkOutputs, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    StationId, StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
+    StationId, TransportMode,
 };
 
 use super::super::common::{ITEM_A, add_linked_power_buffer, buffer_charge};
@@ -82,7 +82,7 @@ fn setup_windowed_pair(
 
     let mut supply_batch = SegmentMutationBatch::new();
     supply_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg),
+        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(2),
@@ -95,7 +95,7 @@ fn setup_windowed_pair(
 
     let mut demand_batch = SegmentMutationBatch::new();
     demand_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)], cfg),
+        config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
         coordinates: GlobalPosition::at_origin(100, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(0),
@@ -119,11 +119,9 @@ fn setup_windowed_pair(
     {
         let seg_arc = universe.segment(supplier_seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.port_state_mut().station_arrays_mut().add_items(
-            StationId::new(0),
-            StationSlotId(0),
-            items,
-        );
+        seg.port_state_mut()
+            .station_arrays_mut()
+            .add_items(StationId::new(0), SlotId(0), items);
     }
 
     (
@@ -169,8 +167,8 @@ fn power_probe(
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity: 0,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: cost,

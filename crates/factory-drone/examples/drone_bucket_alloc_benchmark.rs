@@ -39,7 +39,7 @@ use factory_drone::{FlightDirection, FlightInfo};
 use factory_spatial::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    SlotId, StationId, StationRef, Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -137,8 +137,8 @@ fn make_flights(k: usize, segments: usize) -> Vec<FlightInfo> {
                 transport_mode: TransportMode::Local,
                 item_type: ITEM_A,
                 quantity: 1,
-                src_slot: StationSlotId(0),
-                dst_slot: StationSlotId(0),
+                src_slot: SlotId(0),
+                dst_slot: SlotId(0),
                 src_pos: GlobalPosition::at_origin(0, 0),
                 dst_pos: GlobalPosition::at_origin(100, 0),
                 energy_cost: 10,

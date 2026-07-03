@@ -29,8 +29,8 @@ use factory_core::world::{
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, PowerBufferGeneration,
-    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, StationGeneration, StationId,
-    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode, WorldId, tick_later,
+    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, SlotId, StationGeneration,
+    StationId, StationRef, Ticks, TransportCostConfigId, TransportMode, WorldId, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -81,7 +81,7 @@ fn return_scheduler_event(
         kind: SchedulerEventKind::Return {
             owner: PortId {
                 station: src_station,
-                slot: StationSlotId(0),
+                slot: SlotId(0),
             },
             station_generation,
             mode: transport_mode,
@@ -164,7 +164,7 @@ fn core_effect_for(
 /// takes the `(station, slot)` and `target_station_for(Withdraw, _)` delegates
 /// here for the `(segment, station)`, so the Push/Pull selection lives in one
 /// place.
-fn flight_supplier(flight: &FlightInfo) -> (SegmentId, StationId, StationSlotId) {
+fn flight_supplier(flight: &FlightInfo) -> (SegmentId, StationId, SlotId) {
     match flight.direction {
         FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
         FlightDirection::Pull => (flight.dst.segment, flight.dst.local, flight.dst_slot),
@@ -367,17 +367,14 @@ fn compose_delivery_cleanup(flight: &FlightInfo) -> (SegmentId, Ticks, Scheduler
 /// resolve identically within a tick, on every peer. Duplicate bill
 /// items resolve to the same slot (their reservations and withdraws
 /// stack).
-fn resolve_bill_slots(
-    config: &StationConfig,
-    bill: &[(ItemType, u16)],
-) -> Option<Vec<StationSlotId>> {
+fn resolve_bill_slots(config: &StationConfig, bill: &[(ItemType, u16)]) -> Option<Vec<SlotId>> {
     let mut slots = Vec::with_capacity(bill.len());
     for &(item, _) in bill {
         let idx = config
             .slots
             .iter()
             .position(|sc| sc.is_demand() && sc.item_type == Some(item))?;
-        slots.push(StationSlotId(idx as u32));
+        slots.push(SlotId(idx as u32));
     }
     Some(slots)
 }
@@ -397,7 +394,7 @@ fn construction_material_gate(
     core: &Universe,
     depot: &ConstructionDepot,
     bill: &[(ItemType, u16)],
-    running: &mut BTreeMap<StationSlotId, u32>,
+    running: &mut BTreeMap<SlotId, u32>,
 ) -> bool {
     if bill.is_empty() {
         return true;
@@ -430,7 +427,7 @@ fn construction_material_gate(
     };
     // Trial debits so duplicate items WITHIN one bill stack correctly;
     // folded into the scan's `running` only when the whole bill passes.
-    let mut trial: BTreeMap<StationSlotId, u32> = BTreeMap::new();
+    let mut trial: BTreeMap<SlotId, u32> = BTreeMap::new();
     for (&(_, qty), &slot) in bill.iter().zip(&slots) {
         let available = u32::from(slot_states.available_to_supply(slot.idx()).unwrap_or(0));
         let claimed =
@@ -485,7 +482,7 @@ fn reserve_and_enqueue_pickups(
         (generation, slots)
     };
     // Checked reserves, unwound as a unit on the first short line.
-    let mut reserved: Vec<(StationSlotId, u16)> = Vec::with_capacity(bill.len());
+    let mut reserved: Vec<(SlotId, u16)> = Vec::with_capacity(bill.len());
     let arrays = port.station_arrays_mut();
     for (&(_, qty), &slot) in bill.iter().zip(&slots) {
         let ok = arrays
@@ -524,7 +521,7 @@ fn reserve_and_enqueue_pickups(
         );
         lines.push(MaterialLine { correlation, slot });
     }
-    // `reserved_outgoing` is client-visible (`StationSlotInfo`) — the
+    // `reserved_outgoing` is client-visible (`SlotInfo`) — the
     // logistics reserve marks the station dirty, so this one does too.
     seg.mark_stations_dirty_batch(&[station]);
     Some(lines)
@@ -614,7 +611,7 @@ pub enum FlightStatus {
 
 /// A server-only supplier-endpoint reconfiguration lock the player-mutation
 /// accept-gate honors. Stored on [`SpatialSim`] keyed
-/// `(StationRef, StationSlotId, ScheduledMutationHandle)`: the `(station,
+/// `(StationRef, SlotId, ScheduledMutationHandle)`: the `(station,
 /// slot)` prefix scopes the gate (the lookup is by supplier endpoint), the
 /// handle suffix lets two reconfigs coexist on one slot and lets
 /// cancel / apply-fail cleanup remove exactly one. The gate treats the lock
@@ -783,7 +780,7 @@ pub struct SpatialSim {
     /// (so saves never have an in-flight job). Runtime-only.
     scheduler_job_in_flight: bool,
     /// Server-only supplier-endpoint reconfiguration locks, keyed
-    /// `(StationRef, StationSlotId, ScheduledMutationHandle)`. Installed at
+    /// `(StationRef, SlotId, ScheduledMutationHandle)`. Installed at
     /// schedule-accept ([`Self::install_reconfig_lock`]); lazy-pruned at the
     /// `pre_core` hand-off ([`Self::prune_closed_reconfig_locks`]); removed by
     /// handle on cancel ([`Self::remove_reconfig_locks_for_handle`]) and per
@@ -804,7 +801,7 @@ pub struct SpatialSim {
     /// `reconfig_rejected` skip-set, so the lock store itself needs no
     /// client/hash plumbing. Always empty on a client mirror (no scheduler, no
     /// installs).
-    reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>,
+    reconfig_locks: BTreeMap<(StationRef, SlotId, ScheduledMutationHandle), ReconfigLock>,
     /// **Non-projected transient scratch** (carrier, server side).
     /// This tick's gathered capacity batch (`all_capacity_updates` from
     /// `sync_capacity_and_swap`), stashed for the per-client wire carrier and
@@ -1700,7 +1697,7 @@ impl SpatialSim {
             // The material gate's in-scan running debits, per resolved slot:
             // two same-tick dispatches must not double-count one slot's
             // boundary availability (the materials analog of `power_budget`).
-            let mut material_running: BTreeMap<StationSlotId, u32> = BTreeMap::new();
+            let mut material_running: BTreeMap<SlotId, u32> = BTreeMap::new();
             for ghost in self.construction.world_build_queue(world).to_vec() {
                 if available_drones == 0 {
                     break;
@@ -2800,7 +2797,7 @@ impl SpatialSim {
              invariant broke"
         );
         if pending {
-            let mut swept_reservations: Vec<(StationSlotId, u16)> = Vec::new();
+            let mut swept_reservations: Vec<(SlotId, u16)> = Vec::new();
             for line in lines {
                 for ee in port.sweep_effects(line.correlation, &[EffectKind::Withdraw]) {
                     if let CoreEffect::PortWithdraw { port: p, qty, .. } = ee.effect {
@@ -3113,7 +3110,7 @@ impl SpatialSim {
     /// supplier cache can commit a flight against availability a belt has
     /// since drained, so the live `available_to_supply` is re-checked here.
     /// On success the supplier station is marked dirty (`reserved_outgoing`
-    /// is client-visible via `StationSlotInfo`).
+    /// is client-visible via `SlotInfo`).
     ///
     /// Returns an [`OutgoingReserveOutcome`] so callers can keep the right
     /// posture: `Insufficient` (live `< quantity`) is the EXPECTED belt-race
@@ -3610,7 +3607,7 @@ impl SpatialSim {
                     kind: SchedulerEventKind::Dispatch {
                         owner: PortId {
                             station: flight.src.local,
-                            slot: StationSlotId(0),
+                            slot: SlotId(0),
                         },
                         station_generation: owner_station_generation,
                         mode: flight.transport_mode,
@@ -4448,7 +4445,7 @@ impl SpatialSim {
                 // `available_to_supply` went 0 → positive (for the
                 // output-belt wake — see below).
                 let mut released_suppliers: Vec<StationId> = Vec::new();
-                let mut belt_wake_slots: Vec<(StationId, StationSlotId)> = Vec::new();
+                let mut belt_wake_slots: Vec<(StationId, SlotId)> = Vec::new();
                 let current_tick = {
                     let (port_state, _power, _, ctick) = seg.port_power_parts_mut();
                     let swept = port_state.sweep_effects(op.correlation, masks.substrate);
@@ -4526,7 +4523,7 @@ impl SpatialSim {
                     ctick
                 };
                 // `reserved_outgoing` is client-visible via
-                // `StationSlotInfo` (unlike `reserved_energy`), so the
+                // `SlotInfo` (unlike `reserved_energy`), so the
                 // release must dirty the supplier station's cache. Symmetric
                 // to the demander-side `slot_clear_incoming_reservation` +
                 // `mark_stations_dirty_batch` above.
@@ -5115,7 +5112,7 @@ impl SpatialSim {
     /// so its carriers are the only ones that can hold a parked update
     /// for this supplier (all three producers push to the supplier's own
     /// segment queues).
-    fn scrub_supplier_slot_advertisements(&mut self, station: StationRef, slot: StationSlotId) {
+    fn scrub_supplier_slot_advertisements(&mut self, station: StationRef, slot: SlotId) {
         for (_, arc) in self.drone_networks.iter() {
             let mut network = arc.lock().expect("drone network lock poisoned");
             network.drop_supplier_slot(station, slot);
@@ -5397,7 +5394,7 @@ impl SpatialSim {
     pub fn install_reconfig_lock(
         &mut self,
         station: StationRef,
-        slot: StationSlotId,
+        slot: SlotId,
         handle: ScheduledMutationHandle,
         apply_at_tick: Ticks,
     ) {
@@ -5439,7 +5436,7 @@ impl SpatialSim {
     pub fn station_slot_reconfig_pending(
         &self,
         station: StationRef,
-        slot: StationSlotId,
+        slot: SlotId,
         current_tick: Ticks,
     ) -> Option<Ticks> {
         self.reconfig_locks
@@ -5454,7 +5451,7 @@ impl SpatialSim {
     /// Station-granularity sibling of
     /// [`Self::station_slot_reconfig_pending`]: the latest open-lock
     /// `apply_at_tick` across **any** slot of `station`, or `None`. For ops
-    /// that touch the whole station (`SetStationSlotLimitConfigId`) rather
+    /// that touch the whole station (`SetSlotBankLimitConfigId`) rather
     /// than one slot. Same `apply_at_tick > current_tick` window.
     pub fn station_reconfig_pending(
         &self,
@@ -6509,7 +6506,7 @@ impl SpatialSim {
         // (= flight.src).
         let owner = PortId {
             station: flight.src.local,
-            slot: StationSlotId(0),
+            slot: SlotId(0),
         };
         let owner_bucket = spatial_per_segment.entry(flight.src.segment).or_default();
         owner_bucket.push((
@@ -7461,7 +7458,7 @@ impl SpatialSim {
                 // (so any same-batch Pending station's slot exists
                 // before its wake fires). The observables ride
                 // `CommitResult.port_observables` (return-value field,
-                // pushed by `apply_station_slot_*` helpers in
+                // pushed by `apply_slot_*` helpers in
                 // `factory_core::world::mutation`) — no segment lock
                 // needed for the drain, only the spatial guard. Bare
                 // callers receive the field and ignore it harmlessly.
@@ -7527,7 +7524,7 @@ impl SpatialSim {
         // a `SetItemType` and a `SetMode` in one batch appears twice, and
         // each scrub walks every network + segment, so collapsing duplicates
         // avoids a redundant O(networks + segments) pass.
-        let slot_config_changes: BTreeSet<(StationId, StationSlotId)> = result
+        let slot_config_changes: BTreeSet<(StationId, SlotId)> = result
             .as_ref()
             .map(|r| match r {
                 Ok(cr) => cr.slot_config_changes.iter().copied().collect(),
@@ -8294,7 +8291,7 @@ impl crate::composition::Addon for SpatialSim {
 
         // `Segment.port_observables` is the **tick-time** wake channel
         // — filled during `run_closed_tick_core_wave` by
-        // `wake_station_slot_neighbors` upstream + `wake_station`;
+        // `wake_slot_neighbors` upstream + `wake_station`;
         // drained in `post_core` via `take_port_observables()`. The
         // commit-time half rides `CommitResult.port_observables`
         // (return-value Vec on `commit_segment_batch_paired`'s commit

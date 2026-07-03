@@ -1080,7 +1080,7 @@ impl<'a> ObservationMut<'a> {
     // Station observation (per-segment).
     //
     // Stations are segment-local. Synced via `cache_tracking.station_dirty`
-    // during `sync_entities` — `execute_station_slot` over-marks every
+    // during `sync_entities` — `execute_port_slot` over-marks every
     // visited station so an executing slot's energy/slot state stays fresh,
     // while idle observed stations skip the resync.
     // -------------------------------------------------------------------------

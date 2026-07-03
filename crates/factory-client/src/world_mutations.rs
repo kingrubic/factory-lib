@@ -21,7 +21,7 @@ use crate::ClientOutput;
 use crate::overlay::{
     DomainKey, OpPrediction, OverlayService, PendingOp, PendingOpInputs, RequestKey,
     buffer_slot_info_for, predict_factory_buffer_pull, predict_factory_buffer_push,
-    predict_station_slot_add_items, predict_station_slot_remove_items, predict_storage_move_stack,
+    predict_slot_add_items, predict_slot_remove_items, predict_storage_move_stack,
     predict_storage_pull, predict_storage_push_stacks, predict_storage_set_slot,
     predict_storage_split_stack, predict_storage_take_slot,
 };
@@ -395,7 +395,7 @@ impl<'a> WorldMutator<'a> {
         // if the request doesn't go through.
         //
         // Iterate in wire order. Within one consolidated bin server-side
-        // (storage_item_ops / factory_buffer_item_ops / station_slot_item_ops),
+        // (storage_item_ops / factory_buffer_item_ops / slot_item_ops),
         // `categorize_operations` already preserves op-index order, so
         // wire order is the same order the server applies. Across bins
         // (e.g. a same-batch `[SetStorageSlotLimitConfigId, StoragePush]`),
@@ -805,7 +805,7 @@ impl<'a> WorldMutator<'a> {
                     domain,
                 ))
             }
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station,
                 slot,
                 quantity,
@@ -817,7 +817,7 @@ impl<'a> WorldMutator<'a> {
                 // Gate on the slot existing in the cached station — keeps
                 // the existing "no entry for an OOB slot" behaviour.
                 cached.slots().get(slot.0 as usize)?;
-                let predicted = OpPrediction::StationSlotAddItems(predict_station_slot_add_items(
+                let predicted = OpPrediction::SlotAddItems(predict_slot_add_items(
                     cached.info(),
                     &priors,
                     *slot,
@@ -825,7 +825,7 @@ impl<'a> WorldMutator<'a> {
                 ));
                 Some(mk_op(
                     predicted,
-                    PendingOpInputs::StationSlotAddItems {
+                    PendingOpInputs::SlotAddItems {
                         station_id,
                         slot: *slot,
                         quantity: *quantity,
@@ -833,7 +833,7 @@ impl<'a> WorldMutator<'a> {
                     domain,
                 ))
             }
-            SegmentOp::StationSlotRemoveItems {
+            SegmentOp::SlotRemoveItems {
                 station,
                 slot,
                 quantity,
@@ -843,12 +843,15 @@ impl<'a> WorldMutator<'a> {
                 let priors = collect_priors(self.overlay, staged_pending, domain);
                 let cached = self.cache_view.observed_station(segment, station_id)?;
                 cached.slots().get(slot.0 as usize)?;
-                let predicted = OpPrediction::StationSlotRemoveItems(
-                    predict_station_slot_remove_items(cached.info(), &priors, *slot, *quantity),
-                );
+                let predicted = OpPrediction::SlotRemoveItems(predict_slot_remove_items(
+                    cached.info(),
+                    &priors,
+                    *slot,
+                    *quantity,
+                ));
                 Some(mk_op(
                     predicted,
-                    PendingOpInputs::StationSlotRemoveItems {
+                    PendingOpInputs::SlotRemoveItems {
                         station_id,
                         slot: *slot,
                         quantity: *quantity,
@@ -957,7 +960,7 @@ impl<'a> WorldMutator<'a> {
             // Config-class station ops: no return value, tracked so the
             // read-side fold projects the new slot config and reconcile
             // snaps back on per-op apply failure. Gated on observation.
-            SegmentOp::SetStationSlotItemType {
+            SegmentOp::SetSlotItemType {
                 station,
                 slot,
                 item_type,
@@ -966,7 +969,7 @@ impl<'a> WorldMutator<'a> {
                 self.cache_view.observed_station(segment, station_id)?;
                 let domain = DomainKey::Station(station_id);
                 Some(mk_config_op(
-                    PendingOpInputs::SetStationSlotItemType {
+                    PendingOpInputs::SetSlotItemType {
                         station_id,
                         slot: *slot,
                         item_type: *item_type,
@@ -974,7 +977,7 @@ impl<'a> WorldMutator<'a> {
                     domain,
                 ))
             }
-            SegmentOp::SetStationSlotMode {
+            SegmentOp::SetSlotMode {
                 station,
                 slot,
                 mode,
@@ -983,7 +986,7 @@ impl<'a> WorldMutator<'a> {
                 self.cache_view.observed_station(segment, station_id)?;
                 let domain = DomainKey::Station(station_id);
                 Some(mk_config_op(
-                    PendingOpInputs::SetStationSlotMode {
+                    PendingOpInputs::SetSlotMode {
                         station_id,
                         slot: *slot,
                         mode: *mode,
@@ -991,12 +994,12 @@ impl<'a> WorldMutator<'a> {
                     domain,
                 ))
             }
-            SegmentOp::SetStationSlotLimitConfigId { station, config_id } => {
+            SegmentOp::SetSlotBankLimitConfigId { station, config_id } => {
                 let station_id = resolve_station_id(station)?;
                 self.cache_view.observed_station(segment, station_id)?;
                 let domain = DomainKey::Station(station_id);
                 Some(mk_config_op(
-                    PendingOpInputs::SetStationSlotLimitConfigId {
+                    PendingOpInputs::SetSlotBankLimitConfigId {
                         station_id,
                         config_id: *config_id,
                     },

@@ -75,7 +75,7 @@ use factory_protocol::{
     ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason,
     SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
 };
-use factory_types::{ClientRequestId, SegmentId, StationRef, StationSlotId, Ticks, WorldId};
+use factory_types::{ClientRequestId, SegmentId, SlotId, StationRef, Ticks, WorldId};
 // Bring the trait into scope for `scheduled_handle()` without binding the name
 // — `factory-server` has its own local `struct ScheduledMutation` (the segment
 // queue-entry wrapper), so importing the trait by name would collide.
@@ -3786,7 +3786,7 @@ fn handle_client_request_resync_impl(
 }
 
 /// Install supplier reconfiguration locks for the slot-retype ops
-/// (`SetStationSlotItemType` / `SetStationSlotMode`) in a scheduled segment
+/// (`SetSlotItemType` / `SetSlotMode`) in a scheduled segment
 /// batch, so the drone scheduler stops routing from those supply slots across
 /// each retype's withdraw horizon (`[apply_at − D, apply_at]`) and no flight's
 /// withdraw can race the retype.
@@ -3814,7 +3814,7 @@ fn install_reconfig_locks_for_batch(
 ) -> Result<(), ()> {
     // First pass: a cross-batch retype rejects the whole schedule, so detect it
     // before installing anything; collect the installable `External` targets.
-    let mut targets: Vec<(StationRef, StationSlotId)> = Vec::new();
+    let mut targets: Vec<(StationRef, SlotId)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         // A retype the accept-gate rejected (slot already reconfiguring)
         // won't apply, so it installs no lock.
@@ -3822,8 +3822,8 @@ fn install_reconfig_locks_for_batch(
             continue;
         }
         let (station, slot) = match op {
-            SegmentOp::SetStationSlotItemType { station, slot, .. }
-            | SegmentOp::SetStationSlotMode { station, slot, .. } => (station, *slot),
+            SegmentOp::SetSlotItemType { station, slot, .. }
+            | SegmentOp::SetSlotMode { station, slot, .. } => (station, *slot),
             _ => continue,
         };
         match station {
@@ -3876,13 +3876,13 @@ fn reconfig_conflict_in_batch(
         let conflict = match op {
             // Slot-granularity: the targeted `(station, slot)` itself — config
             // retypes AND content mutations (add/remove items).
-            SegmentOp::SetStationSlotItemType { station, slot, .. }
-            | SegmentOp::SetStationSlotMode { station, slot, .. }
-            | SegmentOp::StationSlotAddItems { station, slot, .. }
-            | SegmentOp::StationSlotRemoveItems { station, slot, .. } => existing(segment, station)
+            SegmentOp::SetSlotItemType { station, slot, .. }
+            | SegmentOp::SetSlotMode { station, slot, .. }
+            | SegmentOp::SlotAddItems { station, slot, .. }
+            | SegmentOp::SlotRemoveItems { station, slot, .. } => existing(segment, station)
                 .and_then(|r| spatial.station_slot_reconfig_pending(r, *slot, current_tick)),
             // Station-granularity: any slot on the station (a station-wide op).
-            SegmentOp::SetStationSlotLimitConfigId { station, .. } => existing(segment, station)
+            SegmentOp::SetSlotBankLimitConfigId { station, .. } => existing(segment, station)
                 .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
             // Best-effort consumption (`StoragePull`) falls through as
             // non-conflicting — it touches no slot item *type*, so it cannot
@@ -6521,7 +6521,7 @@ mod tests {
         }
     }
     fn scheduled_op() -> SegmentOp {
-        SegmentOp::SetStationSlotLimitConfigId {
+        SegmentOp::SetSlotBankLimitConfigId {
             station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
             config_id: SlotLimitConfigId(0),
         }
@@ -9917,7 +9917,7 @@ mod tests {
     #[test]
     fn bounced_redeposit_routes_to_origin_world_only() {
         use factory_drone::BouncedRedeposit;
-        use factory_types::{RequestId, StationGeneration, StationId, StationSlotId};
+        use factory_types::{RequestId, SlotId, StationGeneration, StationId};
 
         let mut universe = Universe::new();
         let world_a = universe.add_world(factory_spatial::WorldCoords::default());
@@ -9945,7 +9945,7 @@ mod tests {
             correlation: RequestId::from_segment(seg_a, 1),
             origin_seg: seg_a,
             station: StationId::new(0),
-            slot: StationSlotId(0),
+            slot: SlotId(0),
             item: 7,
             qty: 5,
             station_generation: StationGeneration::ZERO,

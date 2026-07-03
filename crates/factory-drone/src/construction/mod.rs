@@ -39,8 +39,8 @@ use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    ScheduledMutationHandle, SegmentId, StationGeneration, StationId, StationRef, StationSlotId,
-    Ticks, WorldId, tick_is_after,
+    ScheduledMutationHandle, SegmentId, SlotId, StationGeneration, StationId, StationRef, Ticks,
+    WorldId, tick_is_after,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -139,7 +139,7 @@ pub struct MaterialLine {
     pub correlation: CoreCorrelationId,
     /// The material station slot the line resolved to at dispatch (first
     /// demand slot matching the bill line's item type).
-    pub slot: StationSlotId,
+    pub slot: SlotId,
 }
 
 /// Globally-unique construction-ghost identifier.
@@ -625,7 +625,7 @@ pub struct MaterialDepositBack {
     pub correlation: CoreCorrelationId,
     /// The exact slot the pickup debited (original-slot targeting — a
     /// since-retyped slot re-bounces into the drop, never mis-deposits).
-    pub slot: StationSlotId,
+    pub slot: SlotId,
     /// The line's item (from the bill; == the debited withdraw's item).
     pub item: ItemType,
     /// The line's quantity (from the bill; == the debited amount).

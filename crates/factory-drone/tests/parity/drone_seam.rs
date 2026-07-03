@@ -12,7 +12,7 @@ use super::super::common::{
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotConfig, StationConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
 use factory_core::world::mutation::StationSpec;
@@ -26,7 +26,7 @@ use factory_spatial::DroneModeConfig;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, PowerBufferGeneration, PowerBufferId, RequestId,
-    ScheduledMutationHandle, SegmentId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    ScheduledMutationHandle, SegmentId, SlotId, StationId, StationRef, Ticks, TransportMode,
     WorldId,
 };
 
@@ -228,7 +228,7 @@ fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
             // scheduled commit path (the core op-gate accepts a scheduled
             // retype; there is no drone-scheduler gate).
             let mut batch = SegmentMutationBatch::new();
-            batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(OTHER_ITEM));
+            batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(OTHER_ITEM));
             s.commit_segment_batch_paired_scheduled(u, supplier_seg, batch)
                 .expect("supplier segment exists")
                 .expect("scheduled retype commits");
@@ -375,8 +375,8 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         transport_mode: TransportMode::Local,
         item_type: 1,
         quantity: 10,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(50, 0),
         energy_cost: 100,
@@ -553,12 +553,12 @@ fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
         }
         if tick % 32 == 0 {
             let mut b = SegmentMutationBatch::new();
-            b.station_slot_add_items(StationId::new(0), StationSlotId(0), 80);
+            b.slot_add_items(StationId::new(0), SlotId(0), 80);
             s.commit_segment_batch_paired(u, SegmentId::new(0, 0), b)
                 .expect("supplier segment present")
                 .expect("supplier refill commits");
             let mut b = SegmentMutationBatch::new();
-            b.station_slot_remove_items(StationId::new(0), StationSlotId(0), 40);
+            b.slot_remove_items(StationId::new(0), SlotId(0), 40);
             s.commit_segment_batch_paired(u, SegmentId::new(1, 0), b)
                 .expect("demander segment present")
                 .expect("demander drain commits");
@@ -755,7 +755,7 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
         config: StationConfig::new(
-            vec![StationSlotConfig::demand(MAT, 200).with_min_batch_size(200)],
+            vec![SlotConfig::demand(MAT, 200).with_min_batch_size(200)],
             TEST_CFG,
         ),
         coordinates: GlobalPosition::at_origin(0, 0),
@@ -763,7 +763,7 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
         local_drones: DroneModeConfig::default(),
         global_drones: DroneModeConfig::default(),
     });
-    batch.station_slot_add_items(pending, StationSlotId(0), 20);
+    batch.slot_add_items(pending, SlotId(0), 20);
     s.commit_segment_batch_paired(&mut u, seg, batch)
         .expect("supplier segment present")
         .expect("material station add commits");
@@ -812,7 +812,7 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
     };
     let retype = |u: &mut Universe, s: &mut SpatialSim, item: ItemType| {
         let mut b = SegmentMutationBatch::new();
-        b.set_station_slot_item_type(station, StationSlotId(0), Some(item));
+        b.set_slot_item_type(station, SlotId(0), Some(item));
         s.commit_segment_batch_paired_scheduled(u, seg, b)
             .expect("supplier segment present")
             .expect("retype commits");

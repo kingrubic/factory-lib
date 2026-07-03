@@ -518,7 +518,7 @@ pub struct AppliedSegmentMutation {
     ///
     /// **Disambiguation contract**: a `None` slot means either (a) the
     /// op succeeded but had no sync return value (e.g. queued config
-    /// ops like `SetStationSlotMode`), or (b) the op was dropped /
+    /// ops like `SetSlotMode`), or (b) the op was dropped /
     /// failed at apply time. Consult [`Self::operation_failures`] —
     /// if `op_index` appears there, the op didn't apply; otherwise it
     /// applied with no result. Ops that *do* emit a result will
@@ -1456,7 +1456,7 @@ mod tests {
     #[test]
     fn apply_wire_segment_batch_applies_slot_retype_under_scheduled_context() {
         use crate::AppliedMappings;
-        use factory_core::drone::{StationConfig, StationSlotConfig};
+        use factory_core::drone::{SlotConfig, StationConfig};
         use factory_core::logistics::SlotLimitConfig;
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
@@ -1464,8 +1464,8 @@ mod tests {
         use factory_drone::SpatialSim;
         use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
-            DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
-            StationRef, StationSlotId,
+            DroneNetworkId, ItemType, ScheduledMutationHandle, SlotId, StationGeneration,
+            StationId, StationRef,
         };
         use std::collections::HashMap;
 
@@ -1485,7 +1485,7 @@ mod tests {
         {
             let mut batch = SegmentMutationBatch::new();
             batch.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg),
+                config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 local_drones: DroneModeConfig::new(1),
@@ -1517,9 +1517,9 @@ mod tests {
             &mut spatial,
             &lookup,
             seg_id,
-            vec![SegmentOp::SetStationSlotItemType {
+            vec![SegmentOp::SetSlotItemType {
                 station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
-                slot: StationSlotId(0),
+                slot: SlotId(0),
                 item_type: Some(ITEM_B),
             }],
             &[],
@@ -1548,7 +1548,7 @@ mod tests {
     #[test]
     fn apply_wire_segment_batch_skips_reconfig_rejected_ops() {
         use crate::AppliedMappings;
-        use factory_core::drone::{StationConfig, StationSlotConfig};
+        use factory_core::drone::{SlotConfig, StationConfig};
         use factory_core::logistics::SlotLimitConfig;
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
@@ -1556,8 +1556,7 @@ mod tests {
         use factory_drone::SpatialSim;
         use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
-            DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
-            StationSlotId,
+            DroneNetworkId, ItemType, ScheduledMutationHandle, SlotId, StationGeneration, StationId,
         };
         use std::collections::HashMap;
 
@@ -1573,7 +1572,7 @@ mod tests {
         {
             let mut batch = SegmentMutationBatch::new();
             batch.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg),
+                config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 local_drones: DroneModeConfig::new(1),
@@ -1585,9 +1584,9 @@ mod tests {
                 .unwrap();
         }
 
-        let add = |q| SegmentOp::StationSlotAddItems {
+        let add = |q| SegmentOp::SlotAddItems {
             station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
-            slot: StationSlotId(0),
+            slot: SlotId(0),
             quantity: q,
         };
         let lookup: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();

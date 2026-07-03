@@ -25,7 +25,7 @@ use crate::world::ref_validation::StaleRefError;
 use factory_types::{
     BeltRef, CompactEnergy, CompactFluidVolume, CompactPower, FactoryRef, FluidNodeRef, FluidRate,
     FluidTankRef, FluidVolume, ItemType, PassiveFluidSourceRef, PowerBufferRef, RouterRef,
-    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
+    SegmentId, SlotId, SlotLimitConfigId, StationRef, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -196,31 +196,31 @@ pub enum SegmentOp {
     /// `DisconnectFluidInput` for producer buffers.
     DisconnectFluidOutput { factory: FactoryIdRef, port: u8 },
     /// Set or clear a station slot's filtered item type. Maps to
-    /// `SegmentMutation::set_station_slot_item_type`. Rebuilds the
+    /// `SegmentMutation::set_slot_item_type`. Rebuilds the
     /// implied `BufferFilter` on every belt buffer attached to the
     /// slot at apply time; items incompatible with the new filter
-    /// land in `CommitResult::item_loss.station_slots`.
-    SetStationSlotItemType {
+    /// land in `CommitResult::item_loss.slots`.
+    SetSlotItemType {
         station: StationIdRef,
-        slot: StationSlotId,
+        slot: SlotId,
         item_type: Option<ItemType>,
     },
     /// Set a station slot's [`SlotMode`]. Maps to
-    /// `SegmentMutation::set_station_slot_mode`. Filter rebuilds only
+    /// `SegmentMutation::set_slot_mode`. Filter rebuilds only
     /// happen when the implied filter actually changes (Disabled ↔
     /// Supply/Demand); same-shape transitions skip the walk.
-    SetStationSlotMode {
+    SetSlotMode {
         station: StationIdRef,
-        slot: StationSlotId,
+        slot: SlotId,
         mode: SlotMode,
     },
     /// Set a station's slot-limit config id. Maps to
-    /// `SegmentMutation::set_station_slot_limit_config_id`. Writes the
+    /// `SegmentMutation::set_slot_bank_limit_config_id`. Writes the
     /// new id onto `StationConfig` and every connected belt buffer's
     /// stored `slot_limit_config_id`. Fails apply with
     /// `MutationError::InvalidSlotLimitConfigId` if the id isn't
     /// registered.
-    SetStationSlotLimitConfigId {
+    SetSlotBankLimitConfigId {
         station: StationIdRef,
         config_id: SlotLimitConfigId,
     },
@@ -318,22 +318,22 @@ pub enum SegmentOp {
         count: u16,
     },
     /// Add `quantity` items to a station slot. Maps to
-    /// `SegmentMutationBatch::station_slot_add_items`. Wakes the
+    /// `SegmentMutationBatch::slot_add_items`. Wakes the
     /// station. Returns the new item count via
-    /// `OpResult::StationSlotAddItems`.
-    StationSlotAddItems {
+    /// `OpResult::SlotAddItems`.
+    SlotAddItems {
         station: StationIdRef,
-        slot: StationSlotId,
+        slot: SlotId,
         quantity: u16,
     },
     /// Remove up to `quantity` items from a station slot (clamped to
     /// the slot's current count). Maps to
-    /// `SegmentMutationBatch::station_slot_remove_items`. Wakes the
+    /// `SegmentMutationBatch::slot_remove_items`. Wakes the
     /// station. Returns the count actually removed via
-    /// `OpResult::StationSlotRemoveItems`.
-    StationSlotRemoveItems {
+    /// `OpResult::SlotRemoveItems`.
+    SlotRemoveItems {
         station: StationIdRef,
-        slot: StationSlotId,
+        slot: SlotId,
         quantity: u16,
     },
     /// Add a consumer-agnostic power buffer (GH #191), **unattached**
@@ -622,22 +622,22 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             SegmentOp::DisconnectFluidOutput { factory, port } => {
                 m.disconnect_fluid_output(*factory, *port);
             }
-            SegmentOp::SetStationSlotItemType {
+            SegmentOp::SetSlotItemType {
                 station,
                 slot,
                 item_type,
             } => {
-                m.set_station_slot_item_type(*station, *slot, *item_type);
+                m.set_slot_item_type(*station, *slot, *item_type);
             }
-            SegmentOp::SetStationSlotMode {
+            SegmentOp::SetSlotMode {
                 station,
                 slot,
                 mode,
             } => {
-                m.set_station_slot_mode(*station, *slot, *mode);
+                m.set_slot_mode(*station, *slot, *mode);
             }
-            SegmentOp::SetStationSlotLimitConfigId { station, config_id } => {
-                m.set_station_slot_limit_config_id(*station, *config_id);
+            SegmentOp::SetSlotBankLimitConfigId { station, config_id } => {
+                m.set_slot_bank_limit_config_id(*station, *config_id);
             }
             SegmentOp::SetStorageSlotLimitConfigId { storage, config_id } => {
                 m.set_storage_slot_limit_config_id(*storage, *config_id);
@@ -690,19 +690,19 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             } => {
                 m.factory_buffer_pull(*factory, *port, *count);
             }
-            SegmentOp::StationSlotAddItems {
+            SegmentOp::SlotAddItems {
                 station,
                 slot,
                 quantity,
             } => {
-                m.station_slot_add_items(*station, *slot, *quantity);
+                m.slot_add_items(*station, *slot, *quantity);
             }
-            SegmentOp::StationSlotRemoveItems {
+            SegmentOp::SlotRemoveItems {
                 station,
                 slot,
                 quantity,
             } => {
-                m.station_slot_remove_items(*station, *slot, *quantity);
+                m.slot_remove_items(*station, *slot, *quantity);
             }
             SegmentOp::AddPowerBuffer {
                 capacity,
@@ -1000,11 +1000,11 @@ fn validate_op_at_index(
             }
         }
         SegmentOp::RemoveStation { station, .. }
-        | SegmentOp::SetStationSlotItemType { station, .. }
-        | SegmentOp::SetStationSlotMode { station, .. }
-        | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-        | SegmentOp::StationSlotAddItems { station, .. }
-        | SegmentOp::StationSlotRemoveItems { station, .. } => {
+        | SegmentOp::SetSlotItemType { station, .. }
+        | SegmentOp::SetSlotMode { station, .. }
+        | SegmentOp::SetSlotBankLimitConfigId { station, .. }
+        | SegmentOp::SlotAddItems { station, .. }
+        | SegmentOp::SlotRemoveItems { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
                 universe
@@ -1172,7 +1172,7 @@ fn validate_endpoint(
                         error: e.into(),
                     })?;
             }
-            BufferedNodeRef::ExistingStationSlot { id, generation, .. } => {
+            BufferedNodeRef::ExistingPort { id, generation, .. } => {
                 let r = StationRef::new(segment_id, id);
                 universe
                     .validate_station_ref(r, generation.raw())
@@ -1191,10 +1191,10 @@ fn validate_endpoint(
             // before this validator runs for the effective op set.
             BufferedNodeRef::PendingFactory(_)
             | BufferedNodeRef::PendingStorage(_)
-            | BufferedNodeRef::PendingStationSlot(_, _)
+            | BufferedNodeRef::PendingPort(_, _)
             | BufferedNodeRef::ScheduledFactory { .. }
             | BufferedNodeRef::ScheduledStorage { .. }
-            | BufferedNodeRef::ScheduledStationSlot { .. } => {}
+            | BufferedNodeRef::ScheduledPort { .. } => {}
         },
         ConnectionTarget::Router { router, .. } => match *router {
             RouterIdRef::External { id, generation } => {
@@ -1351,9 +1351,9 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::DisconnectFluidInput { .. }
         | SegmentOp::ConnectFluidOutput { .. }
         | SegmentOp::DisconnectFluidOutput { .. }
-        | SegmentOp::SetStationSlotItemType { .. }
-        | SegmentOp::SetStationSlotMode { .. }
-        | SegmentOp::SetStationSlotLimitConfigId { .. }
+        | SegmentOp::SetSlotItemType { .. }
+        | SegmentOp::SetSlotMode { .. }
+        | SegmentOp::SetSlotBankLimitConfigId { .. }
         | SegmentOp::SetStorageSlotLimitConfigId { .. }
         | SegmentOp::SetStorageMode { .. }
         | SegmentOp::StoragePull { .. }
@@ -1364,8 +1364,8 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::StoragePushStacks { .. }
         | SegmentOp::FactoryBufferPush { .. }
         | SegmentOp::FactoryBufferPull { .. }
-        | SegmentOp::StationSlotAddItems { .. }
-        | SegmentOp::StationSlotRemoveItems { .. }
+        | SegmentOp::SlotAddItems { .. }
+        | SegmentOp::SlotRemoveItems { .. }
         | SegmentOp::AddPowerBuffer { .. }
         | SegmentOp::RemovePowerBuffer { .. }
         | SegmentOp::DrainPowerBuffer { .. } => Ok(()),
@@ -1624,9 +1624,9 @@ mod cascade_remap_tests {
                 | SegmentOp::DisconnectFluidInput { .. }
                 | SegmentOp::ConnectFluidOutput { .. }
                 | SegmentOp::DisconnectFluidOutput { .. }
-                | SegmentOp::SetStationSlotItemType { .. }
-                | SegmentOp::SetStationSlotMode { .. }
-                | SegmentOp::SetStationSlotLimitConfigId { .. }
+                | SegmentOp::SetSlotItemType { .. }
+                | SegmentOp::SetSlotMode { .. }
+                | SegmentOp::SetSlotBankLimitConfigId { .. }
                 | SegmentOp::SetStorageSlotLimitConfigId { .. }
                 | SegmentOp::SetStorageMode { .. }
                 | SegmentOp::StoragePull { .. }
@@ -1637,8 +1637,8 @@ mod cascade_remap_tests {
                 | SegmentOp::StoragePushStacks { .. }
                 | SegmentOp::FactoryBufferPush { .. }
                 | SegmentOp::FactoryBufferPull { .. }
-                | SegmentOp::StationSlotAddItems { .. }
-                | SegmentOp::StationSlotRemoveItems { .. }
+                | SegmentOp::SlotAddItems { .. }
+                | SegmentOp::SlotRemoveItems { .. }
                 | SegmentOp::AddPowerBuffer { .. }
                 | SegmentOp::RemovePowerBuffer { .. }
                 | SegmentOp::DrainPowerBuffer { .. } => "no-pending-belt-or-tank",

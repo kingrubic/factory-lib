@@ -25,13 +25,11 @@ use factory_drone::mutation::{SpatialSegmentOp, StationWireRef, apply_wire_spati
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    StationId, StationRef, StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
+    StationId, StationRef, TransportMode,
 };
 
-use super::super::common::{
-    ITEM_A, ITEM_B, setup_two_segment_pair, station_slot_add_items_via_queue,
-};
+use super::super::common::{ITEM_A, ITEM_B, setup_two_segment_pair, slot_add_items_via_queue};
 
 fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
@@ -54,10 +52,10 @@ fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id:
 }
 
 fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
-    station_slot_add_items_via_queue(
+    slot_add_items_via_queue(
         universe,
         StationRef::new(seg, StationId::new(0)),
-        StationSlotId(0),
+        SlotId(0),
         items,
     );
 }
@@ -119,8 +117,8 @@ fn synthetic_pull_flight(
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
         quantity,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
         src_pos: GlobalPosition::at_origin(0, 0),
         dst_pos: GlobalPosition::at_origin(100, 0),
         energy_cost: 200,
@@ -207,7 +205,7 @@ fn pull_withdraw_bounce_sweeps_home_deposit_conserved() {
     // Re-type the supplier ITEM_A→ITEM_B AFTER enqueue but BEFORE the drone
     // arrives (the withdraw fires at dst_arrival_tick = dispatch + 3).
     let mut batch = SegmentMutationBatch::new();
-    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
