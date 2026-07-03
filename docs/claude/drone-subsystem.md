@@ -288,7 +288,7 @@ matches the design:
   tuples. Legacy wire shape (`incoming_drone_flights` /
   `DroneFlightSchedule`) and the intermediate `EnvelopedMessage<T>` /
   per-message `wire_seq` are both gone; `PROTOCOL_VERSION` was bumped to
-  5 at this step (and has since advanced to 21 via Phases 1.55/1.6/2).
+  5 at this step (and has since advanced to 44 across later workstreams).
 - `CargoPickup` and `DroneReturn` carry `request_id` for log
   correlation. `Universe::ingest_drone_message<M: DroneIngestMessage>`
   handles the five wire-applied kinds via a single generic.

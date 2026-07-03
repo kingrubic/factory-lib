@@ -32,7 +32,7 @@ The logistics module models conveyor belt systems:
   - Cold path: `FactoryConfig` (input requirements, output products, power config, research contribution)
 - **Factory execution**: Consumes input items per cycle, produces outputs after `ticks_per_cycle`, emits to output connections. Stalls when inputs are insufficient, outputs are full, or power is unavailable.
 - **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by Universe each tick. Game clients drain via `client.drain_research()`. Research caps (`set_research_cap()`) output-block factories when accumulated points reach the cap; factories resume when the cap is raised or points are drained.
-- **Powered factories**: Declared via `FactoryPowerParams` with energy requirements (no buffers - uses network satisfaction ratios directly).
+- **Powered factories**: Declared via `FactoryConfig.power_role` (`PowerRole::Consumer { power }`) with energy requirements (no buffers - uses network satisfaction ratios directly).
 
 ## Scheduling System (Lazy Evaluation)
 

@@ -40,7 +40,7 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 Parallel `Vec<T>` columns with a shared `PackedBitmap` liveness bitmap and a `Vec<u16>` generation sidecar (per [id-generation.md](id-generation.md)). Lifecycle mutators are constrained by `TombstonedArrays` / `WakeableArrays` (`utils/soa_lifecycle.rs`) so every `add` / `remove` / `allocate` touches `is_alive`, `generations`, `free_list`, and `dead_count` atomically.
 
 - **When**: per-tick iteration over the full container, narrow IDs (u16) for cache pressure, fields naturally split into hot/warm/cold.
-- **Examples**: `FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `ConnectionBufferArrays`, `StationPowerBuffers`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the universe-level power arrays.
+- **Examples**: `FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `ConnectionBufferArrays`, `PowerBufferArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the universe-level power arrays.
 - **Reclamation**: `compact_tail()` on each array trims trailing dead slots; min-first slot reuse (via the `allocate` path) keeps live entries packed at low indices so this is effective.
 
 ### `DenseMap<K, V>` with `allocate` (freelist reuse)
@@ -67,7 +67,7 @@ Where the ID type is bounded by definition (`u8`, ≤256 entries), the DenseMap 
 
 Ordered iteration is bytewise-stable across rebuilds (required by `World::state_hash` / `SpatialSim::state_hash`); ABA-free because monotonic keys never collide; `O(log n)` lookup is fine on cold paths.
 
-- **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined on `World` in `world/orchestrator.rs`.
+- **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_segment_power_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined on `World` in `world/orchestrator.rs`.
 
 ### Node graphs: node-ID allocation (asymmetric — fluid reuses, power monotonic)
 
@@ -113,7 +113,7 @@ The fix is either:
 1. Switch to `BTreeMap`. Removed entries are truly removed.
 2. Switch to `DenseMap::allocate` so reuse pops freed slots — but this only works if you can also redesign the ID's source allocator.
 
-Example in the codebase: the five power-node reverse indexes on `World` in `world/orchestrator.rs` (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) are `BTreeMap<PowerNodeId, Vec<X>>`, not `DenseMap`. `PowerNodeId` is minted by a monotonic counter that never reuses, so a `DenseMap` here would leak exactly as described above. The choice is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
+Example in the codebase: the five power-node reverse indexes on `World` in `world/orchestrator.rs` (`node_buffers`, `node_passive_consumers`, `node_segment_power_buffers`, `node_passive_generators`, `node_cyclic_generators`) are `BTreeMap<PowerNodeId, Vec<X>>`, not `DenseMap`. `PowerNodeId` is minted by a monotonic counter that never reuses, so a `DenseMap` here would leak exactly as described above. The choice is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
 
 ## Verification
 
