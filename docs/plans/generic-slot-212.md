@@ -213,7 +213,9 @@ Workspace-wide, all crates + tests. Families:
 
 Consumer-crate call sites and tests update mechanically (types/variants only). `factory-drone`-owned identifiers containing `station_slot` as *domain* prose (e.g. `station_slot_reconfig_pending` on `SpatialSim`) **keep** their names.
 
-**Gate:** standard block; parity byte-identical; grep gate: `rg -i 'stationslot|station_slot' crates/factory-core crates/factory-types crates/factory-protocol crates/factory-client/src` → 0 (drone/server keep domain uses; client keeps none).
+**P1/P2 boundary note (settled at P1 time):** `StationSlots` — the per-bank container type — plus its `station_slots`/`station_slots_mut` accessors and the `station_slots_*` test fn names are **bank**-level (P2's `→ SlotBank` family) despite lexically containing "StationSlot". Do **not** rename them in P1. Conversely `item_loss.station_slots` *is* P1 (per-slot losses field, in the table above) even though the precise gate below can't see it — rename it per the table.
+
+**Gate:** standard block; parity byte-identical; grep gate: `rg -iP 'stationslot(?!s)|station_slot(?!s)' crates/factory-core crates/factory-types crates/factory-protocol crates/factory-client/src` → 0 (the lookahead exempts the P2-owned container family; drone/server keep domain uses; client keeps none). List the surviving container-family hits (`StationSlots` + accessors + test names) in the commit message, mirroring P2's allowlist pattern.
 
 **Review checklist:** rkyv-bearing enums (`SegmentOp`, `OpResult`, `BufferedNodeRef`) — confirm variant *order* unchanged (diff should show name-only edits on the same lines); parity goldens untouched in the diff; no `#[rkyv]` attribute lines in the diff; client mirror enums renamed but `DomainKey::Station` untouched; diagnostic-string fallout per D4 (`MutationError::SlotNotFound` Display text, string-asserting tests, no-production-string-matching check).
 
@@ -241,6 +243,7 @@ The big one (~900 workspace refs). Families:
 | `station_aba_ok` | `slot_bank_aba_ok` |
 | `SegmentPortState.station_arrays` (+ accessors) | field `slot_banks`, accessors `slot_banks()` / `slot_banks_mut()` |
 | `add_station` / `remove_station` / `add_station_to_segment` / `wake_station` / `station_info_core_fields` → | `add_slot_bank` / `remove_slot_bank` / `add_slot_bank_to_segment` / `wake_slot_bank` / `slot_bank_info` |
+| `station_slots(id)` / `station_slots_mut(id)` accessors + `station_slots_*` test fn names (deferred from P1 — the container family) | `slot_bank(id)` / `slot_bank_mut(id)` / `slot_bank_*` tests |
 | `StationInfoCoreFields` | `SlotBankInfo` |
 | effect-seam fields (D3): `station_generation` → `bank_generation`, `PortObservable.station_present` → `bank_present`, `DepositBounce.station` → `bank`, applied-withdraw log types | field renames only |
 | `CacheTracking`: `station_dirty` / `station_removed` / `mark_station_removed` | `slot_bank_dirty` / `slot_bank_removed` / `mark_slot_bank_removed` |
