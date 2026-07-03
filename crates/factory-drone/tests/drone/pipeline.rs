@@ -49,10 +49,12 @@ fn add_demander_segment(
             vec![SlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
         ),
-        coordinates: coords,
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(universe, id, batch)
@@ -124,10 +126,12 @@ fn build_pipeline_pair_with_delay(
                 vec![SlotConfig::supply(ITEM, 200, true)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(supplier_drones),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(supplier_drones),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.slot_add_items(pending, SlotId(0), 200);
         spatial

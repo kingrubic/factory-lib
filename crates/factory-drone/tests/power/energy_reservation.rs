@@ -669,10 +669,12 @@ fn double_gate_aba_stale_buffer_or_replaced_owner_no_op() {
                 vec![factory_core::port::SlotConfig::supply(ITEM_A, 100, false)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(8),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(8),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial
             .commit_segment_batch_paired(&mut universe, supplier_seg, batch)

@@ -755,7 +755,19 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   `PowerTopologyOp` rides the resync `WorldSnapshotBundle`'s pending
 //   mutations). `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
 //   unchanged (no spatial payload). #211 now claims 45.
-pub const SAVE_VERSION: u32 = 39;
+// - `40`: GH #212 P4 — `SlotBankSpec` folds its flat consumer fields
+//   (placement + transport fleet) into a single opaque
+//   `seed: factory_spatial::TransportSeed` the closed core never reads;
+//   every persisted payload embedding the spec reshapes — the ghost
+//   `ConstructionSpec` bills carried in the spatial save section.
+//   Naming/structure only (no behavior change) — the final step of
+//   #212's genericization of core's slot-bank wire vocabulary.
+//   `factory_protocol::PROTOCOL_VERSION 44 → 45` (the
+//   `SegmentOp::AddSlotBank` archive; #212 P4 takes 45, so #211 rebases
+//   to 46) and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION
+//   39 → 40` (the spec rides the spatial wire inside `ConstructionSpec`)
+//   bump in parallel.
+pub const SAVE_VERSION: u32 = 40;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

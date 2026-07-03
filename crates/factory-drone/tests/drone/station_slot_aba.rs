@@ -101,10 +101,12 @@ fn replace_station_at_slot(
     let mut batch = SegmentMutationBatch::new();
     batch.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![slot_config], cfg),
-        coordinates: GlobalPosition::at_origin(if is_supplier { 0 } else { 100 }, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(if is_supplier { 8 } else { 0 }),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(if is_supplier { 0 } else { 100 }, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(if is_supplier { 8 } else { 0 }),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(universe, seg_id, batch)

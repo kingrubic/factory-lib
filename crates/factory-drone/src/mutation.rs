@@ -22,8 +22,9 @@
 //! Narrower:
 //! - **External-only refs** ([`StationWireRef`]). No `Pending` /
 //!   cross-batch ref variant (a
-//!   player who needs to set drone counts at AddStation time uses
-//!   `StationSpec.local_drones` / `global_drones` directly; no
+//!   player who needs to set drone counts at station-add time sets
+//!   `SlotBankSpec.seed.local_drones` / `global_drones` (the
+//!   `factory_spatial::TransportSeed` carried on the add) directly; no
 //!   cross-batch reference plumbing required).
 //! - **No `id_mappings`** — [`SpatialSegmentOp`] has no `Add*` variants.
 //! - **No `op_results`** — `SetStationDroneCount` returns no

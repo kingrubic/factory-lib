@@ -83,10 +83,12 @@ fn setup(
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_slot_bank(SlotBankSpec {
         config: station_config,
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: network,
-        local_drones: DroneModeConfig::default(),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: network,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     if stock > 0 {
         batch.slot_add_items(pending, SlotId(0), stock);
@@ -1235,10 +1237,12 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
         let mut batch = SegmentMutationBatch::new();
         let pending = batch.add_slot_bank(SlotBankSpec {
             config: station_config,
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: net,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: net,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.slot_add_items(pending, SlotId(0), 20);
         batch.slot_add_items(pending, SlotId(1), 20);

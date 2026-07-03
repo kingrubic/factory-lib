@@ -354,10 +354,12 @@ fn add_supply_station(
             vec![SlotConfig::supply(item, STATION_CAPACITY, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: coords,
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(STATION_DRONES),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(STATION_DRONES),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     batch.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::storage(collection_storage_id),
@@ -398,10 +400,12 @@ fn add_demand_station(
             vec![SlotConfig::demand(item, STATION_CAPACITY)],
             SlotLimitConfigId(0),
         ),
-        coordinates: coords,
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(STATION_DRONES),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(STATION_DRONES),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     batch.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::pending_port(station, SlotId(0)),

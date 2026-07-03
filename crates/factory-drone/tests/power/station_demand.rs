@@ -76,10 +76,12 @@ fn setup_station_with_charging_buffer(
     let mut batch = SegmentMutationBatch::new();
     batch.add_slot_bank(SlotBankSpec {
         config: station_config,
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(1),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(1),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)

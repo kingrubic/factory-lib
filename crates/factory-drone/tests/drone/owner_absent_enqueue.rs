@@ -85,10 +85,12 @@ fn build_demander_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
             vec![SlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(10, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(0),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(0),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, demander_seg, batch)
@@ -124,10 +126,12 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
             vec![SlotConfig::supply(ITEM, 200, false)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(10, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(0),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(0),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     batch.slot_add_items(pending, SlotId(0), 200);
     spatial

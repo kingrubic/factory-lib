@@ -62,10 +62,12 @@ fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
             ],
             cfg,
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(1),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(1),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, seg_id, batch)

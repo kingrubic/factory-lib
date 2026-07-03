@@ -83,10 +83,12 @@ fn setup_windowed_pair(
     let mut supply_batch = SegmentMutationBatch::new();
     supply_batch.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg_id, supply_batch)
@@ -96,10 +98,12 @@ fn setup_windowed_pair(
     let mut demand_batch = SegmentMutationBatch::new();
     demand_batch.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
-        coordinates: GlobalPosition::at_origin(100, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(0),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(100, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(0),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, demander_seg_id, demand_batch)

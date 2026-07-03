@@ -5038,10 +5038,12 @@ mod overlay_abort {
             let mut station_batch = SegmentMutationBatch::new();
             station_batch.add_slot_bank(SlotBankSpec {
                 config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: client_drone_net,
-                local_drones: DroneModeConfig::new(2),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed {
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: client_drone_net,
+                    local_drones: DroneModeConfig::new(2),
+                    global_drones: DroneModeConfig::default(),
+                },
             });
             client
                 .world_mut(WORLD)
@@ -5078,10 +5080,12 @@ mod overlay_abort {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial
             .commit_segment_batch_paired(universe, segment, batch)
@@ -6332,10 +6336,12 @@ mod world_removal_cascade_wire_routing {
                 vec![SlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
                 SlotLimitConfigId(0),
             ),
-            coordinates: coords,
-            network_id: drone_network,
-            local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: coords,
+                network_id: drone_network,
+                local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         // GH #191: trip energy lives on a segment-local power buffer
         // linked as the station's `power_source` (charge seeded
@@ -6392,10 +6398,12 @@ mod world_removal_cascade_wire_routing {
                 vec![SlotConfig::demand(ITEM_X, 100)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: coords,
-            network_id: drone_network,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: coords,
+                network_id: drone_network,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial
             .commit_segment_batch_paired(universe, segment_id, batch)
@@ -6931,10 +6939,12 @@ mod scheduler_pipeline_wire_lockstep {
                                 vec![SlotConfig::demand(ITEM_X, 100)],
                                 SlotLimitConfigId(0),
                             ),
-                            coordinates: GlobalPosition::at_origin(80, 0),
-                            network_id: drone_net,
-                            local_drones: DroneModeConfig::default(),
-                            global_drones: DroneModeConfig::default(),
+                            seed: factory_spatial::TransportSeed {
+                                coordinates: GlobalPosition::at_origin(80, 0),
+                                network_id: drone_net,
+                                local_drones: DroneModeConfig::default(),
+                                global_drones: DroneModeConfig::default(),
+                            },
                         },
                     }],
                 };
@@ -7070,11 +7080,13 @@ mod scheduler_pipeline_wire_lockstep {
                 vec![SlotConfig::supply(ITEM_X, 100, false)], // push_enabled=false
                 SlotLimitConfigId(0),
             ),
-            coordinates: coords,
-            network_id: drone_network,
-            // 0 drones — the supplier is NOT the PULL owner.
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: coords,
+                network_id: drone_network,
+                // 0 drones — the supplier is NOT the PULL owner.
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         let result = spatial
             .commit_segment_batch_paired(universe, segment_id, batch)
@@ -7113,11 +7125,13 @@ mod scheduler_pipeline_wire_lockstep {
                 vec![SlotConfig::demand(ITEM_X, 100)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: coords,
-            network_id: drone_network,
-            // N drones — the demander OWNS the drones ⇒ PULL owner.
-            local_drones: DroneModeConfig::new(drones),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: coords,
+                network_id: drone_network,
+                // N drones — the demander OWNS the drones ⇒ PULL owner.
+                local_drones: DroneModeConfig::new(drones),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.add_power_buffer(TRIP_BUFFER_ENERGY, 0);
         let result = spatial
@@ -10960,10 +10974,12 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
                 ],
                 SlotLimitConfigId(0),
             ),
-            coordinates: factory_spatial::GlobalPosition::at_origin(0, 0),
-            network_id: net,
-            local_drones: factory_spatial::DroneModeConfig::default(),
-            global_drones: factory_spatial::DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: factory_spatial::GlobalPosition::at_origin(0, 0),
+                network_id: net,
+                local_drones: factory_spatial::DroneModeConfig::default(),
+                global_drones: factory_spatial::DroneModeConfig::default(),
+            },
         });
         batch.slot_add_items(pending, factory_types::SlotId(0), 20);
         batch.slot_add_items(pending, factory_types::SlotId(1), 20);

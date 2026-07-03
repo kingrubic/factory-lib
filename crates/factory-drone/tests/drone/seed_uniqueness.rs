@@ -232,10 +232,12 @@ fn add_station_with_drones(
     let mut batch = SegmentMutationBatch::new();
     let station = batch.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![slot_config], SlotLimitConfigId(0)),
-        coordinates: coords,
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     let (from, to) = if belt_storage_to_slot {
         (

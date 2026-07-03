@@ -1285,10 +1285,12 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
                     vec![SlotConfig::demand(ITEM, 100)],
                     SlotLimitConfigId(0),
                 ),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: DroneNetworkId(0),
-                local_drones: DroneModeConfig::new(0),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed {
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: DroneNetworkId(0),
+                    local_drones: DroneModeConfig::new(0),
+                    global_drones: DroneModeConfig::default(),
+                },
             });
             spatial
                 .commit_segment_batch_paired(&mut universe, segment_id, batch)

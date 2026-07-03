@@ -25,7 +25,7 @@ use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
     CommitFailures, CommitResult, PendingSlotBankId, Segment, SegmentMutationBatch, Universe,
 };
-use factory_spatial::{DroneModeConfig, GlobalPosition};
+use factory_spatial::{GlobalPosition, TransportSeed};
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, PowerBufferGeneration,
     PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, SlotBankGeneration, SlotBankId,
@@ -7404,23 +7404,15 @@ impl SpatialSim {
             );
         }
         self.reconcile_segment_spatial(core);
-        // 1a. Per-add seed data keyed by `PendingStationId` — for the
-        //     post-commit mirror. The tuple carries
-        //     the drone-count config (`local_drones` / `global_drones`)
-        //     so the add-mirror loop seeds the reservoir
-        //     columns, and the `network_id`
-        //     for the add-mirror's
+        // 1a. Per-add seed data keyed by `PendingSlotBankId` — for the
+        //     post-commit mirror. The opaque `TransportSeed` (core never
+        //     reads it) carries placement (`coordinates`) + the
+        //     drone-count config (`local_drones` / `global_drones`) +
+        //     `network_id` the add-mirror loop feeds to
         //     `SegmentStationSpatialIndex::add` (which writes the
         //     column-mirror).
-        let add_seeds: HashMap<
-            PendingSlotBankId,
-            (
-                GlobalPosition,
-                DroneNetworkId,
-                DroneModeConfig,
-                DroneModeConfig,
-            ),
-        > = batch.slot_bank_specs_by_pending_id().collect();
+        let add_seeds: HashMap<PendingSlotBankId, TransportSeed> =
+            batch.slot_bank_specs_by_pending_id().collect();
         // 1b. The `PendingStationId` order matching `added_stations`.
         let add_pending_order: Vec<PendingSlotBankId> =
             batch.slot_bank_pending_ids_in_order().collect();
@@ -7468,7 +7460,12 @@ impl SpatialSim {
                 for (idx, station) in cr_mut.added_slot_banks.iter().enumerate() {
                     if let Some((sid, _gen)) = station {
                         let pending = add_pending_order[idx];
-                        let (coords, network_id, local_drones, global_drones) = add_seeds[&pending];
+                        let TransportSeed {
+                            coordinates: coords,
+                            network_id,
+                            local_drones,
+                            global_drones,
+                        } = add_seeds[&pending];
                         s.station_index_mut().add(
                             *sid,
                             coords,

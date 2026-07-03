@@ -170,10 +170,12 @@ fn supply_station_spec(item: ItemType, capacity: u16, drones: u16) -> SlotBankSp
             vec![SlotConfig::supply(item, capacity, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -185,10 +187,12 @@ fn demand_station_spec(item: ItemType, capacity: u16, min_batch: u16, drones: u1
             vec![SlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(10, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -205,10 +209,12 @@ fn multi_slot_demand_station_spec(
         .collect();
     SlotBankSpec {
         config: SlotBankConfig::new(slot_configs, SlotLimitConfigId(0)),
-        coordinates: GlobalPosition::at_origin(10, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -323,10 +329,12 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
                 vec![SlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
 
         batch.add_edge(PendingEdgeSpec {

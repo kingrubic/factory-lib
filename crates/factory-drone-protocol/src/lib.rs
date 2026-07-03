@@ -694,7 +694,19 @@ impl SpatialTick {
 ///   spatial save section carries the depot row);
 ///   `factory_protocol::PROTOCOL_VERSION` stays 43 (no core wire change —
 ///   GH #211 claims 44).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 39;
+///
+/// **39 → 40 (GH #212 P4 — slot-bank spec seed split):** the ghost bill
+///   `GhostSpec.target = ConstructionSpec::SlotBank(SlotBankSpec)` —
+///   carried on the spatial wire boxed on
+///   `GhostOp::{PlaceGhost, ConfigureGhost}` and mirrored on `SpatialTick`
+///   / the resync bundle's ghost rows — reshapes: `SlotBankSpec` folds its
+///   four flat consumer fields (`coordinates`, `network_id`,
+///   `local_drones`, `global_drones`) into a single opaque
+///   `seed: factory_spatial::TransportSeed` the closed core never reads.
+///   Naming/structure only (no behavior change).
+///   `factory_core::world::SAVE_VERSION 39 → 40` and
+///   `factory_protocol::PROTOCOL_VERSION 44 → 45` bump in parallel.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 40;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

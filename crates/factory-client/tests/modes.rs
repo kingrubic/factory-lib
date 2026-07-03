@@ -3784,10 +3784,12 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     };
@@ -3883,17 +3885,21 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(2, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(10, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(10, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -3968,10 +3974,12 @@ fn station_cache_unobserve_drops_entry() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4028,10 +4036,12 @@ fn station_cache_pruned_on_removal_commit() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4087,10 +4097,12 @@ fn station_cache_pruned_on_removal_commit() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(2, 50, false)], cfg),
-            coordinates: GlobalPosition::at_origin(5, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(5, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4151,10 +4163,12 @@ fn station_cache_set_observation_populates_via_declarative_api() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4205,10 +4219,12 @@ fn station_cache_set_observation_drops_unobserved_stations() {
             let mut batch = SegmentMutationBatch::new();
             batch.add_slot_bank(SlotBankSpec {
                 config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: drone_net,
-                local_drones: DroneModeConfig::default(),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed {
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: drone_net,
+                    local_drones: DroneModeConfig::default(),
+                    global_drones: DroneModeConfig::default(),
+                },
             });
             host.client_view().commit_segment_batch(segment_id, batch)
         }
@@ -4272,10 +4288,12 @@ fn station_cache_clear_observation_drops_stations() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -5352,10 +5370,12 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(INITIAL_DRONES),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(INITIAL_DRONES),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         let _ = host
             .client_view()
@@ -5365,10 +5385,12 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::demand(1, 100)], cfg),
-            coordinates: GlobalPosition::at_origin(100, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(0),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(100, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(0),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         let _ = host
             .client_view()
@@ -5574,10 +5596,12 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
         let mut batch = SegmentMutationBatch::new();
         let pending = batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(4),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(4),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.slot_add_items(pending, SlotId(0), 100);
         let _ = host
@@ -5590,10 +5614,12 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::demand(1, 100)], cfg),
-            coordinates: GlobalPosition::at_origin(100, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(0),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(100, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(0),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         let _ = host
             .client_view()
@@ -5736,10 +5762,12 @@ fn spatial_world_state_hash_detects_drone_count_divergence() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: drone_net,
-            local_drones: DroneModeConfig::new(3),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                local_drones: DroneModeConfig::new(3),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         let _ = host.client_view().commit_segment_batch(seg_id, batch);
         host.tick(vec![]);

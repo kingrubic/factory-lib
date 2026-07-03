@@ -73,10 +73,12 @@ fn supply_station_spec(item: ItemType) -> SlotBankSpec {
             vec![SlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -84,10 +86,12 @@ fn supply_station_spec(item: ItemType) -> SlotBankSpec {
 fn demand_station_spec(item: ItemType) -> SlotBankSpec {
     SlotBankSpec {
         config: SlotBankConfig::new(vec![SlotConfig::demand(item, 100)], SlotLimitConfigId(0)),
-        coordinates: GlobalPosition::at_origin(10, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -204,10 +208,12 @@ fn station_info_returns_correct_data() {
                 ],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(5, 10),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(3),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(5, 10),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(3),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
@@ -918,10 +924,12 @@ fn belt_to_slot_transfers_items() {
                 vec![SlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
 
         batch.add_edge(PendingEdgeSpec {
@@ -976,10 +984,12 @@ fn slot_to_belt_to_storage_transfers_items() {
                 vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
 
         batch.add_edge(PendingEdgeSpec {
@@ -1045,10 +1055,12 @@ fn manual_add_items_wakes_downstream_belt() {
                 vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
 
         batch.add_edge(PendingEdgeSpec {

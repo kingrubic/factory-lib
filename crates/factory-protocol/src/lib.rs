@@ -653,7 +653,17 @@ pub struct UnsubscribeWorld {
 ///   `node_active_buffers`). `factory_core::world::SAVE_VERSION 38 → 39`
 ///   bumps in parallel; `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
 ///   unchanged (no spatial payload).
-pub const PROTOCOL_VERSION: u32 = 44;
+/// - `45`: GH #212 P4 — `SlotBankSpec` (the `SegmentOp::AddSlotBank`
+///   payload) folds its four flat consumer fields (`coordinates`,
+///   `network_id`, `local_drones`, `global_drones`) into a single opaque
+///   `seed: factory_spatial::TransportSeed` the closed core never reads,
+///   reshaping the `SegmentOp` rkyv archive. Naming/structure only (no
+///   behavior change) — the final step genericizing `factory-core`'s
+///   slot-bank wire vocabulary. `factory_core::world::SAVE_VERSION
+///   39 → 40` (the ghost `ConstructionSpec` bills embed the spec) and
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 39 → 40` (the spec
+///   rides the spatial wire inside `ConstructionSpec`) bump in parallel.
+pub const PROTOCOL_VERSION: u32 = 45;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

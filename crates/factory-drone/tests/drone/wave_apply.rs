@@ -199,10 +199,12 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
                 vec![SlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(0),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(0),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_port(station, SlotId(0)),
@@ -569,10 +571,12 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
                 vec![SlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(0),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(0),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial
             .commit_segment_batch_paired(&mut universe, segment_id, batch)

@@ -80,10 +80,9 @@ use crate::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use crate::world::segment::NO_EDGE;
-use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactEnergy, CompactFluidVolume,
-    CompactPower, DroneNetworkId, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
+    CompactPower, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
     FluidNodeGeneration, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
     FluidTankGeneration, FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration,
     PassiveFluidSourceId, PortId, Power, PowerBufferGeneration, PowerBufferId, PowerNetworkId,
@@ -2059,18 +2058,17 @@ pub struct RouterSpec {
 
 /// Specification for creating a new slot bank via the mutation API.
 ///
-/// Wraps `SlotBankConfig` with placement and consumer-network
-/// information. Belt connections to a bank's slots can reference the
-/// pending bank via `BeltEndpointRef::pending_port`.
+/// Wraps `SlotBankConfig` (the substrate config the closed core reads)
+/// with an opaque consumer `seed` (`factory_spatial::TransportSeed`) the
+/// core never reads — the seed only rides the `AddSlotBank` wire/save op
+/// so a consumer subsystem can mirror per-bank placement + transport
+/// state on both lockstep peers. Belt connections to a bank's slots can
+/// reference the pending bank via `BeltEndpointRef::pending_port`.
 ///
-/// The consumer transport slice (`local_drones` / `global_drones`)
-/// lives here as top-level fields — `SlotBankConfig` (substrate-only)
-/// does not carry them. Same precedent as `coordinates` / `network_id`:
-/// they ride on `SlotBankSpec` so the wire `AddSlotBank` op carries the
-/// data, but the storage column lives on the consumer's spatial index.
 /// The paired commit API (`SpatialSim::commit_segment_batch_paired`)
-/// pre-extracts these consumer fields into its `add_seeds` before
-/// driving core's commit.
+/// pre-extracts the seed into its `add_seeds` before driving core's
+/// commit. Core's apply path touches only `spec.config`; `spec.seed` is
+/// a pure pass-through (see `docs/claude/closed-core-boundary.md`).
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotBankSpec {
     /// Slot-bank configuration (slots, slot-limit-config-id). No energy
@@ -2078,42 +2076,11 @@ pub struct SlotBankSpec {
     /// row the embedder composes (`AddPowerBuffer` + world-tier attach)
     /// and links via the spatial power-source op.
     pub config: SlotBankConfig,
-    /// 2D coordinates for distance-based matching.
-    pub coordinates: GlobalPosition,
-    /// The consumer network this bank belongs to.
-    pub network_id: DroneNetworkId,
-    /// Local-mode transport configuration (same global position).
-    /// Consumer-side storage; rides on `SlotBankSpec` so the wire
-    /// `AddSlotBank` op carries the data.
-    pub local_drones: DroneModeConfig,
-    /// Global-mode transport configuration (cross-position).
-    pub global_drones: DroneModeConfig,
-}
-
-impl SlotBankSpec {
-    /// Sets the local-mode transport count (Local-mode convenience).
-    pub fn with_drones(mut self, count: u16) -> Self {
-        self.local_drones.drone_count = count;
-        self
-    }
-
-    /// Sets the local-mode transport configuration.
-    pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
-        self.local_drones = config;
-        self
-    }
-
-    /// Sets the global-mode transport configuration.
-    pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
-        self.global_drones = config;
-        self
-    }
-
-    /// Returns the total transport count (local + global) configured for
-    /// this bank.
-    pub fn total_drones(&self) -> u16 {
-        self.local_drones.drone_count + self.global_drones.drone_count
-    }
+    /// Opaque consumer seed (placement + transport fleet). The closed
+    /// core never reads this; it rides the wire/save so a consumer
+    /// subsystem can mirror the per-bank state deterministically. The
+    /// paired commit pre-extracts it into `add_seeds`.
+    pub seed: factory_spatial::TransportSeed,
 }
 
 // =============================================================================
@@ -2891,38 +2858,18 @@ impl SegmentMutationBatch {
     // decomposition happens later inside `commit_inner` via
     // `categorize_operations`, which walks `pending` in this same order.
 
-    /// Iterates
-    /// `(PendingSlotBankId, (coordinates, network_id, local_drones, global_drones))`
-    /// for each queued bank add, in input (builder-call) order.
+    /// Iterates `(PendingSlotBankId, seed)` for each queued bank add, in
+    /// input (builder-call) order — `seed` is the opaque
+    /// `factory_spatial::TransportSeed` the closed core never reads.
     ///
-    /// The tuple carries `local_drones` / `global_drones`
-    /// (`DroneModeConfig`) alongside `(coordinates, network_id)`
-    /// so `SpatialSim::commit_segment_batch_paired`'s add-mirror loop
-    /// can seed the reservoir + transport-count config columns
-    /// on the consumer's spatial index.
+    /// `SpatialSim::commit_segment_batch_paired`'s add-mirror loop
+    /// consumes the seed to mirror per-bank placement + transport state
+    /// on the consumer's spatial index; core only passes it through.
     pub fn slot_bank_specs_by_pending_id(
         &self,
-    ) -> impl Iterator<
-        Item = (
-            PendingSlotBankId,
-            (
-                GlobalPosition,
-                DroneNetworkId,
-                DroneModeConfig,
-                DroneModeConfig,
-            ),
-        ),
-    > + '_ {
+    ) -> impl Iterator<Item = (PendingSlotBankId, factory_spatial::TransportSeed)> + '_ {
         self.pending.iter().filter_map(|op| match op {
-            PendingOperation::AddSlotBank { pending_id, spec } => Some((
-                *pending_id,
-                (
-                    spec.coordinates,
-                    spec.network_id,
-                    spec.local_drones,
-                    spec.global_drones,
-                ),
-            )),
+            PendingOperation::AddSlotBank { pending_id, spec } => Some((*pending_id, spec.seed)),
             _ => None,
         })
     }
@@ -9290,8 +9237,7 @@ mod tests {
     #[test]
     fn test_remove_slot_bank_reports_slot_items() {
         use crate::port::{SlotBankConfig, SlotConfig};
-        use factory_spatial::{DroneModeConfig, GlobalPosition};
-        use factory_types::{DroneNetworkId, ItemType};
+        use factory_types::ItemType;
 
         let mut segment = empty_segment();
 
@@ -9304,10 +9250,7 @@ mod tests {
                     vec![SlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
                 ),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: DroneNetworkId(0),
-                local_drones: DroneModeConfig::new(1),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed::default(),
             });
             mutation.commit_default_no_assert().unwrap();
             pending
@@ -9351,8 +9294,7 @@ mod tests {
     #[test]
     fn test_remove_slot_bank_cascade_drops_connected_belts() {
         use crate::port::{SlotBankConfig, SlotConfig};
-        use factory_spatial::{DroneModeConfig, GlobalPosition};
-        use factory_types::{DroneNetworkId, ItemType};
+        use factory_types::ItemType;
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
@@ -9365,10 +9307,7 @@ mod tests {
                     vec![SlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
                 ),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: DroneNetworkId(0),
-                local_drones: DroneModeConfig::new(1),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed::default(),
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
@@ -9401,8 +9340,7 @@ mod tests {
     #[test]
     fn test_remove_slot_bank_only_leaves_belts_dangling() {
         use crate::port::{SlotBankConfig, SlotConfig};
-        use factory_spatial::{DroneModeConfig, GlobalPosition};
-        use factory_types::{DroneNetworkId, ItemType};
+        use factory_types::ItemType;
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
@@ -9414,10 +9352,7 @@ mod tests {
                     vec![SlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
                 ),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: DroneNetworkId(0),
-                local_drones: DroneModeConfig::new(1),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed::default(),
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
@@ -10124,8 +10059,6 @@ mod tests {
         item: factory_types::ItemType,
     ) -> (Segment, ConnectionBufferId) {
         use crate::port::{SlotBankConfig, SlotConfig};
-        use factory_spatial::{DroneModeConfig, GlobalPosition};
-        use factory_types::DroneNetworkId;
 
         let mut segment = empty_segment();
         {
@@ -10135,10 +10068,7 @@ mod tests {
                     vec![SlotConfig::supply(item, 100, false)],
                     TEST_CONFIG_ID,
                 ),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: DroneNetworkId(0),
-                local_drones: DroneModeConfig::new(1),
-                global_drones: DroneModeConfig::default(),
+                seed: factory_spatial::TransportSeed::default(),
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {

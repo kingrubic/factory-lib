@@ -106,10 +106,12 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
                 vec![SlotConfig::demand(ITEM_Y, 100)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(10, 0),
-            network_id: net_b,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(10, 0),
+                network_id: net_b,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial
             .commit_segment_batch_paired(&mut universe, demander_seg, batch)

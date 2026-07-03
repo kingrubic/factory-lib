@@ -144,10 +144,12 @@ fn build_push_supplier_segment(
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
-        coordinates: coords,
-        network_id: drone_network,
-        local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_network,
+            local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     if initial_items > 0 {
         batch.slot_add_items(pending, SlotId(0), initial_items);
@@ -197,10 +199,12 @@ fn build_demander_segment(
     let mut batch = SegmentMutationBatch::new();
     batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
-        coordinates: coords,
-        network_id: drone_network,
-        local_drones: DroneModeConfig::default(),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_network,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)

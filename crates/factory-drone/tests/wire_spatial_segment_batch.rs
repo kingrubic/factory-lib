@@ -66,10 +66,12 @@ fn supply_station_spec() -> SlotBankSpec {
             vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 

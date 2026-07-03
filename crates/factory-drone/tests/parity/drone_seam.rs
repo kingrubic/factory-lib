@@ -758,10 +758,12 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
             vec![SlotConfig::demand(MAT, 200).with_min_batch_size(200)],
             TEST_CFG,
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::default(),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     batch.slot_add_items(pending, SlotId(0), 20);
     s.commit_segment_batch_paired(&mut u, seg, batch)

@@ -1112,10 +1112,12 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
             vec![SlotConfig::supply(ItemType::from(1u16), 100, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_client::factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     };
     let add_req = SegmentMutationRequest {
         request_id: 100,

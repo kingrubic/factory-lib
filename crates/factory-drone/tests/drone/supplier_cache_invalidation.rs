@@ -439,10 +439,12 @@ fn backfill_skips_station_removed_before_network() {
     let mut add = SegmentMutationBatch::new();
     add.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
-        coordinates: GlobalPosition::at_origin(7, 0),
-        network_id: net,
-        local_drones: DroneModeConfig::new(1),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(7, 0),
+            network_id: net,
+            local_drones: DroneModeConfig::new(1),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, seg_id, add)

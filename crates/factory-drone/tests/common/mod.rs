@@ -210,10 +210,12 @@ pub fn build_drone_supplier_segment(
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
-        coordinates: coords,
-        network_id: drone_network,
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_network,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     if initial_items > 0 {
         batch.slot_add_items(pending, SlotId(0), initial_items);
@@ -303,10 +305,12 @@ pub fn build_drone_demander_segment_with_drones(
     let mut batch = SegmentMutationBatch::new();
     batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
-        coordinates: coords,
-        network_id: drone_network,
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_network,
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     let cr = spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -421,10 +425,12 @@ pub fn build_drone_push_supplier_segment(
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
-        coordinates: coords,
-        network_id: drone_network,
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_network,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     if initial_items > 0 {
         batch.slot_add_items(pending, SlotId(0), initial_items);
@@ -483,10 +489,12 @@ pub fn build_drone_zero_drone_demander_segment(
     let mut batch = SegmentMutationBatch::new();
     batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
-        coordinates: coords,
-        network_id: drone_network,
-        local_drones: DroneModeConfig::default(),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: coords,
+            network_id: drone_network,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -602,10 +610,12 @@ fn setup_two_segment_pair_impl(
     let mut supply_batch = SegmentMutationBatch::new();
     supply_batch.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(supplier_drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(supplier_drones),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg_id, supply_batch)
@@ -615,10 +625,12 @@ fn setup_two_segment_pair_impl(
     let mut demand_batch = SegmentMutationBatch::new();
     demand_batch.add_slot_bank(SlotBankSpec {
         config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
-        coordinates: GlobalPosition::at_origin(100, 0),
-        network_id: drone_net,
-        local_drones: DroneModeConfig::new(0),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(100, 0),
+            network_id: drone_net,
+            local_drones: DroneModeConfig::new(0),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     spatial
         .commit_segment_batch_paired(&mut universe, demander_seg_id, demand_batch)

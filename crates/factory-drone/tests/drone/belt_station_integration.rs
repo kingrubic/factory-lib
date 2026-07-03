@@ -139,10 +139,12 @@ fn supply_station_spec(
             vec![SlotConfig::supply(item, capacity, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -161,10 +163,12 @@ fn demand_station_spec(
             vec![SlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(10, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(drones),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        },
     }
 }
 
@@ -385,10 +389,12 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
         let mut batch = SegmentMutationBatch::new();
         let station = batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 20)], SlotLimitConfigId(0)),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
 
         batch.add_edge(PendingEdgeSpec {
@@ -458,10 +464,12 @@ fn station_timed_wake_retries_demand() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 50)], SlotLimitConfigId(0)),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
@@ -547,10 +555,12 @@ fn belt_sleeps_when_slot_full_wakes_when_space_opens() {
         let mut batch = SegmentMutationBatch::new();
         let station = batch.add_slot_bank(SlotBankSpec {
             config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 5)], SlotLimitConfigId(0)),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
+            },
         });
 
         // source storage → belt → station slot
@@ -1142,10 +1152,12 @@ fn build_supply_with_output_belt(
                 vec![SlotConfig::supply(ITEM_A, 200, false)],
                 SlotLimitConfigId(0),
             ),
-            coordinates: GlobalPosition::at_origin(0, 0),
-            network_id: DroneNetworkId(0),
-            local_drones: DroneModeConfig::new(2),
-            global_drones: DroneModeConfig::default(),
+            seed: factory_spatial::TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
         });
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_port(station, SlotId(0)),

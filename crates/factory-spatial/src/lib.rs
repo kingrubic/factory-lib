@@ -15,6 +15,7 @@
 //! deterministic fixed-point [`Fixed`], NOT `f32` (whose `sqrt`/`ceil` are not
 //! bit-identical across platforms).
 
+use factory_types::DroneNetworkId;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
@@ -221,10 +222,11 @@ impl WorldGeometry {
 ///
 /// Consumer-domain data: the conservation invariant
 /// `available + in_flight == drone_count` is read only by the spatial
-/// scheduler, never by the closed core. Lives in this leaf crate so the
-/// `factory-core` `StationSpec` wire-op carrier can name it cross-crate
-/// without a `factory-core → factory-drone` normal-dep edge — same
-/// pattern as [`GlobalPosition`].
+/// scheduler, never by the closed core. Carried on [`TransportSeed`],
+/// which rides on `factory-core`'s slot-bank-add wire op so the consumer
+/// fields cross the closed-core boundary without a
+/// `factory-core → factory-drone` normal-dep edge — same pattern as
+/// [`GlobalPosition`].
 #[derive(
     Debug,
     Clone,
@@ -247,5 +249,66 @@ impl DroneModeConfig {
     /// Creates a new drone mode configuration.
     pub const fn new(drone_count: u16) -> Self {
         Self { drone_count }
+    }
+}
+
+/// Consumer transport seed carried on a slot-bank add.
+///
+/// `factory-core`'s slot-bank-add mutation (`SlotBankSpec`) carries this
+/// as an opaque `seed` field: the closed core never reads it, but it
+/// rides the wire/save so the consumer subsystem (the `factory-drone`
+/// scheduler today) can mirror the per-bank placement + transport-fleet
+/// state deterministically on both lockstep peers. Keeping the
+/// consumer-domain fields in this leaf crate is what lets `factory-core`
+/// name the carrier without gaining a `factory-core → factory-drone`
+/// (driver) edge — the closed-core boundary. See
+/// `docs/claude/closed-core-boundary.md`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct TransportSeed {
+    /// 2D coordinates for distance-based matching.
+    pub coordinates: GlobalPosition,
+    /// The consumer network this bank belongs to.
+    pub network_id: DroneNetworkId,
+    /// Local-mode transport configuration (same global position).
+    pub local_drones: DroneModeConfig,
+    /// Global-mode transport configuration (cross-position).
+    pub global_drones: DroneModeConfig,
+}
+
+impl TransportSeed {
+    /// Sets the local-mode transport count (Local-mode convenience).
+    pub fn with_drones(mut self, count: u16) -> Self {
+        self.local_drones.drone_count = count;
+        self
+    }
+
+    /// Sets the local-mode transport configuration.
+    pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
+        self.local_drones = config;
+        self
+    }
+
+    /// Sets the global-mode transport configuration.
+    pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
+        self.global_drones = config;
+        self
+    }
+
+    /// Returns the total transport count (local + global) configured for
+    /// this bank.
+    pub fn total_drones(&self) -> u16 {
+        self.local_drones.drone_count + self.global_drones.drone_count
     }
 }

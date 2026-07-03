@@ -121,10 +121,12 @@ fn setup(num_clients: usize) -> Setup {
             vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         ),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: DroneNetworkId(0),
-        local_drones: DroneModeConfig::new(2),
-        global_drones: DroneModeConfig::default(),
+        seed: factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
     });
     {
         let (universe, spatial) = server.universe_and_spatial_both_mut();
@@ -665,8 +667,8 @@ fn awaiting_resync_schedule_rejected() {
 // `StationWireRef` rustdoc in `crates/factory-drone/src/mutation.rs`),
 // so the canonical
 // "AddStation then SetStationDroneCount in the same batch" scenario is
-// impossible — `StationSpec.local_drones`/`global_drones` carry the
-// initial count on AddStation directly. This test instead exercises
+// impossible — `SlotBankSpec.seed.local_drones`/`global_drones` carry
+// the initial count on the station add directly. This test instead exercises
 // the cross-family interleave against an EXISTING station to
 // demonstrate both families apply at the same tick without
 // interfering.
