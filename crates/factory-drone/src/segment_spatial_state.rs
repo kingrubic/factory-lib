@@ -63,8 +63,8 @@ pub struct SchedulerApplyEvent {
 /// in this consumer-owned queue, entirely outside the substrate seam.
 ///
 /// **Station-slot ABA defense.** `Dispatch` and
-/// `Return` carry a `station_generation: StationGeneration` captured at flight
-/// commit from the owner station's `SegmentStationArrays.generations[idx]`.
+/// `Return` carry a `station_generation: SlotBankGeneration` captured at flight
+/// commit from the owner station's `SlotBankArrays.generations[idx]`.
 /// `apply_scheduler_event` validates `is_valid(owner) && generation ==
 /// stamp` before any reservoir mutation / wake; mismatch silently
 /// skips. Mirrors the substrate defense on `CoreEffect::{PortWithdraw,
@@ -186,10 +186,10 @@ pub struct SegmentSpatialState {
     /// Per-station spatial column-mirror (`coordinates` /
     /// `network_ids` / wake state / drone reservoir). Column-mirror
     /// only:
-    /// `factory-core` owns the `StationId` lifecycle; this index is
+    /// `factory-core` owns the `SlotBankId` lifecycle; this index is
     /// written in lockstep by
     /// [`crate::SpatialSim::commit_segment_batch_paired`]. Lockstep
-    /// invariant: `station_index.len() == port_state.station_arrays().len()`.
+    /// invariant: `station_index.len() == port_state.slot_banks().len()`.
     station_index: SegmentStationSpatialIndex,
     /// Spatial-side per-tick scheduler apply queue.
     /// Carries the drone-domain mutations
@@ -506,7 +506,7 @@ impl SegmentSpatialState {
 
     /// Mutable access to the per-station spatial column-mirror — used by
     /// [`crate::SpatialSim::commit_segment_batch_paired`] to mirror
-    /// station adds in lockstep with core's `SegmentStationArrays`.
+    /// station adds in lockstep with core's `SlotBankArrays`.
     pub(crate) fn station_index_mut(&mut self) -> &mut SegmentStationSpatialIndex {
         &mut self.station_index
     }
@@ -735,7 +735,7 @@ pub fn generate_demand_requests(
     // so the station can recover.
     //
     // Pre-hoist disjoint `&mut` borrows of
-    // `port.station_arrays` and `spatial.station_index` so the
+    // `port.slot_banks` and `spatial.station_index` so the
     // `spatial.pending_requests.retain(...)` closure can mutate both
     // without conflicting with the outer `&mut spatial.pending_requests`
     // receiver borrow — Rust 2024 disjoint capture allows this because
@@ -1048,7 +1048,7 @@ fn process_station_demand_requests(
 /// Re-advertises the capacity of every supplier station this tick's wave
 /// withdrew from — one per-station `CapacityUpdate` batch per touched
 /// station, **in deterministic station order** (the `BTreeMap` keys
-/// iterate in `StationId` order, matching the periodic's `0..len()`
+/// iterate in `SlotBankId` order, matching the periodic's `0..len()`
 /// order). Reads each station's slots live via the same
 /// `broadcast_station_capacity` join the periodic producer and the
 /// cancel-lane poke use, so all three capacity producers advertise the
@@ -1137,7 +1137,7 @@ pub fn maybe_broadcast_capacity_updates(
 
 /// Broadcasts capacity for a single station's supply slots.
 ///
-/// The per-station `StationSlots` borrow is hoisted once before the
+/// The per-station `SlotBank` borrow is hoisted once before the
 /// per-slot loop so the per-station indirection is paid once per
 /// call instead of once per slot.
 fn broadcast_station_capacity(
@@ -1254,7 +1254,7 @@ mod tests {
         // demand-gen reads (`network_id` / `coordinates`) resolve.
         // Drone-count config also rides on the spatial
         // index (`local_drones` / `global_drones` columns), not
-        // `StationConfig`; the trip-energy `power_source` link (#191)
+        // `SlotBankConfig`; the trip-energy `power_source` link (#191)
         // does too.
         let station_id = port.add_slot_bank(segment_id(), config);
         spatial.station_index.add(

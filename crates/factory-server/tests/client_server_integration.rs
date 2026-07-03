@@ -6322,7 +6322,7 @@ mod world_removal_cascade_wire_routing {
     /// station's distinct `coordinates` into the spatial `station_index`
     /// the drone scheduler reads). `segment_id` must already carry a
     /// `SegmentSpatialState` entry in `spatial`. Two-step because the
-    /// segment-builder doesn't take StationSpec.
+    /// segment-builder doesn't take SlotBankSpec.
     fn add_push_supplier_station(
         universe: &mut Universe,
         spatial: &mut factory_drone::SpatialSim,

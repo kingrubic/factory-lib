@@ -1,5 +1,5 @@
 //! Integration tests for outgoing-cargo reservation
-//! (`StationSlots.reserved_outgoing`), the item-side analog of the
+//! (`SlotBank.reserved_outgoing`), the item-side analog of the
 //! substrate-level energy reservation (`reserved_energy`).
 //!
 //! Exercises reserve-at-commit (both ingress paths), the happy-path clear

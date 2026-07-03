@@ -291,7 +291,7 @@ impl DroneQueues {
     /// (removal clears the `pending_requests` ledger + supplier
     /// advertisements, but not the demand buffers), get collected +
     /// ingested once the demander's (possibly deferred) network exists,
-    /// and match — reading a stale or `StationId`-reused coord-registry
+    /// and match — reading a stale or `SlotBankId`-reused coord-registry
     /// entry. Dropping it here closes that window; runs per-segment, NOT
     /// network-gated, so it fires even when the network is absent at
     /// removal.

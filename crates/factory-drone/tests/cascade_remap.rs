@@ -127,7 +127,7 @@ mod cascade_remap_drone_tests {
         }
     }
 
-    /// Stale `StationIdRef::External` generation on
+    /// Stale `SlotBankIdRef::External` generation on
     /// `SlotAddItems` / `SlotRemoveItems` surfaces through
     /// `validate_op_at_index` (proves the variants are folded into
     /// the station-ref validation arm).

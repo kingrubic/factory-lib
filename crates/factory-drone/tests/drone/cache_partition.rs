@@ -96,7 +96,7 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
         cfg,
     );
 
-    // Co-locate a network-B demander (StationId(1)) for the unsupplied ITEM_Y
+    // Co-locate a network-B demander (SlotBankId(1)) for the unsupplied ITEM_Y
     // on the SAME segment — this makes the segment a live net-B member, so the
     // scatter routes the net-B ITEM_X supplier into its net-B sub-cache.
     {
@@ -155,7 +155,7 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
          (no burned cross-network demand request)",
     );
 
-    // Prune: remove the co-located net-B demander (StationId(1)) — the
+    // Prune: remove the co-located net-B demander (SlotBankId(1)) — the
     // segment's last live net-B member. The next scatter drops the net-B
     // sub-cache so it cannot linger in the per-world hash.
     {

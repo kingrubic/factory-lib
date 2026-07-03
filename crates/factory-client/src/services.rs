@@ -1312,7 +1312,7 @@ impl ClientServices {
     /// set via `cleanup_stale()`. This diverges from `set_observed_factories`,
     /// which defers cleanup to a
     /// periodic sweep — but matches the slot-reuse defense documented on
-    /// `unobserve_station`: leftover entries for tombstoned `StationId`s
+    /// `unobserve_station`: leftover entries for tombstoned `SlotBankId`s
     /// could be silently re-bound when a freed slot is reclaimed.
     ///
     /// When `ids` is empty and no partition exists yet, skip materialization
@@ -1338,7 +1338,7 @@ impl ClientServices {
     /// Removes a station from the observation set for a segment.
     ///
     /// Eagerly drops the cached entry to harden the slot-reuse defense
-    /// in `apply_dirty_caches`'s station-removal walk — `StationId` is
+    /// in `apply_dirty_caches`'s station-removal walk — `SlotBankId` is
     /// a tombstoned narrow index, and a leftover entry could be
     /// silently re-bound to the next station that reclaims the freed
     /// slot. Matches `unobserve_belt`'s eager-remove pattern; diverges

@@ -60,7 +60,7 @@ use super::super::common::{
     slot_add_items_via_queue, synthetic_flight, synthetic_powered_flight,
 };
 
-/// Re-add a station at the same slot index (= StationId::new(0)) by
+/// Re-add a station at the same slot index (= SlotBankId::new(0)) by
 /// removing then adding in **two separate paired commits**. The
 /// mutation pipeline runs adds BEFORE removes within a single batch
 /// (per `mutation.rs:3149` — "before removals so a cascade can't
@@ -69,7 +69,7 @@ use super::super::common::{
 /// commits forces the add's freelist pop to find idx 0.
 ///
 /// After this, the slot's `generation` has bumped by 1 (the
-/// `SegmentStationArrays::add` reuse branch's
+/// `SlotBankArrays::add` reuse branch's
 /// `generations[idx].wrapping_add(1)`). Any segment power buffer
 /// previously linked as the OLD station's `power_source` (#191)
 /// SURVIVES the replacement untouched — the buffer is a segment

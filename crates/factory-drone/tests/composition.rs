@@ -975,7 +975,7 @@ fn double_drain_scheduler_events_trips_assert() {
 /// runs
 /// CLEAN. The push lands before the wave-head drain regardless of
 /// slice order, the effect is applied (ABA-skipped here: the marker
-/// targets `StationId::NONE`), and no stale key remains to trip the
+/// targets `SlotBankId::NONE`), and no stale key remains to trip the
 /// next tick's drain. If the drain ran in an addon hook instead of
 /// the wave head, this exact body would trip the
 /// "stale effect_apply_queue entry" assert on the next drain.

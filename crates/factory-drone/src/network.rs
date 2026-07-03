@@ -205,7 +205,7 @@ impl DroneNetwork {
         }
     }
 
-    /// Registers (or overwrites — `StationId` reuse) a station's
+    /// Registers (or overwrites — `SlotBankId` reuse) a station's
     /// construction-static coordinates in this network's registry.
     /// Called at station-add (when this network exists) and at
     /// this network's creation backfill.

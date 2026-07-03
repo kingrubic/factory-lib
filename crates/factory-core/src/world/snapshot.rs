@@ -288,8 +288,8 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   kind tag; no inlined `FlightInfo`). rkyv layout change only —
 ///   simulation behavior is byte-identical (wake_traj unchanged).
 /// - `2`: factory-drone Step 3 — station-slot re-typed to a generic
-///   `PortId { station, slot }` newtype: `NodeId::Port(StationId,
-///   SlotId)` / `GraphNode::Port(..)` → `::Port(PortId)`
+///   `PortId { station, slot }` newtype: `NodeId::StationSlot(StationId,
+///   StationSlotId)` / `GraphNode::StationSlot(..)` → `::Port(PortId)`
 ///   and `CorePort { segment, station, slot }` → `{ segment, port:
 ///   PortId }`. rkyv layout change only (save format + `EnqueuedEffect`
 ///   shape) — simulation behavior is byte-identical (wake_traj

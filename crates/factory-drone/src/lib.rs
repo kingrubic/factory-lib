@@ -11,7 +11,7 @@
 //!
 //! The generic two-lane effect seam (`factory_core::port::effect::*`)
 //! and the core port endpoint (`SegmentPortState`,
-//! `SegmentStationArrays`, `StationConfig`, …) live in `factory-core`;
+//! `SlotBankArrays`, `SlotBankConfig`, …) live in `factory-core`;
 //! `SpatialSim` names them via `factory_core::port::*` (spatial→core,
 //! allowed). The crate-cut rationale and ownership diagram live in
 //! `docs/claude/spatial-boundary.md`.

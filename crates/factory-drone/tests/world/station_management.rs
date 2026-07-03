@@ -3,7 +3,7 @@
 //! Verifies that `station_coords` and station query methods work
 //! correctly through the Universe-level wrappers. Stations are
 //! constructed at fixed coordinates and never move, so there is no
-//! `set_station_coords` API — `StationSpec.coordinates` is the only
+//! `set_station_coords` API — the `SlotBankSpec` seed's `coordinates` is the only
 //! place a station's location is set.
 
 use factory_core::logistics::SlotLimitConfig;
@@ -58,7 +58,7 @@ fn supply_station(item: ItemType, coords: GlobalPosition) -> SlotBankSpec {
 // =========================================================================
 
 /// `station_coords` reads back the coordinates set at construction time
-/// via `StationSpec.coordinates`.
+/// via the `SlotBankSpec` seed's `coordinates`.
 #[test]
 fn station_coords_returns_construction_position() {
     let (mut universe, mut spatial, world) = setup_world_with_drone_network();

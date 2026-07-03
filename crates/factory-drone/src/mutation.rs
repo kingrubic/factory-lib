@@ -241,7 +241,7 @@ pub struct PowerSourceWireRef {
 /// Mirrors `factory_core::world::wire_ops::SlotBankIdRef::External`
 /// (the only variant the spatial wire pipeline accepts); the in-batch
 /// / cross-batch Pending variants don't exist here (rationale:
-/// `StationSpec` already carries initial drone counts via
+/// the `SlotBankSpec`'s `seed` (`TransportSeed`) already carries initial drone counts via
 /// `local_drones` / `global_drones`, so the AddStation + same-batch
 /// SetStationDroneCount cross-batch pattern is workaround-able with
 /// no functional loss).
@@ -713,7 +713,7 @@ pub enum GhostOp {
     /// [`ConstructionDronePool::total`](crate::ConstructionDronePool), which
     /// caps how many ghosts can be in construction at once. Carries no ghost
     /// ref (like `PlaceGhost`). Capacity stays spatial-tier (never core
-    /// `StationSpec`), so `factory_protocol::PROTOCOL_VERSION` is untouched.
+    /// `SlotBankSpec`), so `factory_protocol::PROTOCOL_VERSION` is untouched.
     SetConstructionCapacity { count: u16 },
     /// Set this world's construction **build time** in ticks (**config-class** —
     /// no `OpResult`; the world is the enclosing request's `world_id`). The

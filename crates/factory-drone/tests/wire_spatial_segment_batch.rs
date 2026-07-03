@@ -418,7 +418,7 @@ fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_t
 
     let (universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     // Don't add any station — invoke the seam directly with an
-    // out-of-range StationId. The R2-S1 internal is_valid guard must
+    // out-of-range SlotBankId. The R2-S1 internal is_valid guard must
     // surface a typed StationNotFound (D1 post-Phase-7 review).
     let result = spatial.apply_station_drone_count_change(
         &universe,

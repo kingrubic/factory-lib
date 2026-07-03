@@ -2615,7 +2615,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// authoritative path and never re-ingests drone outputs) through the wire.
 ///
 /// Scenario (slot reuse + flight ingest co-located on client tick 1):
-///   1. Set up supplier X at slot 0 (`StationId(0)`, `local_drones = 8`) on
+///   1. Set up supplier X at slot 0 (`SlotBankId(0)`, `local_drones = 8`) on
 ///      `supplier_seg` + demander at slot 0 on `demander_seg` + a drone
 ///      network. (Initial state is built directly via the paired commit —
 ///      only the slot-reuse remove/add MUST be wire-scheduled so the apply
@@ -4372,7 +4372,7 @@ fn projected_factory_no_inflight_recipe_uses_base() {
 // =============================================================================
 // Render-side state projection (station domain).
 //
-// `RenderView::projected_station` folds the `Station(StationId)` domain's
+// `RenderView::projected_station` folds the `Station(SlotBankId)` domain's
 // in-flight overlay ops over the cached `StationInfo`: per-slot add/remove
 // value ops compose with the whole-station config ops (SetSlotItemType /
 // Mode / LimitConfigId). Render-only.
@@ -4448,7 +4448,7 @@ fn setup_station_projection_client(
     (client, segment_id, station_id, cfg)
 }
 
-/// `StationIdRef` for `id` at the zero generation.
+/// `SlotBankIdRef` for `id` at the zero generation.
 fn ext_station(
     id: factory_types::SlotBankId,
 ) -> factory_client::factory_core::world::SlotBankIdRef {

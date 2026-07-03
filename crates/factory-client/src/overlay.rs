@@ -99,7 +99,7 @@ pub struct RequestKey {
 /// a replay attribute. A station's per-slot value ops
 /// (`SlotAddItems`/`RemoveItems`) AND its slot-config ops
 /// (`SetSlotItemType`/`Mode`, `SetSlotBankLimitConfigId`) share
-/// state, so they compose under `Station(StationId)` with the slot a
+/// state, so they compose under `Station(SlotBankId)` with the slot a
 /// replay attribute. `Storage(StorageId)` was already entity-grain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainKey {
@@ -1096,7 +1096,7 @@ pub fn project_factory_recipe<'a>(
 
 /// Apply one in-flight op to a mutable `StationInfo`, routing per-slot
 /// value/config ops by slot. The whole-station fold for the
-/// `Station(StationId)` domain — composes the per-slot add/remove value
+/// `Station(SlotBankId)` domain — composes the per-slot add/remove value
 /// ops with the slot-config ops in submission order.
 ///
 /// Mirrors the authoritative arithmetic: add is unchecked

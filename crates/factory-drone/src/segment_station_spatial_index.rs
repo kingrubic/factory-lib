@@ -6,7 +6,7 @@
 //!
 //! * `coordinates` (drone distance matching), `network_ids`
 //!   (drone-network membership) — **mirrored** from core's
-//!   `SegmentStationArrays::add`; written in lockstep by
+//!   `SlotBankArrays::add`; written in lockstep by
 //!   [`crate::SpatialSim::commit_segment_batch_paired`].
 //! * `is_awake`, `wake_at_tick` (logistics-scheduling wake state) —
 //!   **spatial-owned-mutable**; written by demand-gen
@@ -26,7 +26,7 @@
 //!   [`crate::SpatialSim::apply_station_drone_count_change`]).
 //! * `local_drones_config` / `global_drones_config` (per-mode
 //!   drone-count config rows) — **spatial-owned-mutable**;
-//!   written by `add` (init from `StationSpec.{local|global}_drones`)
+//!   written by `add` (init from the `SlotBankSpec` seed's `{local|global}_drones`)
 //!   and by `set_drone_count` (config-mirror so the conservation
 //!   invariant holds). The conservation invariant
 //!   `available + in_flight == drone_count` is the spatial-side
@@ -41,13 +41,13 @@
 //! spatial scheduler reads them; `factory-core`'s deterministic tick
 //! never does (see `docs/claude/closed-core-boundary.md`).
 //!
-//! **Lifecycle: core owns `StationId` liveness.** The lockstep
-//! invariant remains `len() == port_state.station_arrays().len()`.
+//! **Lifecycle: core owns `SlotBankId` liveness.** The lockstep
+//! invariant remains `len() == port_state.slot_banks().len()`.
 //! A station removal leaves the slot's coord / reservoir columns stale
 //! (no consumer reads a tombstoned slot) and clears only its network
 //! membership (`clear_network_membership` → `DroneNetworkId::NONE`) so
 //! the per-network coord-registry backfill skips the dead slot.
-//! `factory-core`'s `SegmentStationArrays::is_valid`-equivalent gate is the
+//! `factory-core`'s `SlotBankArrays::is_valid`-equivalent gate is the
 //! authoritative liveness check; for the wake state specifically,
 //! `factory_drone::segment_spatial_state::generate_demand_requests`
 //! gates its per-station loop on `is_valid` *before* reading
@@ -81,8 +81,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// * `power_source_buffers` / `power_source_generations` — the GH #191
 ///   co-segment trip-energy link; spatial-owned-mutable.
 ///
-/// Lockstep invariant: `len() == port_state.station_arrays().len()`.
-/// Core's `SegmentStationArrays` is the authoritative `StationId`
+/// Lockstep invariant: `len() == port_state.slot_banks().len()`.
+/// Core's `SlotBankArrays` is the authoritative `SlotBankId`
 /// lifecycle owner; this index follows core's add order through
 /// [`crate::SpatialSim::commit_segment_batch_paired`]'s mirror loop
 /// (and the lazy `reconcile_segment_spatial` safety-net —
@@ -90,9 +90,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationSpatialIndex {
     /// 2D coordinates for drone distance matching. Parallel-indexed by
-    /// `StationId`.
+    /// `SlotBankId`.
     coordinates: Vec<GlobalPosition>,
-    /// Drone-network membership. Parallel-indexed by `StationId`.
+    /// Drone-network membership. Parallel-indexed by `SlotBankId`.
     network_ids: Vec<DroneNetworkId>,
     /// Is this station awake (has pending work)? Spatial-owned-mutable.
     is_awake: Vec<bool>,
@@ -257,13 +257,13 @@ impl SegmentStationSpatialIndex {
     /// `local_drones` / `global_drones` config and initializes
     /// `is_awake = true` / `wake_at_tick = TICK_NEVER` / reservoir
     /// (`available_* = drone_count`, `in_flight_* = 0`) at the
-    /// `StationId` core's `SegmentStationArrays::add` just returned.
+    /// `SlotBankId` core's `SlotBankArrays::add` just returned.
     /// Tail-pushes when
     /// `idx == len()`; overwrites in place when `idx < len()`
     /// (core reused a freed slot via `free_list.pop_first()` — slot
     /// reuse yields fresh wake + reservoir state).
     ///
-    /// Callers MUST invoke this in core's `StationId`-assignment order
+    /// Callers MUST invoke this in core's `SlotBankId`-assignment order
     /// so every `idx` is either a reuse (`< len`) or the immediate tail
     /// (`== len`) — [`crate::SpatialSim::commit_segment_batch_paired`]
     /// does, by iterating `CommitResult.added_stations` in pending-id
@@ -500,7 +500,7 @@ impl SegmentStationSpatialIndex {
 
     /// Number of station slots (live + tombstoned) mirrored. The
     /// closed-core lockstep invariant is
-    /// `len() == port_state.station_arrays().len()`.
+    /// `len() == port_state.slot_banks().len()`.
     #[inline]
     pub fn len(&self) -> usize {
         debug_assert_eq!(self.coordinates.len(), self.network_ids.len());

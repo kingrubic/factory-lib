@@ -25,7 +25,7 @@ use factory_types::{
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
 
-/// A `DedicatedServer` whose segment 0 holds one supply station (`StationId` 0,
+/// A `DedicatedServer` whose segment 0 holds one supply station (`SlotBankId` 0,
 /// slots 0 and 1, both `supply(ITEM_A)`) seeded into BOTH core and spatial,
 /// ready for a scheduled retype. Slot 1 exists so the accept-gate's
 /// slot-granularity (a lock on slot 0 leaves slot 1 free) is testable; the

@@ -96,7 +96,7 @@ pub const DRONE_HELPER_ENERGY_PER_TICK: u64 = 100;
 /// the helper returns the assigned [`SegmentId`].
 /// Backs a just-committed station with the pre-#191 default charging
 /// behavior: a linked segment power buffer (given capacity, the old
-/// `StationConfig::new` default 100 J/tick charge rate) **attached to
+/// station-config default 100 J/tick charge rate) **attached to
 /// the scenario's power node** — it charges from the network exactly as
 /// the deleted station energy buffer did (same fractional-accumulator
 /// formula, same wave-head fill position, same online-demand

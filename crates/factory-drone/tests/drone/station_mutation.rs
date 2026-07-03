@@ -820,7 +820,7 @@ fn station_info_returns_none_for_invalid_station() {
 
 /// `station_info` must return `None` for a tombstoned-but-in-bounds id.
 /// Without the `is_alive` guard, `arrays.config(id)` falls through to a
-/// `Vec::get` that returns `Some(&StationConfig::default())` for the
+/// `Vec::get` that returns `Some(&SlotBankConfig::default())` for the
 /// tombstoned slot, producing a "ghost" `StationInfo` populated with
 /// default zeros. The render-cache prune path keys off `is_none()`, so a
 /// regression here silently re-syncs removed stations as default entries.

@@ -736,7 +736,7 @@ pub struct PendingGhostPlacement {
 /// The number free to dispatch is the derived [`Self::available`]
 /// (`total − in_flight`, saturating — lowering `total` below `in_flight`
 /// leaves `available == 0` until drones return, never underflows). Held as
-/// **spatial-tier** state (never core `StationSpec`) so
+/// **spatial-tier** state (never core `SlotBankSpec`) so
 /// `factory_protocol::PROTOCOL_VERSION` is untouched.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ConstructionDronePool {

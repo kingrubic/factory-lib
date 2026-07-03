@@ -134,7 +134,7 @@ fn return_scheduler_event(
 /// `station_generation` is the target station's generation at enqueue
 /// time (station-slot ABA defense — see [`CoreEffect`] doc) and
 /// must be captured by the caller INSIDE the per-segment lock that
-/// owns the target station's `SegmentStationArrays`. Per-kind target:
+/// owns the target station's `SlotBankArrays`. Per-kind target:
 /// * `EnergyWithdraw` — owner station (`flight.src.local` on
 ///   `flight.src.segment`; the drain's buffer identity is the
 ///   flight's **carried** commit stamp, never re-derived — callers
@@ -1254,7 +1254,7 @@ impl SpatialSim {
         let id = alloc.allocate(network);
         self.network_config_ids.insert(id, transport_cost_config_id);
         // Backfill the coord registry from stations already
-        // committed for this network. `StationSpec.network_id` is a
+        // committed for this network. The `SlotBankSpec`'s `seed.network_id` is a
         // deferred reference — stations may be added before their network
         // exists (the network resolves by id at tick time), so register-at-
         // add alone would miss them. One-time O(stations) walk at creation.
@@ -3244,7 +3244,7 @@ impl SpatialSim {
     /// is deliberately out of scope.
     ///
     /// On the happy path all targets are present + valid ⇒ the returned
-    /// set is empty ⇒ every downstream `station_arrays().generation(idx)`
+    /// set is empty ⇒ every downstream `slot_banks().generation(idx)`
     /// read returns `Some` and the gate has no effect on the commit.
     ///
     /// **Locking:** targets are bucketed by segment,
@@ -4353,7 +4353,7 @@ impl SpatialSim {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             // Cross-owner: `pending_requests` is the scheduler-facing
             // spatial state on `SpatialSim.segment_spatial`;
-            // `station_arrays` is
+            // `slot_banks` is
             // the core port endpoint on `Segment`. The two locks are
             // disjoint by construction; statement
             // order is remove → clear → wake. `BTreeMap::remove`
@@ -4378,7 +4378,7 @@ impl SpatialSim {
                         pending.reserved_quantity,
                     );
                 // `slot_clear_incoming_reservation`
-                // mutates `StationSlots.reserved_incoming`, which is
+                // mutates `SlotBank.reserved_incoming`, which is
                 // exposed in `StationInfo.slots[].reserved_incoming` that
                 // `StationCacheEntry` mirrors on the client. The client's
                 // station cache sync is dirty-bitmap driven; without
@@ -4944,7 +4944,7 @@ impl SpatialSim {
             // `pending_requests` ledger + supplier advertisements but not
             // the demand buffers; a demand produced before removal would
             // otherwise be ingested once the demander's (possibly deferred)
-            // network exists and matched on a stale / `StationId`-reused
+            // network exists and matched on a stale / `SlotBankId`-reused
             // coord-registry entry. Network-independent — fires even when
             // the network is absent at removal (the hole's precondition).
             s.drone_queues_mut()
@@ -6340,11 +6340,11 @@ impl SpatialSim {
         // carries `(tick, kind, usize)` triples (the `usize` indexes
         // `outputs.flights`) rather than
         // pre-built `EnqueuedEffect`s, so the per-segment enqueue lock
-        // loop below can read `station_arrays.generation(target)` and
+        // loop below can read `slot_banks.generation(target)` and
         // stamp it onto the `CoreEffect` at construction time. The read is
         // deferred into that lock so the stamp is captured against the exact
         // slot the effect targets, and to avoid a second
-        // `station_arrays.generation` read per-bucket outside the lock.
+        // `slot_banks.generation` read per-bucket outside the lock.
         // Today that is consistency / future-proofing, not a live-race
         // guard: structural mutations are between-tick (`commit_segment_batch`)
         // and `enqueue_outputs` runs sequentially in `SpatialSim::pre_core`,
@@ -6484,7 +6484,7 @@ impl SpatialSim {
     /// (and therefore `station_generation` capture) is deferred to
     /// the per-segment lock loop in [`Self::enqueue_outputs`] so the
     /// generation read happens inside the lock that owns the target
-    /// station's `SegmentStationArrays`.
+    /// station's `SlotBankArrays`.
     ///
     /// Spatial Dispatch + Return events stamp
     /// `owner_station_generation` captured by the Pass-1 reserve lock
@@ -7279,7 +7279,7 @@ impl SpatialSim {
     /// op-context — see [`Self::commit_segment_batch_paired_scheduled`] for
     /// the scheduled-apply counterpart). Bookends `factory-core`'s commit so
     /// the spatial-owned `SegmentStationSpatialIndex` mirrors station
-    /// lifecycle in lockstep with core's `SegmentStationArrays`:
+    /// lifecycle in lockstep with core's `SlotBankArrays`:
     ///
     /// 1. Pre-extract each station add's `(coordinates, network_id,
     ///    local_drones, global_drones)` seed **before** `batch` is
@@ -7288,7 +7288,7 @@ impl SpatialSim {
     ///    [`Universe::commit_segment_batch_paired_internal`] (bypasses
     ///    the bare-commit station-op assertion).
     /// 3. Mirror each successful station add into the spatial
-    ///    `station_index`, in core's `StationId`-assignment order.
+    ///    `station_index`, in core's `SlotBankId`-assignment order.
     /// 4. Drain `core.structural_log` per-commit and consume each
     ///    entry via `Self::consume_structural` (private) —
     ///    per-commit (not per-tick) so the spatial-side
@@ -7413,7 +7413,7 @@ impl SpatialSim {
         //     column-mirror).
         let add_seeds: HashMap<PendingSlotBankId, TransportSeed> =
             batch.slot_bank_specs_by_pending_id().collect();
-        // 1b. The `PendingStationId` order matching `added_stations`.
+        // 1b. The `PendingSlotBankId` order matching `added_stations`.
         let add_pending_order: Vec<PendingSlotBankId> =
             batch.slot_bank_pending_ids_in_order().collect();
         // 2. Drive core's commit via the paired-internal entry
@@ -7428,8 +7428,8 @@ impl SpatialSim {
             core.commit_segment_batch_paired_internal(segment, batch)
         };
         // 3. Mirror successful station adds into the spatial index, in
-        //    core's `StationId`-assignment order (`added_stations` is
-        //    indexed by `PendingStationId`, and station adds run before
+        //    core's `SlotBankId`-assignment order (`added_stations` is
+        //    indexed by `PendingSlotBankId`, and station adds run before
         //    removals, so reuses precede tail-pushes — each `add` is a
         //    reuse-overwrite or the immediate tail). Then drain the
         //    commit-time port-observable wake channel.
@@ -7590,7 +7590,7 @@ impl SpatialSim {
 
     /// Coordinates of a station, joined across the crate cut.
     /// Validates the station
-    /// against `core` first (an out-of-range or tombstoned `StationId`,
+    /// against `core` first (an out-of-range or tombstoned `SlotBankId`,
     /// or an absent segment, yields `None`),
     /// then reads `coordinates` from the spatial
     /// `station_index` via [`Self::station_info`].
@@ -7639,7 +7639,7 @@ impl SpatialSim {
     /// Returns `(available, in_flight, total)` drone counts for a
     /// station, joined across the crate cut.
     /// Validates the station against `core` first (an out-of-range or
-    /// tombstoned `StationId`, or an absent segment, yields `None`),
+    /// tombstoned `SlotBankId`, or an absent segment, yields `None`),
     /// then reads
     /// `available` / `in_flight` from the spatial `station_index`.
     pub fn station_drone_counts(
