@@ -1,39 +1,35 @@
 # Out-of-band substrate consumers + per-op apply-latency tiers
 
-**Authoritative for** the **in-band / out-of-band addon taxonomy** (§1), the seam an out-of-band subsystem uses to consume factory resources, and the two-lane apply-latency model that lets best-effort consumption apply fast while reconfiguration keeps its lead time. Landed under [#186](https://github.com/richkcho/factory-lib/issues/186) (combat seam) and [#198](https://github.com/richkcho/factory-lib/issues/198) (dimensional storage — the first lib-resident out-of-band addon), under the #150 addon umbrella; [#191](https://github.com/richkcho/factory-lib/issues/191) retiered the combat battery onto the segment power buffer (and retired the world-tier `ActivePowerBuffer` entity + its world-`Immediate` lane). Companion to [closed-core-boundary.md](closed-core-boundary.md) (the substrate seam vocabulary), [reconfiguration-lockout.md](reconfiguration-lockout.md) (the #172/#174 lead-time floor this splits), and [dimensional-storage.md](dimensional-storage.md) (the dimensional subsystem this taxonomy's first lib-resident example).
+**Authoritative for** the seam an out-of-band subsystem uses to consume factory resources, and the two-lane apply-latency model that lets best-effort consumption apply fast while reconfiguration keeps its lead time. The **in-band / out-of-band addon taxonomy** is owned by [addon-architecture.md §1](addon-architecture.md) (the composition-framework home); §1 below recaps only what the out-of-band seam needs. Landed under [#186](https://github.com/richkcho/factory-lib/issues/186) (combat seam) and [#198](https://github.com/richkcho/factory-lib/issues/198) (dimensional storage — the first lib-resident out-of-band addon), under the #150 addon umbrella; [#191](https://github.com/richkcho/factory-lib/issues/191) retiered the combat battery onto the segment power buffer (and retired the world-tier `ActivePowerBuffer` entity + its world-`Immediate` lane). Companion to [addon-architecture.md](addon-architecture.md) (the addon framework + taxonomy), [closed-core-boundary.md](closed-core-boundary.md) (the substrate seam vocabulary), [reconfiguration-lockout.md](reconfiguration-lockout.md) (the #172/#174 lead-time floor this splits), and [dimensional-storage.md](dimensional-storage.md) (the dimensional subsystem this taxonomy's first lib-resident example).
 
-## 1. The in-band / out-of-band addon taxonomy
+## 1. The in-band / out-of-band addon taxonomy (recap)
 
-A subsystem composes on top of `factory-core` in one of two ways. The axis is
-**how it touches the sim**, not its cadence:
+> **The taxonomy is owned by [addon-architecture.md §1](addon-architecture.md)** —
+> the full in-band vs out-of-band comparison table, the two out-of-band flavours
+> (lib-resident vs embedder-side), and the deferred-#188 rule. This section
+> recaps only what the rest of *this* doc (the out-of-band **seam** + the
+> apply-latency **tiers**) builds on.
 
-- **In-band addon** — a sub-tick `factory_drone::composition::Addon` (e.g. `SpatialSim`, the drone subsystem) the `CompositionDriver` runs *inside* each core tick (`pre_core` → core wave → `post_core`). Core-tick-paced; writes via the core effect seam (`CoreEffect::Port*`, addon-internal); its wire rides factory-lib's per-tick fan-out. See [spatial-boundary.md](spatial-boundary.md).
-- **Out-of-band addon** — a subsystem that runs **beside** the core loop at its *own* cadence. It is **not** an `Addon` and is never inside `CompositionDriver`. Each core tick it reads a post-tick snapshot, decides, and feeds effects back through the **public mutation API** (server-origin `Immediate`-lane ops), not the addon-internal effect seam.
-
-| | **In-band addon** | **Out-of-band addon** |
-|---|---|---|
-| Example | `SpatialSim` (drones) | dimensional storage (lib-resident); combat (embedder-side) |
-| Integration | sequenced *inside* the tick by `CompositionDriver` over core's `pub` sub-tick seams | runs *beside* the tick; reads a snapshot; writes via the mutation API |
-| Write primitive | core effect seam (`CoreEffect::Port*`) | server-origin `Immediate`-lane mutation ops (§2–§3) |
-| Framework cost | the full deferred #188 fold (multi-addon save/hash/resync/commit-pairing) | **none** — not a tick participant |
-| Cadence | locked to the tick | its own (combat 64 TPS; dimensional every-tick) |
-
-An in-band 2nd addon would force completion of the deferred #188 framework
-(`factory-composition`'s `AddonSave` is not object-safe) — real work, worth doing
-only when the *framework itself* is the goal. Both out-of-band consumers here need
-none of it.
-
-**Two flavours of out-of-band**, by who owns the subsystem's state + wire:
+An **out-of-band addon** runs **beside** the core loop at its *own* cadence: it
+is **not** a `factory_drone::composition::Addon` and never runs inside
+`CompositionDriver`. Each core tick it reads a post-tick snapshot, decides, and
+feeds effects back through the **public mutation API** (server-origin
+`Immediate`-lane ops), **not** the addon-internal core effect seam
+(`CoreEffect::Port*`) that an *in-band* addon (`SpatialSim`, the drones) uses.
+So it needs **none** of the deferred #188 in-band framework fold. Two flavours,
+by who owns the subsystem's state + wire:
 
 - **Lib-resident** — factory-lib owns the subsystem in its own crate and *does*
-  emit (advisory, off-lockstep) wire for it. **Dimensional storage** (a universe-wide
-  shared item pool) is the first: the `factory-dimensional-storage` crate owns the
-  ledger + reconcile + a folded advisory `{buckets, caps}` broadcast + a thin client
-  mirror. It runs every tick but integrates out-of-band (reads a snapshot, writes via
-  `Immediate`-lane `StoragePull` / `StoragePushStacks`). See [dimensional-storage.md](dimensional-storage.md).
+  emit (advisory, off-lockstep) wire for it. **Dimensional storage** (a
+  universe-wide shared item pool) is the first: the `factory-dimensional-storage`
+  crate owns the ledger + reconcile + a folded advisory `{buckets, caps}`
+  broadcast + a thin client mirror. It runs every tick but integrates
+  out-of-band (reads a snapshot, writes via `Immediate`-lane `StoragePull` /
+  `StoragePushStacks`). See [dimensional-storage.md](dimensional-storage.md).
 - **Embedder-side** — the subsystem lives entirely in the embedder; its private
-  state + wire are the embedder's concern and **factory-lib emits nothing for it**.
-  **Combat** (a downstream, closed-source layer) is the motivating example (§2–§4).
+  state + wire are the embedder's concern and **factory-lib emits nothing for
+  it**. **Combat** (a downstream, closed-source layer) is the motivating example
+  (§2–§4).
 
 A shared out-of-band *trait/harness* stays **deferred** until a 2nd lib-resident
 out-of-band addon exists — abstracting from N=1 is the mistake #188 cautions

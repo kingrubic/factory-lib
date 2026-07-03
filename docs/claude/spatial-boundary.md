@@ -15,6 +15,16 @@ the names match the substrate↔consumer split — the **driver**
 `factory-spatial-types` → `factory-spatial` (now holding only coords +
 `Fixed` + metric + `DroneModeConfig`).** This is the canonical
 crate-boundary / ownership reference for the factory-drone extraction.
+
+**The generic addon framework** — the two-hook `Addon` trait, the
+`CompositionDriver::run` tick skeleton, the `AddonSave` composite save, the
+`factory-addon-types` leaf (`AddonTag` / `BuildCompat` / `AddonError`), and the
+`ScheduledApplyHook` inbound-apply seam — is documented in
+[addon-architecture.md](addon-architecture.md). This doc covers **`SpatialSim`**
+(the sole production `Addon`) and *how it uses* that framework; read the
+generic mechanics there and the drone-specific driver / phase / channel
+contract here.
+
 **Maintenance clause:**
 when the spatial/core boundary, the `SpatialSim` driver shape /
 `CompositionDriver`+`Addon` composition seam, the dev-dep posture, or
@@ -54,7 +64,7 @@ this file in the same commit. It must stay true to the as-built tree.
    │ the generic, addon-  │    │       │ envelopes:             │
    │ agnostic orchestrator│    │       │ DroneSegmentOutputs/   │
    │ over core's pub seams│    │       │ SpatialTick. NO        │
-   │ (deps: core+tracing) │    │       │ factory-protocol edge. │
+   │ (deps: core+addon)   │    │       │ factory-protocol edge. │
    └───────▲──────────────┘    │       └──────────▲─────────────┘
            │ spatial→          │                  │
            │ composition       │                  │
@@ -88,9 +98,11 @@ this file in the same commit. It must stay true to the as-built tree.
 
 ## The dependency posture (as-built)
 
-- **The only NORMAL edges are `factory-composition → factory-core`,
-  `factory-drone → factory-core`/`→ factory-composition`, and
-  `factory-drone-protocol → factory-drone`/`→ factory-core`.** No
+- **The NORMAL edges among these crates are `factory-composition → factory-core`,
+  `factory-drone → factory-core`/`→ factory-composition`,
+  `factory-drone-protocol → factory-drone`/`→ factory-core`, and each of
+  the three additionally → the `factory-addon-types` leaf (which has no
+  `factory-core` edge, so it doesn't bear on the closed-core proof).** No
   `factory-core` *library/build* code ever names `factory_drone::*`
   or `factory_composition::*`.
   The closed-core proof is **`cargo tree -p factory-core ⊅
@@ -125,11 +137,14 @@ this file in the same commit. It must stay true to the as-built tree.
   stay in-`src`, and only the ~4 genuinely-spatial in-`src` modules
   relocated to `factory-drone/tests/`.
 - `factory-drone` deps: `factory-core` + `factory-composition` +
-  `factory-types` + `factory-spatial` + rkyv/tracing/xxhash/flate2,
+  `factory-addon-types` + `factory-types` + `factory-spatial` +
+  rkyv/tracing/xxhash,
   plus a `[features]` table forwarding `sanity-check`/`wake-trace`/
   `client-cache-tracking` to
-  `factory-core`. `factory-composition` deps: `factory-core` + `tracing`
-  only (no feature table — feature unification supplies core's features). **NO `factory-drone-protocol` dep** (it produces the
+  `factory-core`. `factory-composition` deps: `factory-core` +
+  `factory-addon-types` + rkyv/tracing/xxhash/flate2 (the `AddonSave`
+  save/compress stack; no feature table — feature unification supplies
+  core's features). **NO `factory-drone-protocol` dep** (it produces the
   in-core transient `NetworkOutputs`, never the wire envelopes ⇒ the
   edge is one-way `factory-drone-protocol → factory-drone`, no
   cycle).
@@ -333,11 +348,15 @@ orchestrator — **landed at Step 6**: `CompositionDriver::run` owns it
 (next section).
 
 **Multi-addon composition (as-built, Step 6a-i; addon seam collapsed
-4 hooks → 2 at #128).** The generic
+4 hooks → 2 at #128).** The generic framework — the two-hook `Addon`
+trait, the `CompositionDriver::run` seam skeleton, and the #128 collapse —
+is the subject of [addon-architecture.md](addon-architecture.md); this
+subsection is how **`SpatialSim`** realizes it. The generic
 orchestrator is realized:
 `factory_composition::{Addon, CompositionDriver}` — its own crate
-(`crates/factory-composition`, #153; deps `factory-core` + `tracing`
-only, no spatial/drone knowledge), re-exported as
+(`crates/factory-composition`, #153; deps `factory-core` +
+`factory-addon-types` + rkyv/tracing/xxhash/flate2, no spatial/drone
+knowledge), re-exported as
 `factory_drone::composition` so consumer imports are unchanged.
 `CompositionDriver::run(core, &mut [&mut dyn Addon])` owns the
 closed-core seam skeleton — `prepare_sync_bitmaps_all` →
