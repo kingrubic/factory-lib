@@ -62,7 +62,7 @@ use factory_core::drone::DroneError;
 use factory_core::utils::PackedBitmap;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, PowerBufferGeneration, PowerBufferId, StationId, TICK_NEVER, Ticks,
+    DroneNetworkId, PowerBufferGeneration, PowerBufferId, SlotBankId, TICK_NEVER, Ticks,
     TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -145,14 +145,14 @@ impl SegmentStationSpatialIndex {
     /// an out-of-range id. Callers gate liveness
     /// via core's `is_valid` before relying on the value.
     #[inline]
-    pub fn coordinates(&self, id: StationId) -> GlobalPosition {
+    pub fn coordinates(&self, id: SlotBankId) -> GlobalPosition {
         self.coordinates.get(id.idx()).copied().unwrap_or_default()
     }
 
     /// Drone-network membership of a station. Returns
     /// `DroneNetworkId::default()` for an out-of-range id.
     #[inline]
-    pub fn network_id(&self, id: StationId) -> DroneNetworkId {
+    pub fn network_id(&self, id: SlotBankId) -> DroneNetworkId {
         self.network_ids.get(id.idx()).copied().unwrap_or_default()
     }
 
@@ -179,7 +179,7 @@ impl SegmentStationSpatialIndex {
     /// (`belt_station_integration.rs::station_is_awake` /
     /// `sleep_scheduling.rs::station_is_awake`) can read it cross-crate.
     #[inline]
-    pub fn is_awake(&self, id: StationId) -> bool {
+    pub fn is_awake(&self, id: SlotBankId) -> bool {
         self.is_awake.get(id.idx()).copied().unwrap_or(false)
     }
 
@@ -191,7 +191,7 @@ impl SegmentStationSpatialIndex {
     /// `sleep_scheduling.rs::station_wake_at_tick`) can read it
     /// cross-crate.
     #[inline]
-    pub fn wake_at_tick(&self, id: StationId) -> Ticks {
+    pub fn wake_at_tick(&self, id: SlotBankId) -> Ticks {
         self.wake_at_tick
             .get(id.idx())
             .copied()
@@ -208,7 +208,7 @@ impl SegmentStationSpatialIndex {
     /// No cache-dirty tracking here — callers that need the client
     /// cache marked dirty do so explicitly at their push site.
     #[inline]
-    pub(crate) fn wake(&mut self, id: StationId) {
+    pub(crate) fn wake(&mut self, id: SlotBankId) {
         let idx = id.idx();
         if let Some(slot) = self.is_awake.get_mut(idx) {
             *slot = true;
@@ -221,14 +221,14 @@ impl SegmentStationSpatialIndex {
         // Delivery wake the demander" is exactly "was this called",
         // which the parity gate must pin per disposition / event kind.
         factory_core::utils::wake_trace::record_immediate(
-            factory_core::utils::wake_trace::WakeKind::Station,
+            factory_core::utils::wake_trace::WakeKind::SlotBank,
             idx as u32,
         );
     }
 
     /// Puts a station to sleep. Leaves any scheduled wake tick intact.
     #[inline]
-    pub(crate) fn sleep(&mut self, id: StationId) {
+    pub(crate) fn sleep(&mut self, id: SlotBankId) {
         if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = false;
         }
@@ -240,13 +240,13 @@ impl SegmentStationSpatialIndex {
     /// emission sits inside the condition, so the trace only fires
     /// when the scheduled tick actually lowers.
     #[inline]
-    pub(crate) fn schedule_wake(&mut self, id: StationId, tick: Ticks) {
+    pub(crate) fn schedule_wake(&mut self, id: SlotBankId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx())
             && tick < *slot
         {
             *slot = tick;
             factory_core::utils::wake_trace::record(
-                factory_core::utils::wake_trace::WakeKind::StationScheduled,
+                factory_core::utils::wake_trace::WakeKind::SlotBankScheduled,
                 id.idx() as u32,
                 tick,
             );
@@ -270,7 +270,7 @@ impl SegmentStationSpatialIndex {
     /// order.
     pub(crate) fn add(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         coords: GlobalPosition,
         network_id: DroneNetworkId,
         local_drones: DroneModeConfig,
@@ -323,7 +323,7 @@ impl SegmentStationSpatialIndex {
     /// it (the slot's network may not exist yet, so the network-side
     /// registry drop can't reach it). A subsequent `add` (slot reuse)
     /// re-sets the membership.
-    pub(crate) fn clear_network_membership(&mut self, id: StationId) {
+    pub(crate) fn clear_network_membership(&mut self, id: SlotBankId) {
         if let Some(slot) = self.network_ids.get_mut(id.idx()) {
             *slot = DroneNetworkId::NONE;
         }
@@ -337,7 +337,7 @@ impl SegmentStationSpatialIndex {
     /// claim against the live `PowerBufferArrays` sidecar so a
     /// removed/reused buffer decays to "no energy".
     #[inline]
-    pub fn power_source(&self, id: StationId) -> Option<(PowerBufferId, PowerBufferGeneration)> {
+    pub fn power_source(&self, id: SlotBankId) -> Option<(PowerBufferId, PowerBufferGeneration)> {
         let buffer = self.power_source_buffers.get(id.idx()).copied()?;
         if buffer.is_none() {
             return None;
@@ -352,7 +352,7 @@ impl SegmentStationSpatialIndex {
     /// station-ref + co-segment + buffer-ref validation.
     pub(crate) fn set_power_source(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         source: Option<(PowerBufferId, PowerBufferGeneration)>,
     ) {
         let idx = id.idx();
@@ -368,7 +368,7 @@ impl SegmentStationSpatialIndex {
     /// Returns the number of available drones for a specific transport
     /// mode.
     #[inline]
-    pub fn available_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
+    pub fn available_drones_for_mode(&self, id: SlotBankId, mode: TransportMode) -> u16 {
         let (available, _) = self.drone_arrays_for_mode(mode);
         available.get(id.idx()).copied().unwrap_or(0)
     }
@@ -376,7 +376,7 @@ impl SegmentStationSpatialIndex {
     /// Returns the number of in-flight drones for a specific transport
     /// mode.
     #[inline]
-    pub fn in_flight_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
+    pub fn in_flight_drones_for_mode(&self, id: SlotBankId, mode: TransportMode) -> u16 {
         let (_, in_flight) = self.drone_arrays_for_mode(mode);
         in_flight.get(id.idx()).copied().unwrap_or(0)
     }
@@ -384,7 +384,7 @@ impl SegmentStationSpatialIndex {
     /// Returns the per-mode drone-count config total (the conservation
     /// invariant's RHS for this `(id, mode)`).
     #[inline]
-    pub fn drone_count_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
+    pub fn drone_count_for_mode(&self, id: SlotBankId, mode: TransportMode) -> u16 {
         let cfg = match mode {
             TransportMode::Local => self.local_drones_config.get(id.idx()),
             TransportMode::Global => self.global_drones_config.get(id.idx()),
@@ -397,7 +397,7 @@ impl SegmentStationSpatialIndex {
     /// Sole caller:
     /// [`crate::segment_spatial_state::apply_scheduler_event`]'s
     /// `SchedulerEventKind::Dispatch` arm.
-    pub(crate) fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
+    pub(crate) fn dispatch_drone_for_mode(&mut self, id: SlotBankId, mode: TransportMode) -> bool {
         let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= available.len() {
@@ -415,7 +415,7 @@ impl SegmentStationSpatialIndex {
     /// available, decrements in-flight). Sole caller:
     /// [`crate::segment_spatial_state::apply_scheduler_event`]'s
     /// `SchedulerEventKind::Return` arm.
-    pub(crate) fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
+    pub(crate) fn return_drone_for_mode(&mut self, id: SlotBankId, mode: TransportMode) {
         let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= in_flight.len() {
@@ -444,7 +444,7 @@ impl SegmentStationSpatialIndex {
     /// [`crate::mutation::apply_wire_spatial_segment_batch`].
     pub(crate) fn set_drone_count(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         mode: TransportMode,
         new_count: u16,
     ) -> Result<u16, DroneError> {
@@ -563,8 +563,8 @@ mod tests {
 
     use super::*;
 
-    fn sid(idx: u16) -> StationId {
-        StationId::new(idx)
+    fn sid(idx: u16) -> SlotBankId {
+        SlotBankId::new(idx)
     }
 
     fn populated(n: u16) -> SegmentStationSpatialIndex {

@@ -16,11 +16,11 @@
 //! these tests pin the construction half in isolation, keeping the bare
 //! mirror (which receives no logistics wire ops) hash-comparable.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
-use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_core::world::{ConstructionSpec, Universe};
 use factory_drone::mutation::{GhostIdRef, GhostOp, PowerSourceWireRef, apply_wire_ghost_batch};
 use factory_drone::{
@@ -29,8 +29,8 @@ use factory_drone::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId, SlotId,
-    StationId, StationRef, Ticks, WorldId,
+    ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId,
+    SlotBankId, SlotBankRef, SlotId, Ticks, WorldId,
 };
 
 const IRON: ItemType = 101;
@@ -63,7 +63,7 @@ fn setup(
     travel: Ticks,
     capacity: u16,
     stock: u16,
-) -> (Universe, WorldId, SegmentId, StationRef) {
+) -> (Universe, WorldId, SegmentId, SlotBankRef) {
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -73,7 +73,7 @@ fn setup(
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let network = spatial.add_drone_network();
 
-    let station_config = StationConfig::new(
+    let station_config = SlotBankConfig::new(
         vec![
             SlotConfig::demand(IRON, capacity).with_min_batch_size(capacity),
             SlotConfig::demand(COPPER, capacity).with_min_batch_size(capacity),
@@ -81,7 +81,7 @@ fn setup(
         factory_types::SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
-    let pending = batch.add_station(StationSpec {
+    let pending = batch.add_slot_bank(SlotBankSpec {
         config: station_config,
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: network,
@@ -96,7 +96,7 @@ fn setup(
         .commit_segment_batch_paired(&mut universe, segment_id, batch)
         .expect("segment present")
         .expect("material station add commits");
-    let station = StationRef::new(segment_id, StationId::new(0));
+    let station = SlotBankRef::new(segment_id, SlotBankId::new(0));
 
     spatial.set_construction_transport_cost(world, fixed_travel(travel));
     let generation = station_generation(&universe, station);
@@ -161,41 +161,41 @@ fn add_charging_buffer(
     }
 }
 
-fn station_generation(universe: &Universe, station: StationRef) -> u16 {
+fn station_generation(universe: &Universe, station: SlotBankRef) -> u16 {
     universe
         .segment_arc(station.segment)
         .unwrap()
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(station.local.idx())
         .unwrap()
         .raw()
 }
 
-fn slot_items(universe: &Universe, station: StationRef, slot: u32) -> u16 {
+fn slot_items(universe: &Universe, station: SlotBankRef, slot: u32) -> u16 {
     universe
         .segment_arc(station.segment)
         .unwrap()
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
-        .station_slots(station.local)
+        .slot_banks()
+        .slot_bank(station.local)
         .map(|s| s.item_count_unchecked(slot as usize))
         .unwrap_or(0)
 }
 
-fn slot_reserved(universe: &Universe, station: StationRef, slot: u32) -> u16 {
+fn slot_reserved(universe: &Universe, station: SlotBankRef, slot: u32) -> u16 {
     universe
         .segment_arc(station.segment)
         .unwrap()
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
-        .station_slots(station.local)
+        .slot_banks()
+        .slot_bank(station.local)
         .and_then(|s| s.reserved_outgoing(slot as usize))
         .unwrap_or(0)
 }
@@ -203,7 +203,7 @@ fn slot_reserved(universe: &Universe, station: StationRef, slot: u32) -> u16 {
 fn retype_slot(
     spatial: &mut SpatialSim,
     universe: &mut Universe,
-    station: StationRef,
+    station: SlotBankRef,
     slot: u32,
     item: ItemType,
 ) {
@@ -707,7 +707,7 @@ fn cancel_with_material_station_removed_notifies_cargo_dropped() {
 
     // Remove the material station mid-flight.
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(station.local);
+    batch.remove_slot_bank(station.local);
     spatial
         .commit_segment_batch_paired(&mut universe, segment, batch)
         .unwrap()
@@ -951,7 +951,7 @@ fn depot_place_validates_material_station_link() {
             segment,
             coords: GlobalPosition::at_origin(0, 0),
             power_source,
-            material_station: StationRef::new(SegmentId::new(77, 0), StationId::new(0)),
+            material_station: SlotBankRef::new(SegmentId::new(77, 0), SlotBankId::new(0)),
             material_station_generation: 0,
             capacity: 1,
         }],
@@ -1225,7 +1225,7 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
             .unwrap();
         assert_eq!(seg_id, segment);
         let net = mirror.add_drone_network();
-        let station_config = StationConfig::new(
+        let station_config = SlotBankConfig::new(
             vec![
                 SlotConfig::demand(IRON, 200).with_min_batch_size(200),
                 SlotConfig::demand(COPPER, 200).with_min_batch_size(200),
@@ -1233,7 +1233,7 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
             factory_types::SlotLimitConfigId(0),
         );
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
+        let pending = batch.add_slot_bank(SlotBankSpec {
             config: station_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: net,

@@ -6,7 +6,7 @@
 //!
 //! # Key Components
 //!
-//! - [`SegmentStationArrays`](crate::drone::station::SegmentStationArrays) - Segment-local station storage
+//! - [`SlotBankArrays`](crate::drone::station::SlotBankArrays) - Segment-local slot-bank storage
 //! - `FlightArrays` - In-flight drone tracking and cargo management
 //!   (lives in the `factory-drone` crate)
 //! - `DroneNetwork` - Network-scoped supply/demand matching
@@ -118,7 +118,7 @@ pub mod effect;
 pub mod segment_state;
 pub mod station;
 
-pub use station::{SlotInfo, StationInfo, StationInfoCoreFields};
+pub use station::{SlotBankInfo, SlotInfo, StationInfo};
 
 /// Error types for drone station operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,13 +211,13 @@ use factory_types::SegmentId;
 // factory_spatial::DroneModeConfig` explicitly; there is
 // intentionally no re-export from `factory_core::drone`, keeping the
 // substrate↔consumer boundary explicit at the import line.
-pub use config::{DisplacedItems, SlotConfig, SlotConfigParams, SlotMode, StationConfig};
+pub use config::{DisplacedItems, SlotBankConfig, SlotConfig, SlotConfigParams, SlotMode};
 pub use effect::{
     CoreCorrelationId, CoreEffect, CorePort, DepositBounce, EffectKind, EnqueuedEffect,
     PortObservable, StructuralEvent,
 };
 pub use segment_state::SegmentPortState;
-pub use station::SegmentStationArrays;
+pub use station::SlotBankArrays;
 // `SlotCapacity`/`StationMeta`/`SupplierCandidate`/`SupplierCache`/
 // `DroneFlightState`/`FlightArrays`/`FlightCleanup*`/`FlightRequest`/
 // `DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/

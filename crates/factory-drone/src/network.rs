@@ -24,7 +24,7 @@ use factory_core::utils::DenseMap;
 use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    RequestId, SegmentId, SlotId, StationId, StationRef, Ticks, TransportCostConfigId,
+    RequestId, SegmentId, SlotBankId, SlotBankRef, SlotId, Ticks, TransportCostConfigId,
     TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -54,7 +54,7 @@ pub struct CarryHomeRedeposit {
     /// Owner/supplier segment — where the redirect deposit lands.
     pub origin_seg: SegmentId,
     /// Owner/supplier station.
-    pub station: StationId,
+    pub station: SlotBankId,
     /// Supplier slot the cargo returns to (`FlightInfo.src_slot`).
     pub slot: SlotId,
     /// Item type carried home.
@@ -171,7 +171,7 @@ pub struct DroneNetwork {
     /// coordinates from here, so `StationMeta` / `CapacityUpdate` /
     /// `DemandRequest` no longer re-ship or re-store the static datum.
     /// `BTreeMap` for deterministic iteration/serialization.
-    station_coords: BTreeMap<StationRef, GlobalPosition>,
+    station_coords: BTreeMap<SlotBankRef, GlobalPosition>,
     /// Network-local flight tracking (SoA storage for in-flight drones).
     flight_arrays: FlightArrays,
     /// Pending demand requests awaiting scheduling.
@@ -209,12 +209,12 @@ impl DroneNetwork {
     /// construction-static coordinates in this network's registry.
     /// Called at station-add (when this network exists) and at
     /// this network's creation backfill.
-    pub fn register_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
+    pub fn register_station_coords(&mut self, station: SlotBankRef, coords: GlobalPosition) {
         self.station_coords.insert(station, coords);
     }
 
     /// Drops a station's registry entry (station removal). No-op if absent.
-    pub fn drop_station_coords(&mut self, station: StationRef) {
+    pub fn drop_station_coords(&mut self, station: SlotBankRef) {
         self.station_coords.remove(&station);
     }
 
@@ -229,7 +229,7 @@ impl DroneNetwork {
 
     /// Resolves a station's construction-static coordinates. `None` if the
     /// station has no registry entry (mid-removal, or never registered).
-    pub fn station_coords(&self, station: StationRef) -> Option<GlobalPosition> {
+    pub fn station_coords(&self, station: SlotBankRef) -> Option<GlobalPosition> {
         self.station_coords.get(&station).copied()
     }
 
@@ -349,7 +349,7 @@ impl DroneNetwork {
     /// which gates each on the cargo-aboard test before enqueuing.
     pub fn cleanup_for_removed_station(
         &mut self,
-        removed: StationRef,
+        removed: SlotBankRef,
         current_tick: Ticks,
         drone_pipeline_delay: Ticks,
     ) -> (Vec<CancelOp>, Vec<CarryHomeRedeposit>) {
@@ -472,7 +472,7 @@ impl DroneNetwork {
     /// from the config-change scrub at commit time, when a supply
     /// slot's item type or mode changes and its old item-keyed row would
     /// otherwise strand.
-    pub fn drop_supplier_slot(&mut self, station: StationRef, slot: SlotId) -> usize {
+    pub fn drop_supplier_slot(&mut self, station: SlotBankRef, slot: SlotId) -> usize {
         self.supplier_cache
             .drop_supplier_slot_entries(station, slot)
     }
@@ -636,7 +636,7 @@ impl DroneNetwork {
         // for this scheduling pass. Initialized on first encounter from
         // the demand request's reported counts; decremented at each
         // match.
-        let mut demander_budget: BTreeMap<StationRef, (u16, u16, CompactEnergy)> = BTreeMap::new();
+        let mut demander_budget: BTreeMap<SlotBankRef, (u16, u16, CompactEnergy)> = BTreeMap::new();
 
         // Collect candidate keys and sort by RequestId for deterministic processing order.
         // This is important because supplier_cache.decrement_capacity mutates state between
@@ -1158,16 +1158,16 @@ impl DroneNetwork {
 mod tests {
     use super::*;
     use factory_spatial::GlobalPosition;
-    use factory_types::{SegmentId, StationId};
+    use factory_types::{SegmentId, SlotBankId};
 
-    fn station(segment: SegmentId, local: u16) -> StationRef {
-        StationRef {
+    fn station(segment: SegmentId, local: u16) -> SlotBankRef {
+        SlotBankRef {
             segment,
-            local: StationId::new(local),
+            local: SlotBankId::new(local),
         }
     }
 
-    fn demand(network_id: DroneNetworkId, demander: StationRef, sequence: u32) -> DemandRequest {
+    fn demand(network_id: DroneNetworkId, demander: SlotBankRef, sequence: u32) -> DemandRequest {
         DemandRequest {
             request_id: RequestId::from_segment(demander.segment, sequence),
             network_id,
@@ -1183,7 +1183,7 @@ mod tests {
         }
     }
 
-    fn capacity(network_id: DroneNetworkId, supplier: StationRef) -> CapacityUpdate {
+    fn capacity(network_id: DroneNetworkId, supplier: SlotBankRef) -> CapacityUpdate {
         CapacityUpdate {
             supplier,
             slot_id: SlotId(0),
@@ -1204,8 +1204,8 @@ mod tests {
     /// match time; tests mirror each supplier's coords here rather than in
     /// its `CapacityUpdate`.
     fn coord_registry(
-        pairs: &[(StationRef, GlobalPosition)],
-    ) -> BTreeMap<StationRef, GlobalPosition> {
+        pairs: &[(SlotBankRef, GlobalPosition)],
+    ) -> BTreeMap<SlotBankRef, GlobalPosition> {
         pairs.iter().copied().collect()
     }
 

@@ -12,10 +12,10 @@ use super::super::common::{
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
-use factory_core::world::mutation::StationSpec;
+use factory_core::world::mutation::SlotBankSpec;
 use factory_core::world::{ConstructionSpec, SegmentMutationBatch, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::{
@@ -26,7 +26,7 @@ use factory_spatial::DroneModeConfig;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, PowerBufferGeneration, PowerBufferId, RequestId,
-    ScheduledMutationHandle, SegmentId, SlotId, StationId, StationRef, Ticks, TransportMode,
+    ScheduledMutationHandle, SegmentId, SlotBankId, SlotBankRef, SlotId, Ticks, TransportMode,
     WorldId,
 };
 
@@ -188,7 +188,7 @@ fn station_removal_mid_flight() {
             .any(|af| ct > af.flight.dispatch_tick && ct < af.flight.dst_arrival_tick);
         if mid_outbound {
             let mut batch = SegmentMutationBatch::new();
-            batch.remove_station(StationId::new(0));
+            batch.remove_slot_bank(SlotBankId::new(0));
             s.commit_segment_batch_paired(u, SegmentId::new(0, 0), batch)
                 .expect("supplier segment exists")
                 .expect("supplier station removal commits");
@@ -228,7 +228,7 @@ fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
             // scheduled commit path (the core op-gate accepts a scheduled
             // retype; there is no drone-scheduler gate).
             let mut batch = SegmentMutationBatch::new();
-            batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(OTHER_ITEM));
+            batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(OTHER_ITEM));
             s.commit_segment_batch_paired_scheduled(u, supplier_seg, batch)
                 .expect("supplier segment exists")
                 .expect("scheduled retype commits");
@@ -363,13 +363,13 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         flight_id,
         request_id: RequestId::from_segment(dst_seg, flight_id.0),
         network_id: DroneNetworkId(0),
-        src: StationRef {
+        src: SlotBankRef {
             segment: src_seg,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
-        dst: StationRef {
+        dst: SlotBankRef {
             segment: dst_seg,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
@@ -553,12 +553,12 @@ fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
         }
         if tick % 32 == 0 {
             let mut b = SegmentMutationBatch::new();
-            b.slot_add_items(StationId::new(0), SlotId(0), 80);
+            b.slot_add_items(SlotBankId::new(0), SlotId(0), 80);
             s.commit_segment_batch_paired(u, SegmentId::new(0, 0), b)
                 .expect("supplier segment present")
                 .expect("supplier refill commits");
             let mut b = SegmentMutationBatch::new();
-            b.slot_remove_items(StationId::new(0), SlotId(0), 40);
+            b.slot_remove_items(SlotBankId::new(0), SlotId(0), 40);
             s.commit_segment_batch_paired(u, SegmentId::new(1, 0), b)
                 .expect("demander segment present")
                 .expect("demander drain commits");
@@ -753,8 +753,8 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
     // typed MAT demand slot, stocked 20, logistics-inert (min_batch >
     // headroom suppresses demand-gen so the drone network never touches it).
     let mut batch = SegmentMutationBatch::new();
-    let pending = batch.add_station(StationSpec {
-        config: StationConfig::new(
+    let pending = batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::demand(MAT, 200).with_min_batch_size(200)],
             TEST_CFG,
         ),
@@ -767,7 +767,7 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
     s.commit_segment_batch_paired(&mut u, seg, batch)
         .expect("supplier segment present")
         .expect("material station add commits");
-    let station = StationId::new(1);
+    let station = SlotBankId::new(1);
     // A 5-tick-travel zero-energy depot linked to it.
     s.set_construction_transport_cost(
         WorldId(0),
@@ -794,7 +794,7 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
             },
             power_buffer: PowerBufferId::NONE,
             power_buffer_generation: PowerBufferGeneration::ZERO,
-            material_station: StationRef::new(seg, station),
+            material_station: SlotBankRef::new(seg, station),
             material_station_generation: 0,
         },
     ));
@@ -805,8 +805,8 @@ fn run_ghost_material_bounce_cancel(thread_count: usize, golden: &str) {
             .lock()
             .unwrap()
             .port_state()
-            .station_arrays()
-            .station_slots(station)
+            .slot_banks()
+            .slot_bank(station)
             .map(|sl| sl.item_count_unchecked(0))
             .unwrap_or(0)
     };

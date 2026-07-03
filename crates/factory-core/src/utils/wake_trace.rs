@@ -31,10 +31,10 @@ pub enum WakeKind {
     /// `factory_drone::SegmentStationSpatialIndex::wake` — immediate
     /// station wake (no target tick). Discriminant `3` is golden-pinned —
     /// NEVER renumber.
-    Station = 3,
+    SlotBank = 3,
     /// `factory_drone::SegmentStationSpatialIndex::schedule_wake` —
     /// timed station wake (discriminant `4` is golden-pinned).
-    StationScheduled = 4,
+    SlotBankScheduled = 4,
 }
 
 #[cfg(feature = "wake-trace")]

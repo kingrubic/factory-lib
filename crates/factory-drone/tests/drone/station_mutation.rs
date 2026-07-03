@@ -1,13 +1,13 @@
 //! Tests for station mutation API, query APIs, and incremental drone management.
 
-use factory_core::drone::{SlotConfig, SlotMode, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig, SlotMode};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, DroneCountChange, MutationError, PendingEdgeSpec,
-    SegmentMutationBatch, StationSpec,
+    SegmentMutationBatch, SlotBankSpec,
 };
 use factory_drone::SpatialSim;
 use factory_drone::mutation::{
@@ -15,8 +15,8 @@ use factory_drone::mutation::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotId, SlotLimitConfigId, StationId,
-    StationRef, StorageId, StorageRef, TransportMode, WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotBankId, SlotBankRef, SlotId,
+    SlotLimitConfigId, StorageId, StorageRef, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -67,9 +67,9 @@ fn build_source_segment(
 }
 
 /// Helper to create a basic supply station spec.
-fn supply_station_spec(item: ItemType) -> StationSpec {
-    StationSpec {
-        config: StationConfig::new(
+fn supply_station_spec(item: ItemType) -> SlotBankSpec {
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
         ),
@@ -81,9 +81,9 @@ fn supply_station_spec(item: ItemType) -> StationSpec {
 }
 
 /// Helper to create a demand station spec.
-fn demand_station_spec(item: ItemType) -> StationSpec {
-    StationSpec {
-        config: StationConfig::new(vec![SlotConfig::demand(item, 100)], SlotLimitConfigId(0)),
+fn demand_station_spec(item: ItemType) -> SlotBankSpec {
+    SlotBankSpec {
+        config: SlotBankConfig::new(vec![SlotConfig::demand(item, 100)], SlotLimitConfigId(0)),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         local_drones: DroneModeConfig::new(2),
@@ -103,7 +103,7 @@ fn add_station_via_mutation() {
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -111,12 +111,16 @@ fn add_station_via_mutation() {
 
     // station_id_map should have one entry
     assert_eq!(
-        result.added_stations.iter().filter(|s| s.is_some()).count(),
+        result
+            .added_slot_banks
+            .iter()
+            .filter(|s| s.is_some())
+            .count(),
         1
     );
 
     // station count should be 1
-    assert_eq!(universe.station_count(segment_id), Some(1));
+    assert_eq!(universe.slot_bank_count(segment_id), Some(1));
 }
 
 #[test]
@@ -127,18 +131,22 @@ fn add_multiple_stations_in_one_batch() {
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
-        batch.add_station(demand_station_spec(ITEM_B));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(demand_station_spec(ITEM_B));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
     assert_eq!(
-        result.added_stations.iter().filter(|s| s.is_some()).count(),
+        result
+            .added_slot_banks
+            .iter()
+            .filter(|s| s.is_some())
+            .count(),
         2
     );
-    assert_eq!(universe.station_count(segment_id), Some(2));
+    assert_eq!(universe.slot_bank_count(segment_id), Some(2));
 }
 
 #[test]
@@ -149,7 +157,7 @@ fn add_station_with_belt_to_pending_slot() {
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(supply_station_spec(ITEM_A));
+        let station = batch.add_slot_bank(supply_station_spec(ITEM_A));
 
         // Connect factory output 0 → station slot 0 via belt
         batch.add_edge(PendingEdgeSpec {
@@ -165,7 +173,11 @@ fn add_station_with_belt_to_pending_slot() {
 
     // Both station and belt should be created
     assert_eq!(
-        result.added_stations.iter().filter(|s| s.is_some()).count(),
+        result
+            .added_slot_banks
+            .iter()
+            .filter(|s| s.is_some())
+            .count(),
         1
     );
     assert!(!result.added_belts.iter().all(|s| s.is_none()));
@@ -184,8 +196,8 @@ fn station_info_returns_correct_data() {
     // Add station via mutation
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![
                     SlotConfig::supply(ITEM_A, 50, true),
                     SlotConfig::demand(ITEM_B, 80),
@@ -203,12 +215,12 @@ fn station_info_returns_correct_data() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: local_id,
     };
@@ -253,19 +265,19 @@ fn set_station_power_source_link_clear_and_failures() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
-    let station = StationId::new(0);
+    let station = SlotBankId::new(0);
     let station_gen = universe
         .segment_arc(segment_id)
         .unwrap()
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(station.idx())
         .unwrap()
         .raw();
@@ -433,15 +445,15 @@ fn station_drone_counts_matches_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let (available, in_flight, total) = spatial
         .station_drone_counts(&universe, station_ref, TransportMode::Local)
@@ -463,15 +475,15 @@ fn slot_add_and_remove_items() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let slot = SlotId(0);
 
@@ -507,15 +519,15 @@ fn slot_add_items_saturates_at_u16_max() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let slot = SlotId(0);
 
@@ -541,15 +553,15 @@ fn slot_remove_items_clamps_to_available() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let slot = SlotId(0);
 
@@ -583,15 +595,15 @@ fn add_station_drones_increments_count() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     // Start with 2 local drones, add 3 more — total 5.
@@ -620,15 +632,15 @@ fn remove_station_drones_decrements_count() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     // Start with 2 local drones, remove 1 → total 1.
@@ -657,15 +669,15 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     // Try to remove 5 when only 2 available — must return DroneError
@@ -700,15 +712,15 @@ fn drone_count_changes_compose_within_one_batch() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     spatial
@@ -749,7 +761,7 @@ fn drone_count_change_on_failed_pending_station_cascades() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -757,7 +769,7 @@ fn drone_count_change_on_failed_pending_station_cascades() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station(StationId::new(0));
+        batch.remove_slot_bank(SlotBankId::new(0));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -772,7 +784,7 @@ fn drone_count_change_on_failed_pending_station_cascades() {
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Add(5),
     );
@@ -793,9 +805,9 @@ fn station_info_returns_none_for_invalid_station() {
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(99),
+        local: SlotBankId::new(99),
     };
     assert!(spatial.station_info(&universe, station_ref).is_none());
 }
@@ -814,18 +826,18 @@ fn station_info_returns_none_for_tombstoned_station() {
 
     let commit = {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
     let station_local = commit
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: station_local,
     };
@@ -836,7 +848,7 @@ fn station_info_returns_none_for_tombstoned_station() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station_only(station_local);
+        batch.remove_slot_bank_only(station_local);
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -856,15 +868,15 @@ fn slot_config_ops_return_none_for_invalid_slot() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     // Slot 5 doesn't exist (station has only slot 0)
@@ -901,8 +913,11 @@ fn belt_to_slot_transfers_items() {
     // Factory 0 produces ITEM_A → belt → station slot (demand mode receives items).
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0)),
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_A, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::default(),
@@ -921,12 +936,12 @@ fn belt_to_slot_transfers_items() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: local_id,
     };
@@ -956,8 +971,8 @@ fn slot_to_belt_to_storage_transfers_items() {
     // Add a supply station slot connected to the storage via belt.
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
@@ -979,12 +994,12 @@ fn slot_to_belt_to_storage_transfers_items() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: local_id,
     };
@@ -1025,8 +1040,8 @@ fn manual_add_items_wakes_downstream_belt() {
     // Add supply station slot → belt → storage.
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
@@ -1048,12 +1063,12 @@ fn manual_add_items_wakes_downstream_belt() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: local_id,
     };
@@ -1094,15 +1109,15 @@ fn set_slot_item_type_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     assert_eq!(
         spatial.station_info(&universe, station_ref).unwrap().slots[0]
@@ -1113,7 +1128,7 @@ fn set_slot_item_type_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+        batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
         // Swap item_type from A to B. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1130,7 +1145,7 @@ fn set_slot_item_type_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_item_type(StationId::new(0), SlotId(0), None);
+        batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), None);
         // Clear item_type entirely. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1153,15 +1168,15 @@ fn set_slot_mode_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     // Initial mode is Supply { push_enabled: true }.
     assert!(matches!(
@@ -1173,7 +1188,7 @@ fn set_slot_mode_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Demand);
+        batch.set_slot_mode(SlotBankId::new(0), SlotId(0), SlotMode::Demand);
         // Flip to Demand. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1188,7 +1203,7 @@ fn set_slot_mode_updates_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Disabled);
+        batch.set_slot_mode(SlotBankId::new(0), SlotId(0), SlotMode::Disabled);
         // Disable the slot. Retypes are scheduled-only.
         spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
@@ -1216,21 +1231,21 @@ fn set_slot_retype_rejected_under_direct_paired_commit() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     // Direct paired retype: rejected by the op-gate (retypes must be scheduled).
     let failures = {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+        batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
         spatial
             .commit_segment_batch_paired(&mut universe, segment_id, batch)
             .expect("segment present")
@@ -1264,7 +1279,7 @@ fn set_slot_bank_limit_config_id_updates_station_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -1273,9 +1288,9 @@ fn set_slot_bank_limit_config_id_updates_station_config() {
     // Register a second config to swap to.
     let new_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(50));
 
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let initial_id = spatial
         .station_info(&universe, station_ref)
@@ -1286,7 +1301,7 @@ fn set_slot_bank_limit_config_id_updates_station_config() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_bank_limit_config_id(StationId::new(0), new_cfg);
+        batch.set_slot_bank_limit_config_id(SlotBankId::new(0), new_cfg);
         universe.commit_segment_batch(segment_id, batch)
     }
     .unwrap()
@@ -1299,7 +1314,7 @@ fn set_slot_bank_limit_config_id_updates_station_config() {
             .config
             .slot_limit_config_id,
         new_cfg,
-        "set_slot_bank_limit_config_id must update the StationConfig field"
+        "set_slot_bank_limit_config_id must update the SlotBankConfig field"
     );
 }
 
@@ -1313,7 +1328,7 @@ fn set_slot_item_type_unknown_station_silent_skip() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
+        batch.add_slot_bank(supply_station_spec(ITEM_A));
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
@@ -1321,7 +1336,7 @@ fn set_slot_item_type_unknown_station_silent_skip() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station(StationId::new(0));
+        batch.remove_slot_bank(SlotBankId::new(0));
         // Remove the station and immediately try to reconfigure it in a later
         // batch — the reconfig must not return an error (the station is gone
         // and silent-skip matches the existing recipe-op semantics).
@@ -1332,7 +1347,7 @@ fn set_slot_item_type_unknown_station_silent_skip() {
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+        batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
         // Intentionally the DIRECT path: the op-gate sits *after* the
         // station `is_valid` check, so a retype on a tombstoned station
         // silent-skips before the gate can fire — no rejection, `is_ok()`.

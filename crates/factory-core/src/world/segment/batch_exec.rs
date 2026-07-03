@@ -272,9 +272,9 @@ impl Segment {
                 }
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
-            BatchStep::Port(station_id, slot_id) => {
+            BatchStep::Port(slot_bank_id, slot_id) => {
                 self.execute_port_slot(
-                    station_id,
+                    slot_bank_id,
                     slot_id,
                     ctx.current_tick,
                     ctx.slot_limit_registry,
@@ -331,9 +331,9 @@ impl Segment {
                     }
                 }
                 BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
-                BatchStep::Port(station_id, slot_id) => {
+                BatchStep::Port(slot_bank_id, slot_id) => {
                     self.execute_port_slot(
-                        station_id,
+                        slot_bank_id,
                         slot_id,
                         ctx.current_tick,
                         ctx.slot_limit_registry,

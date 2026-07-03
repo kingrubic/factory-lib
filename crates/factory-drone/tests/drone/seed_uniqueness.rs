@@ -25,17 +25,17 @@
 //!    two demand, the sim runs well past `DEMAND_REQUEST_TIMEOUT`,
 //!    and no debug_assert fires.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, SlotBankSpec,
 };
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    BeltDistance, BeltSpeed, ItemType, SlotId, SlotLimitConfigId, StationId, StorageId,
+    BeltDistance, BeltSpeed, ItemType, SlotBankId, SlotId, SlotLimitConfigId, StorageId,
 };
 
 use super::super::common::add_linked_power_buffer;
@@ -230,8 +230,8 @@ fn add_station_with_drones(
     drones: u16,
 ) {
     let mut batch = SegmentMutationBatch::new();
-    let station = batch.add_station(StationSpec {
-        config: StationConfig::new(vec![slot_config], SlotLimitConfigId(0)),
+    let station = batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![slot_config], SlotLimitConfigId(0)),
         coordinates: coords,
         network_id: drone_net,
         local_drones: DroneModeConfig::new(drones),
@@ -264,7 +264,7 @@ fn add_station_with_drones(
         universe,
         spatial,
         seg_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         ENERGY_BUFFER,
         ENERGY_BUFFER,
     );
@@ -285,7 +285,7 @@ fn seed_supply_station_items(
     batch.storage_push_stacks(StorageId::new(0), vec![Stack::new(ITEM_X, count)]);
     // Also push items into the supplier's station slot 0 so it has
     // something to broadcast immediately.
-    batch.slot_add_items(StationId::new(0), SlotId(0), count);
+    batch.slot_add_items(SlotBankId::new(0), SlotId(0), count);
     universe
         .commit_segment_batch(seg_id, batch)
         .expect("segment exists")

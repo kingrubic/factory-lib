@@ -107,7 +107,7 @@ fn station_ref_from_other_world_returns_none() {
     // cross-world `contains_segment` guard, so world A's segment
     // resolves to `None` through world B's facade,
     // exactly like the sibling factory/router/storage tests above.
-    assert_eq!(client.world(world_b).unwrap().station_count(seg_a), None);
+    assert_eq!(client.world(world_b).unwrap().slot_bank_count(seg_a), None);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn segment_keyed_reads_reject_cross_world_segment() {
     assert_eq!(w.belt_count(seg_a), None);
     assert_eq!(w.storage_count(seg_a), None);
     assert_eq!(w.router_count(seg_a), None);
-    assert_eq!(w.station_count(seg_a), None);
+    assert_eq!(w.slot_bank_count(seg_a), None);
     assert!(w.segment(seg_a).is_none());
 }
 

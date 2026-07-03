@@ -14,7 +14,7 @@ use factory_core::drone::StationInfo;
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
 use factory_types::{
-    FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, StationId, StorageId, WorldId,
+    FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, SlotBankId, StorageId, WorldId,
 };
 
 use crate::belt_cache::LocalBeltCache;
@@ -101,7 +101,7 @@ impl<'a> RenderView<'a> {
     pub fn station_cache(
         &self,
         segment: SegmentId,
-    ) -> Option<&EntityCache<StationId, StationCacheEntry>> {
+    ) -> Option<&EntityCache<SlotBankId, StationCacheEntry>> {
         self.services.station_cache(segment)
     }
 
@@ -128,7 +128,7 @@ impl<'a> RenderView<'a> {
     pub fn projected_station(
         &self,
         segment: SegmentId,
-        station: StationId,
+        station: SlotBankId,
     ) -> Option<Cow<'_, StationInfo>> {
         let cached = self.services.station_cache(segment)?.get(station)?.info();
         let priors: Vec<&PendingOp> = self
@@ -334,7 +334,7 @@ impl<'a> RenderView<'a> {
     }
 
     /// Observed stations for `segment`.
-    pub fn observed_stations(&self, segment: SegmentId) -> Option<&[StationId]> {
+    pub fn observed_stations(&self, segment: SegmentId) -> Option<&[SlotBankId]> {
         self.services.observed_stations(segment)
     }
 

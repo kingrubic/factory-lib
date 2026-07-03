@@ -31,14 +31,15 @@ pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, E
 pub use construction_spec::ConstructionSpec;
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
-    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderPowerBufferRef, BuilderStationRef,
-    CommitFailures, CommitResult, CompactionResult, ConnectionTarget, DroneCountChange,
-    EndpointChange, FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef,
-    ItemLossReport, MutationError, OpResult, OperationFailure, PassiveFluidSourceIdRef,
-    PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId, PendingFluidTankId,
-    PendingPassiveFluidSourceId, PendingPowerBufferId, PendingRouterId, PendingStationId,
-    PendingStorageId, PowerBufferIdRef, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation,
-    SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderPowerBufferRef,
+    BuilderSlotBankRef, CommitFailures, CommitResult, CompactionResult, ConnectionTarget,
+    DroneCountChange, EndpointChange, FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef,
+    FluidTankIdRef, ItemLossReport, MutationError, OpResult, OperationFailure,
+    PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId,
+    PendingFluidTankId, PendingPassiveFluidSourceId, PendingPowerBufferId, PendingRouterId,
+    PendingSlotBankId, PendingStorageId, PowerBufferIdRef, RecipeChangeInfo, RouterIdRef,
+    RouterSpec, SegmentMutation, SegmentMutationBatch, SlotBankIdRef, SlotBankSpec, StorageIdRef,
+    StorageSpec,
 };
 // The render-only flight registry lives in
 // `factory_drone::{ActiveFlight, FlightStatus}` with the `SpatialSim`

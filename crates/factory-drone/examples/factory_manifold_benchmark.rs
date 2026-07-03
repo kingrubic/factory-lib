@@ -53,7 +53,7 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack, StackSizeConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
@@ -61,13 +61,13 @@ use factory_core::utils::builders::{
 use factory_core::utils::print_batch_metrics;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, SlotBankSpec,
 };
 use factory_drone::{SpatialSim, TransportCostConfig};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotId,
-    SlotLimitConfigId, StationId, StorageId, StorageRef,
+    BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotBankId, SlotId,
+    SlotLimitConfigId, StorageId, StorageRef,
 };
 
 // =============================================================================
@@ -347,10 +347,10 @@ fn add_supply_station(
     collection_storage_id: StorageId,
     drone_net: DroneNetworkId,
     coords: GlobalPosition,
-) -> StationId {
+) -> SlotBankId {
     let mut batch = SegmentMutationBatch::new();
-    let station = batch.add_station(StationSpec {
-        config: StationConfig::new(
+    let station = batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(item, STATION_CAPACITY, true)],
             SlotLimitConfigId(0),
         ),
@@ -371,7 +371,7 @@ fn add_supply_station(
         .expect("mutation should commit");
 
     result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
@@ -391,10 +391,10 @@ fn add_demand_station(
     demand_storage_id: StorageId,
     drone_net: DroneNetworkId,
     coords: GlobalPosition,
-) -> StationId {
+) -> SlotBankId {
     let mut batch = SegmentMutationBatch::new();
-    let station = batch.add_station(StationSpec {
-        config: StationConfig::new(
+    let station = batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::demand(item, STATION_CAPACITY)],
             SlotLimitConfigId(0),
         ),
@@ -415,7 +415,7 @@ fn add_demand_station(
         .expect("mutation should commit");
 
     result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
@@ -426,7 +426,7 @@ fn add_demand_station(
 fn seed_supply_station(
     universe: &mut Universe,
     seg_id: SegmentId,
-    station_local: StationId,
+    station_local: SlotBankId,
     count: u16,
 ) {
     // PR6 dropped the immediate Universe::slot_add_items shim;

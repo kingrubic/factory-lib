@@ -15,7 +15,7 @@ use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKi
 use factory_drone::transport_cost::TransportCostConfig;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    PortId, RequestId, SegmentId, SlotId, SlotLimitConfigId, StationId, tick_is_after,
+    PortId, RequestId, SegmentId, SlotBankId, SlotId, SlotLimitConfigId, tick_is_after,
 };
 
 /// Every `drone_pipeline_delay` ingress clamps to `1..=MAX_DRONE_PIPELINE_DELAY`:
@@ -87,7 +87,7 @@ fn delivery_cleanup_extends_pending_deadline() {
     let submitted = 100u32;
     let base_deadline = submitted.wrapping_add(DEMAND_REQUEST_TIMEOUT);
     let demander = PortId {
-        station: StationId::new(0),
+        bank: SlotBankId::new(0),
         slot: SlotId(0),
     };
 
@@ -96,7 +96,7 @@ fn delivery_cleanup_extends_pending_deadline() {
     state.pending_requests_mut().insert(
         correlation,
         factory_drone::PendingRequest {
-            station_id: demander.station,
+            station_id: demander.bank,
             submitted_at: submitted,
             deadline: base_deadline,
             slot_id: demander.slot,
@@ -133,7 +133,7 @@ fn delivery_cleanup_extends_pending_deadline() {
         correlation,
         kind: SchedulerEventKind::Dispatch {
             owner: demander,
-            station_generation: factory_types::StationGeneration::ZERO,
+            station_generation: factory_types::SlotBankGeneration::ZERO,
             mode: factory_types::TransportMode::Local,
         },
     };

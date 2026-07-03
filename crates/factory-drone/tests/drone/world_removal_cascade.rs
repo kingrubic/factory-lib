@@ -13,7 +13,7 @@
 //! world ends up with its drone counters restored after the flight's
 //! re-queued return processes.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
@@ -24,12 +24,12 @@ use factory_core::world::graph::{
 };
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::{FlightStatus, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkRef, PowerNodeRef, SegmentId, SlotId, SlotLimitConfigId, StationId, StorageId,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotBankId, SlotId, SlotLimitConfigId, StorageId,
     Ticks, TransportMode, WorldId,
 };
 
@@ -137,12 +137,12 @@ fn build_push_supplier_segment(
 
     // PUSH-enabled supplier: push_enabled=true so the supplier dispatches.
     // owner = src = supplier in this direction.
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(ITEM_X, 100, true)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
-    let pending = batch.add_station(StationSpec {
+    let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
@@ -159,7 +159,7 @@ fn build_push_supplier_segment(
 
     // #191: the PUSH owner pays the trip energy — back the supplier with
     // a charged linked segment power buffer.
-    add_linked_power_buffer(core, spatial, seg_id, StationId::new(0), 10_000, 10_000);
+    add_linked_power_buffer(core, spatial, seg_id, SlotBankId::new(0), 10_000, 10_000);
 
     seg_id
 }
@@ -193,9 +193,9 @@ fn build_demander_segment(
     // #191: no linked power buffer — the demander owns no drones (PUSH
     // receiver only; the supplier pays the trip energy).
     let demander_config =
-        StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0));
+        SlotBankConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0));
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
+    batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
@@ -324,14 +324,14 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_local = {
         let seg = supplier_arc.lock().expect("supplier lock");
         // Single station in this segment.
-        let stations = seg.port_state().station_arrays();
+        let stations = seg.port_state().slot_banks();
         use factory_core::utils::soa_lifecycle::TombstonedArrays;
         let idx = stations
             .is_alive()
             .iter_set_bits()
             .next()
             .expect("supplier alive");
-        StationId::new(idx as u16)
+        SlotBankId::new(idx as u16)
     };
 
     let supplier_in_flight_before = spatial

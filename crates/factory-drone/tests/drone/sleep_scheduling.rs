@@ -1,19 +1,19 @@
 //! Tests for drone dispatch bug fixes: reserved_incoming tracking,
 //! min_batch timed retry, and sleep scheduling correctness.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, SlotBankSpec,
 };
 use factory_drone::SpatialSim;
 use factory_drone::policy::DEMAND_REQUEST_TIMEOUT;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotId, SlotLimitConfigId,
-    StationId, StationRef, StorageId, StorageRef, TICK_NEVER, WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotBankId, SlotBankRef,
+    SlotId, SlotLimitConfigId, StorageId, StorageRef, TICK_NEVER, WorldId,
 };
 
 use super::super::common::add_linked_power_buffer;
@@ -94,7 +94,7 @@ fn slot_items(
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
@@ -112,7 +112,7 @@ fn slot_reserved_incoming(
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_reserved_incoming(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
@@ -142,7 +142,7 @@ fn station_is_awake(
         .lock()
         .unwrap()
         .station_index()
-        .is_awake(StationId::new(station_idx))
+        .is_awake(SlotBankId::new(station_idx))
 }
 
 /// Helper to read station wake_at_tick. Reads from the
@@ -158,15 +158,15 @@ fn station_wake_at_tick(
         .lock()
         .unwrap()
         .station_index()
-        .wake_at_tick(StationId::new(station_idx))
+        .wake_at_tick(SlotBankId::new(station_idx))
 }
 
 /// Supply station spec with pre-configured drones. Trip energy is a
 /// linked segment power buffer added separately (#191) — see
 /// `STATION_BUFFER_ENERGY`.
-fn supply_station_spec(item: ItemType, capacity: u16, drones: u16) -> StationSpec {
-    StationSpec {
-        config: StationConfig::new(
+fn supply_station_spec(item: ItemType, capacity: u16, drones: u16) -> SlotBankSpec {
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(item, capacity, true)],
             SlotLimitConfigId(0),
         ),
@@ -179,9 +179,9 @@ fn supply_station_spec(item: ItemType, capacity: u16, drones: u16) -> StationSpe
 
 /// Demand station spec with configurable min_batch and drones. Trip
 /// energy is a linked segment power buffer added separately (#191).
-fn demand_station_spec(item: ItemType, capacity: u16, min_batch: u16, drones: u16) -> StationSpec {
-    StationSpec {
-        config: StationConfig::new(
+fn demand_station_spec(item: ItemType, capacity: u16, min_batch: u16, drones: u16) -> SlotBankSpec {
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
             SlotLimitConfigId(0),
         ),
@@ -196,15 +196,15 @@ fn demand_station_spec(item: ItemType, capacity: u16, min_batch: u16, drones: u1
 fn multi_slot_demand_station_spec(
     slots: Vec<(ItemType, u16, u16)>, // (item, capacity, min_batch)
     drones: u16,
-) -> StationSpec {
+) -> SlotBankSpec {
     let slot_configs: Vec<SlotConfig> = slots
         .into_iter()
         .map(|(item, capacity, min_batch)| {
             SlotConfig::demand(item, capacity).with_min_batch_size(min_batch)
         })
         .collect();
-    StationSpec {
-        config: StationConfig::new(slot_configs, SlotLimitConfigId(0)),
+    SlotBankSpec {
+        config: SlotBankConfig::new(slot_configs, SlotLimitConfigId(0)),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         local_drones: DroneModeConfig::new(drones),
@@ -233,7 +233,7 @@ fn reserved_incoming_prevents_double_dispatch() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 200, 4));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -242,14 +242,14 @@ fn reserved_incoming_prevents_double_dispatch() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 200);
 
@@ -263,7 +263,7 @@ fn reserved_incoming_prevents_double_dispatch() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 50, 1, 4));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 50, 1, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -272,7 +272,7 @@ fn reserved_incoming_prevents_double_dispatch() {
         &mut universe,
         &mut spatial,
         seg_b_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -318,8 +318,8 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     // Add demand station (capacity=100, min_batch=50) → belt → storage
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
                 SlotLimitConfigId(0),
             ),
@@ -341,12 +341,12 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: local_id,
     };
@@ -422,7 +422,7 @@ fn cargo_delivery_clears_reservation() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 100, 2));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 2));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -431,14 +431,14 @@ fn cargo_delivery_clears_reservation() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 100);
 
@@ -452,7 +452,7 @@ fn cargo_delivery_clears_reservation() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 2));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -461,7 +461,7 @@ fn cargo_delivery_clears_reservation() {
         &mut universe,
         &mut spatial,
         seg_b_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -530,7 +530,7 @@ fn items_never_exceed_capacity_stress() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 500, 4));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 500, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -539,14 +539,14 @@ fn items_never_exceed_capacity_stress() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 500);
 
@@ -560,7 +560,7 @@ fn items_never_exceed_capacity_stress() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 20, 1, 4));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 20, 1, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -569,7 +569,7 @@ fn items_never_exceed_capacity_stress() {
         &mut universe,
         &mut spatial,
         seg_b_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -626,7 +626,7 @@ fn stale_reservation_timeout_cleanup() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 100, 2));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 2));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -635,14 +635,14 @@ fn stale_reservation_timeout_cleanup() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 100);
 
@@ -656,7 +656,7 @@ fn stale_reservation_timeout_cleanup() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 50, 1, 2));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 50, 1, 2));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -665,7 +665,7 @@ fn stale_reservation_timeout_cleanup() {
         &mut universe,
         &mut spatial,
         seg_b_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -781,7 +781,7 @@ fn multi_slot_station_independent_reservations() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 200, 4));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -790,15 +790,15 @@ fn multi_slot_station_independent_reservations() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef {
+        SlotBankRef {
             segment: seg_a_id,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         SlotId(0),
         200,
@@ -813,7 +813,7 @@ fn multi_slot_station_independent_reservations() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_B, 200, 4));
+        batch.add_slot_bank(supply_station_spec(ITEM_B, 200, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -822,15 +822,15 @@ fn multi_slot_station_independent_reservations() {
         &mut universe,
         &mut spatial,
         seg_b_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef {
+        SlotBankRef {
             segment: seg_b_id,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         SlotId(0),
         200,
@@ -845,7 +845,7 @@ fn multi_slot_station_independent_reservations() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_C, 200, 4));
+        batch.add_slot_bank(supply_station_spec(ITEM_C, 200, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_c_id, batch)
     }
     .unwrap()
@@ -854,15 +854,15 @@ fn multi_slot_station_independent_reservations() {
         &mut universe,
         &mut spatial,
         seg_c_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef {
+        SlotBankRef {
             segment: seg_c_id,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         SlotId(0),
         200,
@@ -877,7 +877,7 @@ fn multi_slot_station_independent_reservations() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(multi_slot_demand_station_spec(
+        batch.add_slot_bank(multi_slot_demand_station_spec(
             vec![(ITEM_A, 30, 1), (ITEM_B, 30, 1), (ITEM_C, 30, 1)],
             4,
         ));
@@ -889,7 +889,7 @@ fn multi_slot_station_independent_reservations() {
         &mut universe,
         &mut spatial,
         seg_d_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -944,7 +944,7 @@ fn full_to_not_full_resumes_demand() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 200, 4));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 4));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -953,15 +953,15 @@ fn full_to_not_full_resumes_demand() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef {
+        SlotBankRef {
             segment: seg_a_id,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         SlotId(0),
         200,
@@ -977,7 +977,7 @@ fn full_to_not_full_resumes_demand() {
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(demand_station_spec(ITEM_A, 30, 1, 4));
+        let station = batch.add_slot_bank(demand_station_spec(ITEM_A, 30, 1, 4));
 
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_port(station, SlotId(0)),
@@ -991,12 +991,12 @@ fn full_to_not_full_resumes_demand() {
     .unwrap();
 
     let demand_local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let demand_ref = StationRef {
+    let demand_ref = SlotBankRef {
         segment: seg_b_id,
         local: demand_local_id,
     };
@@ -1080,7 +1080,7 @@ fn high_throughput_sustained_flow() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(supply_station_spec(ITEM_A, 100, 4));
+        let station = batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 4));
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
             to: BeltEndpointRef::pending_port(station, SlotId(0)),
@@ -1095,7 +1095,7 @@ fn high_throughput_sustained_flow() {
         &mut universe,
         &mut spatial,
         seg_a_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -1110,7 +1110,7 @@ fn high_throughput_sustained_flow() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(supply_station_spec(ITEM_A, 100, 4));
+        let station = batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 4));
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
             to: BeltEndpointRef::pending_port(station, SlotId(0)),
@@ -1125,7 +1125,7 @@ fn high_throughput_sustained_flow() {
         &mut universe,
         &mut spatial,
         seg_b_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );
@@ -1140,7 +1140,7 @@ fn high_throughput_sustained_flow() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(demand_station_spec(ITEM_A, 50, 1, 4));
+        let station = batch.add_slot_bank(demand_station_spec(ITEM_A, 50, 1, 4));
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_port(station, SlotId(0)),
             to: BeltEndpointRef::storage(StorageId::new(0)),
@@ -1155,7 +1155,7 @@ fn high_throughput_sustained_flow() {
         &mut universe,
         &mut spatial,
         seg_c_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         STATION_BUFFER_ENERGY,
         STATION_BUFFER_ENERGY,
     );

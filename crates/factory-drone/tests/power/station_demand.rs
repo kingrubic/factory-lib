@@ -4,18 +4,18 @@
 //! the power network: online while filling, offline once full, and
 //! un-reported when the segment is removed.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef,
-    PowerNetworkRef, SegmentId, SlotLimitConfigId, StationId,
+    PowerNetworkRef, SegmentId, SlotBankId, SlotLimitConfigId,
 };
 
 use super::super::common::buffer_charge;
@@ -69,12 +69,12 @@ fn setup_station_with_charging_buffer(
     );
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
-    let station_config = StationConfig::new(
+    let station_config = SlotBankConfig::new(
         vec![SlotConfig::supply(ITEM_A, 100, false)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
+    batch.add_slot_bank(SlotBankSpec {
         config: station_config,
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
@@ -109,7 +109,7 @@ fn setup_station_with_charging_buffer(
         .apply_station_power_source_change(
             &universe,
             segment_id,
-            StationId::new(0),
+            SlotBankId::new(0),
             Some((buffer, generation)),
         )
         .unwrap();

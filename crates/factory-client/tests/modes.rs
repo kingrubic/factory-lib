@@ -3765,10 +3765,10 @@ fn manual_phases_match_convenience_tick() {
 /// verify cache reflects the post-tick state.
 #[test]
 fn station_cache_round_trip_populates_after_observe_and_tick() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::StationId;
+    use factory_types::SlotBankId;
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -3782,8 +3782,8 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
     // Add a station via segment mutation (auto-commits).
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(2),
@@ -3797,10 +3797,10 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
     );
     assert!(
         result.unwrap().is_ok(),
-        "AddStation mutation must commit successfully"
+        "AddSlotBank mutation must commit successfully"
     );
 
-    let station_id = StationId::new(0);
+    let station_id = SlotBankId::new(0);
     let world = WorldId(0);
 
     // Pre-observe: no cache entry.
@@ -3865,10 +3865,10 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
 /// `router_cache_dirty_only_isolates_mutation_to_one_entry`.
 #[test]
 fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{SlotId, StationId, Ticks};
+    use factory_types::{SlotBankId, SlotId, Ticks};
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -3881,15 +3881,15 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(2),
             global_drones: DroneModeConfig::default(),
         });
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(2, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(2, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(10, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(2),
@@ -3900,8 +3900,8 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
     .unwrap()
     .unwrap();
 
-    let station_a = StationId::new(0);
-    let station_b = StationId::new(1);
+    let station_a = SlotBankId::new(0);
+    let station_b = SlotBankId::new(1);
     let world = WorldId(0);
 
     host.client_mut()
@@ -3952,10 +3952,10 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
 /// Unobserving a station drops its cache entry.
 #[test]
 fn station_cache_unobserve_drops_entry() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::StationId;
+    use factory_types::SlotBankId;
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -3966,8 +3966,8 @@ fn station_cache_unobserve_drops_entry() {
     let drone_net = host.client_mut().add_drone_network();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::default(),
@@ -3978,7 +3978,7 @@ fn station_cache_unobserve_drops_entry() {
     .unwrap()
     .unwrap();
 
-    let station_id = StationId::new(0);
+    let station_id = SlotBankId::new(0);
     let world = WorldId(0);
 
     host.client_mut()
@@ -4011,10 +4011,10 @@ fn station_cache_unobserve_drops_entry() {
 /// `cache_tracking.station_removed`).
 #[test]
 fn station_cache_pruned_on_removal_commit() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::StationId;
+    use factory_types::SlotBankId;
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -4026,8 +4026,8 @@ fn station_cache_pruned_on_removal_commit() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::default(),
@@ -4038,7 +4038,7 @@ fn station_cache_pruned_on_removal_commit() {
     .unwrap()
     .unwrap();
 
-    let station_id = StationId::new(0);
+    let station_id = SlotBankId::new(0);
     let world = WorldId(0);
 
     host.client_mut()
@@ -4054,7 +4054,7 @@ fn station_cache_pruned_on_removal_commit() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station_only(station_id);
+        batch.remove_slot_bank_only(station_id);
         // Remove via mutation. The segment's `cache_tracking.station_removed`
         // bitmap flows through `apply_dirty_caches` → `unobserve_station`,
         // dropping the entry.
@@ -4085,8 +4085,8 @@ fn station_cache_pruned_on_removal_commit() {
     // new station must be visible only after an explicit `observe_station`.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(2, 50, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(2, 50, false)], cfg),
             coordinates: GlobalPosition::at_origin(5, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::default(),
@@ -4097,7 +4097,7 @@ fn station_cache_pruned_on_removal_commit() {
     .unwrap()
     .unwrap();
 
-    let reused_id = StationId::new(0);
+    let reused_id = SlotBankId::new(0);
     assert_eq!(
         host.render_view().observed_stations(segment_id),
         Some(&[][..]),
@@ -4134,10 +4134,10 @@ fn station_cache_pruned_on_removal_commit() {
 #[test]
 fn station_cache_set_observation_populates_via_declarative_api() {
     use factory_client::ObservationSet;
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{StationId, StationRef};
+    use factory_types::{SlotBankId, SlotBankRef};
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -4149,8 +4149,8 @@ fn station_cache_set_observation_populates_via_declarative_api() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::default(),
@@ -4161,9 +4161,9 @@ fn station_cache_set_observation_populates_via_declarative_api() {
     .unwrap()
     .unwrap();
 
-    let station_id = StationId::new(0);
+    let station_id = SlotBankId::new(0);
     let world = WorldId(0);
-    let station_ref = StationRef::new(segment_id, station_id);
+    let station_ref = SlotBankRef::new(segment_id, station_id);
 
     // Declarative path: pass StationRef into ObservationSet::with_stations
     // and apply via set_observation.
@@ -4187,10 +4187,10 @@ fn station_cache_set_observation_populates_via_declarative_api() {
 #[test]
 fn station_cache_set_observation_drops_unobserved_stations() {
     use factory_client::ObservationSet;
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{StationId, StationRef};
+    use factory_types::{SlotBankId, SlotBankRef};
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -4203,8 +4203,8 @@ fn station_cache_set_observation_drops_unobserved_stations() {
     for _ in 0..2 {
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 local_drones: DroneModeConfig::default(),
@@ -4216,8 +4216,8 @@ fn station_cache_set_observation_drops_unobserved_stations() {
         .unwrap();
     }
 
-    let station_a = StationId::new(0);
-    let station_b = StationId::new(1);
+    let station_a = SlotBankId::new(0);
+    let station_b = SlotBankId::new(1);
     let world = WorldId(0);
 
     // Observe both imperatively.
@@ -4235,7 +4235,7 @@ fn station_cache_set_observation_drops_unobserved_stations() {
     host.client_mut()
         .observation_mut(world)
         .unwrap()
-        .set_observation(&ObservationSet::with_stations(vec![StationRef::new(
+        .set_observation(&ObservationSet::with_stations(vec![SlotBankRef::new(
             segment_id, station_b,
         )]));
 
@@ -4256,10 +4256,10 @@ fn station_cache_set_observation_drops_unobserved_stations() {
 /// `clear_observation` drops station observations alongside factories / belts.
 #[test]
 fn station_cache_clear_observation_drops_stations() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::StationId;
+    use factory_types::SlotBankId;
 
     let mut host = ListenHost::new();
     let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -4270,8 +4270,8 @@ fn station_cache_clear_observation_drops_stations() {
     let drone_net = host.client_mut().add_drone_network();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::default(),
@@ -4282,7 +4282,7 @@ fn station_cache_clear_observation_drops_stations() {
     .unwrap()
     .unwrap();
 
-    let station_id = StationId::new(0);
+    let station_id = SlotBankId::new(0);
     let world = WorldId(0);
 
     host.client_mut()
@@ -5314,13 +5314,13 @@ fn factory_cache_buffer_push_visible_same_frame() {
 /// assertion fails.
 #[test]
 fn drone_count_cache_refresh_after_dispatch_and_return() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_drone::{FlightDirection, FlightInfo};
     use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{
-        FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId, StationId,
-        StationRef, TransportMode,
+        FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotBankId,
+        SlotBankRef, SlotId, TransportMode,
     };
 
     let mut host = ListenHost::new();
@@ -5350,8 +5350,8 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     // sole target here).
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(INITIAL_DRONES),
@@ -5363,8 +5363,8 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     }
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(1, 100)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::demand(1, 100)], cfg),
             coordinates: GlobalPosition::at_origin(100, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(0),
@@ -5375,8 +5375,8 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
             .commit_segment_batch(demander_seg_id, batch);
     }
 
-    let supplier_station = StationId::new(0);
-    let demander_station = StationId::new(0);
+    let supplier_station = SlotBankId::new(0);
+    let demander_station = SlotBankId::new(0);
 
     // Observe the supplier (the side whose counts will change). Tick
     // once to drain any incidental dirty bits from the AddStation
@@ -5417,8 +5417,8 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
         flight_id: FlightId(0),
         request_id: RequestId::from_segment(supplier_seg_id, 1),
         network_id: drone_net,
-        src: StationRef::new(supplier_seg_id, supplier_station),
-        dst: StationRef::new(demander_seg_id, demander_station),
+        src: SlotBankRef::new(supplier_seg_id, supplier_station),
+        dst: SlotBankRef::new(demander_seg_id, demander_station),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: 0,
@@ -5535,13 +5535,13 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 /// the demander station.
 #[test]
 fn demander_cache_refresh_after_cross_segment_push_deposit() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_drone::{FlightDirection, FlightInfo};
     use factory_spatial::{DroneModeConfig, GlobalPosition};
     use factory_types::{
-        FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId, StationId,
-        StationRef, TransportMode,
+        FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotBankId,
+        SlotBankRef, SlotId, TransportMode,
     };
 
     let mut host = ListenHost::new();
@@ -5572,8 +5572,8 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     // energy reserve) — so seed it well above DEPOSIT_QTY.
     {
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        let pending = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(4),
@@ -5588,8 +5588,8 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     // demander is where the PortDeposit lands.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(1, 100)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::demand(1, 100)], cfg),
             coordinates: GlobalPosition::at_origin(100, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(0),
@@ -5600,8 +5600,8 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
             .commit_segment_batch(demander_seg_id, batch);
     }
 
-    let supplier_station = StationId::new(0);
-    let demander_station = StationId::new(0);
+    let supplier_station = SlotBankId::new(0);
+    let demander_station = SlotBankId::new(0);
 
     // Observe the DEMANDER (the cross-segment side whose cache the
     // pre-fix Dispatch/Return marks miss).
@@ -5635,8 +5635,8 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
         flight_id: FlightId(0),
         request_id: RequestId::from_segment(supplier_seg_id, 1),
         network_id: drone_net,
-        src: StationRef::new(supplier_seg_id, supplier_station),
-        dst: StationRef::new(demander_seg_id, demander_station),
+        src: SlotBankRef::new(supplier_seg_id, supplier_station),
+        dst: SlotBankRef::new(demander_seg_id, demander_station),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: 1,
@@ -5718,10 +5718,10 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
 /// loop a meaningful desync detector for spatial state.
 #[test]
 fn spatial_world_state_hash_detects_drone_count_divergence() {
-    use factory_core::drone::{SlotConfig, StationConfig};
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{SegmentId, StationId, TransportMode};
+    use factory_types::{SegmentId, SlotBankId, TransportMode};
 
     // Setup helper: build a fresh ListenHost with one drone-owning
     // station per segment in one world. Returns the host + segment id.
@@ -5734,8 +5734,8 @@ fn spatial_world_state_hash_detects_drone_count_divergence() {
         host.insert_segment(world, seg_id, seg).unwrap();
         let drone_net = host.client_mut().add_drone_network();
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(1, 100, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(3),
@@ -5783,7 +5783,7 @@ fn spatial_world_state_hash_detects_drone_count_divergence() {
     // count from 3 to 7 on host_b only. The local-side mutate happens
     // through `apply_station_drone_count_change` which calls
     // `set_drone_count` on the spatial index.
-    let station_id = StationId::new(0);
+    let station_id = SlotBankId::new(0);
     let mut host_b = host_b;
     {
         use factory_core::world::DroneCountChange;

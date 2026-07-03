@@ -4,7 +4,7 @@
 
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    RequestId, SegmentId, SlotId, StationRef, Ticks, TransportMode,
+    RequestId, SegmentId, SlotBankRef, SlotId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -32,10 +32,10 @@ pub struct FlightRequest {
     pub direction: FlightDirection,
     /// Owner station — the drone home; it departs from and returns here.
     /// `Push` → owner is the supplier; `Pull` → owner is the demander.
-    pub owner_station: StationRef,
+    pub owner_station: SlotBankRef,
     /// Far station — the other endpoint. `Push` → far is the demander;
     /// `Pull` → far is the supplier.
-    pub far_station: StationRef,
+    pub far_station: SlotBankRef,
     pub item_type: ItemType,
     pub quantity: u16,
     /// Slot at the owner station involved in the cargo move (the supplier
@@ -204,10 +204,10 @@ pub struct FlightArrays {
     directions: Vec<FlightDirection>,
     /// Owner station — the drone home (dispatcher). The drone departs from
     /// and returns here. `Push` → supplier; `Pull` → demander.
-    owner_stations: Vec<StationRef>,
+    owner_stations: Vec<SlotBankRef>,
     /// Far station — the other endpoint. `Push` → demander; `Pull` →
     /// supplier.
-    far_stations: Vec<StationRef>,
+    far_stations: Vec<SlotBankRef>,
     /// Item type being carried.
     item_types: Vec<ItemType>,
     /// Quantity being carried.
@@ -534,7 +534,7 @@ impl FlightArrays {
     /// drives the network-level `DemandExpired` decision.
     pub fn cleanup_for_removed_station(
         &mut self,
-        removed: StationRef,
+        removed: SlotBankRef,
         current_tick: Ticks,
     ) -> Vec<FlightCleanupEntry> {
         let mut cancelled = Vec::new();
@@ -684,13 +684,13 @@ impl FlightArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{RequestId, SegmentId, StationId};
+    use factory_types::{RequestId, SegmentId, SlotBankId};
 
     /// Helper to create a StationRef for tests.
-    fn station(segment: usize, local: u16) -> StationRef {
-        StationRef {
+    fn station(segment: usize, local: u16) -> SlotBankRef {
+        SlotBankRef {
             segment: SegmentId::new(segment as u16, 0),
-            local: StationId::new(local),
+            local: SlotBankId::new(local),
         }
     }
 

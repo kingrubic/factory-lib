@@ -25,28 +25,32 @@ use factory_drone::mutation::{SpatialSegmentOp, StationWireRef, apply_wire_spati
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
-    StationId, StationRef, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotBankId, SlotBankRef, SlotId, TransportMode,
 };
 
 use super::super::common::{ITEM_A, ITEM_B, setup_two_segment_pair, slot_add_items_via_queue};
 
-fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
+fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: SlotBankId) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station_id)
+        .slot_banks()
+        .slot_bank(station_id)
         .map(|s| s.item_count_unchecked(0))
         .unwrap_or(0)
 }
 
-fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
+fn station_reserved_outgoing(
+    universe: &Universe,
+    seg_id: SegmentId,
+    station_id: SlotBankId,
+) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station_id)
+        .slot_banks()
+        .slot_bank(station_id)
         .and_then(|s| s.reserved_outgoing(0))
         .unwrap_or(0)
 }
@@ -54,7 +58,7 @@ fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id:
 fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
     slot_add_items_via_queue(
         universe,
-        StationRef::new(seg, StationId::new(0)),
+        SlotBankRef::new(seg, SlotBankId::new(0)),
         SlotId(0),
         items,
     );
@@ -67,7 +71,7 @@ fn give_station_drones(
     universe: &Universe,
     spatial: &mut SpatialSim,
     seg: SegmentId,
-    station: StationId,
+    station: SlotBankId,
     n: u16,
 ) {
     let generation = universe
@@ -76,7 +80,7 @@ fn give_station_drones(
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(station.idx())
         .unwrap()
         .raw();
@@ -111,8 +115,8 @@ fn synthetic_pull_flight(
         flight_id: FlightId(1),
         request_id: RequestId::from_segment(demander_seg, 1),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(demander_seg, StationId::new(0)),
-        dst: StationRef::new(supplier_seg, StationId::new(0)),
+        src: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         direction: FlightDirection::Pull,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -140,7 +144,7 @@ fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     seed_supply(&mut universe, supplier_seg, 50);
-    give_station_drones(&universe, &mut spatial, demander_seg, StationId::new(0), 4);
+    give_station_drones(&universe, &mut spatial, demander_seg, SlotBankId::new(0), 4);
 
     let dispatch_tick = universe.current_tick() + 3;
     let travel = 3;
@@ -154,12 +158,12 @@ fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        station_item_count(&universe, supplier_seg, SlotBankId::new(0)),
         50,
         "PULL supplier stock intact at dispatch_tick — pickup is at arrival, not dispatch",
     );
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         7,
         "supplier reservation still held across the flight to the supplier",
     );
@@ -170,7 +174,7 @@ fn pull_withdraw_fires_at_dst_arrival_not_dispatch() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        station_item_count(&universe, supplier_seg, SlotBankId::new(0)),
         43,
         "PULL supplier withdraw applied at dst_arrival_tick (50 - 7)",
     );
@@ -186,10 +190,10 @@ fn pull_withdraw_bounce_sweeps_home_deposit_conserved() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =
         setup_two_segment_pair(2000, 8);
     seed_supply(&mut universe, supplier_seg, 50);
-    give_station_drones(&universe, &mut spatial, demander_seg, StationId::new(0), 4);
+    give_station_drones(&universe, &mut spatial, demander_seg, SlotBankId::new(0), 4);
 
-    let supplier_pre = station_item_count(&universe, supplier_seg, StationId::new(0));
-    let demander_pre = station_item_count(&universe, demander_seg, StationId::new(0));
+    let supplier_pre = station_item_count(&universe, supplier_seg, SlotBankId::new(0));
+    let demander_pre = station_item_count(&universe, demander_seg, SlotBankId::new(0));
     let total_pre = supplier_pre + demander_pre;
 
     let dispatch_tick = universe.current_tick() + 3;
@@ -197,7 +201,7 @@ fn pull_withdraw_bounce_sweeps_home_deposit_conserved() {
     let flight = synthetic_pull_flight(demander_seg, supplier_seg, dispatch_tick, travel, 7);
     spatial.enqueue_flight_events(&universe, &flight);
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         7,
         "PULL flight reserved 7 against the still-ITEM_A supplier",
     );
@@ -205,7 +209,7 @@ fn pull_withdraw_bounce_sweeps_home_deposit_conserved() {
     // Re-type the supplier ITEM_A→ITEM_B AFTER enqueue but BEFORE the drone
     // arrives (the withdraw fires at dst_arrival_tick = dispatch + 3).
     let mut batch = SegmentMutationBatch::new();
-    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -217,22 +221,22 @@ fn pull_withdraw_bounce_sweeps_home_deposit_conserved() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        station_item_count(&universe, supplier_seg, SlotBankId::new(0)),
         supplier_pre,
         "supplier stock untouched — cross-item withdraw bounced (no type-blind drain)",
     );
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         0,
         "stale outgoing reservation released on bounce — no capacity leak",
     );
     assert_eq!(
-        station_item_count(&universe, demander_seg, StationId::new(0)),
+        station_item_count(&universe, demander_seg, SlotBankId::new(0)),
         demander_pre,
         "home deposit swept — no phantom cargo fabricated at the demander/home",
     );
-    let total_post = station_item_count(&universe, supplier_seg, StationId::new(0))
-        + station_item_count(&universe, demander_seg, StationId::new(0));
+    let total_post = station_item_count(&universe, supplier_seg, SlotBankId::new(0))
+        + station_item_count(&universe, demander_seg, SlotBankId::new(0));
     assert_eq!(
         total_post, total_pre,
         "conservation: nothing withdrawn + nothing deposited ⇒ total unchanged",

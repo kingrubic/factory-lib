@@ -9,18 +9,18 @@
 //! cache layer via the bitmap-driven sync wired through `ListenHost::tick`.
 
 use factory_client::SlotLimitConfig;
-use factory_client::factory_core::drone::{SlotConfig, StationConfig};
+use factory_client::factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::utils::TombstonedArrays;
 use factory_client::factory_core::world::{
     FactorySpec,
-    mutation::{DroneCountChange, StationSpec},
+    mutation::{DroneCountChange, SlotBankSpec},
     segment::Segment,
 };
 use factory_client::factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_client::factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerRole, SlotLimitConfigId, StationId, TransportMode,
+    DroneNetworkId, FactoryId, ItemType, PowerRole, SlotBankId, SlotLimitConfigId, TransportMode,
     WorldId,
 };
 use factory_drone::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
@@ -1110,8 +1110,8 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
 
     // Add a station via the segment-family wire flow
     // (SegmentOp::AddStation). Public-API-only setup.
-    let station_spec = StationSpec {
-        config: StationConfig::new(
+    let station_spec = SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(ItemType::from(1u16), 100, true)],
             SlotLimitConfigId(0),
         ),
@@ -1123,7 +1123,7 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
     let add_req = SegmentMutationRequest {
         request_id: 100,
         segment_id,
-        operations: vec![SegmentOp::AddStation { spec: station_spec }],
+        operations: vec![SegmentOp::AddSlotBank { spec: station_spec }],
     };
     // AddStation schedules for apply_at_tick = current + min_apply_latency = 3;
     // it applies on the third tick.
@@ -1133,7 +1133,7 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
             e,
             LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 100
         )),
-        "AddStation must not apply on the submission tick (apply_at_tick=3), got {add_accept:?}",
+        "AddSlotBank must not apply on the submission tick (apply_at_tick=3), got {add_accept:?}",
     );
     let add_events2 = listen.tick(vec![]);
     assert!(
@@ -1141,7 +1141,7 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
             e,
             LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 100
         )),
-        "AddStation must not apply at tick 2 (apply_at_tick=3), got {add_events2:?}",
+        "AddSlotBank must not apply at tick 2 (apply_at_tick=3), got {add_events2:?}",
     );
     let add_events = listen.tick(vec![]);
     assert!(
@@ -1149,9 +1149,9 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
             e,
             LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 100
         )),
-        "AddStation applied, got {add_events:?}",
+        "AddSlotBank applied, got {add_events:?}",
     );
-    let station_local_id = StationId::new(0);
+    let station_local_id = SlotBankId::new(0);
 
     // Read the station's current generation sidecar.
     let generation = listen
@@ -1161,7 +1161,7 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
         .lock()
         .expect("segment lock")
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(station_local_id.idx())
         .expect("station id in range")
         .raw();

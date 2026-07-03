@@ -10,7 +10,7 @@
 //! - **`*Id`**: Either segment-local (e.g., `FactoryId`, `BeltId`) or globally unique
 //!   (e.g., `PowerNetworkId`). Check the doc comment for scope.
 //! - **`*Ref`**: Always a cross-segment reference containing `{ segment: SegmentId, local: *Id }`.
-//!   Examples: `FactoryRef`, `StationRef`.
+//!   Examples: `FactoryRef`, `SlotBankRef`.
 //!
 //! Segment-local IDs are only valid within their segment's arrays. Use the corresponding
 //! `*Ref` type when referencing entities across segment boundaries.
@@ -127,7 +127,7 @@ macro_rules! define_simple_id {
 ///
 /// ```ignore
 /// define_ref_type!(FactoryRef, FactoryId);
-/// define_ref_type!(StationRef, StationId);
+/// define_ref_type!(SlotBankRef, SlotBankId);
 /// ```
 macro_rules! define_ref_type {
     ($name:ident, $local:ty) => {
@@ -602,16 +602,16 @@ define_ref_type!(PowerBufferRef, PowerBufferId);
 // Node IDs (for segment topology)
 // =============================================================================
 
-/// Generic segment-local logistics-port identity: a `(station, slot)`
+/// Generic segment-local logistics-port identity: a `(bank, slot)`
 /// endpoint that participates in belt topology.
 ///
-/// Segment-local — station slots only participate in belt
+/// Segment-local — slot-bank slots only participate in belt
 /// topology within their containing segment. Pair with a `SegmentId`
 /// (see `factory-core`'s `CorePort`) for cross-segment references,
-/// mirroring the `*Id` vs `*Ref` convention; cross-segment station
-/// coordination uses [`StationRef`] directly in drone messages.
+/// mirroring the `*Id` vs `*Ref` convention; cross-segment slot-bank
+/// coordination uses [`SlotBankRef`] directly in drone messages.
 ///
-/// Field order (`station` before `slot`) is load-bearing: the derived
+/// Field order (`bank` before `slot`) is load-bearing: the derived
 /// `Hash`/`Eq` and the rkyv archived layout follow declaration order,
 /// so reordering is a wire-format change.
 #[derive(
@@ -629,12 +629,12 @@ define_ref_type!(PowerBufferRef, PowerBufferId);
 )]
 #[rkyv(derive(Hash, PartialEq, Eq))]
 pub struct PortId {
-    pub station: StationId,
+    pub bank: SlotBankId,
     pub slot: SlotId,
 }
 
 /// Identifies a node in a segment's topology graph.
-/// Nodes are factories, storages, routers, or logistics ports (station
+/// Nodes are factories, storages, routers, or logistics ports (slot-bank
 /// slots) that connect via belts.
 #[derive(
     Debug,
@@ -673,20 +673,20 @@ define_simple_id!(SlotLimitConfigId, u32);
 // One `#[repr(transparent)]` newtype per `TombstonedArrays` generation sidecar,
 // via `define_generation!`, so the type system blocks cross-wiring one
 // container's generation into another (0 runtime cost; lowered to `u16` at wire
-// ingress). `StationGeneration` additionally rides the deferred `CoreEffect` /
+// ingress). `SlotBankGeneration` additionally rides the deferred `CoreEffect` /
 // `SchedulerEventKind` carriers; every other generation is wire-ingress-only.
 
 define_generation!(
-    /// ABA-defense generation for `SegmentStationArrays` (`StationId`).
+    /// ABA-defense generation for `SlotBankArrays` (`SlotBankId`).
     ///
     /// The one generation that also rides a *deferred* carrier: it is stamped
     /// onto `CoreEffect` / `SchedulerEventKind` when a drone effect is enqueued
-    /// and re-checked against the column at apply time (`station_aba_ok`), on
-    /// top of the shared wire-ingress `validate_station_ref` path. The archived
+    /// and re-checked against the column at apply time (`slot_bank_aba_ok`), on
+    /// top of the shared wire-ingress `validate_slot_bank_ref` path. The archived
     /// layout matches a plain `u16` (rkyv emits a single-field `#[repr(C)]`
     /// wrapper over `ArchivedU16`), so it is byte-identical on the wire to a
     /// bare `u16`.
-    StationGeneration
+    SlotBankGeneration
 );
 
 define_generation!(
@@ -1305,15 +1305,15 @@ impl FactoryFluidPort {
 // Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================
 
-define_simple_id!(StationId, u16);
+define_simple_id!(SlotBankId, u16);
 
-impl StationId {
-    /// Creates a new station ID at the given slot index.
+impl SlotBankId {
+    /// Creates a new slot-bank ID at the given arena index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// at wire ingress: `Universe::validate_station_ref` (factory-core)
+    /// at wire ingress: `Universe::validate_slot_bank_ref` (factory-core)
     /// compares a claimed generation against the per-slot sidecar
-    /// inside `SegmentStationArrays`.
+    /// inside `SlotBankArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -1326,7 +1326,7 @@ impl StationId {
     }
 }
 
-define_ref_type!(StationRef, StationId);
+define_ref_type!(SlotBankRef, SlotBankId);
 
 /// Globally unique request identifier for drone logistics.
 ///
@@ -1500,7 +1500,7 @@ define_simple_id!(SlotId, u32);
 define_simple_id!(TransportCostConfigId, u32);
 
 impl SlotId {
-    /// Creates a new station slot ID.
+    /// Creates a new slot ID.
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)
@@ -1556,7 +1556,7 @@ pub struct ResearchContribution {
     Copy,
     PartialEq,
     Eq,
-    // `Ord` so `(SegmentId, StationId, TransportMode)` can key the
+    // `Ord` so `(SegmentId, SlotBankId, TransportMode)` can key the
     // deterministic BTreeMaps in factory-drone's enqueue
     // availability gate.
     PartialOrd,

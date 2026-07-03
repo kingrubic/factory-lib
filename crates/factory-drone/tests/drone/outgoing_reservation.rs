@@ -22,7 +22,7 @@ use factory_drone::{CancelFlightRef, CancelOp};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, SlotId, StationId, StationRef,
+    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, SlotBankId, SlotBankRef, SlotId,
     TransportMode,
 };
 
@@ -35,7 +35,7 @@ const ITEM_A: ItemType = 1;
 fn supplier_item_pair(universe: &Universe, supplier_seg: SegmentId, slot_idx: usize) -> (u16, u16) {
     let seg_arc = universe.segment(supplier_seg).unwrap();
     let seg = seg_arc.lock().unwrap();
-    let arrays = seg.port_state().station_arrays();
+    let arrays = seg.port_state().slot_banks();
     (
         arrays.slot_state_item_count(0, slot_idx).unwrap_or(0),
         arrays
@@ -49,7 +49,7 @@ fn demander_item_count(universe: &Universe, demander_seg: SegmentId, slot_idx: u
     let seg_arc = universe.segment(demander_seg).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(0, slot_idx)
         .unwrap_or(0)
 }
@@ -63,7 +63,7 @@ fn setup_with_items(items: u16) -> (Universe, SpatialSim, SegmentId, SegmentId) 
     if items > 0 {
         slot_add_items_via_queue(
             &mut universe,
-            StationRef::new(supplier_seg, StationId::new(0)),
+            SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
             SlotId(0),
             items,
         );
@@ -102,7 +102,7 @@ fn owner_cancel(flight: &FlightInfo, demander_seg: SegmentId, apply_at_tick: u32
         flight: Some(CancelFlightRef {
             src_segment: flight.src.segment,
             dst_segment: flight.dst.segment,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: flight.direction,
         }),
@@ -336,7 +336,7 @@ fn stale_cache_overcommit_skips_and_leaves_charge_untouched() {
         common::setup_two_segment_pair(1000, 8);
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         5,
     );
@@ -403,7 +403,7 @@ fn external_remove_respects_reservation() {
     // Externally remove 40 — clamps to available (20), leaving the 30
     // reserved items + the reservation intact.
     let mut batch = SegmentMutationBatch::new();
-    batch.slot_remove_items(StationId::new(0), SlotId(0), 40);
+    batch.slot_remove_items(SlotBankId::new(0), SlotId(0), 40);
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -452,8 +452,8 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
         network_id: DroneNetworkId(0),
         // PULL: src = owner/dispatcher (the powered seg0), dst = the cargo
         // supplier (an absent segment this peer never subscribed to).
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(absent_supplier, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(absent_supplier, SlotBankId::new(0)),
         direction: FlightDirection::Pull,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -516,12 +516,12 @@ fn deferred_network_backfills_committed_station_coords() {
     let net = net_arc.lock().expect("drone network lock");
 
     assert_eq!(
-        net.station_coords(StationRef::new(supplier_seg, StationId::new(0))),
+        net.station_coords(SlotBankRef::new(supplier_seg, SlotBankId::new(0))),
         Some(GlobalPosition::at_origin(0, 0)),
         "supplier coords backfilled at network creation",
     );
     assert_eq!(
-        net.station_coords(StationRef::new(demander_seg, StationId::new(0))),
+        net.station_coords(SlotBankRef::new(demander_seg, SlotBankId::new(0))),
         Some(GlobalPosition::at_origin(100, 0)),
         "demander coords backfilled at network creation",
     );

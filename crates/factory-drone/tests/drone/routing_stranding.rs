@@ -26,7 +26,7 @@ use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::FlightDirection;
 use factory_drone::SpatialSim;
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ItemType, SegmentId, SlotId, StationId};
+use factory_types::{ItemType, SegmentId, SlotBankId, SlotId};
 
 use crate::common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment_with_drones,
@@ -219,14 +219,14 @@ fn saturated_demander_recovers_via_pull_without_stranding() {
 
     let refill_supplier = |u: &mut Universe, s: &mut SpatialSim| {
         let mut b = SegmentMutationBatch::new();
-        b.slot_add_items(StationId::new(0), SlotId(0), 100);
+        b.slot_add_items(SlotBankId::new(0), SlotId(0), 100);
         s.commit_segment_batch_paired(u, supplier, b)
             .expect("supplier segment present")
             .expect("supplier refill commits");
     };
     let drain_demander = |u: &mut Universe, s: &mut SpatialSim| {
         let mut b = SegmentMutationBatch::new();
-        b.slot_remove_items(StationId::new(0), SlotId(0), 40);
+        b.slot_remove_items(SlotBankId::new(0), SlotId(0), 40);
         s.commit_segment_batch_paired(u, demander, b)
             .expect("demander segment present")
             .expect("demander drain commits");

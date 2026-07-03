@@ -6,8 +6,8 @@
 use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    RequestId, SegmentId, SlotId, StationGeneration, StationId, StationRef, Ticks, TransportMode,
-    WorldId,
+    RequestId, SegmentId, SlotBankGeneration, SlotBankId, SlotBankRef, SlotId, Ticks,
+    TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -114,9 +114,9 @@ pub struct FlightInfo {
     pub network_id: DroneNetworkId,
     /// Owner endpoint — the drone lives here when not in flight, and
     /// returns here at `return_tick`.
-    pub src: StationRef,
+    pub src: SlotBankRef,
     /// The other endpoint of the flight.
-    pub dst: StationRef,
+    pub dst: SlotBankRef,
     /// Cargo flow direction: `Push` (cargo src→dst) or `Pull` (cargo
     /// dst→src). See [`FlightDirection`].
     pub direction: FlightDirection,
@@ -178,7 +178,7 @@ pub struct FlightInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CapacityUpdate {
     /// The supplier station broadcasting this capacity.
-    pub supplier: StationRef,
+    pub supplier: SlotBankRef,
     /// Which slot at the station has this capacity.
     pub slot_id: SlotId,
     /// The type of item available.
@@ -231,7 +231,7 @@ pub struct DemandRequest {
     /// Which drone network this request targets.
     pub network_id: DroneNetworkId,
     /// The demanding station.
-    pub demander: StationRef,
+    pub demander: SlotBankRef,
     /// Which slot at the demander needs items.
     pub demander_slot: SlotId,
     /// Type of item requested.
@@ -347,14 +347,14 @@ pub struct DemandExpired {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{FlightId, StationId};
+    use factory_types::{FlightId, SlotBankId};
 
     #[test]
     fn capacity_update_creation() {
         let update = CapacityUpdate {
-            supplier: StationRef {
+            supplier: SlotBankRef {
                 segment: SegmentId::new(0, 0),
-                local: StationId::new(1),
+                local: SlotBankId::new(1),
             },
             slot_id: SlotId(0),
             item_type: 42,
@@ -382,13 +382,13 @@ mod tests {
             flight_id: FlightId(7),
             request_id: RequestId::from_segment(SegmentId::new(2, 0), 11),
             network_id: DroneNetworkId(3),
-            src: StationRef {
+            src: SlotBankRef {
                 segment: SegmentId::new(0, 0),
-                local: StationId::new(1),
+                local: SlotBankId::new(1),
             },
-            dst: StationRef {
+            dst: SlotBankRef {
                 segment: SegmentId::new(1, 0),
-                local: StationId::new(2),
+                local: SlotBankId::new(2),
             },
             direction: FlightDirection::Pull,
             transport_mode: TransportMode::Global,
@@ -523,7 +523,7 @@ pub struct CancelOp {
 pub struct CancelFlightRef {
     pub src_segment: SegmentId,
     pub dst_segment: SegmentId,
-    pub src_station: StationId,
+    pub src_station: SlotBankId,
     pub transport_mode: TransportMode,
     /// Cargo direction (`src == owner` rule: `Push` → owner is the
     /// supplier, `Pull` → owner is the demander). Completes the
@@ -590,7 +590,7 @@ pub struct BouncedRedeposit {
     /// (the supplier/home the cargo came from; `FlightInfo.src.segment`).
     pub origin_seg: SegmentId,
     /// The owner station (`FlightInfo.src.local`).
-    pub station: StationId,
+    pub station: SlotBankId,
     /// The owner slot the cargo returns to (`FlightInfo.src_slot`).
     pub slot: SlotId,
     /// Item type carried home.
@@ -601,7 +601,7 @@ pub struct BouncedRedeposit {
     /// The owner station's generation at react time, the ABA stamp the
     /// redirect's `PortDeposit` carries (read once by the server, shared
     /// by the local enqueue and this op for byte-identity).
-    pub station_generation: StationGeneration,
+    pub station_generation: SlotBankGeneration,
     /// The future tick the redirect deposit applies at — `max(return
     /// arrival, decide_tick + 1)`, the same value the server enqueued
     /// locally with.
@@ -653,7 +653,7 @@ pub struct WithdrawBounceSweep {
     pub demander_seg: SegmentId,
     /// The demander station to re-wake (PUSH: `flight.dst.local`; PULL:
     /// `flight.src.local`). Paired with `demander_seg`.
-    pub demander_station: StationId,
+    pub demander_station: SlotBankId,
     /// The tick to schedule the demander's wake at — the swept deposit's
     /// delivery tick (PUSH: `dst_arrival_tick`; PULL: `return_tick`), which
     /// is when the per-delivery cleanup releases its incoming reservation.
@@ -699,7 +699,7 @@ pub struct CargoDropped {
     /// (where the deposit bounced) for a PULL bounce or a PUSH re-bounce, or the
     /// demander where the original deposit bounced for a dead-owner PUSH
     /// original. For a station removal, the **removed owner/home** station for all of A/C/G.
-    pub station: StationRef,
+    pub station: SlotBankRef,
     /// Item type dropped.
     pub item: ItemType,
     /// Quantity dropped.

@@ -24,14 +24,14 @@
 //!   no-ops a stale stamp.
 
 use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch};
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::drone_coord::NetworkOutputs;
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotId, SlotLimitConfigId, StationId, StationRef, TransportMode,
+    SlotBankId, SlotBankRef, SlotId, SlotLimitConfigId, TransportMode,
 };
 
 use super::super::common::{self, buffer_charge};
@@ -62,7 +62,7 @@ fn setup_supplier_demander(
         common::setup_two_segment_pair(supplier_energy, 8);
     common::slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         100,
     );
@@ -129,7 +129,7 @@ fn push_cancel(
         flight: Some(factory_drone::CancelFlightRef {
             src_segment: flight.src.segment,
             dst_segment: flight.dst.segment,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: FlightDirection::Push,
         }),
@@ -458,7 +458,7 @@ fn pull_flight_against_unlinked_owner_rejected_at_commit() {
         .apply_station_drone_count_change(
             &universe,
             demander_seg,
-            StationId::new(0),
+            SlotBankId::new(0),
             TransportMode::Local,
             DroneCountChange::Add(4),
         )
@@ -470,8 +470,8 @@ fn pull_flight_against_unlinked_owner_rejected_at_commit() {
         flight_id: FlightId(42),
         request_id: RequestId::from_segment(demander_seg, 42),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(demander_seg, StationId::new(0)),
-        dst: StationRef::new(supplier_seg, StationId::new(0)),
+        src: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         direction: FlightDirection::Pull,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -655,7 +655,7 @@ fn double_gate_aba_stale_buffer_or_replaced_owner_no_op() {
     // live generation, so only the owner gate can stop the drain.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station(StationId::new(0));
+        batch.remove_slot_bank(SlotBankId::new(0));
         spatial
             .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
             .unwrap()
@@ -663,8 +663,8 @@ fn double_gate_aba_stale_buffer_or_replaced_owner_no_op() {
     }
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: factory_core::drone::StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: factory_core::drone::SlotBankConfig::new(
                 vec![factory_core::drone::SlotConfig::supply(ITEM_A, 100, false)],
                 SlotLimitConfigId(0),
             ),

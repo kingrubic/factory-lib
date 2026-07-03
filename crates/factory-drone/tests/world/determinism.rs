@@ -231,7 +231,7 @@ fn drone_parallel_trajectory_matches_sequential() {
 #[test]
 fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
     use factory_drone::CapacityUpdate;
-    use factory_types::{DroneNetworkId, SlotId, StationId, StationRef};
+    use factory_types::{DroneNetworkId, SlotBankId, SlotBankRef, SlotId};
 
     let mut observed = Vec::new();
     for thread_count in [1usize, 4] {
@@ -241,7 +241,7 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
         }
         let supplier_seg = SegmentId::new(0, 0);
         let demander_seg = SegmentId::new(1, 0);
-        let key_station = StationRef::new(supplier_seg, StationId::new(0));
+        let key_station = SlotBankRef::new(supplier_seg, SlotBankId::new(0));
         let mk = |available: u16| CapacityUpdate {
             supplier: key_station,
             slot_id: SlotId(0),
@@ -286,7 +286,7 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
         // Coords live in a per-network registry the scheduler joins
         // in at match time; build the equivalent from the staged update's
         // coords (at_origin(0, 0)) so the candidate resolves.
-        let registry: std::collections::BTreeMap<StationRef, GlobalPosition> =
+        let registry: std::collections::BTreeMap<SlotBankRef, GlobalPosition> =
             std::iter::once((key_station, GlobalPosition::at_origin(0, 0))).collect();
         // Per-network sub-caches — segment 2 is a net-0 demander, so
         // its net-0 sub-cache holds the staged net-0 supplier.

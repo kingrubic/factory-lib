@@ -44,15 +44,15 @@
 //!    `segment_spatial_state.rs` (covers TS1-TS2).
 //!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::world::Universe;
-use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_drone::{FlightDirection, FlightDisposition};
 use factory_drone::{NetworkOutputs, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, PowerBufferGeneration, PowerBufferId, SegmentId, SlotId, StationId, StationRef,
-    TransportMode,
+    DroneNetworkId, PowerBufferGeneration, PowerBufferId, SegmentId, SlotBankId, SlotBankRef,
+    SlotId, TransportMode,
 };
 
 use super::super::common::{
@@ -85,7 +85,7 @@ fn replace_station_at_slot(
     // Commit 1: remove only.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station(StationId::new(0));
+        batch.remove_slot_bank(SlotBankId::new(0));
         spatial
             .commit_segment_batch_paired(universe, seg_id, batch)
             .unwrap()
@@ -99,8 +99,8 @@ fn replace_station_at_slot(
         SlotConfig::demand(ITEM_A, 100)
     };
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
-        config: StationConfig::new(vec![slot_config], cfg),
+    batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![slot_config], cfg),
         coordinates: GlobalPosition::at_origin(if is_supplier { 0 } else { 100 }, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(if is_supplier { 8 } else { 0 }),
@@ -112,12 +112,12 @@ fn replace_station_at_slot(
         .unwrap();
 }
 
-fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
+fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: SlotBankId) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station_id)
+        .slot_banks()
+        .slot_bank(station_id)
         .map(|s| s.item_count_unchecked(0))
         .unwrap_or(0)
 }
@@ -131,19 +131,23 @@ fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: Statio
 fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
     slot_add_items_via_queue(
         universe,
-        StationRef::new(seg, StationId::new(0)),
+        SlotBankRef::new(seg, SlotBankId::new(0)),
         SlotId(0),
         items,
     );
 }
 
 /// Returns slot-0 `reserved_outgoing` for a station (used by T7).
-fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
+fn station_reserved_outgoing(
+    universe: &Universe,
+    seg_id: SegmentId,
+    station_id: SlotBankId,
+) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station_id)
+        .slot_banks()
+        .slot_bank(station_id)
         .and_then(|s| s.reserved_outgoing(0))
         .unwrap_or(0)
 }
@@ -154,7 +158,7 @@ fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id:
 fn station_drone_state(
     spatial: &SpatialSim,
     seg_id: SegmentId,
-    station_id: StationId,
+    station_id: SlotBankId,
 ) -> (u16, u16) {
     let arc = spatial.segment_spatial(seg_id).expect("segment spatial");
     let s = arc.lock().expect("spatial lock");
@@ -265,7 +269,7 @@ fn t1_cancel_sweeps_only_the_cancelled_flights_drain() {
         flight: Some(factory_drone::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: FlightDirection::Push,
         }),
@@ -523,7 +527,7 @@ fn t3_item_deposit_skipped_on_aba() {
         spatial.tick(&mut universe);
     }
 
-    let demander_items = station_item_count(&universe, demander_seg, StationId::new(0));
+    let demander_items = station_item_count(&universe, demander_seg, SlotBankId::new(0));
     assert_eq!(
         demander_items, 0,
         "NEW demander's slot count unchanged after PortDeposit skipped on ABA",
@@ -573,10 +577,10 @@ fn t4_item_withdraw_skipped_on_aba() {
         let seg_arc = universe.segment(supplier_seg).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.port_state_mut()
-            .station_arrays_mut()
-            .add_items(StationId::new(0), SlotId(0), 50);
+            .slot_banks_mut()
+            .add_items(SlotBankId::new(0), SlotId(0), 50);
     }
-    let pre_count = station_item_count(&universe, supplier_seg, StationId::new(0));
+    let pre_count = station_item_count(&universe, supplier_seg, SlotBankId::new(0));
     assert_eq!(pre_count, 50, "NEW supplier pre-loaded with 50 items");
 
     // Tick past dispatch_tick.
@@ -584,7 +588,7 @@ fn t4_item_withdraw_skipped_on_aba() {
         spatial.tick(&mut universe);
     }
 
-    let post_count = station_item_count(&universe, supplier_seg, StationId::new(0));
+    let post_count = station_item_count(&universe, supplier_seg, SlotBankId::new(0));
     assert_eq!(
         post_count, 50,
         "NEW supplier slot unchanged after PortWithdraw skipped on ABA",
@@ -614,8 +618,8 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
         let seg_arc = universe.segment(supplier_seg).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.port_state_mut()
-            .station_arrays_mut()
-            .add_items(StationId::new(0), SlotId(0), 100);
+            .slot_banks_mut()
+            .add_items(SlotBankId::new(0), SlotId(0), 100);
     }
 
     let current = universe.current_tick();
@@ -662,7 +666,7 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
     }
 
     // Supplier: -7 items; buffer stays at 1600 (single drain).
-    let supplier_count = station_item_count(&universe, supplier_seg, StationId::new(0));
+    let supplier_count = station_item_count(&universe, supplier_seg, SlotBankId::new(0));
     assert_eq!(supplier_count, 93, "supplier debited 7 items");
     assert_eq!(
         buffer_charge(&universe, supplier_seg, power_source.0),
@@ -671,7 +675,7 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
     );
 
     // Demander: +7 items.
-    let demander_count = station_item_count(&universe, demander_seg, StationId::new(0));
+    let demander_count = station_item_count(&universe, demander_seg, SlotBankId::new(0));
     assert_eq!(demander_count, 7, "demander received 7 items");
 }
 
@@ -723,7 +727,7 @@ fn ts1_spatial_dispatch_skipped_on_aba() {
     // Pre-condition: NEW owner has 8 drones (set by replace_station_at_slot
     // via DroneModeConfig::new(8) for is_supplier=true).
     let (pre_available, pre_in_flight) =
-        station_drone_state(&spatial, supplier_seg, StationId::new(0));
+        station_drone_state(&spatial, supplier_seg, SlotBankId::new(0));
     assert_eq!(
         (pre_available, pre_in_flight),
         (8, 0),
@@ -737,7 +741,7 @@ fn ts1_spatial_dispatch_skipped_on_aba() {
     }
 
     let (post_available, post_in_flight) =
-        station_drone_state(&spatial, supplier_seg, StationId::new(0));
+        station_drone_state(&spatial, supplier_seg, SlotBankId::new(0));
     assert_eq!(
         (post_available, post_in_flight),
         (8, 0),
@@ -802,7 +806,7 @@ fn ts2_spatial_return_skipped_on_aba() {
         cfg,
     );
 
-    let (pre_available, _) = station_drone_state(&spatial, supplier_seg, StationId::new(0));
+    let (pre_available, _) = station_drone_state(&spatial, supplier_seg, SlotBankId::new(0));
     assert_eq!(pre_available, 8, "NEW owner starts with 8 available drones");
 
     // Tick past return_tick — both Dispatch (T0+2) and Return (T0+8)
@@ -812,7 +816,7 @@ fn ts2_spatial_return_skipped_on_aba() {
     }
 
     let (post_available, post_in_flight) =
-        station_drone_state(&spatial, supplier_seg, StationId::new(0));
+        station_drone_state(&spatial, supplier_seg, SlotBankId::new(0));
     assert_eq!(
         (post_available, post_in_flight),
         (8, 0),
@@ -892,7 +896,7 @@ fn assert_segments_unpoisoned(universe: &Universe, supplier: SegmentId, demander
 /// single paired commit — the dead-station fixture for M3.
 fn remove_station_at_slot0(universe: &mut Universe, spatial: &mut SpatialSim, seg_id: SegmentId) {
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(universe, seg_id, batch)
         .unwrap()
@@ -910,7 +914,7 @@ fn m1_reject_oob_owner_both_paths() {
     let dispatch_tick = universe.current_tick() + 5;
     let mut flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
     // OOB owner: slot 999 was never allocated on the supplier segment.
-    flight.src.local = StationId::new(999);
+    flight.src.local = SlotBankId::new(999);
 
     assert_ingress_rejects("m1/flight_events (OOB owner)", || {
         spatial.enqueue_flight_events(&universe, &flight);
@@ -932,7 +936,7 @@ fn m1_reject_oob_owner_both_paths() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, demander_seg, StationId::new(0)),
+        station_item_count(&universe, demander_seg, SlotBankId::new(0)),
         0,
         "live demander untouched after OOB-owner flight rejected by both paths",
     );
@@ -964,7 +968,7 @@ fn m2_reject_oob_supplier_pull_no_orphan() {
     // PULL: owner = src (alive), supplier = dst (Withdraw), demander = src.
     flight.direction = FlightDirection::Pull;
     // OOB supplier (the PULL `Withdraw` target).
-    flight.dst.local = StationId::new(999);
+    flight.dst.local = SlotBankId::new(999);
 
     assert_ingress_rejects("m2/flight_events (OOB supplier, owner live)", || {
         spatial.enqueue_flight_events(&universe, &flight);
@@ -1068,7 +1072,7 @@ fn m4_reject_oob_demander_push_no_orphan() {
         power_source,
     );
     // OOB demander (the PUSH `Deposit` target).
-    flight.dst.local = StationId::new(999);
+    flight.dst.local = SlotBankId::new(999);
 
     assert_ingress_rejects("m4/flight_events (OOB demander)", || {
         spatial.enqueue_flight_events(&universe, &flight);
@@ -1142,18 +1146,16 @@ fn build_reused_supplier_peer() -> (
         &mut universe,
         &mut spatial,
         supplier_seg,
-        StationId::new(0),
+        SlotBankId::new(0),
         ABA_ENERGY,
         ABA_ENERGY,
     );
     {
         let seg_arc = universe.segment(supplier_seg).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.port_state_mut().station_arrays_mut().add_items(
-            StationId::new(0),
-            SlotId(0),
-            ABA_ITEMS,
-        );
+        seg.port_state_mut()
+            .slot_banks_mut()
+            .add_items(SlotBankId::new(0), SlotId(0), ABA_ITEMS);
     }
     (universe, spatial, supplier_seg, demander_seg, power_source)
 }
@@ -1170,9 +1172,9 @@ fn peer_snapshot(
 ) -> (u32, u16, u16, u16) {
     (
         buffer_charge(universe, sup, buffer),
-        station_item_count(universe, sup, StationId::new(0)),
-        station_item_count(universe, dem, StationId::new(0)),
-        station_drone_state(spatial, sup, StationId::new(0)).0,
+        station_item_count(universe, sup, SlotBankId::new(0)),
+        station_item_count(universe, dem, SlotBankId::new(0)),
+        station_drone_state(spatial, sup, SlotBankId::new(0)).0,
     )
 }
 
@@ -1397,7 +1399,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     // Seed OLD supplier with items, then reserve 30 against flight_A.
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         100,
     );
@@ -1406,7 +1408,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     let flight_a = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 30, 1);
     spatial.enqueue_flight_events(&universe, &flight_a);
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         30
     );
 
@@ -1421,7 +1423,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
         cfg,
     );
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         0,
         "NEW supplier starts with zero outgoing reservation",
     );
@@ -1432,7 +1434,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     // reservation, and an unpowered synthetic flight enqueues no drain.)
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -1447,7 +1449,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     );
     spatial.enqueue_flight_events(&universe, &flight_b);
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         20,
         "NEW supplier has reserved_outgoing=20 after flight_B",
     );
@@ -1464,7 +1466,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
         flight: Some(factory_drone::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: FlightDirection::Push,
         }),
@@ -1478,7 +1480,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     // NEW: reserved_outgoing stays 20 (an ungated wrong-row clear of 30
     // would saturating-sub NEW's 20 → 0, observable in any build mode).
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         20,
         "NEW supplier reserved_outgoing untouched after ABA-skipped cancel-release",
     );
@@ -1519,13 +1521,13 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     // before the decided flight enqueues). Config changes; physical stock
     // stays.
     let mut batch = SegmentMutationBatch::new();
-    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
         .unwrap();
-    let pre = station_item_count(&universe, supplier_seg, StationId::new(0));
+    let pre = station_item_count(&universe, supplier_seg, SlotBankId::new(0));
 
     // A flight decided (pre-reconfig) for ITEM_A now enqueues against the
     // re-typed slot via the server/`pending_outputs` path.
@@ -1546,7 +1548,7 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     // Rejected at the outgoing reserve → no reservation taken (an ungated
     // enqueue would reserve 7 against the now-ITEM_B slot).
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         0,
         "flight rejected at enqueue — no cross-item reservation against the re-typed slot",
     );
@@ -1556,7 +1558,7 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        station_item_count(&universe, supplier_seg, SlotBankId::new(0)),
         pre,
         "supplier stock untouched — no type-blind cross-item withdrawal",
     );
@@ -1579,8 +1581,8 @@ fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() 
         setup_two_segment_pair(2000, 8);
     seed_supply(&mut universe, supplier_seg, 50);
 
-    let supplier_pre = station_item_count(&universe, supplier_seg, StationId::new(0));
-    let demander_pre = station_item_count(&universe, demander_seg, StationId::new(0));
+    let supplier_pre = station_item_count(&universe, supplier_seg, SlotBankId::new(0));
+    let demander_pre = station_item_count(&universe, demander_seg, SlotBankId::new(0));
     let total_pre = supplier_pre + demander_pre;
 
     // Enqueue while the slot is still ITEM_A — the enqueue-half guard passes
@@ -1591,14 +1593,14 @@ fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() 
     let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 1, 200, 7, 1);
     spatial.enqueue_flight_events(&universe, &flight);
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         7,
         "flight reserved 7 against the still-ITEM_A slot",
     );
 
     // Re-type the slot ITEM_A→ITEM_B AFTER enqueue but BEFORE dispatch.
     let mut batch = SegmentMutationBatch::new();
-    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
@@ -1613,13 +1615,13 @@ fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() 
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        station_item_count(&universe, supplier_seg, SlotBankId::new(0)),
         supplier_pre,
         "supplier stock untouched — type-blind cross-item withdrawal skipped \
          (an ungated apply would have drained 7)",
     );
     assert_eq!(
-        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        station_reserved_outgoing(&universe, supplier_seg, SlotBankId::new(0)),
         0,
         "stale outgoing reservation released — no capacity leak",
     );
@@ -1631,13 +1633,13 @@ fn x2_withdraw_bounce_sweeps_paired_deposit_after_supplier_retyped_mid_flight() 
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, demander_seg, StationId::new(0)),
+        station_item_count(&universe, demander_seg, SlotBankId::new(0)),
         demander_pre,
         "paired deposit swept — no phantom cargo fabricated at the demander \
          (an unswept type-blind deposit would have added 7)",
     );
-    let total_post = station_item_count(&universe, supplier_seg, StationId::new(0))
-        + station_item_count(&universe, demander_seg, StationId::new(0));
+    let total_post = station_item_count(&universe, supplier_seg, SlotBankId::new(0))
+        + station_item_count(&universe, demander_seg, SlotBankId::new(0));
     assert_eq!(
         total_post, total_pre,
         "conservation: nothing withdrawn + nothing deposited ⇒ total unchanged",

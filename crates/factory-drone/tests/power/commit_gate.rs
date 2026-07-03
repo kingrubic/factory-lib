@@ -22,13 +22,13 @@ use factory_core::logistics::{RouterArrays, SlotLimitConfig, Storage};
 use factory_core::production::FactoryArrays;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, Universe};
-use factory_core::{drone::config::SlotConfig, drone::config::StationConfig};
+use factory_core::world::{SlotBankSpec, Universe};
+use factory_core::{drone::config::SlotBankConfig, drone::config::SlotConfig};
 use factory_drone::{FlightInfo, NetworkOutputs, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
-    StationId, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotBankId, SlotId, TransportMode,
 };
 
 use super::super::common::{ITEM_A, add_linked_power_buffer, buffer_charge};
@@ -81,8 +81,8 @@ fn setup_windowed_pair(
         .unwrap();
 
     let mut supply_batch = SegmentMutationBatch::new();
-    supply_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
+    supply_batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(2),
@@ -94,8 +94,8 @@ fn setup_windowed_pair(
         .unwrap();
 
     let mut demand_batch = SegmentMutationBatch::new();
-    demand_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
+    demand_batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
         coordinates: GlobalPosition::at_origin(100, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(0),
@@ -110,7 +110,7 @@ fn setup_windowed_pair(
         &mut universe,
         &mut spatial,
         supplier_seg_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         supplier_energy,
         supplier_energy,
     );
@@ -120,8 +120,8 @@ fn setup_windowed_pair(
         let seg_arc = universe.segment(supplier_seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.port_state_mut()
-            .station_arrays_mut()
-            .add_items(StationId::new(0), SlotId(0), items);
+            .slot_banks_mut()
+            .add_items(SlotBankId::new(0), SlotId(0), items);
     }
 
     (
@@ -161,8 +161,8 @@ fn power_probe(
         flight_id: FlightId(9_000 + request_idx),
         request_id: RequestId::from_segment(supplier_seg, 9_000 + request_idx),
         network_id: DroneNetworkId(0),
-        src: factory_types::StationRef::new(supplier_seg, StationId::new(0)),
-        dst: factory_types::StationRef::new(demander_seg, StationId::new(0)),
+        src: factory_types::SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: factory_types::SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: factory_drone::FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -283,7 +283,7 @@ fn carried_stamp_survives_link_retarget() {
         &mut universe,
         &mut spatial,
         supplier_seg,
-        StationId::new(0),
+        SlotBankId::new(0),
         1_000,
         1_000,
     );

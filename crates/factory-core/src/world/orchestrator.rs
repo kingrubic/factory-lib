@@ -25,7 +25,7 @@ use factory_types::{
     BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, FactoryId, FactoryRef,
     FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    ResearchTypeId, RouterRef, SegmentId, SlotBankRef, SlotLimitConfigId, StorageRef, Ticks,
     WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -822,9 +822,9 @@ impl Universe {
         // insertion.
         #[cfg(feature = "sanity-check")]
         debug_assert_eq!(
-            segment.port_state().station_arrays().len(),
+            segment.port_state().slot_banks().len(),
             0,
-            "insert a station-empty Segment — add stations via \
+            "insert a bank-empty Segment — add slot_banks via \
              SpatialSim::commit_segment_batch_paired after attachment"
         );
         // Ensure the segment's internal ID matches the map key
@@ -1219,7 +1219,7 @@ impl Universe {
     /// `SetStationPowerSource` arm
     /// (`factory_drone::mutation::apply_wire_spatial_segment_batch`)
     /// validates the linked buffer cross-crate — the same posture as
-    /// [`Self::validate_station_ref`].
+    /// [`Self::validate_slot_bank_ref`].
     pub fn validate_power_buffer_ref(
         &self,
         r: PowerBufferRef,
@@ -1339,7 +1339,7 @@ impl Universe {
     }
 
     /// Validates an external `StationRef` against the server's current
-    /// per-slot generation sidecar inside `SegmentStationArrays`.
+    /// per-slot generation sidecar inside `SlotBankArrays`.
     ///
     /// Returns `Ok(())` on a live + matching-generation slot, `Err(StaleRefError::NotFound)`
     /// if the segment is gone or the slot is tombstoned, `Err(StaleRefError::Mismatch)`
@@ -1352,11 +1352,11 @@ impl Universe {
     /// against the server's current per-slot generation sidecar without
     /// reaching through the `validate_wire_ops` wrapper — the spatial
     /// wire ops are a different enum so the wrapper doesn't apply).
-    pub fn validate_station_ref(
+    pub fn validate_slot_bank_ref(
         &self,
-        r: StationRef,
+        r: SlotBankRef,
         claimed_generation: u16,
-    ) -> Result<(), super::ref_validation::StaleRefError<StationRef>> {
+    ) -> Result<(), super::ref_validation::StaleRefError<SlotBankRef>> {
         use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
@@ -1366,7 +1366,7 @@ impl Universe {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         check_tombstoned_generation(
-            segment.port_state().station_arrays(),
+            segment.port_state().slot_banks(),
             r,
             r.local,
             claimed_generation,
@@ -1658,17 +1658,17 @@ impl Universe {
     // `factory_drone::SegmentStationSpatialIndex`, and
     // `factory-core` cannot reach `factory-drone`. The joined
     // accessors live on `factory_drone::SpatialSim::{station_coords,
-    // station_info}`, which compose `Segment::station_info_core_fields`
+    // station_info}`, which compose `Segment::slot_bank_info`
     // with the spatial-side fields.
 
     /// Returns the number of stations in a segment.
-    pub fn station_count(&self, segment: SegmentId) -> Option<usize> {
+    pub fn slot_bank_count(&self, segment: SegmentId) -> Option<usize> {
         Some(
             self.segment_arc(segment)?
                 .lock()
                 .unwrap()
                 .port_state()
-                .station_arrays()
+                .slot_banks()
                 .len(),
         )
     }
@@ -2684,7 +2684,7 @@ impl Universe {
             "Universe::snapshot called mid-tick — mutation apply populated \
              the structural log but it has not been drained + consumed \
              (a \
-             station-removal commit appends to `structural_log` and \
+             bank-removal commit appends to `structural_log` and \
              `SpatialSim::commit_segment_batch_paired` drains it per-commit \
              via `consume_structural`, which populates the spatial-side \
              `pending_drone_demand_expirations` — so a capture mid-commit \
@@ -4063,21 +4063,21 @@ mod factory_sidecar_tests {
 }
 
 #[cfg(test)]
-mod station_sidecar_tests {
-    //! Tests for the `SegmentStationArrays` per-slot generation sidecar
-    //! and `Universe::validate_station_ref`. `StationId` is a narrow `u16`
+mod slot_bank_sidecar_tests {
+    //! Tests for the `SlotBankArrays` per-slot generation sidecar
+    //! and `Universe::validate_slot_bank_ref`. `StationId` is a narrow `u16`
     //! segment-local slot index.
     //!
     //! Stations use the standard `TombstonedArrays` lifecycle: `add`
     //! consumes freed slots from `free_list` (bumping the per-slot
-    //! generation on reuse) and `remove_station` tombstones in place.
+    //! generation on reuse) and `remove_slot_bank` tombstones in place.
     //! The `NotFound` branch catches stale refs to tombstoned slots and
     //! the `Mismatch` branch catches stale refs to reused slots.
     use super::*;
-    use crate::drone::config::{SlotConfig, StationConfig};
+    use crate::drone::config::{SlotBankConfig, SlotConfig};
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
-    use factory_types::{SegmentId, SlotLimitConfigId, StationId, StationRef};
+    use factory_types::{SegmentId, SlotBankId, SlotBankRef, SlotLimitConfigId};
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
@@ -4091,8 +4091,8 @@ mod station_sidecar_tests {
         (universe, seg_id)
     }
 
-    fn test_station_config() -> StationConfig {
-        StationConfig::new(
+    fn test_slot_bank_config() -> SlotBankConfig {
+        SlotBankConfig::new(
             vec![
                 SlotConfig::supply(1, 100, false),
                 SlotConfig::demand(2, 100),
@@ -4101,25 +4101,25 @@ mod station_sidecar_tests {
         )
     }
 
-    fn alloc_station(universe: &Universe, seg_id: SegmentId) -> StationRef {
+    fn alloc_slot_bank(universe: &Universe, seg_id: SegmentId) -> SlotBankRef {
         let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.add_station(test_station_config())
+        seg.add_slot_bank(test_slot_bank_config())
     }
 
-    fn remove_station(universe: &Universe, r: StationRef) -> bool {
+    fn remove_slot_bank(universe: &Universe, r: SlotBankRef) -> bool {
         let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.port_state_mut()
-            .station_arrays_mut()
-            .remove_station(r.local, None)
+            .slot_banks_mut()
+            .remove_slot_bank(r.local, None)
     }
 
-    fn current_generation(universe: &Universe, r: StationRef) -> Option<u16> {
+    fn current_generation(universe: &Universe, r: SlotBankRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.port_state()
-            .station_arrays()
+            .slot_banks()
             .generation(r.local.idx())
             .map(Into::into)
     }
@@ -4127,18 +4127,18 @@ mod station_sidecar_tests {
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
+        let r = alloc_slot_bank(&universe, seg_id);
         assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn remove_tombstones_slot_without_bumping() {
-        // `remove_station` marks the slot dead but does not bump the
+        // `remove_slot_bank` marks the slot dead but does not bump the
         // sidecar — the bump happens on reuse. A tombstoned-but-unreused
         // slot keeps its pre-remove generation.
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
-        assert!(remove_station(&universe, r));
+        let r = alloc_slot_bank(&universe, seg_id);
+        assert!(remove_slot_bank(&universe, r));
         assert_eq!(
             current_generation(&universe, r),
             Some(0),
@@ -4152,14 +4152,14 @@ mod station_sidecar_tests {
         // `free_list` and bumps `generations[idx]` via `wrapping_add(1)`.
         // The reused slot has the same index as the removed slot but a
         // distinct generation, enabling wire-ABA detection through
-        // `validate_station_ref`.
+        // `validate_slot_bank_ref`.
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
+        let r = alloc_slot_bank(&universe, seg_id);
         assert_eq!(current_generation(&universe, r), Some(0));
 
-        assert!(remove_station(&universe, r));
+        assert!(remove_slot_bank(&universe, r));
 
-        let r2 = alloc_station(&universe, seg_id);
+        let r2 = alloc_slot_bank(&universe, seg_id);
         assert_eq!(
             r2.local, r.local,
             "min-first reuse should hand back the same slot index",
@@ -4174,32 +4174,32 @@ mod station_sidecar_tests {
     #[test]
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
-        universe.validate_station_ref(r, 0).unwrap();
+        let r = alloc_slot_bank(&universe, seg_id);
+        universe.validate_slot_bank_ref(r, 0).unwrap();
     }
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
-        assert!(remove_station(&universe, r));
-        let err = universe.validate_station_ref(r, 0).unwrap_err();
+        let r = alloc_slot_bank(&universe, seg_id);
+        assert!(remove_slot_bank(&universe, r));
+        let err = universe.validate_slot_bank_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
         let (universe, _) = make_world_with_segment();
-        let bogus = StationRef::new(SegmentId::new(999, 0), StationId::new(0));
-        let err = universe.validate_station_ref(bogus, 0).unwrap_err();
+        let bogus = SlotBankRef::new(SegmentId::new(999, 0), SlotBankId::new(0));
+        let err = universe.validate_slot_bank_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
         let (universe, seg_id) = make_world_with_segment();
-        let bogus = StationRef::new(seg_id, StationId::new(42));
-        let err = universe.validate_station_ref(bogus, 0).unwrap_err();
+        let bogus = SlotBankRef::new(seg_id, SlotBankId::new(42));
+        let err = universe.validate_slot_bank_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4211,17 +4211,17 @@ mod station_sidecar_tests {
         // index still matches but the claimed generation is stale, so
         // validation hits `Mismatch`.
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
+        let r = alloc_slot_bank(&universe, seg_id);
         let stale_generation = current_generation(&universe, r).unwrap();
-        assert!(remove_station(&universe, r));
-        let r2 = alloc_station(&universe, seg_id);
+        assert!(remove_slot_bank(&universe, r));
+        let r2 = alloc_slot_bank(&universe, seg_id);
         assert_eq!(
             r2.local, r.local,
             "min-first reuse should hand back the same slot index",
         );
 
         let err = universe
-            .validate_station_ref(r, stale_generation)
+            .validate_slot_bank_ref(r, stale_generation)
             .unwrap_err();
         match err {
             StaleRefError::Mismatch {
@@ -4237,29 +4237,29 @@ mod station_sidecar_tests {
         }
 
         // The new ref with the current generation validates cleanly.
-        assert!(universe.validate_station_ref(r2, 1).is_ok());
+        assert!(universe.validate_slot_bank_ref(r2, 1).is_ok());
     }
 
     #[test]
     fn compact_tail_drops_trailing_tombstones() {
         // `compact_tail` must walk every parallel column of
-        // `SegmentStationArrays` (including the per-station
-        // `Vec<StationSlots>`) and drop trailing dead slots — a column
+        // `SlotBankArrays` (including the per-station
+        // `Vec<SlotBank>`) and drop trailing dead slots — a column
         // skipped by the walk would desync the arrays and trip this
         // test.
         let (universe, seg_id) = make_world_with_segment();
-        let r0 = alloc_station(&universe, seg_id);
-        let r1 = alloc_station(&universe, seg_id);
-        let r2 = alloc_station(&universe, seg_id);
+        let r0 = alloc_slot_bank(&universe, seg_id);
+        let r1 = alloc_slot_bank(&universe, seg_id);
+        let r2 = alloc_slot_bank(&universe, seg_id);
 
         // Tombstone the trailing two.
-        assert!(remove_station(&universe, r1));
-        assert!(remove_station(&universe, r2));
+        assert!(remove_slot_bank(&universe, r1));
+        assert!(remove_slot_bank(&universe, r2));
 
         {
             let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
-            let arrays = seg.port_state_mut().station_arrays_mut();
+            let arrays = seg.port_state_mut().slot_banks_mut();
             arrays.compact_tail();
             assert_eq!(arrays.len(), 1);
             assert_eq!(arrays.alive_count(), 1);
@@ -4267,15 +4267,15 @@ mod station_sidecar_tests {
         }
 
         // r0 still validates; r1/r2 are now out of range.
-        assert!(universe.validate_station_ref(r0, 0).is_ok());
-        let err = universe.validate_station_ref(r1, 0).unwrap_err();
+        assert!(universe.validate_slot_bank_ref(r0, 0).is_ok());
+        let err = universe.validate_slot_bank_ref(r1, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar() {
         let (universe, seg_id) = make_world_with_segment();
-        let r = alloc_station(&universe, seg_id);
+        let r = alloc_slot_bank(&universe, seg_id);
         assert_eq!(current_generation(&universe, r), Some(0));
 
         let snap = universe.snapshot();
@@ -4285,12 +4285,12 @@ mod station_sidecar_tests {
             Some(0),
             "sidecar must survive rkyv round-trip",
         );
-        assert!(restored.validate_station_ref(r, 0).is_ok());
+        assert!(restored.validate_slot_bank_ref(r, 0).is_ok());
     }
 
     #[test]
-    fn size_of_station_id_is_two_bytes() {
-        assert_eq!(core::mem::size_of::<StationId>(), 2);
+    fn size_of_slot_bank_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<SlotBankId>(), 2);
     }
 }
 

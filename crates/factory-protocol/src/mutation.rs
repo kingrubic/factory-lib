@@ -16,7 +16,7 @@ use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
 use factory_core::world::{ItemLossReport, SegmentMutationBatch};
 use factory_types::{
     BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, PowerBufferId, RouterId,
-    SegmentId, StationId, StorageId, Ticks,
+    SegmentId, SlotBankId, StorageId, Ticks,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -124,7 +124,7 @@ pub fn build_id_mappings_remapped(
         storages: collect(&result.added_storages, |p| p),
         routers: collect(&result.added_routers, |p| p),
         belts: collect(&result.added_belts, |p| translate(belt_inverse, p)),
-        stations: collect(&result.added_stations, |p| p),
+        slot_banks: collect(&result.added_slot_banks, |p| p),
         fluid_nodes: collect(&result.added_fluid_nodes, |p| p),
         fluid_tanks: collect(&result.added_fluid_tanks, |p| translate(tank_inverse, p)),
         fluid_sources: collect(&result.added_fluid_sources, |p| p),
@@ -354,9 +354,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             failures.push((
                 idx,
                 OperationFailureInfo {
-                    reason: format!(
-                        "station slot is reconfiguring; retry after tick {retry_after}"
-                    ),
+                    reason: format!("bank slot is reconfiguring; retry after tick {retry_after}"),
                     is_dependency_failure: false,
                 },
             ));
@@ -560,7 +558,7 @@ pub struct SegmentIdMappings {
     pub storages: Vec<(u16, StorageId, u16)>,
     pub routers: Vec<(u16, RouterId, u16)>,
     pub belts: Vec<(u16, BeltId, u16)>,
-    pub stations: Vec<(u16, StationId, u16)>,
+    pub slot_banks: Vec<(u16, SlotBankId, u16)>,
     /// Fluid-node id mappings. The third tuple element is the slot's
     /// generation (`FluidNodeGeneration` lowered to `u16`): `0` for a fresh
     /// slot, bumped for a reused (freed-then-readded) slot. Clients record it
@@ -1313,7 +1311,7 @@ mod tests {
                 storages: vec![],
                 routers: vec![(0, RouterId::new(3), 0)],
                 belts: vec![],
-                stations: vec![],
+                slot_banks: vec![],
                 fluid_nodes: vec![],
                 power_buffers: vec![],
             },
@@ -1338,7 +1336,7 @@ mod tests {
             storages: vec![(0, StorageId::new(5), 0)],
             routers: vec![],
             belts: vec![(0, BeltId::new(20), 0), (1, BeltId::new(21), 5)],
-            stations: vec![],
+            slot_banks: vec![],
             power_buffers: vec![(0, PowerBufferId::new(2), 3)],
             fluid_nodes: vec![(0, FluidNodeId(7), 0)],
         };
@@ -1456,16 +1454,16 @@ mod tests {
     #[test]
     fn apply_wire_segment_batch_applies_slot_retype_under_scheduled_context() {
         use crate::AppliedMappings;
-        use factory_core::drone::{SlotConfig, StationConfig};
+        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
         use factory_core::utils::builders::SegmentBuilder;
-        use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
-        use factory_core::world::{StationIdRef, Universe};
+        use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
+        use factory_core::world::{SlotBankIdRef, Universe};
         use factory_drone::SpatialSim;
         use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
-            DroneNetworkId, ItemType, ScheduledMutationHandle, SlotId, StationGeneration,
-            StationId, StationRef,
+            DroneNetworkId, ItemType, ScheduledMutationHandle, SlotBankGeneration, SlotBankId,
+            SlotBankRef, SlotId,
         };
         use std::collections::HashMap;
 
@@ -1484,8 +1482,8 @@ mod tests {
         let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 local_drones: DroneModeConfig::new(1),
@@ -1497,12 +1495,15 @@ mod tests {
                 .unwrap();
         }
 
-        let station_ref = StationRef {
+        let slot_bank_ref = SlotBankRef {
             segment: seg_id,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         };
         assert_eq!(
-            spatial.station_info(&universe, station_ref).unwrap().slots[0]
+            spatial
+                .station_info(&universe, slot_bank_ref)
+                .unwrap()
+                .slots[0]
                 .config
                 .item_type,
             Some(ITEM_A),
@@ -1518,7 +1519,7 @@ mod tests {
             &lookup,
             seg_id,
             vec![SegmentOp::SetSlotItemType {
-                station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+                bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
                 slot: SlotId(0),
                 item_type: Some(ITEM_B),
             }],
@@ -1532,7 +1533,10 @@ mod tests {
             outcome.failures,
         );
         assert_eq!(
-            spatial.station_info(&universe, station_ref).unwrap().slots[0]
+            spatial
+                .station_info(&universe, slot_bank_ref)
+                .unwrap()
+                .slots[0]
                 .config
                 .item_type,
             Some(ITEM_B),
@@ -1548,15 +1552,16 @@ mod tests {
     #[test]
     fn apply_wire_segment_batch_skips_reconfig_rejected_ops() {
         use crate::AppliedMappings;
-        use factory_core::drone::{SlotConfig, StationConfig};
+        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
         use factory_core::utils::builders::SegmentBuilder;
-        use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
-        use factory_core::world::{StationIdRef, Universe};
+        use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
+        use factory_core::world::{SlotBankIdRef, Universe};
         use factory_drone::SpatialSim;
         use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
-            DroneNetworkId, ItemType, ScheduledMutationHandle, SlotId, StationGeneration, StationId,
+            DroneNetworkId, ItemType, ScheduledMutationHandle, SlotBankGeneration, SlotBankId,
+            SlotId,
         };
         use std::collections::HashMap;
 
@@ -1571,8 +1576,8 @@ mod tests {
         let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, true)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 local_drones: DroneModeConfig::new(1),
@@ -1585,7 +1590,7 @@ mod tests {
         }
 
         let add = |q| SegmentOp::SlotAddItems {
-            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+            bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
             slot: SlotId(0),
             quantity: q,
         };

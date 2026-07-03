@@ -17,7 +17,7 @@
 //! spatial snapshot / resync carriers (the construction-ghost storage).
 
 use crate::world::mutation::{
-    FactorySpec, FluidNodeIdRef, PendingEdgeSpec, RouterSpec, StationSpec, StorageSpec,
+    FactorySpec, FluidNodeIdRef, PendingEdgeSpec, RouterSpec, SlotBankSpec, StorageSpec,
 };
 use crate::world::wire_ops::SegmentOp;
 use factory_types::{FluidRate, FluidVolume};
@@ -32,7 +32,7 @@ pub enum ConstructionSpec {
     Factory(FactorySpec),
     Storage(StorageSpec),
     Router(RouterSpec),
-    Station(StationSpec),
+    SlotBank(SlotBankSpec),
     Belt(PendingEdgeSpec),
     Tank {
         node: FluidNodeIdRef,
@@ -54,7 +54,7 @@ impl ConstructionSpec {
             Self::Factory(_) => "Factory",
             Self::Storage(_) => "Storage",
             Self::Router(_) => "Router",
-            Self::Station(_) => "Station",
+            Self::SlotBank(_) => "SlotBank",
             Self::Belt(_) => "Belt",
             Self::Tank { .. } => "Tank",
             Self::FluidNode => "FluidNode",
@@ -69,7 +69,7 @@ impl ConstructionSpec {
             SegmentOp::AddFactory { spec } => Some(Self::Factory(spec.clone())),
             SegmentOp::AddStorage { spec } => Some(Self::Storage(spec.clone())),
             SegmentOp::AddRouter { spec } => Some(Self::Router(spec.clone())),
-            SegmentOp::AddStation { spec } => Some(Self::Station(spec.clone())),
+            SegmentOp::AddSlotBank { spec } => Some(Self::SlotBank(spec.clone())),
             SegmentOp::AddEdge { spec } => Some(Self::Belt(spec.clone())),
             SegmentOp::AddFluidNode => Some(Self::FluidNode),
             SegmentOp::AddTank { node, capacity } => Some(Self::Tank {
@@ -93,7 +93,7 @@ impl ConstructionSpec {
             Self::Factory(spec) => SegmentOp::AddFactory { spec: spec.clone() },
             Self::Storage(spec) => SegmentOp::AddStorage { spec: spec.clone() },
             Self::Router(spec) => SegmentOp::AddRouter { spec: spec.clone() },
-            Self::Station(spec) => SegmentOp::AddStation { spec: spec.clone() },
+            Self::SlotBank(spec) => SegmentOp::AddSlotBank { spec: spec.clone() },
             Self::Belt(spec) => SegmentOp::AddEdge { spec: spec.clone() },
             Self::Tank { node, capacity } => SegmentOp::AddTank {
                 node: *node,

@@ -38,26 +38,26 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use factory_types::StationGeneration;
+use factory_types::SlotBankGeneration;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
 };
-use factory_core::drone::{CoreEffect, CorePort, EnqueuedEffect, SlotConfig, StationConfig};
+use factory_core::drone::{CoreEffect, CorePort, EnqueuedEffect, SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
-use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_drone::SpatialSim;
 use factory_drone::composition::{Addon, CompositionDriver};
 use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, ItemType, PortId, Power, RequestId, SegmentId, SlotId, SlotLimitConfigId,
-    StationId, Ticks,
+    DroneNetworkId, ItemType, PortId, Power, RequestId, SegmentId, SlotBankId, SlotId,
+    SlotLimitConfigId, Ticks,
 };
 
 const ITEM: ItemType = 1;
@@ -417,7 +417,7 @@ impl Addon for EnqueuingAddon {
                     port: CorePort {
                         segment: self.segment,
                         port: PortId {
-                            station: StationId::NONE,
+                            bank: SlotBankId::NONE,
                             slot: SlotId(0),
                         },
                     },
@@ -426,7 +426,7 @@ impl Addon for EnqueuingAddon {
                     // produces the same observable as the gated apply).
                     // The test fingerprints the queue via `correlation`,
                     // not slot mutation.
-                    station_generation: StationGeneration::ZERO,
+                    bank_generation: SlotBankGeneration::ZERO,
                     item: 0,
                     qty: 0,
                 },
@@ -787,8 +787,8 @@ impl Addon for CollidingDepositAddon {
         // assertion that the drone's `pending_requests` is not touched
         // still holds (substrate `add_items` is namespace-agnostic).
         let station_generation = port
-            .station_arrays()
-            .generation(self.target_port.port.station.idx())
+            .slot_banks()
+            .generation(self.target_port.port.bank.idx())
             .expect("target station is live");
         // Deposit the item the demander slot is actually typed for — a real
         // flight's deposit item always equals the demander's configured type,
@@ -796,8 +796,8 @@ impl Addon for CollidingDepositAddon {
         // would bounce instead of landing). The `pending_requests`-untouched
         // invariant this addon exercises holds regardless of the item value.
         let item = port
-            .station_arrays()
-            .slot_item_type(self.target_port.port.station, self.target_port.port.slot)
+            .slot_banks()
+            .slot_item_type(self.target_port.port.bank, self.target_port.port.slot)
             .expect("target demander slot is typed");
         port.enqueue_effect(
             self.target_tick,
@@ -805,7 +805,7 @@ impl Addon for CollidingDepositAddon {
                 correlation: self.correlation,
                 effect: CoreEffect::PortDeposit {
                     port: self.target_port,
-                    station_generation,
+                    bank_generation: station_generation,
                     item,
                     qty: self.qty,
                 },
@@ -883,7 +883,7 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
         target_port: CorePort {
             segment: demander_seg,
             port: PortId {
-                station: pending_before.station_id,
+                bank: pending_before.station_id,
                 slot: pending_before.slot_id,
             },
         },
@@ -1030,11 +1030,11 @@ impl Addon for PostCoreSameTickEnqueuingAddon {
                     port: CorePort {
                         segment: self.segment,
                         port: PortId {
-                            station: StationId::NONE,
+                            bank: SlotBankId::NONE,
                             slot: SlotId(0),
                         },
                     },
-                    station_generation: StationGeneration::ZERO,
+                    bank_generation: SlotBankGeneration::ZERO,
                     item: 0,
                     qty: 0,
                 },
@@ -1103,7 +1103,7 @@ fn future_stamped_enqueue_after_drainer_is_order_independent() {
         target_port: CorePort {
             segment: demander_seg,
             port: PortId {
-                station: pending.station_id,
+                bank: pending.station_id,
                 slot: pending.slot_id,
             },
         },
@@ -1137,7 +1137,7 @@ fn future_stamped_enqueue_after_drainer_is_order_independent() {
 fn slot_item_count(
     universe: &Universe,
     segment: SegmentId,
-    station: StationId,
+    station: SlotBankId,
     slot: SlotId,
 ) -> u16 {
     universe
@@ -1146,7 +1146,7 @@ fn slot_item_count(
         .lock()
         .expect("segment lock poisoned")
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(station.idx(), slot.0 as usize)
         .unwrap_or(0)
 }
@@ -1197,7 +1197,7 @@ fn same_tick_deposit_applies_in_both_slice_orders() {
             target_port: CorePort {
                 segment: target_seg,
                 port: PortId {
-                    station: pending.station_id,
+                    bank: pending.station_id,
                     slot: pending.slot_id,
                 },
             },
@@ -1240,7 +1240,7 @@ fn same_tick_deposit_applies_in_both_slice_orders() {
 /// at both hooks.
 struct SlotObservingAddon {
     segment: SegmentId,
-    station: StationId,
+    station: SlotBankId,
     slot: SlotId,
     pre_core_seen: Vec<u16>,
     post_core_seen: Vec<u16>,
@@ -1280,8 +1280,8 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
             .expect("add segment");
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(
                     vec![SlotConfig::demand(ITEM, 100)],
                     SlotLimitConfigId(0),
                 ),
@@ -1295,7 +1295,7 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
                 .unwrap()
                 .unwrap();
         }
-        let station = StationId::new(0);
+        let station = SlotBankId::new(0);
         let slot = SlotId(0);
 
         // Stage a deposit due at the tick about to be processed.
@@ -1304,7 +1304,7 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let port = seg.port_state_mut();
             let station_generation = port
-                .station_arrays()
+                .slot_banks()
                 .generation(station.idx())
                 .expect("station is live");
             port.enqueue_effect(
@@ -1314,9 +1314,12 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
                     effect: CoreEffect::PortDeposit {
                         port: CorePort {
                             segment: segment_id,
-                            port: PortId { station, slot },
+                            port: PortId {
+                                bank: station,
+                                slot,
+                            },
                         },
-                        station_generation,
+                        bank_generation: station_generation,
                         item: ITEM,
                         qty: 5,
                     },
@@ -1385,7 +1388,7 @@ fn stale_scheduler_event_below_drain_tick_trips_assert() {
             correlation: RequestId::new(0, 0, 7),
             kind: SchedulerEventKind::DeliveryCleanup {
                 demander: PortId {
-                    station: StationId::NONE,
+                    bank: SlotBankId::NONE,
                     slot: SlotId(0),
                 },
             },

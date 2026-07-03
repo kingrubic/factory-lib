@@ -15,7 +15,7 @@ use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, FactoryId, FactoryRef, FluidTankRef, PowerBufferId, RouterId, SegmentId, StationId,
+    BeltId, FactoryId, FactoryRef, FluidTankRef, PowerBufferId, RouterId, SegmentId, SlotBankId,
     StorageId, Ticks, WorldId,
 };
 
@@ -91,7 +91,7 @@ pub struct ClientServices {
     /// from authoritative state every tick during `sync_entities` (Phase 2),
     /// since most station state (energy level, drone counts, slot counts) is
     /// continuously sim-driven.
-    station_caches: HashMap<SegmentId, EntityCache<StationId, StationCacheEntry>>,
+    station_caches: HashMap<SegmentId, EntityCache<SlotBankId, StationCacheEntry>>,
     /// Per-segment router caches with observation tracking.
     ///
     /// Routers are segment-local; population is gated on observation. Topology
@@ -729,10 +729,10 @@ impl ClientServices {
                 self.unobserve_storage(segment_id, StorageId::new(idx as u16));
             }
         }
-        let removed_stations = segment.removed_stations_bitmap();
-        if removed_stations.any() {
-            for idx in removed_stations.iter_set_bits() {
-                self.unobserve_station(segment_id, StationId::new(idx as u16));
+        let removed_slot_banks = segment.removed_slot_banks_bitmap();
+        if removed_slot_banks.any() {
+            for idx in removed_slot_banks.iter_set_bits() {
+                self.unobserve_station(segment_id, SlotBankId::new(idx as u16));
             }
         }
         let removed_belts = segment.removed_belts_bitmap();
@@ -851,13 +851,13 @@ impl ClientServices {
         }
 
         // --- Stations ---
-        let dirty_stations = segment.dirty_stations_bitmap();
+        let dirty_stations = segment.dirty_slot_banks_bitmap();
         if dirty_stations.any()
             && let Some(cache) = self.station_caches.get_mut(&segment_id)
             && !cache.observed().is_empty()
         {
             for idx in dirty_stations.iter_set_bits() {
-                let id = StationId::new(idx as u16);
+                let id = SlotBankId::new(idx as u16);
                 if cache.is_observed(id) {
                     cache.mark_dirty(id);
                 }
@@ -1276,7 +1276,7 @@ impl ClientServices {
     pub fn station_cache(
         &self,
         segment_id: SegmentId,
-    ) -> Option<&EntityCache<StationId, StationCacheEntry>> {
+    ) -> Option<&EntityCache<SlotBankId, StationCacheEntry>> {
         self.station_caches.get(&segment_id)
     }
 
@@ -1284,7 +1284,7 @@ impl ClientServices {
     pub fn station_cache_mut(
         &mut self,
         segment_id: SegmentId,
-    ) -> Option<&mut EntityCache<StationId, StationCacheEntry>> {
+    ) -> Option<&mut EntityCache<SlotBankId, StationCacheEntry>> {
         self.station_caches.get_mut(&segment_id)
     }
 
@@ -1294,7 +1294,7 @@ impl ClientServices {
     pub fn ensure_station_cache(
         &mut self,
         segment_id: SegmentId,
-    ) -> &mut EntityCache<StationId, StationCacheEntry> {
+    ) -> &mut EntityCache<SlotBankId, StationCacheEntry> {
         self.station_caches.entry(segment_id).or_default()
     }
 
@@ -1320,7 +1320,7 @@ impl ClientServices {
     /// An existing drained partition is left in place (matches the factory
     /// pattern: `observed_*` returns `Some(&[])` after a drain) and is
     /// reclaimed via `remove_segment` when the segment goes away.
-    pub fn set_observed_stations(&mut self, segment_id: SegmentId, ids: &[StationId]) {
+    pub fn set_observed_stations(&mut self, segment_id: SegmentId, ids: &[SlotBankId]) {
         if ids.is_empty() && !self.station_caches.contains_key(&segment_id) {
             return;
         }
@@ -1330,7 +1330,7 @@ impl ClientServices {
     }
 
     /// Adds a station to the observation set for a segment.
-    pub fn observe_station(&mut self, segment_id: SegmentId, id: StationId) {
+    pub fn observe_station(&mut self, segment_id: SegmentId, id: SlotBankId) {
         let cache = self.station_caches.entry(segment_id).or_default();
         cache.observe(id);
     }
@@ -1344,7 +1344,7 @@ impl ClientServices {
     /// slot. Matches `unobserve_belt`'s eager-remove pattern; diverges
     /// from `unobserve_factory`,
     /// which leaves entries for the next `cleanup_*_cache` sweep.
-    pub fn unobserve_station(&mut self, segment_id: SegmentId, id: StationId) {
+    pub fn unobserve_station(&mut self, segment_id: SegmentId, id: SlotBankId) {
         if let Some(cache) = self.station_caches.get_mut(&segment_id) {
             cache.unobserve(id);
             cache.remove(id);
@@ -1353,7 +1353,7 @@ impl ClientServices {
 
     /// Returns the observed station ids for a segment, or `None` if the
     /// segment has no station cache.
-    pub fn observed_stations(&self, segment_id: SegmentId) -> Option<&[StationId]> {
+    pub fn observed_stations(&self, segment_id: SegmentId) -> Option<&[SlotBankId]> {
         self.station_caches.get(&segment_id).map(|c| c.observed())
     }
 
@@ -1390,9 +1390,9 @@ impl ClientServices {
         if cache.observed().is_empty() {
             return;
         }
-        let dirty_bitmap = segment.dirty_stations_bitmap();
+        let dirty_bitmap = segment.dirty_slot_banks_bitmap();
         for idx in dirty_bitmap.iter_set_bits() {
-            let id = factory_types::StationId::new(idx as u16);
+            let id = factory_types::SlotBankId::new(idx as u16);
             if cache.is_observed(id) {
                 cache.mark_dirty(id);
             }
@@ -1420,7 +1420,7 @@ impl ClientServices {
         universe: &Universe,
         spatial: &factory_drone::SpatialSim,
         segment_id: SegmentId,
-        station_id: StationId,
+        station_id: SlotBankId,
     ) {
         let Some(segment_arc) = universe.segment(segment_id) else {
             return;
@@ -1918,7 +1918,7 @@ pub(crate) struct OverlayCacheView<'a> {
     pub(crate) storage_caches: &'a HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
     pub(crate) factory_buffer_state_caches:
         &'a HashMap<SegmentId, EntityCache<FactoryId, FactoryBufferStateCacheEntry>>,
-    pub(crate) station_caches: &'a HashMap<SegmentId, EntityCache<StationId, StationCacheEntry>>,
+    pub(crate) station_caches: &'a HashMap<SegmentId, EntityCache<SlotBankId, StationCacheEntry>>,
 }
 
 impl<'a> OverlayCacheView<'a> {
@@ -1954,7 +1954,7 @@ impl<'a> OverlayCacheView<'a> {
     pub(crate) fn observed_station(
         &self,
         segment: SegmentId,
-        station: StationId,
+        station: SlotBankId,
     ) -> Option<&StationCacheEntry> {
         let cache = self.station_caches.get(&segment)?;
         cache.get(station)

@@ -25,28 +25,28 @@ use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotId, StationId, StationRef, TransportMode,
+    SlotBankId, SlotBankRef, SlotId, TransportMode,
 };
 
 use super::super::common::{ITEM_A, ITEM_B, setup_two_segment_pair, slot_add_items_via_queue};
 
 /// Slot-0 `item_count` for a station (0 if absent).
-fn slot_count(universe: &Universe, seg: SegmentId, station: StationId) -> u16 {
+fn slot_count(universe: &Universe, seg: SegmentId, station: SlotBankId) -> u16 {
     let seg_arc = universe.segment(seg).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station)
+        .slot_banks()
+        .slot_bank(station)
         .map(|s| s.item_count_unchecked(0))
         .unwrap_or(0)
 }
 
 /// Slot-0 configured item type for a station.
-fn slot_type(universe: &Universe, seg: SegmentId, station: StationId) -> Option<ItemType> {
+fn slot_type(universe: &Universe, seg: SegmentId, station: SlotBankId) -> Option<ItemType> {
     let seg_arc = universe.segment(seg).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_item_type(station, SlotId(0))
 }
 
@@ -55,7 +55,7 @@ fn slot_type(universe: &Universe, seg: SegmentId, station: StationId) -> Option<
 /// apply-context lets the op through and applies it synchronously).
 fn retype_slot0(universe: &mut Universe, spatial: &mut SpatialSim, seg: SegmentId, item: ItemType) {
     let mut batch = SegmentMutationBatch::new();
-    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(item));
+    batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(item));
     spatial
         .commit_segment_batch_paired_scheduled(universe, seg, batch)
         .unwrap()
@@ -81,7 +81,7 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
     // Supplier (owner for PUSH) seeded with 50 ITEM_A.
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -95,8 +95,8 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
         flight_id: FlightId(1),
         request_id: RequestId::from_segment(supplier_seg, 1),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -119,7 +119,7 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
     // Re-type the DEMANDER slot ITEM_A→ITEM_B after enqueue, before delivery.
     retype_slot0(&mut universe, &mut spatial, demander_seg, ITEM_B);
     assert_eq!(
-        slot_type(&universe, demander_seg, StationId::new(0)),
+        slot_type(&universe, demander_seg, SlotBankId::new(0)),
         Some(ITEM_B),
         "fixture: demander retyped before delivery",
     );
@@ -132,12 +132,12 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
         "fixture: not yet past the return tick",
     );
     assert_eq!(
-        slot_count(&universe, demander_seg, StationId::new(0)),
+        slot_count(&universe, demander_seg, SlotBankId::new(0)),
         0,
         "deposit bounced — no cross-item items at the retyped demander",
     );
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         43,
         "supplier debited by the withdraw (50−7); redirect not yet applied",
     );
@@ -149,7 +149,7 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
         op.origin_seg, supplier_seg,
         "redirect targets the owner segment"
     );
-    assert_eq!(op.station, StationId::new(0));
+    assert_eq!(op.station, SlotBankId::new(0));
     assert_eq!(op.slot, SlotId(0));
     assert_eq!(op.item, ITEM_A);
     assert_eq!(op.qty, 7);
@@ -168,12 +168,12 @@ fn push_demander_retype_redirects_cargo_home_conserved() {
     // owner/supplier slot (43→50). Cargo is home; total conserved.
     tick_through(&mut universe, &mut spatial, return_tick);
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         50,
         "cargo rode home on the return leg — supplier back to 50 (conserved)",
     );
     assert_eq!(
-        slot_count(&universe, demander_seg, StationId::new(0)),
+        slot_count(&universe, demander_seg, SlotBankId::new(0)),
         0,
         "demander never received the cross-item cargo",
     );
@@ -189,7 +189,7 @@ fn push_redirect_survives_save_restore_in_window() {
         setup_two_segment_pair(2000, 8);
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -201,8 +201,8 @@ fn push_redirect_survives_save_restore_in_window() {
         flight_id: FlightId(1),
         request_id: RequestId::from_segment(supplier_seg, 1),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -227,7 +227,7 @@ fn push_redirect_survives_save_restore_in_window() {
     // redirect at `return_tick` on the supplier (in the core effect queue).
     tick_through(&mut universe, &mut spatial, delivery_tick);
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         43,
         "fixture: supplier debited, redirect pending (not yet applied)",
     );
@@ -240,12 +240,12 @@ fn push_redirect_survives_save_restore_in_window() {
     // Tick the RESTORED sim through the return: the saved redirect still fires.
     tick_through(&mut universe, &mut spatial, return_tick);
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         50,
         "the redirect survived the save and landed home (conserved across restore)",
     );
     assert_eq!(
-        slot_count(&universe, demander_seg, StationId::new(0)),
+        slot_count(&universe, demander_seg, SlotBankId::new(0)),
         0,
         "demander (still retyped) never received the cargo",
     );
@@ -264,7 +264,7 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
     // Seed the far supplier (PULL pickup endpoint) with 50 ITEM_A.
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -278,8 +278,8 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
         flight_id: FlightId(1),
         request_id: RequestId::from_segment(owner_seg, 1),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(owner_seg, StationId::new(0)),
-        dst: StationRef::new(supplier_seg, StationId::new(0)),
+        src: SlotBankRef::new(owner_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         direction: FlightDirection::Pull,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -307,12 +307,12 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
     tick_through(&mut universe, &mut spatial, return_tick);
 
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         43,
         "far supplier debited by the pickup (50−7)",
     );
     assert_eq!(
-        slot_count(&universe, owner_seg, StationId::new(0)),
+        slot_count(&universe, owner_seg, SlotBankId::new(0)),
         0,
         "owner/home received nothing — the deposit dropped",
     );
@@ -325,7 +325,7 @@ fn pull_demander_retype_drops_cargo_and_emits_cargo_dropped() {
     assert_eq!(drops.len(), 1, "one CargoDropped emitted");
     assert_eq!(
         drops[0].station,
-        StationRef::new(owner_seg, StationId::new(0))
+        SlotBankRef::new(owner_seg, SlotBankId::new(0))
     );
     assert_eq!(drops[0].item, ITEM_A);
     assert_eq!(drops[0].qty, 7);
@@ -342,7 +342,7 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
         setup_two_segment_pair(2000, 8);
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -355,8 +355,8 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
         flight_id: FlightId(1),
         request_id: RequestId::from_segment(supplier_seg, 1),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -383,7 +383,7 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
     // ITEM_A — the cargo home-bound is REAL (supplier 50→43).
     tick_through(&mut universe, &mut spatial, dispatch_tick);
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         43,
         "withdraw took real cargo before the owner is retyped",
     );
@@ -414,17 +414,17 @@ fn push_redirect_rebounce_when_owner_also_retyped_drops() {
     assert_eq!(drops.len(), 1, "the re-bounce emits one CargoDropped");
     assert_eq!(
         drops[0].station,
-        StationRef::new(supplier_seg, StationId::new(0))
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0))
     );
     assert_eq!(drops[0].item, ITEM_A);
     assert_eq!(drops[0].qty, 7);
     // Conservation exit: 43 left at the supplier + 7 dropped == the original 50.
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         43,
         "re-bounced cargo dropped, not re-added — supplier stays at 43 (43 + 7 dropped = 50)",
     );
-    assert_eq!(slot_count(&universe, demander_seg, StationId::new(0)), 0);
+    assert_eq!(slot_count(&universe, demander_seg, SlotBankId::new(0)), 0);
 }
 
 /// Determinism: when ≥2 PUSH deposits bounce the same tick and redirect into
@@ -442,7 +442,7 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
     // Supplier seeded with 50 ITEM_A; two flights of 7 each pick up 14.
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -455,8 +455,8 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
         flight_id: FlightId(request_idx as u32),
         request_id: RequestId::from_segment(supplier_seg, request_idx as u32),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -503,7 +503,7 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
         && op.slot == SlotId(0)
         && op.at_tick == return_tick));
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         36,
         "supplier debited by both withdraws (50 − 14)",
     );
@@ -511,9 +511,9 @@ fn multiple_same_bucket_redirects_are_correlation_ordered_and_conserved() {
     // Tick through the return: both redirects land back at the supplier.
     tick_through(&mut universe, &mut spatial, return_tick);
     assert_eq!(
-        slot_count(&universe, supplier_seg, StationId::new(0)),
+        slot_count(&universe, supplier_seg, SlotBankId::new(0)),
         50,
         "both carried-home redirects landed — supplier back to 50 (conserved)",
     );
-    assert_eq!(slot_count(&universe, demander_seg, StationId::new(0)), 0);
+    assert_eq!(slot_count(&universe, demander_seg, SlotBankId::new(0)), 0);
 }

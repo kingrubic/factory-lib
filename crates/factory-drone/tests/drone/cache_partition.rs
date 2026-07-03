@@ -16,13 +16,13 @@
 //!   station of a network is removed, the next capacity scatter drops that
 //!   network's sub-cache (so it cannot linger in the per-world hash).
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::mutation::SegmentMutationBatch;
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
-use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId};
+use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotBankId, SlotLimitConfigId};
 
 use super::super::common::{
     add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
@@ -101,8 +101,11 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
     // scatter routes the net-B ITEM_X supplier into its net-B sub-cache.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_Y, 100)], SlotLimitConfigId(0)),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_Y, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: GlobalPosition::at_origin(10, 0),
             network_id: net_b,
             local_drones: DroneModeConfig::default(),
@@ -155,7 +158,7 @@ fn cross_network_supplier_is_isolated_from_other_network_demander() {
     // sub-cache so it cannot linger in the per-world hash.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station(StationId::new(1));
+        batch.remove_slot_bank(SlotBankId::new(1));
         spatial
             .commit_segment_batch_paired(&mut universe, demander_seg, batch)
             .unwrap()

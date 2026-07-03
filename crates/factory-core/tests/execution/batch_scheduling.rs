@@ -625,7 +625,7 @@ fn test_batch_locations_are_valid() {
                     schedule.layers.len()
                 );
                 assert!(
-                    loc.batch_idx < schedule.layers[loc.layer_idx].station_slots.len(),
+                    loc.batch_idx < schedule.layers[loc.layer_idx].ports.len(),
                     "Component {} has invalid port batch_idx {}",
                     idx,
                     loc.batch_idx

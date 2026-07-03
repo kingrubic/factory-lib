@@ -9,7 +9,7 @@ use crate::execution::{
     SccBlock, partition_into_batches,
 };
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, PortId, RouterId, SlotId, StationId, StorageId};
+use factory_types::{BeltId, FactoryId, PortId, RouterId, SlotBankId, SlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::Segment;
@@ -46,7 +46,7 @@ impl Segment {
         let mut layer_routers: Vec<Vec<RouterId>> = vec![vec![]; num_layers];
         let mut layer_factories: Vec<Vec<FactoryId>> = vec![vec![]; num_layers];
         let mut layer_storages: Vec<Vec<StorageId>> = vec![vec![]; num_layers];
-        let mut layer_station_slots: Vec<Vec<(StationId, SlotId)>> = vec![vec![]; num_layers];
+        let mut layer_ports: Vec<Vec<(SlotBankId, SlotId)>> = vec![vec![]; num_layers];
         let mut layer_step_order: Vec<Vec<LayerStep>> = vec![vec![]; num_layers];
 
         // Track which SCCs have been added as blocks
@@ -93,12 +93,10 @@ impl Segment {
                         scc_blocks[block_idx].storages.push(*sid);
                     }
                     ExecutionStep::Node(GraphNode::Port(PortId {
-                        station: station_id,
+                        bank: slot_bank_id,
                         slot: slot_id,
                     })) => {
-                        scc_blocks[block_idx]
-                            .station_slots
-                            .push((*station_id, *slot_id));
+                        scc_blocks[block_idx].ports.push((*slot_bank_id, *slot_id));
                     }
                 }
 
@@ -121,9 +119,9 @@ impl Segment {
                     layer_storages[layer_idx].push(*sid)
                 }
                 ExecutionStep::Node(GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
-                })) => layer_station_slots[layer_idx].push((*station_id, *slot_id)),
+                })) => layer_ports[layer_idx].push((*slot_bank_id, *slot_id)),
             }
             layer_step_order[layer_idx].push(LayerStep::Scalar(*step));
         }
@@ -269,7 +267,7 @@ impl Segment {
                 router_batches,
                 factory_batches,
                 storages: layer_storages[layer_idx].clone(),
-                station_slots: layer_station_slots[layer_idx].clone(),
+                ports: layer_ports[layer_idx].clone(),
                 steps,
             });
         }
@@ -326,11 +324,11 @@ impl Segment {
                 }
                 ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
                 ExecutionStep::Node(GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_idx,
                 })) => {
                     // Deterministic tie-breaker: combine station and slot indices
-                    let key = ((station_id.0 as u64) << 32) | (slot_idx.0 as u64);
+                    let key = ((slot_bank_id.0 as u64) << 32) | (slot_idx.0 as u64);
                     (4, 0, key)
                 }
             },
@@ -362,11 +360,11 @@ impl Segment {
             }
             ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
             ExecutionStep::Node(GraphNode::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_idx,
             })) => {
                 // Deterministic tie-breaker: combine station and slot indices
-                let key = ((station_id.0 as u64) << 32) | (slot_idx.0 as u64);
+                let key = ((slot_bank_id.0 as u64) << 32) | (slot_idx.0 as u64);
                 (4, 0, key)
             }
         }
@@ -411,7 +409,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>),
             Router(RouterId, Option<usize>),
             Storage(StorageId),
-            Port(StationId, SlotId),
+            Port(SlotBankId, SlotId),
         }
 
         let classified: Vec<StepKind> = order
@@ -426,9 +424,9 @@ impl Segment {
                 }
                 ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
                 ExecutionStep::Node(GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
-                })) => StepKind::Port(*station_id, *slot_id),
+                })) => StepKind::Port(*slot_bank_id, *slot_id),
             })
             .collect();
 
@@ -540,8 +538,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::Port(station_id, slot_id) => {
-                    steps.push(BatchStep::Port(station_id, slot_id));
+                StepKind::Port(slot_bank_id, slot_id) => {
+                    steps.push(BatchStep::Port(slot_bank_id, slot_id));
                     i += 1;
                 }
             }
@@ -592,7 +590,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>), // (id, batch_idx)
             Router(RouterId, Option<usize>),   // (id, batch_idx)
             Storage(StorageId),
-            Port(StationId, SlotId),
+            Port(SlotBankId, SlotId),
             SccBlock(usize),
         }
 
@@ -611,9 +609,9 @@ impl Segment {
                     }
                     ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
                     ExecutionStep::Node(GraphNode::Port(PortId {
-                        station: station_id,
+                        bank: slot_bank_id,
                         slot: slot_id,
-                    })) => StepKind::Port(*station_id, *slot_id),
+                    })) => StepKind::Port(*slot_bank_id, *slot_id),
                 },
                 LayerStep::SccBlock(idx) => StepKind::SccBlock(*idx),
             })
@@ -736,8 +734,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::Port(station_id, slot_id) => {
-                    steps.push(BatchStep::Port(station_id, slot_id));
+                StepKind::Port(slot_bank_id, slot_id) => {
+                    steps.push(BatchStep::Port(slot_bank_id, slot_id));
                     i += 1;
                 }
                 StepKind::SccBlock(idx) => {
@@ -826,9 +824,9 @@ impl Segment {
             }
 
             // Station slots
-            for (idx, &(station_id, slot_id)) in layer.station_slots.iter().enumerate() {
+            for (idx, &(slot_bank_id, slot_id)) in layer.ports.iter().enumerate() {
                 let step = ExecutionStep::Node(GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }));
                 if let Some(&order_idx) = step_to_order.get(&step) {
@@ -888,9 +886,9 @@ impl Segment {
                             order_to_batch[order_idx] = scc_location(step_idx);
                         }
                     }
-                    BatchStep::Port(station_id, slot_id) => {
+                    BatchStep::Port(slot_bank_id, slot_id) => {
                         let step = ExecutionStep::Node(GraphNode::Port(PortId {
-                            station: *station_id,
+                            bank: *slot_bank_id,
                             slot: *slot_id,
                         }));
                         if let Some(&order_idx) = step_to_order.get(&step) {

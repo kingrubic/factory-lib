@@ -18,14 +18,14 @@ use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
     FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, PendingBeltId,
     PendingEdgeSpec, PendingFluidTankId, PowerBufferIdRef, RouterIdRef, RouterSpec,
-    SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    SegmentMutation, SlotBankIdRef, SlotBankSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
     BeltRef, CompactEnergy, CompactFluidVolume, CompactPower, FactoryRef, FluidNodeRef, FluidRate,
     FluidTankRef, FluidVolume, ItemType, PassiveFluidSourceRef, PowerBufferRef, RouterRef,
-    SegmentId, SlotId, SlotLimitConfigId, StationRef, StorageRef,
+    SegmentId, SlotBankRef, SlotId, SlotLimitConfigId, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -39,7 +39,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// and replays these operations to apply the mutation.
 ///
 /// Entity references on wire ops are carried as `*IdRef` enums
-/// ([`FactoryIdRef`], [`StorageIdRef`], [`BeltIdRef`], [`StationIdRef`],
+/// ([`FactoryIdRef`], [`StorageIdRef`], [`BeltIdRef`], [`SlotBankIdRef`],
 /// [`RouterIdRef`]) so a single request can both add an entity and reference
 /// it in a later op (recipe set, connect, etc.) without waiting for the
 /// server to reply with a real id. Pending ids name the 0-based index into
@@ -61,7 +61,7 @@ pub enum SegmentOp {
     /// Add a new belt edge. Maps to `SegmentMutation::add_edge`.
     AddEdge { spec: PendingEdgeSpec },
     /// Add a new station. Maps to `SegmentMutation::add_station`.
-    AddStation { spec: StationSpec },
+    AddSlotBank { spec: SlotBankSpec },
     /// Remove a factory (and optionally cascade-remove connected belts).
     /// Maps to `SegmentMutation::remove_factory` / `remove_factory_only`.
     RemoveFactory {
@@ -78,12 +78,9 @@ pub enum SegmentOp {
     /// Maps to `SegmentMutation::remove_router` / `remove_router_only`.
     RemoveRouter { router: RouterIdRef, cascade: bool },
     /// Remove a station (and optionally cascade-remove connected belts across
-    /// every slot). Maps to `SegmentMutation::remove_station` /
+    /// every slot). Maps to `SegmentMutation::remove_slot_bank` /
     /// `remove_station_only`.
-    RemoveStation {
-        station: StationIdRef,
-        cascade: bool,
-    },
+    RemoveSlotBank { bank: SlotBankIdRef, cascade: bool },
     /// Remove a belt. Maps to `SegmentMutation::remove_belt`.
     RemoveBelt { belt: BeltIdRef },
     /// Set a factory's recipe. Maps to `SegmentMutation::set_factory_recipe`.
@@ -201,7 +198,7 @@ pub enum SegmentOp {
     /// slot at apply time; items incompatible with the new filter
     /// land in `CommitResult::item_loss.slots`.
     SetSlotItemType {
-        station: StationIdRef,
+        bank: SlotBankIdRef,
         slot: SlotId,
         item_type: Option<ItemType>,
     },
@@ -210,7 +207,7 @@ pub enum SegmentOp {
     /// happen when the implied filter actually changes (Disabled ↔
     /// Supply/Demand); same-shape transitions skip the walk.
     SetSlotMode {
-        station: StationIdRef,
+        bank: SlotBankIdRef,
         slot: SlotId,
         mode: SlotMode,
     },
@@ -221,7 +218,7 @@ pub enum SegmentOp {
     /// `MutationError::InvalidSlotLimitConfigId` if the id isn't
     /// registered.
     SetSlotBankLimitConfigId {
-        station: StationIdRef,
+        bank: SlotBankIdRef,
         config_id: SlotLimitConfigId,
     },
     /// Set a storage's slot-limit config id. Maps to
@@ -322,7 +319,7 @@ pub enum SegmentOp {
     /// station. Returns the new item count via
     /// `OpResult::SlotAddItems`.
     SlotAddItems {
-        station: StationIdRef,
+        bank: SlotBankIdRef,
         slot: SlotId,
         quantity: u16,
     },
@@ -332,7 +329,7 @@ pub enum SegmentOp {
     /// station. Returns the count actually removed via
     /// `OpResult::SlotRemoveItems`.
     SlotRemoveItems {
-        station: StationIdRef,
+        bank: SlotBankIdRef,
         slot: SlotId,
         quantity: u16,
     },
@@ -495,8 +492,8 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             SegmentOp::AddEdge { spec } => {
                 m.add_edge(spec.clone());
             }
-            SegmentOp::AddStation { spec } => {
-                m.add_station(spec.clone());
+            SegmentOp::AddSlotBank { spec } => {
+                m.add_slot_bank(spec.clone());
             }
             SegmentOp::RemoveFactory { factory, cascade } => {
                 if *cascade {
@@ -519,11 +516,11 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
                     m.remove_router_only(*router);
                 }
             }
-            SegmentOp::RemoveStation { station, cascade } => {
+            SegmentOp::RemoveSlotBank { bank, cascade } => {
                 if *cascade {
-                    m.remove_station(*station);
+                    m.remove_slot_bank(*bank);
                 } else {
-                    m.remove_station_only(*station);
+                    m.remove_slot_bank_only(*bank);
                 }
             }
             SegmentOp::RemoveBelt { belt } => {
@@ -623,21 +620,17 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
                 m.disconnect_fluid_output(*factory, *port);
             }
             SegmentOp::SetSlotItemType {
-                station,
+                bank,
                 slot,
                 item_type,
             } => {
-                m.set_slot_item_type(*station, *slot, *item_type);
+                m.set_slot_item_type(*bank, *slot, *item_type);
             }
-            SegmentOp::SetSlotMode {
-                station,
-                slot,
-                mode,
-            } => {
-                m.set_slot_mode(*station, *slot, *mode);
+            SegmentOp::SetSlotMode { bank, slot, mode } => {
+                m.set_slot_mode(*bank, *slot, *mode);
             }
-            SegmentOp::SetSlotBankLimitConfigId { station, config_id } => {
-                m.set_slot_bank_limit_config_id(*station, *config_id);
+            SegmentOp::SetSlotBankLimitConfigId { bank, config_id } => {
+                m.set_slot_bank_limit_config_id(*bank, *config_id);
             }
             SegmentOp::SetStorageSlotLimitConfigId { storage, config_id } => {
                 m.set_storage_slot_limit_config_id(*storage, *config_id);
@@ -691,18 +684,18 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
                 m.factory_buffer_pull(*factory, *port, *count);
             }
             SegmentOp::SlotAddItems {
-                station,
+                bank,
                 slot,
                 quantity,
             } => {
-                m.slot_add_items(*station, *slot, *quantity);
+                m.slot_add_items(*bank, *slot, *quantity);
             }
             SegmentOp::SlotRemoveItems {
-                station,
+                bank,
                 slot,
                 quantity,
             } => {
-                m.slot_remove_items(*station, *slot, *quantity);
+                m.slot_remove_items(*bank, *slot, *quantity);
             }
             SegmentOp::AddPowerBuffer {
                 capacity,
@@ -806,7 +799,7 @@ pub enum WireRefKind {
     Storage,
     Router,
     Belt,
-    Station,
+    SlotBank,
     FluidTank,
     PassiveFluidSource,
     FluidNode,
@@ -909,7 +902,7 @@ fn validate_op_at_index(
         SegmentOp::AddFactory { .. }
         | SegmentOp::AddStorage { .. }
         | SegmentOp::AddRouter { .. }
-        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddSlotBank { .. }
         | SegmentOp::AddPowerBuffer { .. } => {
             // These adds don't reference existing entities.
         }
@@ -999,19 +992,19 @@ fn validate_op_at_index(
                     })?;
             }
         }
-        SegmentOp::RemoveStation { station, .. }
-        | SegmentOp::SetSlotItemType { station, .. }
-        | SegmentOp::SetSlotMode { station, .. }
-        | SegmentOp::SetSlotBankLimitConfigId { station, .. }
-        | SegmentOp::SlotAddItems { station, .. }
-        | SegmentOp::SlotRemoveItems { station, .. } => {
-            if let StationIdRef::External { id, generation } = station {
-                let r = StationRef::new(segment_id, *id);
+        SegmentOp::RemoveSlotBank { bank, .. }
+        | SegmentOp::SetSlotItemType { bank, .. }
+        | SegmentOp::SetSlotMode { bank, .. }
+        | SegmentOp::SetSlotBankLimitConfigId { bank, .. }
+        | SegmentOp::SlotAddItems { bank, .. }
+        | SegmentOp::SlotRemoveItems { bank, .. } => {
+            if let SlotBankIdRef::External { id, generation } = bank {
+                let r = SlotBankRef::new(segment_id, *id);
                 universe
-                    .validate_station_ref(r, generation.raw())
+                    .validate_slot_bank_ref(r, generation.raw())
                     .map_err(|e| WireValidationError::StaleRef {
                         op_index,
-                        kind: WireRefKind::Station,
+                        kind: WireRefKind::SlotBank,
                         error: e.into(),
                     })?;
             }
@@ -1173,12 +1166,12 @@ fn validate_endpoint(
                     })?;
             }
             BufferedNodeRef::ExistingPort { id, generation, .. } => {
-                let r = StationRef::new(segment_id, id);
+                let r = SlotBankRef::new(segment_id, id);
                 universe
-                    .validate_station_ref(r, generation.raw())
+                    .validate_slot_bank_ref(r, generation.raw())
                     .map_err(|e| WireValidationError::StaleRef {
                         op_index,
-                        kind: WireRefKind::Station,
+                        kind: WireRefKind::SlotBank,
                         error: e.into(),
                     })?;
             }
@@ -1329,11 +1322,11 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::AddStorage { .. }
         | SegmentOp::AddRouter { .. }
         | SegmentOp::AddEdge { .. }
-        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddSlotBank { .. }
         | SegmentOp::RemoveFactory { .. }
         | SegmentOp::RemoveStorage { .. }
         | SegmentOp::RemoveRouter { .. }
-        | SegmentOp::RemoveStation { .. }
+        | SegmentOp::RemoveSlotBank { .. }
         | SegmentOp::SetFactoryRecipe { .. }
         | SegmentOp::ClearFactoryRecipe { .. }
         | SegmentOp::ResizeFactoryBuffers { .. }
@@ -1602,11 +1595,11 @@ mod cascade_remap_tests {
                 | SegmentOp::AddStorage { .. }
                 | SegmentOp::AddRouter { .. }
                 | SegmentOp::AddEdge { .. }
-                | SegmentOp::AddStation { .. }
+                | SegmentOp::AddSlotBank { .. }
                 | SegmentOp::RemoveFactory { .. }
                 | SegmentOp::RemoveStorage { .. }
                 | SegmentOp::RemoveRouter { .. }
-                | SegmentOp::RemoveStation { .. }
+                | SegmentOp::RemoveSlotBank { .. }
                 | SegmentOp::SetFactoryRecipe { .. }
                 | SegmentOp::ClearFactoryRecipe { .. }
                 | SegmentOp::ResizeFactoryBuffers { .. }

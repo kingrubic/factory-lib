@@ -5,11 +5,11 @@
 //! scheduled-mutation lifecycle: scheduling a station-slot retype installs one,
 //! cancel and apply remove it, and a cross-batch retype reference is rejected.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
-use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
-use factory_core::world::{SegmentOp, StationIdRef, Universe};
+use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
+use factory_core::world::{SegmentOp, SlotBankIdRef, Universe};
 use factory_drone::SpatialSim;
 use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{
@@ -18,8 +18,8 @@ use factory_server::{
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, ItemType, PowerNodeRef, ScheduledMutationHandle, SegmentId, SlotId,
-    StationGeneration, StationId, Ticks, WorldId,
+    DroneNetworkId, ItemType, PowerNodeRef, ScheduledMutationHandle, SegmentId, SlotBankGeneration,
+    SlotBankId, SlotId, Ticks, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -54,8 +54,8 @@ fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
     // Station ops require the spatial paired commit (the bare-commit assertion
     // forbids them on bare paths).
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
-        config: StationConfig::new(
+    batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![
                 SlotConfig::supply(ITEM_A, 100, true),
                 SlotConfig::supply(ITEM_A, 100, true),
@@ -83,7 +83,7 @@ fn server_with_supply_station() -> (DedicatedServer, WorldId, SegmentId) {
 /// An `External`-ref supplier retype `ITEM_A → ITEM_B` on slot 0.
 fn retype_op() -> SegmentOp {
     SegmentOp::SetSlotItemType {
-        station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+        bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
         slot: SlotId(0),
         item_type: Some(ITEM_B),
     }
@@ -97,8 +97,8 @@ fn supplier_slot_item_type(server: &DedicatedServer, seg: SegmentId) -> Option<I
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
-        .slot_item_type(StationId::new(0), SlotId(0))
+        .slot_banks()
+        .slot_item_type(SlotBankId::new(0), SlotId(0))
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn cross_batch_reconfig_ref_is_rejected_with_no_partial_install() {
     let cross_batch_op = SegmentOp::SetSlotItemType {
         // References a station created by another scheduled batch — cannot be
         // locked before this batch's accept.
-        station: StationIdRef::pending_in_scheduled(ScheduledMutationHandle(999), 0),
+        bank: SlotBankIdRef::pending_in_scheduled(ScheduledMutationHandle(999), 0),
         slot: SlotId(0),
         item_type: Some(ITEM_B),
     };
@@ -269,7 +269,7 @@ fn client_disconnect_removes_reconfig_lock() {
 /// conflicts with a pending reconfiguration on that slot.
 fn add_items_op(slot: u32) -> SegmentOp {
     SegmentOp::SlotAddItems {
-        station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+        bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
         slot: SlotId(slot),
         quantity: 5,
     }

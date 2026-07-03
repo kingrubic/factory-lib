@@ -19,7 +19,7 @@
 mod belt_checker;
 pub use belt_checker::*;
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
     SlotLimitConfigRegistry, Storage, StorageMode,
@@ -31,14 +31,14 @@ use factory_core::world::graph::{
 };
 use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::SpatialSim;
 use factory_drone::{FlightDirection, FlightInfo};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId, ITEM_SIZE,
     ItemType, Power, PowerBufferGeneration, PowerBufferId, PowerNetworkRef, PowerNodeRef,
-    RequestId, SegmentId, SlotId, SlotLimitConfigId, StationId, StationRef, StorageId,
+    RequestId, SegmentId, SlotBankId, SlotBankRef, SlotId, SlotLimitConfigId, StorageId,
     TransportMode, WorldId,
 };
 
@@ -107,7 +107,7 @@ pub fn back_station_with_charging_buffer(
     core: &mut Universe,
     world: WorldId,
     seg_id: SegmentId,
-    station: StationId,
+    station: SlotBankId,
     power_node: PowerNodeRef,
     capacity: u32,
 ) -> (factory_types::PowerBufferId, PowerBufferGeneration) {
@@ -202,13 +202,13 @@ pub fn build_drone_supplier_segment(
         .add_segment(core, world, segment)
         .expect("supplier segment add should succeed");
 
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     );
     let _ = power_net; // stations no longer name power networks (#191)
     let mut batch = SegmentMutationBatch::new();
-    let pending = batch.add_station(StationSpec {
+    let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
@@ -222,7 +222,7 @@ pub fn build_drone_supplier_segment(
         .commit_segment_batch_paired(core, seg_id, batch)
         .expect("supplier segment present")
         .expect("supplier station add should commit");
-    let (station, _) = cr.added_stations[0].expect("station add is infallible");
+    let (station, _) = cr.added_slot_banks[0].expect("station add is infallible");
     // #191: the old 1000-capacity station energy buffer becomes a
     // linked charging segment buffer on the scenario's power node.
     back_station_with_charging_buffer(spatial, core, world, seg_id, station, power_node, 1000);
@@ -296,12 +296,12 @@ pub fn build_drone_demander_segment_with_drones(
         .add_segment(core, world, segment)
         .expect("demander segment add should succeed");
 
-    let demander_config = StationConfig::new(
+    let demander_config = SlotBankConfig::new(
         vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
+    batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
@@ -312,7 +312,7 @@ pub fn build_drone_demander_segment_with_drones(
         .commit_segment_batch_paired(core, seg_id, batch)
         .expect("demander segment present")
         .expect("demander station add should commit");
-    let (station, _) = cr.added_stations[0].expect("station add is infallible");
+    let (station, _) = cr.added_slot_banks[0].expect("station add is infallible");
     // #191: the demander pays PULL trip energy — back it with a
     // charging buffer on the scenario network, resolved to that
     // network's (deterministically lowest) node since the builder
@@ -413,13 +413,13 @@ pub fn build_drone_push_supplier_segment(
 
     // PUSH-enabled supplier: push_enabled=true so the supplier (= owner =
     // `src`) initiates the flight on its own drones.
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     );
     let _ = power_net; // stations no longer name power networks (#191)
     let mut batch = SegmentMutationBatch::new();
-    let pending = batch.add_station(StationSpec {
+    let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
@@ -433,7 +433,7 @@ pub fn build_drone_push_supplier_segment(
         .commit_segment_batch_paired(core, seg_id, batch)
         .expect("push supplier segment present")
         .expect("push supplier station add should commit");
-    let (station, _) = cr.added_stations[0].expect("station add is infallible");
+    let (station, _) = cr.added_slot_banks[0].expect("station add is infallible");
     // #191: the PUSH owner pays trip energy — the old 10_000-capacity
     // station buffer becomes a linked charging segment buffer.
     back_station_with_charging_buffer(spatial, core, world, seg_id, station, power_node, 10_000);
@@ -475,13 +475,13 @@ pub fn build_drone_zero_drone_demander_segment(
         .add_segment(core, world, segment)
         .expect("zero-drone demander segment add should succeed");
 
-    let demander_config = StationConfig::new(
+    let demander_config = SlotBankConfig::new(
         vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
     let _ = power_net; // the station itself no longer names a power network (#191)
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
+    batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
@@ -600,8 +600,8 @@ fn setup_two_segment_pair_impl(
         .unwrap();
 
     let mut supply_batch = SegmentMutationBatch::new();
-    supply_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
+    supply_batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(supplier_drones),
@@ -613,8 +613,8 @@ fn setup_two_segment_pair_impl(
         .unwrap();
 
     let mut demand_batch = SegmentMutationBatch::new();
-    demand_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
+    demand_batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], cfg),
         coordinates: GlobalPosition::at_origin(100, 0),
         network_id: drone_net,
         local_drones: DroneModeConfig::new(0),
@@ -638,7 +638,7 @@ fn setup_two_segment_pair_impl(
         &mut universe,
         &mut spatial,
         supplier_seg_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         supplier_energy,
         supplier_energy,
     );
@@ -663,7 +663,7 @@ pub fn add_linked_power_buffer(
     universe: &mut Universe,
     spatial: &mut SpatialSim,
     seg_id: SegmentId,
-    station: StationId,
+    station: SlotBankId,
     capacity: u32,
     charge: u32,
 ) -> (PowerBufferId, PowerBufferGeneration) {
@@ -704,8 +704,8 @@ pub fn synthetic_flight(
         flight_id: FlightId(request_idx as u32),
         request_id: RequestId::from_segment(supplier_seg, request_idx as u32),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -782,7 +782,7 @@ pub fn buffer_charge(universe: &Universe, seg_id: SegmentId, buffer: PowerBuffer
 /// slot).
 pub fn slot_add_items_via_queue(
     universe: &mut Universe,
-    station: StationRef,
+    station: SlotBankRef,
     slot: SlotId,
     quantity: u16,
 ) -> Option<u16> {
@@ -804,7 +804,7 @@ pub fn slot_add_items_via_queue(
 /// `None` if the op was silently skipped.
 pub fn slot_remove_items_via_queue(
     universe: &mut Universe,
-    station: StationRef,
+    station: SlotBankRef,
     slot: SlotId,
     quantity: u16,
 ) -> Option<u16> {

@@ -19,7 +19,7 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotId, StationId, StationRef};
+use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotBankId, SlotBankRef, SlotId};
 
 use super::super::common::{
     ITEM_A, ITEM_B, add_power_network_in, build_drone_demander_segment,
@@ -121,7 +121,7 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
 
     // Re-type the supply slot A→B via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
-    batch.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+    batch.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
@@ -144,9 +144,9 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
     // prevents a parked ITEM_A update re-entering the *network* cache one
     // tick post-commit — is pinned by the queues.rs carrier-scrub unit test;
     // this per-segment assertion does not observe the network cache.)
-    let supplier_station = StationRef {
+    let supplier_station = SlotBankRef {
         segment: supplier_seg,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     slot_add_items_via_queue(&mut universe, supplier_station, SlotId(0), 100);
     tick_until_cached(&mut spatial, &mut universe, observer_seg, ITEM_B, 30);
@@ -199,7 +199,7 @@ fn station_removal_scrubs_ghost_supplier_from_per_segment_caches() {
     // Remove the supplier station (its segment survives) via the PAIRED
     // commit → `consume_structural`.
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
         .expect("supplier segment present")
@@ -314,7 +314,7 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
 
     // Flip the supply slot to Demand via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
-    batch.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Demand);
+    batch.set_slot_mode(SlotBankId::new(0), SlotId(0), SlotMode::Demand);
     // Retypes are scheduled-only — use the scheduled paired commit.
     spatial
         .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
@@ -403,10 +403,10 @@ fn mirror_world_removal_scrubs_surviving_segment_caches() {
 /// never-dropped registry entry.
 #[test]
 fn backfill_skips_station_removed_before_network() {
-    use factory_core::drone::{SlotConfig, StationConfig};
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
-    use factory_core::world::StationSpec;
+    use factory_core::world::SlotBankSpec;
     use factory_core::world::segment::Segment;
     use factory_spatial::DroneModeConfig;
     use factory_types::DroneNetworkId;
@@ -437,8 +437,8 @@ fn backfill_skips_station_removed_before_network() {
     // the station before the network exists (deferred reference).
     let net = DroneNetworkId(0);
     let mut add = SegmentMutationBatch::new();
-    add.add_station(StationSpec {
-        config: StationConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
+    add.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_A, 100, false)], cfg),
         coordinates: GlobalPosition::at_origin(7, 0),
         network_id: net,
         local_drones: DroneModeConfig::new(1),
@@ -451,7 +451,7 @@ fn backfill_skips_station_removed_before_network() {
 
     // Remove it — still before the network exists.
     let mut rm = SegmentMutationBatch::new();
-    rm.remove_station(StationId::new(0));
+    rm.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(&mut universe, seg_id, rm)
         .unwrap()
@@ -467,7 +467,7 @@ fn backfill_skips_station_removed_before_network() {
         .expect("the network was created");
     let n = net_arc.lock().expect("drone network lock");
     assert_eq!(
-        n.station_coords(StationRef::new(seg_id, StationId::new(0))),
+        n.station_coords(SlotBankRef::new(seg_id, SlotBankId::new(0))),
         None,
         "a station removed before its network is created is not backfilled",
     );

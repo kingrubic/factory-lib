@@ -16,7 +16,7 @@
 use super::super::common::{
     TEST_CFG, add_linked_power_buffer, count_items, run_segment_checked, with_segment,
 };
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     ConnectionBufferArrays, RouterArrays, SlotLimitConfig, SlotLimitConfigRegistry,
     config::StackSizeConfig,
@@ -28,11 +28,11 @@ use factory_core::utils::builders::{
 };
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, ItemType, SegmentId, SlotId, SlotLimitConfigId, StationId, StationRef,
+    DroneNetworkId, ItemType, SegmentId, SlotBankId, SlotBankRef, SlotId, SlotLimitConfigId,
 };
 
 // =========================================================================
@@ -108,12 +108,12 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 
     // Add supplier station to segment 0
     {
-        let supplier_config = StationConfig::new(
+        let supplier_config = SlotBankConfig::new(
             vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         );
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
+        batch.add_slot_bank(SlotBankSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
@@ -131,7 +131,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             &mut universe,
             &mut spatial,
             seg_0_id,
-            StationId::new(0),
+            SlotBankId::new(0),
             1000,
             1000,
         );
@@ -148,13 +148,13 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         vec![],
     );
     let demander_config =
-        StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0));
+        SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0));
     let seg_1_id = spatial
         .add_segment(&mut universe, world, segment_1)
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
+        batch.add_slot_bank(SlotBankSpec {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
@@ -171,7 +171,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             &mut universe,
             &mut spatial,
             seg_1_id,
-            StationId::new(0),
+            SlotBankId::new(0),
             1000,
             1000,
         );
@@ -194,7 +194,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     let items_to_seed = storage_items.min(30) as u16;
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(seg_0_id, StationId::new(0)),
+        SlotBankRef::new(seg_0_id, SlotBankId::new(0)),
         SlotId(0),
         items_to_seed,
     );
@@ -212,7 +212,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
@@ -569,12 +569,12 @@ fn battery_and_drone_station_share_power_network() {
     // linked as the station's `power_source` — it still competes with
     // the factory and the world battery for the network's energy).
     {
-        let station_config = StationConfig::new(
+        let station_config = SlotBankConfig::new(
             vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         );
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
+        batch.add_slot_bank(SlotBankSpec {
             config: station_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
@@ -606,7 +606,7 @@ fn battery_and_drone_station_share_power_network() {
             .apply_station_power_source_change(
                 &universe,
                 segment_id,
-                StationId::new(0),
+                SlotBankId::new(0),
                 Some((buffer, generation)),
             )
             .unwrap();
@@ -1628,8 +1628,8 @@ fn three_segment_drone_relay_chain() {
     // Add supplier station to seg0 (drone network 0)
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
@@ -1647,7 +1647,7 @@ fn three_segment_drone_relay_chain() {
             &mut universe,
             &mut spatial,
             seg0_id,
-            StationId::new(0),
+            SlotBankId::new(0),
             2000,
             2000,
         );
@@ -1668,16 +1668,19 @@ fn three_segment_drone_relay_chain() {
     {
         let mut batch = SegmentMutationBatch::new();
         // Demander on drone network 0
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0)),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_A, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::new(5),
             global_drones: DroneModeConfig::default(),
         });
         // Supplier on drone network 1
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             ),
@@ -1696,7 +1699,7 @@ fn three_segment_drone_relay_chain() {
             &mut universe,
             &mut spatial,
             seg1_id,
-            StationId::new(0),
+            SlotBankId::new(0),
             2000,
             2000,
         );
@@ -1704,7 +1707,7 @@ fn three_segment_drone_relay_chain() {
             &mut universe,
             &mut spatial,
             seg1_id,
-            StationId::new(1),
+            SlotBankId::new(1),
             2000,
             2000,
         );
@@ -1724,8 +1727,11 @@ fn three_segment_drone_relay_chain() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0)),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_A, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: GlobalPosition::at_origin(60, 0),
             network_id: DroneNetworkId(1),
             local_drones: DroneModeConfig::new(5),
@@ -1740,7 +1746,7 @@ fn three_segment_drone_relay_chain() {
             &mut universe,
             &mut spatial,
             seg2_id,
-            StationId::new(0),
+            SlotBankId::new(0),
             2000,
             2000,
         );
@@ -1760,7 +1766,7 @@ fn three_segment_drone_relay_chain() {
     let seed_count = produced.min(50) as u16;
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(seg0_id, StationId::new(0)),
+        SlotBankRef::new(seg0_id, SlotBankId::new(0)),
         SlotId(0),
         seed_count,
     );
@@ -1779,7 +1785,7 @@ fn three_segment_drone_relay_chain() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
@@ -1792,13 +1798,13 @@ fn three_segment_drone_relay_chain() {
     let relay_count = seg1_demander_items.min(30);
     super::super::common::slot_remove_items_via_queue(
         &mut universe,
-        StationRef::new(seg1_id, StationId::new(0)),
+        SlotBankRef::new(seg1_id, SlotBankId::new(0)),
         SlotId(0),
         relay_count,
     );
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(seg1_id, StationId::new(1)),
+        SlotBankRef::new(seg1_id, SlotBankId::new(1)),
         SlotId(0),
         relay_count,
     );
@@ -1815,7 +1821,7 @@ fn three_segment_drone_relay_chain() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
@@ -1886,8 +1892,8 @@ fn router_splits_items_to_drone_supplier_station() {
     // no flights are ever scheduled).
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_A, 200, true)],
                 SlotLimitConfigId(0),
             ),
@@ -1937,7 +1943,7 @@ fn router_splits_items_to_drone_supplier_station() {
 
     // The station should exist alongside the router outputs
     let station_exists = with_segment(&universe, segment_id, |seg| {
-        !seg.port_state().station_arrays().is_empty()
+        !seg.port_state().slot_banks().is_empty()
     });
     assert!(station_exists, "Station should exist in segment");
 }

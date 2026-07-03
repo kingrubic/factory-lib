@@ -1,7 +1,7 @@
 //! Segment-local port state.
 //!
 //! * [`SegmentPortState`] — the belt-coupled **core port endpoint**:
-//!   `station_arrays` (`StationSlots` inventory/transfer, drone-count
+//!   `station_arrays` (`SlotBank` inventory/transfer, drone-count
 //!   reservoirs, `StationConfig`, power-consumer ids, the port's own
 //!   sleep/wake + tombstone bookkeeping) and the generic per-segment
 //!   `effect_apply_queue`. Lives in `factory-core` as
@@ -17,12 +17,12 @@
 
 use std::collections::BTreeMap;
 
-use factory_types::{PortId, SegmentId, SlotId, StationId, Ticks};
+use factory_types::{PortId, SegmentId, SlotBankId, SlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use super::config::StationConfig;
+use super::config::SlotBankConfig;
 use super::effect::{CoreCorrelationId, CorePort, EffectKind, EnqueuedEffect, PortObservable};
-use super::station::SegmentStationArrays;
+use super::station::SlotBankArrays;
 
 /// Information about a demand slot that needs items.
 ///
@@ -60,7 +60,7 @@ pub struct SegmentPortState {
     /// (`apply_scheduler_event` / `generate_demand_requests` / …) + the
     /// `SpatialSim` cancel-lane access this field directly cross-crate
     /// (disjoint-field borrows).
-    pub station_arrays: SegmentStationArrays,
+    pub slot_banks: SlotBankArrays,
     /// Per-segment generic effect-apply queue.
     ///
     /// Keyed by the absolute tick at which the queued effect should
@@ -124,8 +124,7 @@ impl PartialEq for SegmentPortState {
         // orchestrator. Snapshot round-trip equality must not depend
         // on its value (rkyv `Skip` deserializes it to 0 regardless
         // of the source's runtime value).
-        self.station_arrays == other.station_arrays
-            && self.effect_apply_queue == other.effect_apply_queue
+        self.slot_banks == other.slot_banks && self.effect_apply_queue == other.effect_apply_queue
     }
 }
 
@@ -133,7 +132,7 @@ impl SegmentPortState {
     /// Creates a new empty port state.
     pub fn new() -> Self {
         Self {
-            station_arrays: SegmentStationArrays::new(),
+            slot_banks: SlotBankArrays::new(),
             effect_apply_queue: BTreeMap::new(),
             #[cfg(debug_assertions)]
             effect_drain_count: 0,
@@ -144,12 +143,12 @@ impl SegmentPortState {
     // Accessors
     // =========================================================================
 
-    pub fn station_arrays(&self) -> &SegmentStationArrays {
-        &self.station_arrays
+    pub fn slot_banks(&self) -> &SlotBankArrays {
+        &self.slot_banks
     }
 
-    pub fn station_arrays_mut(&mut self) -> &mut SegmentStationArrays {
-        &mut self.station_arrays
+    pub fn slot_banks_mut(&mut self) -> &mut SlotBankArrays {
+        &mut self.slot_banks
     }
 
     // =========================================================================
@@ -352,10 +351,10 @@ impl SegmentPortState {
     /// hold two same-`correlation` deposits — the original at the now-removed
     /// demander and the redirect at the supplier — and the drop must read the
     /// one targeting the removed station.
-    pub fn peek_deposit_to_station(
+    pub fn peek_deposit_to_slot_bank(
         &self,
         correlation: CoreCorrelationId,
-        station: StationId,
+        bank: SlotBankId,
     ) -> Option<(factory_types::ItemType, u16)> {
         self.effect_apply_queue
             .values()
@@ -363,9 +362,7 @@ impl SegmentPortState {
             .find_map(|ee| match ee.effect {
                 super::effect::CoreEffect::PortDeposit {
                     port, item, qty, ..
-                } if ee.correlation == correlation && port.port.station == station => {
-                    Some((item, qty))
-                }
+                } if ee.correlation == correlation && port.port.bank == bank => Some((item, qty)),
                 _ => None,
             })
     }
@@ -378,7 +375,7 @@ impl SegmentPortState {
     /// this on the far demander segment for case A (OwnerKilledOutbound PUSH),
     /// where the doomed delivery deposit targets the *alive* demander (whose
     /// station id the cancel-lane does not carry) — so it cannot filter by
-    /// station like [`Self::peek_deposit_to_station`]. A flight has one
+    /// station like [`Self::peek_deposit_to_slot_bank`]. A flight has one
     /// delivery deposit per demander segment, so "first by correlation" is
     /// unambiguous there.
     pub fn peek_deposit_qty(
@@ -408,8 +405,8 @@ impl SegmentPortState {
     // `factory_drone::segment_spatial_state::generate_demand_requests`
     // calls this cross-crate.
     pub fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
-        self.station_arrays
-            .slot_reserve_incoming(port.port.station, port.port.slot, qty)
+        self.slot_banks
+            .slot_reserve_incoming(port.port.bank, port.port.slot, qty)
     }
 
     /// Snapshots the **pure-core**
@@ -430,8 +427,8 @@ impl SegmentPortState {
     ///
     /// The transition bits (`became_non_full`, `became_non_empty`) are
     /// read **non-destructively** via
-    /// [`crate::drone::station::StationSlots::became_non_full_at`] /
-    /// [`crate::drone::station::StationSlots::became_non_empty_at`] —
+    /// [`crate::drone::station::SlotBank::became_non_full_at`] /
+    /// [`crate::drone::station::SlotBank::became_non_empty_at`] —
     /// the intra-core belt-wake path still owns the destructive
     /// `check_and_clear_transitions` consume contract. The caller
     /// (`wake_slot_neighbors` post-consume) overrides these
@@ -442,25 +439,25 @@ impl SegmentPortState {
     pub fn snapshot_port_observable(
         &self,
         segment: SegmentId,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
     ) -> PortObservable {
         let port = CorePort {
             segment,
             port: PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             },
         };
         let available = self
-            .station_arrays
-            .slot_available_to_supply(station_id, slot_id)
+            .slot_banks
+            .slot_available_to_supply(slot_bank_id, slot_id)
             .unwrap_or(0);
 
-        let Some(config) = self.station_arrays.config(station_id) else {
+        let Some(config) = self.slot_banks.config(slot_bank_id) else {
             return PortObservable {
                 port,
-                station_present: false,
+                bank_present: false,
                 available: 0,
                 push_enabled: false,
                 became_non_full: false,
@@ -474,8 +471,8 @@ impl SegmentPortState {
             .is_some_and(|s| s.is_push_enabled());
 
         let (became_non_empty, became_non_full) = self
-            .station_arrays
-            .station_slots(station_id)
+            .slot_banks
+            .slot_bank(slot_bank_id)
             .map(|slots| {
                 let sl = slot_id.0 as usize;
                 (slots.became_non_empty_at(sl), slots.became_non_full_at(sl))
@@ -484,7 +481,7 @@ impl SegmentPortState {
 
         PortObservable {
             port,
-            station_present: true,
+            bank_present: true,
             available,
             push_enabled,
             became_non_full,
@@ -499,11 +496,11 @@ impl SegmentPortState {
     /// Adds a station to this port state and returns its local ID.
     ///
     /// The caller (Segment) is responsible for constructing the StationRef.
-    pub fn add_station(&mut self, segment: SegmentId, config: StationConfig) -> StationId {
+    pub fn add_slot_bank(&mut self, segment: SegmentId, config: SlotBankConfig) -> SlotBankId {
         // `coordinates` / `network_id` do not ride the
         // core station SoA — they are mirrored into the spatial-owned
         // `SegmentStationSpatialIndex` by `SpatialSim::commit_segment_batch_paired`.
-        self.station_arrays.add(segment, config)
+        self.slot_banks.add(segment, config)
     }
 
     /// Collects demand slot information including min_batch and max_batch for each slot.
@@ -512,9 +509,9 @@ impl SegmentPortState {
     // calls this cross-crate.
     pub fn collect_demand_slots_with_min_batch(
         &self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
     ) -> Vec<DemandSlotInfo> {
-        let Some(config) = self.station_arrays.config(station_id) else {
+        let Some(config) = self.slot_banks.config(slot_bank_id) else {
             return Vec::new();
         };
 
@@ -530,8 +527,8 @@ impl SegmentPortState {
 
             let slot_id = SlotId(slot_idx as u32);
             if let Some(available) = self
-                .station_arrays
-                .slot_available_to_receive(station_id, slot_id, slot_config.capacity)
+                .slot_banks
+                .slot_available_to_receive(slot_bank_id, slot_id, slot_config.capacity)
                 .filter(|&n| n > 0)
             {
                 slots.push(DemandSlotInfo {

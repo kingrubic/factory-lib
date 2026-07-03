@@ -25,21 +25,21 @@
 //!   demand-gen.
 
 use factory_core::drone::effect::{CoreEffect, CorePort};
-use factory_core::drone::{EnqueuedEffect, SlotConfig, StationConfig};
+use factory_core::drone::{EnqueuedEffect, SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, SlotBankSpec,
 };
 use factory_drone::FlightDisposition;
 use factory_drone::SpatialSim;
 use factory_drone::{CancelFlightRef, CancelOp, FlightDirection};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotId, SlotLimitConfigId,
-    StationGeneration, StationId, StationRef, StorageId, StorageRef, TICK_NEVER, TransportMode,
+    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotBankGeneration, SlotBankId,
+    SlotBankRef, SlotId, SlotLimitConfigId, StorageId, StorageRef, TICK_NEVER, TransportMode,
 };
 
 use super::super::common::{
@@ -58,7 +58,7 @@ fn slot_items(universe: &Universe, segment_id: SegmentId, station_idx: u16) -> u
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(station_idx as usize, 0)
         .unwrap_or(0)
 }
@@ -70,8 +70,8 @@ fn slot_reserved_outgoing(universe: &Universe, segment_id: SegmentId, station_id
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
-        .station_slots(StationId::new(station_idx))
+        .slot_banks()
+        .slot_bank(SlotBankId::new(station_idx))
         .and_then(|s| s.reserved_outgoing(0))
         .unwrap_or(0)
 }
@@ -80,14 +80,14 @@ fn live_generation(
     universe: &Universe,
     segment_id: SegmentId,
     station_idx: u16,
-) -> StationGeneration {
+) -> SlotBankGeneration {
     universe
         .segment(segment_id)
         .unwrap()
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(station_idx as usize)
         .expect("station is live")
 }
@@ -99,7 +99,7 @@ fn available_drones(spatial: &SpatialSim, segment_id: SegmentId, station_idx: u1
         .lock()
         .unwrap()
         .station_index()
-        .available_drones_for_mode(StationId::new(station_idx), TransportMode::Local)
+        .available_drones_for_mode(SlotBankId::new(station_idx), TransportMode::Local)
 }
 
 fn station_is_awake(spatial: &SpatialSim, segment_id: SegmentId, station_idx: u16) -> bool {
@@ -109,7 +109,7 @@ fn station_is_awake(spatial: &SpatialSim, segment_id: SegmentId, station_idx: u1
         .lock()
         .unwrap()
         .station_index()
-        .is_awake(StationId::new(station_idx))
+        .is_awake(SlotBankId::new(station_idx))
 }
 
 fn station_wake_at_tick(spatial: &SpatialSim, segment_id: SegmentId, station_idx: u16) -> u32 {
@@ -119,13 +119,13 @@ fn station_wake_at_tick(spatial: &SpatialSim, segment_id: SegmentId, station_idx
         .lock()
         .unwrap()
         .station_index()
-        .wake_at_tick(StationId::new(station_idx))
+        .wake_at_tick(SlotBankId::new(station_idx))
 }
 
 fn deposit_effect(
     segment: SegmentId,
     station_idx: u16,
-    generation: StationGeneration,
+    generation: SlotBankGeneration,
     qty: u16,
     request_idx: u32,
 ) -> EnqueuedEffect {
@@ -135,11 +135,11 @@ fn deposit_effect(
             port: CorePort {
                 segment,
                 port: PortId {
-                    station: StationId::new(station_idx),
+                    bank: SlotBankId::new(station_idx),
                     slot: SlotId(0),
                 },
             },
-            station_generation: generation,
+            bank_generation: generation,
             item: ITEM_A,
             qty,
         },
@@ -149,7 +149,7 @@ fn deposit_effect(
 fn withdraw_effect(
     segment: SegmentId,
     station_idx: u16,
-    generation: StationGeneration,
+    generation: SlotBankGeneration,
     qty: u16,
     request_idx: u32,
 ) -> EnqueuedEffect {
@@ -159,11 +159,11 @@ fn withdraw_effect(
             port: CorePort {
                 segment,
                 port: PortId {
-                    station: StationId::new(station_idx),
+                    bank: SlotBankId::new(station_idx),
                     slot: SlotId(0),
                 },
             },
-            station_generation: generation,
+            bank_generation: generation,
             item: ITEM_A,
             qty,
         },
@@ -194,8 +194,11 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 100)], SlotLimitConfigId(0)),
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_A, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::new(0),
@@ -269,14 +272,14 @@ fn aba_skipped_withdraw_records_no_applied_entry() {
         setup_two_segment_pair(2000, 2);
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
 
     let tick = universe.current_tick();
     let live_gen = live_generation(&universe, supplier_seg, 0);
-    let stale_gen = StationGeneration::from_raw(live_gen.raw().wrapping_add(1));
+    let stale_gen = SlotBankGeneration::from_raw(live_gen.raw().wrapping_add(1));
 
     let seg_arc = universe.segment(supplier_seg).unwrap();
     let mut seg = seg_arc.lock().unwrap();
@@ -297,7 +300,7 @@ fn aba_skipped_withdraw_records_no_applied_entry() {
         "exactly the gen-valid withdraw records a (station, generation) entry; the \
          ABA-stale one is silently skipped"
     );
-    assert_eq!(applied[0].0, StationId::new(0));
+    assert_eq!(applied[0].0, SlotBankId::new(0));
     assert_eq!(
         applied[0].1, live_gen,
         "the recorded stamp is the generation the apply arm validated"
@@ -306,7 +309,7 @@ fn aba_skipped_withdraw_records_no_applied_entry() {
     // below; the thinned log no longer carries a captured observable.
     let items = seg
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
     assert_eq!(items, 45, "only the gen-valid withdraw (qty 5) applied");
@@ -347,7 +350,7 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
         setup_two_segment_pair(2000, 4);
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         100,
     );
@@ -393,7 +396,7 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
         flight: Some(CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: FlightDirection::Push,
         }),
@@ -471,7 +474,7 @@ fn same_tick_converted_requeue_applies_this_tick() {
         setup_two_segment_pair(2000, 2);
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         50,
     );
@@ -505,7 +508,7 @@ fn same_tick_converted_requeue_applies_this_tick() {
         flight: Some(CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: FlightDirection::Push,
         }),
@@ -561,8 +564,8 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
                 SlotLimitConfigId(0),
             ),
@@ -578,7 +581,7 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
     }
     slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(segment_id, StationId::new(0)),
+        SlotBankRef::new(segment_id, SlotBankId::new(0)),
         SlotId(0),
         60,
     );

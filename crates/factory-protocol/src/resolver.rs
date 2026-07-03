@@ -27,12 +27,12 @@ use factory_core::world::mutation::{BeltEndpointRef, BufferedNodeRef, Connection
 use factory_core::world::wire_ops::WireRefKind;
 use factory_core::world::{
     BeltIdRef, FactoryIdRef, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef,
-    PendingEdgeSpec, PowerBufferIdRef, RouterIdRef, SegmentOp, StationIdRef, StorageIdRef,
+    PendingEdgeSpec, PowerBufferIdRef, RouterIdRef, SegmentOp, SlotBankIdRef, StorageIdRef,
 };
 use factory_types::{
     BeltGeneration, BeltId, FactoryGeneration, FactoryId, FluidNodeGeneration, FluidNodeId,
     PassiveFluidSourceGeneration, PassiveFluidSourceId, PowerBufferGeneration, PowerBufferId,
-    RouterGeneration, RouterId, ScheduledMutationHandle, SegmentId, StationGeneration, StationId,
+    RouterGeneration, RouterId, ScheduledMutationHandle, SegmentId, SlotBankGeneration, SlotBankId,
     StorageGeneration, StorageId,
 };
 
@@ -142,8 +142,8 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             out.push(*handle);
         }
     }
-    fn push_station(r: &StationIdRef, out: &mut Vec<ScheduledMutationHandle>) {
-        if let StationIdRef::PendingInScheduled { handle, .. } = r {
+    fn push_slot_bank(r: &SlotBankIdRef, out: &mut Vec<ScheduledMutationHandle>) {
+        if let SlotBankIdRef::PendingInScheduled { handle, .. } = r {
             out.push(*handle);
         }
     }
@@ -190,7 +190,7 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             SegmentOp::AddFactory { .. }
             | SegmentOp::AddStorage { .. }
             | SegmentOp::AddRouter { .. }
-            | SegmentOp::AddStation { .. }
+            | SegmentOp::AddSlotBank { .. }
             | SegmentOp::AddFluidNode
             | SegmentOp::AddPassiveFluidSource { .. }
             | SegmentOp::AddPowerBuffer { .. } => {}
@@ -215,12 +215,12 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             | SegmentOp::StorageSplitStack { storage, .. }
             | SegmentOp::StoragePushStacks { storage, .. } => push_storage(storage, out),
             SegmentOp::RemoveRouter { router, .. } => push_router(router, out),
-            SegmentOp::RemoveStation { station, .. }
-            | SegmentOp::SetSlotItemType { station, .. }
-            | SegmentOp::SetSlotMode { station, .. }
-            | SegmentOp::SetSlotBankLimitConfigId { station, .. }
-            | SegmentOp::SlotAddItems { station, .. }
-            | SegmentOp::SlotRemoveItems { station, .. } => push_station(station, out),
+            SegmentOp::RemoveSlotBank { bank, .. }
+            | SegmentOp::SetSlotItemType { bank, .. }
+            | SegmentOp::SetSlotMode { bank, .. }
+            | SegmentOp::SetSlotBankLimitConfigId { bank, .. }
+            | SegmentOp::SlotAddItems { bank, .. }
+            | SegmentOp::SlotRemoveItems { bank, .. } => push_slot_bank(bank, out),
             SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
                 push_belt(belt, out)
             }
@@ -268,8 +268,8 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
     fn is_cb_belt(r: &BeltIdRef) -> bool {
         matches!(r, BeltIdRef::PendingInScheduled { .. })
     }
-    fn is_cb_station(r: &StationIdRef) -> bool {
-        matches!(r, StationIdRef::PendingInScheduled { .. })
+    fn is_cb_slot_bank(r: &SlotBankIdRef) -> bool {
+        matches!(r, SlotBankIdRef::PendingInScheduled { .. })
     }
     fn is_cb_fluid_node(r: &FluidNodeIdRef) -> bool {
         matches!(r, FluidNodeIdRef::PendingInScheduled { .. })
@@ -305,7 +305,7 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         SegmentOp::AddFactory { .. }
         | SegmentOp::AddStorage { .. }
         | SegmentOp::AddRouter { .. }
-        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddSlotBank { .. }
         | SegmentOp::AddFluidNode
         | SegmentOp::AddPassiveFluidSource { .. }
         | SegmentOp::AddPowerBuffer { .. } => false,
@@ -331,12 +331,12 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         | SegmentOp::StorageSplitStack { storage, .. }
         | SegmentOp::StoragePushStacks { storage, .. } => is_cb_storage(storage),
         SegmentOp::RemoveRouter { router, .. } => is_cb_router(router),
-        SegmentOp::RemoveStation { station, .. }
-        | SegmentOp::SetSlotItemType { station, .. }
-        | SegmentOp::SetSlotMode { station, .. }
-        | SegmentOp::SetSlotBankLimitConfigId { station, .. }
-        | SegmentOp::SlotAddItems { station, .. }
-        | SegmentOp::SlotRemoveItems { station, .. } => is_cb_station(station),
+        SegmentOp::RemoveSlotBank { bank, .. }
+        | SegmentOp::SetSlotItemType { bank, .. }
+        | SegmentOp::SetSlotMode { bank, .. }
+        | SegmentOp::SetSlotBankLimitConfigId { bank, .. }
+        | SegmentOp::SlotAddItems { bank, .. }
+        | SegmentOp::SlotRemoveItems { bank, .. } => is_cb_slot_bank(bank),
         SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             is_cb_belt(belt)
         }
@@ -497,7 +497,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         SegmentOp::AddFactory { .. }
         | SegmentOp::AddStorage { .. }
         | SegmentOp::AddRouter { .. }
-        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddSlotBank { .. }
         | SegmentOp::AddFluidNode
         | SegmentOp::AddPassiveFluidSource { .. }
         | SegmentOp::AddPowerBuffer { .. } => {
@@ -602,33 +602,33 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 RouterIdRef
             );
         }
-        SegmentOp::RemoveStation { station, .. } => {
+        SegmentOp::RemoveSlotBank { bank, .. } => {
             reject_remove_ref!(
-                station,
-                WireRefKind::Station,
+                bank,
+                WireRefKind::SlotBank,
                 op_idx,
                 failures,
                 failed,
-                StationIdRef
+                SlotBankIdRef
             );
         }
-        SegmentOp::SetSlotItemType { station, .. }
-        | SegmentOp::SetSlotMode { station, .. }
-        | SegmentOp::SetSlotBankLimitConfigId { station, .. }
-        | SegmentOp::SlotAddItems { station, .. }
-        | SegmentOp::SlotRemoveItems { station, .. } => {
+        SegmentOp::SetSlotItemType { bank, .. }
+        | SegmentOp::SetSlotMode { bank, .. }
+        | SegmentOp::SetSlotBankLimitConfigId { bank, .. }
+        | SegmentOp::SlotAddItems { bank, .. }
+        | SegmentOp::SlotRemoveItems { bank, .. } => {
             rewrite_ref!(
-                station,
-                WireRefKind::Station,
+                bank,
+                WireRefKind::SlotBank,
                 op_idx,
                 handle_index,
                 request_segment,
                 failures,
                 failed,
-                StationIdRef,
-                StationId,
-                StationGeneration,
-                |m: &SegmentIdMappings| m.stations.as_slice()
+                SlotBankIdRef,
+                SlotBankId,
+                SlotBankGeneration,
+                |m: &SegmentIdMappings| m.slot_banks.as_slice()
             );
         }
         SegmentOp::RemoveBelt { belt } => {
@@ -963,19 +963,19 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
             op_index,
             slot,
         } => {
-            match resolve_by_handle::<StationId, _>(
+            match resolve_by_handle::<SlotBankId, _>(
                 handle_index,
                 request_segment,
                 handle,
                 op_index,
-                WireRefKind::Station,
-                |m: &SegmentIdMappings| m.stations.as_slice(),
+                WireRefKind::SlotBank,
+                |m: &SegmentIdMappings| m.slot_banks.as_slice(),
             ) {
                 Ok((id, generation)) => {
                     *node = BufferedNodeRef::ExistingPort {
                         id,
                         slot,
-                        generation: StationGeneration::from_raw(generation),
+                        generation: SlotBankGeneration::from_raw(generation),
                     };
                 }
                 Err(kind) => {
@@ -1355,13 +1355,13 @@ mod tests {
     /// deliberately rich to make any regression visible.
     fn populated_mappings() -> SegmentIdMappings {
         use factory_types::{
-            BeltId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, StationId, StorageId,
+            BeltId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, SlotBankId, StorageId,
         };
         SegmentIdMappings {
             factories: vec![(0, FactoryId(1), 1)],
             storages: vec![(0, StorageId(1), 1)],
             routers: vec![(0, RouterId(1), 1)],
-            stations: vec![(0, StationId(1), 1)],
+            slot_banks: vec![(0, SlotBankId(1), 1)],
             belts: vec![(0, BeltId(1), 1)],
             fluid_nodes: vec![(0, FluidNodeId(1), 1)],
             fluid_tanks: vec![(0, FluidTankId(1), 1)],
@@ -1390,7 +1390,7 @@ mod tests {
     fn remove_ops_pending(handle: ScheduledMutationHandle) -> Vec<(SegmentOp, WireRefKind)> {
         use factory_core::world::{
             BeltIdRef, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, RouterIdRef,
-            StationIdRef, StorageIdRef,
+            SlotBankIdRef, StorageIdRef,
         };
         let pis_factory = FactoryIdRef::PendingInScheduled {
             handle,
@@ -1404,7 +1404,7 @@ mod tests {
             handle,
             op_index: 0,
         };
-        let pis_station = StationIdRef::PendingInScheduled {
+        let pis_station = SlotBankIdRef::PendingInScheduled {
             handle,
             op_index: 0,
         };
@@ -1447,11 +1447,11 @@ mod tests {
                 WireRefKind::Router,
             ),
             (
-                SegmentOp::RemoveStation {
-                    station: pis_station,
+                SegmentOp::RemoveSlotBank {
+                    bank: pis_station,
                     cascade: false,
                 },
-                WireRefKind::Station,
+                WireRefKind::SlotBank,
             ),
             (SegmentOp::RemoveBelt { belt: pis_belt }, WireRefKind::Belt),
             (
@@ -1519,8 +1519,8 @@ mod tests {
                     } | SegmentOp::RemoveRouter {
                         router: factory_core::world::RouterIdRef::PendingInScheduled { .. },
                         ..
-                    } | SegmentOp::RemoveStation {
-                        station: factory_core::world::StationIdRef::PendingInScheduled { .. },
+                    } | SegmentOp::RemoveSlotBank {
+                        bank: factory_core::world::SlotBankIdRef::PendingInScheduled { .. },
                         ..
                     } | SegmentOp::RemoveBelt {
                         belt: factory_core::world::BeltIdRef::PendingInScheduled { .. },
@@ -1575,14 +1575,14 @@ mod tests {
     /// rejection test above to ensure External + cascade still works.
     #[test]
     fn remove_station_with_external_ref_passes_through() {
-        use factory_core::world::StationIdRef;
-        use factory_types::{StationGeneration, StationId};
+        use factory_core::world::SlotBankIdRef;
+        use factory_types::{SlotBankGeneration, SlotBankId};
         let segment_id = SegmentId::new(1, 0);
         let mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
-        let mut ops = vec![SegmentOp::RemoveStation {
-            station: StationIdRef::External {
-                id: StationId(7),
-                generation: StationGeneration::from_raw(2),
+        let mut ops = vec![SegmentOp::RemoveSlotBank {
+            bank: SlotBankIdRef::External {
+                id: SlotBankId(7),
+                generation: SlotBankGeneration::from_raw(2),
             },
             cascade: true,
         }];
@@ -1592,15 +1592,15 @@ mod tests {
             "Remove* with External should pass through, got {failures:?}",
         );
         match &ops[0] {
-            SegmentOp::RemoveStation {
-                station: StationIdRef::External { id, generation },
+            SegmentOp::RemoveSlotBank {
+                bank: SlotBankIdRef::External { id, generation },
                 cascade,
             } => {
-                assert_eq!(*id, StationId(7));
+                assert_eq!(*id, SlotBankId(7));
                 assert_eq!(generation.raw(), 2);
                 assert!(*cascade);
             }
-            other => panic!("expected RemoveStation(External) unchanged, got {other:?}"),
+            other => panic!("expected RemoveSlotBank(External) unchanged, got {other:?}"),
         }
     }
 }

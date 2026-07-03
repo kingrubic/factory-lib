@@ -27,8 +27,8 @@ use factory_drone::{DemandExpired, FlightDirection, FlightDisposition, FlightInf
 use factory_drone::{FlightStatus, SpatialSim};
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
-    StationId, StationRef, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotBankId, SlotBankRef, SlotId, TransportMode,
 };
 
 fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) -> FlightInfo {
@@ -36,13 +36,13 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         flight_id,
         request_id: RequestId::from_segment(dst_seg, flight_id.0),
         network_id: DroneNetworkId(0),
-        src: StationRef {
+        src: SlotBankRef {
             segment: src_seg,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
-        dst: StationRef {
+        dst: SlotBankRef {
             segment: dst_seg,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
@@ -440,13 +440,13 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
     let cost_config = TransportCostConfig::default_config();
 
     // Owner == demander (PULL: demander dispatches its own drone).
-    let supplier = StationRef {
+    let supplier = SlotBankRef {
         segment: SegmentId::new(1, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
-    let demander = StationRef {
+    let demander = SlotBankRef {
         segment: SegmentId::new(2, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
 
     // Construction-static coords live in the per-network registry, not on the
@@ -531,17 +531,17 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
     let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
     let cost_config = TransportCostConfig::default_config();
 
-    let supplier = StationRef {
+    let supplier = SlotBankRef {
         segment: SegmentId::new(0, 0),
-        local: StationId::new(1),
+        local: SlotBankId::new(1),
     };
-    let demander1 = StationRef {
+    let demander1 = SlotBankRef {
         segment: SegmentId::new(1, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
-    let demander2 = StationRef {
+    let demander2 = SlotBankRef {
         segment: SegmentId::new(2, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let item_type: ItemType = 42;
 
@@ -611,17 +611,17 @@ fn demander_reservation_blocks_pull_over_scheduling() {
     let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
     let cost_config = TransportCostConfig::default_config();
 
-    let supplier_a = StationRef {
+    let supplier_a = SlotBankRef {
         segment: SegmentId::new(1, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
-    let supplier_b = StationRef {
+    let supplier_b = SlotBankRef {
         segment: SegmentId::new(2, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
-    let demander = StationRef {
+    let demander = SlotBankRef {
         segment: SegmentId::new(0, 0),
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let item: ItemType = 42;
 

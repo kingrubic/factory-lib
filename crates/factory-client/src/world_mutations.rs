@@ -554,12 +554,12 @@ impl<'a> WorldMutator<'a> {
             }
         }
         fn resolve_station_id(
-            station: &factory_core::world::StationIdRef,
-        ) -> Option<factory_types::StationId> {
+            station: &factory_core::world::SlotBankIdRef,
+        ) -> Option<factory_types::SlotBankId> {
             match station {
-                factory_core::world::StationIdRef::External { id, .. } => Some(*id),
-                factory_core::world::StationIdRef::Pending(_)
-                | factory_core::world::StationIdRef::PendingInScheduled { .. } => None,
+                factory_core::world::SlotBankIdRef::External { id, .. } => Some(*id),
+                factory_core::world::SlotBankIdRef::Pending(_)
+                | factory_core::world::SlotBankIdRef::PendingInScheduled { .. } => None,
             }
         }
         // Build a `PendingOp` from a (predicted, op_inputs, domain) triple.
@@ -806,7 +806,7 @@ impl<'a> WorldMutator<'a> {
                 ))
             }
             SegmentOp::SlotAddItems {
-                station,
+                bank: station,
                 slot,
                 quantity,
             } => {
@@ -834,7 +834,7 @@ impl<'a> WorldMutator<'a> {
                 ))
             }
             SegmentOp::SlotRemoveItems {
-                station,
+                bank: station,
                 slot,
                 quantity,
             } => {
@@ -961,7 +961,7 @@ impl<'a> WorldMutator<'a> {
             // read-side fold projects the new slot config and reconcile
             // snaps back on per-op apply failure. Gated on observation.
             SegmentOp::SetSlotItemType {
-                station,
+                bank: station,
                 slot,
                 item_type,
             } => {
@@ -978,7 +978,7 @@ impl<'a> WorldMutator<'a> {
                 ))
             }
             SegmentOp::SetSlotMode {
-                station,
+                bank: station,
                 slot,
                 mode,
             } => {
@@ -994,7 +994,10 @@ impl<'a> WorldMutator<'a> {
                     domain,
                 ))
             }
-            SegmentOp::SetSlotBankLimitConfigId { station, config_id } => {
+            SegmentOp::SetSlotBankLimitConfigId {
+                bank: station,
+                config_id,
+            } => {
                 let station_id = resolve_station_id(station)?;
                 self.cache_view.observed_station(segment, station_id)?;
                 let domain = DomainKey::Station(station_id);

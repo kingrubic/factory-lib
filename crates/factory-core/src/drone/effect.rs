@@ -49,7 +49,7 @@
 
 use factory_types::{
     CompactEnergy, ItemType, PortId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotId, StationGeneration, StationId,
+    SlotBankGeneration, SlotBankId, SlotId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -117,11 +117,11 @@ pub struct CorePort {
 /// (`PortWithdraw`, `PortDeposit`) each carry a
 /// `station_generation: StationGeneration` captured at enqueue time from the target
 /// station's [`crate::utils::TombstonedArrays::generation`] sidecar on
-/// `SegmentStationArrays`. Apply / cancel-release sites validate the
+/// `SlotBankArrays`. Apply / cancel-release sites validate the
 /// stamp against the current slot's generation and silently skip on
 /// mismatch — the slot was reused between enqueue and apply
-/// ([`crate::drone::station::SegmentStationArrays::remove_station`]
-/// resets `slot_states[idx] = StationSlots::default()` at tombstone),
+/// ([`crate::drone::station::SlotBankArrays::remove_slot_bank`]
+/// resets `slot_states[idx] = SlotBank::default()` at tombstone),
 /// so the NEW
 /// occupant's accounting must not be touched. `station_generation` is
 /// the supplier station for `PortWithdraw`, the
@@ -145,7 +145,7 @@ pub enum CoreEffect {
     /// defense).
     PortWithdraw {
         port: CorePort,
-        station_generation: StationGeneration,
+        bank_generation: SlotBankGeneration,
         item: ItemType,
         qty: u16,
     },
@@ -161,7 +161,7 @@ pub enum CoreEffect {
     /// (station-slot ABA defense).
     PortDeposit {
         port: CorePort,
-        station_generation: StationGeneration,
+        bank_generation: SlotBankGeneration,
         item: ItemType,
         qty: u16,
     },
@@ -202,8 +202,8 @@ pub enum CoreEffect {
     PowerBufferDrain {
         buffer: PowerBufferId,
         buffer_generation: PowerBufferGeneration,
-        owner: StationId,
-        owner_generation: StationGeneration,
+        owner: SlotBankId,
+        owner_generation: SlotBankGeneration,
         amount: CompactEnergy,
     },
 }
@@ -274,7 +274,7 @@ impl EnqueuedEffect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PortObservable {
     pub port: CorePort,
-    pub station_present: bool,
+    pub bank_present: bool,
     pub available: u16,
     pub push_enabled: bool,
     /// `true` iff the slot went from `item_count >= capacity` to
@@ -329,7 +329,7 @@ pub struct DepositBounce {
     pub qty: u16,
     /// The demander station the deposit targeted (segment-local; the
     /// segment is the one this log lives on).
-    pub station: StationId,
+    pub bank: SlotBankId,
     /// The demander slot the deposit targeted.
     pub slot: SlotId,
 }

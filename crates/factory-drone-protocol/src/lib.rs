@@ -35,7 +35,7 @@ pub use factory_drone::{CapacityUpdate, ConstructionEvent, DemandExpired, Flight
 pub use factory_drone::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 
 use factory_drone::mutation::{AppliedGhostMutation, AppliedSpatialSegmentMutation};
-use factory_types::{StationRef, Ticks, WorldId};
+use factory_types::{SlotBankRef, Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -181,7 +181,7 @@ pub struct SpatialTick {
     /// same complement of clients as `capacity_updates` (supplier world unheld
     /// or still materializing); empty `Arc<[_]>` otherwise. Gated by the same
     /// replay cursor (`tick`).
-    pub evicted_suppliers: Arc<[StationRef]>,
+    pub evicted_suppliers: Arc<[SlotBankRef]>,
     /// Per-tick construction-ghost lifecycle events: replicated
     /// [`ConstructionEvent`]s decided by the server this tick — ghost
     /// placements and build-start (`GhostCommitting`) notifications. The
@@ -725,11 +725,11 @@ mod tests {
         use factory_spatial::GlobalPosition;
         use factory_types::{
             DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-            SlotId, StationId, StationRef, TransportMode,
+            SlotBankId, SlotBankRef, SlotId, TransportMode,
         };
 
-        let src = StationRef::new(SegmentId::new(7, 3), StationId(11));
-        let dst = StationRef::new(SegmentId::new(8, 3), StationId(12));
+        let src = SlotBankRef::new(SegmentId::new(7, 3), SlotBankId(11));
+        let dst = SlotBankRef::new(SegmentId::new(8, 3), SlotBankId(12));
         let flight = FlightInfo {
             flight_id: FlightId(99),
             request_id: RequestId::new(2, 5, 99),
@@ -757,17 +757,17 @@ mod tests {
             bounced_redeposits: vec![BouncedRedeposit {
                 correlation: RequestId::new(2, 5, 99),
                 origin_seg: SegmentId::new(7, 3),
-                station: StationId(11),
+                station: SlotBankId(11),
                 slot: SlotId(0),
                 item: 42,
                 qty: 13,
-                station_generation: factory_types::StationGeneration::ZERO,
+                station_generation: factory_types::SlotBankGeneration::ZERO,
                 at_tick: 20,
             }],
             withdraw_sweeps: vec![WithdrawBounceSweep {
                 correlation: RequestId::new(2, 5, 77),
                 demander_seg: SegmentId::new(8, 3),
-                demander_station: factory_types::StationId::new(4),
+                demander_station: factory_types::SlotBankId::new(4),
                 deliver_tick: 25,
             }],
         };
@@ -824,8 +824,8 @@ mod tests {
         use factory_spatial::GlobalPosition;
         use factory_types::WorldId;
         use factory_types::{
-            DroneNetworkId, FlightId, ScheduledMutationHandle, SegmentId, SlotId, StationId,
-            StationRef,
+            DroneNetworkId, FlightId, ScheduledMutationHandle, SegmentId, SlotBankId, SlotBankRef,
+            SlotId,
         };
         let st = SpatialTick {
             tick: 64,
@@ -838,7 +838,7 @@ mod tests {
             // Capacity-update carrier — a non-empty payload pins the new wire
             // field's round-trip.
             capacity_updates: Arc::from(vec![CapacityUpdate {
-                supplier: StationRef::new(SegmentId::new(3, 0), StationId::new(1)),
+                supplier: SlotBankRef::new(SegmentId::new(3, 0), SlotBankId::new(1)),
                 slot_id: SlotId(0),
                 item_type: 7,
                 available: 42,
@@ -852,8 +852,8 @@ mod tests {
             // Eviction carrier — a non-empty payload pins the new
             // station-keyed wire field's round-trip.
             evicted_suppliers: Arc::from(vec![
-                StationRef::new(SegmentId::new(4, 1), StationId::new(2)),
-                StationRef::new(SegmentId::new(5, 0), StationId::new(9)),
+                SlotBankRef::new(SegmentId::new(4, 1), SlotBankId::new(2)),
+                SlotBankRef::new(SegmentId::new(5, 0), SlotBankId::new(9)),
             ]),
             // Construction carrier — a non-empty payload (all three
             // variants) pins the new wire field's round-trip.
@@ -883,8 +883,8 @@ mod tests {
                     flight: FlightId(4),
                     return_tick: 66,
                     material_segment: SegmentId::new(9, 1),
-                    material_station: StationId::new(6),
-                    material_station_generation: factory_types::StationGeneration::ZERO,
+                    material_station: SlotBankId::new(6),
+                    material_station_generation: factory_types::SlotBankGeneration::ZERO,
                     deposit_at_tick: 66,
                     deposit_backs: vec![factory_drone::MaterialDepositBack {
                         correlation: factory_types::RequestId::new(3, 0, 11),
@@ -926,7 +926,7 @@ mod tests {
             cargo_dropped: Arc::from(vec![CargoDropped {
                 correlation: factory_types::RequestId::new(3, 0, 17),
                 world: WorldId(0),
-                station: StationRef::new(SegmentId::new(3, 0), StationId::new(1)),
+                station: SlotBankRef::new(SegmentId::new(3, 0), SlotBankId::new(1)),
                 item: 7,
                 qty: 5,
             }]),
@@ -968,8 +968,8 @@ mod tests {
                 flight: FlightId(4),
                 return_tick: 66,
                 material_segment: SegmentId::new(9, 1),
-                material_station: StationId::new(6),
-                material_station_generation: factory_types::StationGeneration::ZERO,
+                material_station: SlotBankId::new(6),
+                material_station_generation: factory_types::SlotBankGeneration::ZERO,
                 deposit_at_tick: 66,
                 deposit_backs: vec![factory_drone::MaterialDepositBack {
                     correlation: factory_types::RequestId::new(3, 0, 11),
@@ -1004,11 +1004,11 @@ mod tests {
         assert_eq!(rt.evicted_suppliers.len(), 2);
         assert_eq!(
             rt.evicted_suppliers[0],
-            StationRef::new(SegmentId::new(4, 1), StationId::new(2))
+            SlotBankRef::new(SegmentId::new(4, 1), SlotBankId::new(2))
         );
         assert_eq!(
             rt.evicted_suppliers[1],
-            StationRef::new(SegmentId::new(5, 0), StationId::new(9))
+            SlotBankRef::new(SegmentId::new(5, 0), SlotBankId::new(9))
         );
     }
 }

@@ -52,7 +52,9 @@ use std::sync::Arc;
 
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{LatencyClass, StationIdRef, Universe, UniverseContext, apply_world_ops};
+use factory_core::world::{
+    LatencyClass, SlotBankIdRef, Universe, UniverseContext, apply_world_ops,
+};
 use factory_dimensional_storage::{
     DIMENSIONAL_BROADCAST_INTERVAL, DimensionalSaveError, DimensionalStorage,
 };
@@ -75,7 +77,7 @@ use factory_protocol::{
     ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason,
     SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
 };
-use factory_types::{ClientRequestId, SegmentId, SlotId, StationRef, Ticks, WorldId};
+use factory_types::{ClientRequestId, SegmentId, SlotBankRef, SlotId, Ticks, WorldId};
 // Bring the trait into scope for `scheduled_handle()` without binding the name
 // — `factory-server` has its own local `struct ScheduledMutation` (the segment
 // queue-entry wrapper), so importing the trait by name would collide.
@@ -3814,7 +3816,7 @@ fn install_reconfig_locks_for_batch(
 ) -> Result<(), ()> {
     // First pass: a cross-batch retype rejects the whole schedule, so detect it
     // before installing anything; collect the installable `External` targets.
-    let mut targets: Vec<(StationRef, SlotId)> = Vec::new();
+    let mut targets: Vec<(SlotBankRef, SlotId)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         // A retype the accept-gate rejected (slot already reconfiguring)
         // won't apply, so it installs no lock.
@@ -3822,16 +3824,24 @@ fn install_reconfig_locks_for_batch(
             continue;
         }
         let (station, slot) = match op {
-            SegmentOp::SetSlotItemType { station, slot, .. }
-            | SegmentOp::SetSlotMode { station, slot, .. } => (station, *slot),
+            SegmentOp::SetSlotItemType {
+                bank: station,
+                slot,
+                ..
+            }
+            | SegmentOp::SetSlotMode {
+                bank: station,
+                slot,
+                ..
+            } => (station, *slot),
             _ => continue,
         };
         match station {
-            StationIdRef::PendingInScheduled { .. } => return Err(()),
-            StationIdRef::Pending(_) => {}
-            StationIdRef::External { id, generation } => {
-                let r = StationRef::new(segment, *id);
-                if universe.validate_station_ref(r, generation.raw()).is_ok() {
+            SlotBankIdRef::PendingInScheduled { .. } => return Err(()),
+            SlotBankIdRef::Pending(_) => {}
+            SlotBankIdRef::External { id, generation } => {
+                let r = SlotBankRef::new(segment, *id);
+                if universe.validate_slot_bank_ref(r, generation.raw()).is_ok() {
                     targets.push((r, slot));
                 }
             }
@@ -3864,10 +3874,10 @@ fn reconfig_conflict_in_batch(
     ops: &[SegmentOp],
     current_tick: Ticks,
 ) -> Vec<(u32, Ticks)> {
-    fn existing(segment: SegmentId, station: &StationIdRef) -> Option<StationRef> {
+    fn existing(segment: SegmentId, station: &SlotBankIdRef) -> Option<SlotBankRef> {
         match station {
-            StationIdRef::External { id, .. } => Some(StationRef::new(segment, *id)),
-            StationIdRef::Pending(_) | StationIdRef::PendingInScheduled { .. } => None,
+            SlotBankIdRef::External { id, .. } => Some(SlotBankRef::new(segment, *id)),
+            SlotBankIdRef::Pending(_) | SlotBankIdRef::PendingInScheduled { .. } => None,
         }
     }
 
@@ -3876,13 +3886,29 @@ fn reconfig_conflict_in_batch(
         let conflict = match op {
             // Slot-granularity: the targeted `(station, slot)` itself — config
             // retypes AND content mutations (add/remove items).
-            SegmentOp::SetSlotItemType { station, slot, .. }
-            | SegmentOp::SetSlotMode { station, slot, .. }
-            | SegmentOp::SlotAddItems { station, slot, .. }
-            | SegmentOp::SlotRemoveItems { station, slot, .. } => existing(segment, station)
+            SegmentOp::SetSlotItemType {
+                bank: station,
+                slot,
+                ..
+            }
+            | SegmentOp::SetSlotMode {
+                bank: station,
+                slot,
+                ..
+            }
+            | SegmentOp::SlotAddItems {
+                bank: station,
+                slot,
+                ..
+            }
+            | SegmentOp::SlotRemoveItems {
+                bank: station,
+                slot,
+                ..
+            } => existing(segment, station)
                 .and_then(|r| spatial.station_slot_reconfig_pending(r, *slot, current_tick)),
             // Station-granularity: any slot on the station (a station-wide op).
-            SegmentOp::SetSlotBankLimitConfigId { station, .. } => existing(segment, station)
+            SegmentOp::SetSlotBankLimitConfigId { bank: station, .. } => existing(segment, station)
                 .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
             // Best-effort consumption (`StoragePull`) falls through as
             // non-conflicting — it touches no slot item *type*, so it cannot
@@ -6272,14 +6298,14 @@ fn filter_capacity_updates_for_client(
 /// over-shipping a rare eviction to an uncoupled client is harmless and
 /// deterministic.
 fn filter_supplier_evictions_for_client(
-    evicted: &[StationRef],
+    evicted: &[SlotBankRef],
     state: &ClientState,
     universe: &Universe,
-) -> Arc<[StationRef]> {
+) -> Arc<[SlotBankRef]> {
     if evicted.is_empty() {
         return Arc::from([]);
     }
-    let filtered: Vec<StationRef> = evicted
+    let filtered: Vec<SlotBankRef> = evicted
         .iter()
         .copied()
         .filter(|s| {
@@ -6500,7 +6526,7 @@ mod tests {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::{StorageIdRef, StorageSpec};
     use factory_types::{
-        SlotLimitConfigId, StationGeneration, StationId, StorageGeneration, StorageId,
+        SlotBankGeneration, SlotBankId, SlotLimitConfigId, StorageGeneration, StorageId,
     };
 
     // The apply-latency-lane classification + floor selection.
@@ -6522,7 +6548,7 @@ mod tests {
     }
     fn scheduled_op() -> SegmentOp {
         SegmentOp::SetSlotBankLimitConfigId {
-            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+            bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
             config_id: SlotLimitConfigId(0),
         }
     }
@@ -9917,7 +9943,7 @@ mod tests {
     #[test]
     fn bounced_redeposit_routes_to_origin_world_only() {
         use factory_drone::BouncedRedeposit;
-        use factory_types::{RequestId, SlotId, StationGeneration, StationId};
+        use factory_types::{RequestId, SlotBankGeneration, SlotBankId, SlotId};
 
         let mut universe = Universe::new();
         let world_a = universe.add_world(factory_spatial::WorldCoords::default());
@@ -9944,11 +9970,11 @@ mod tests {
         let redirect = BouncedRedeposit {
             correlation: RequestId::from_segment(seg_a, 1),
             origin_seg: seg_a,
-            station: StationId::new(0),
+            station: SlotBankId::new(0),
             slot: SlotId(0),
             item: 7,
             qty: 5,
-            station_generation: StationGeneration::ZERO,
+            station_generation: SlotBankGeneration::ZERO,
             at_tick: 42,
         };
         let outputs = NetworkOutputs::default();

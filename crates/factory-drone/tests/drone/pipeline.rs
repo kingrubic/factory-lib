@@ -11,18 +11,18 @@
 //! flight-commit ingress paths (server batched `enqueue_outputs` vs
 //! client per-flight `enqueue_flight_events`).
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
-use factory_core::world::{DroneCountChange, StationSpec, Universe};
+use factory_core::world::{DroneCountChange, SlotBankSpec, Universe};
 use factory_drone::drone_coord::NetworkOutputs;
 use factory_drone::policy::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT};
 use factory_drone::{FlightDirection, FlightDisposition, FlightInfo, PendingRequest, SpatialSim};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
-    SlotLimitConfigId, StationId, StationRef, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotBankId, SlotBankRef, SlotId, SlotLimitConfigId, TransportMode,
 };
 
 const ITEM: factory_types::ItemType = 1;
@@ -43,8 +43,8 @@ fn add_demander_segment(
         .build_for_world(universe, world);
     let id = spatial.add_segment(universe, world, segment).unwrap();
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
-        config: StationConfig::new(
+    batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
         ),
@@ -63,7 +63,7 @@ fn add_demander_segment(
         universe,
         spatial,
         id,
-        StationId::new(0),
+        SlotBankId::new(0),
         10_000,
         10_000,
     );
@@ -118,8 +118,8 @@ fn build_pipeline_pair_with_delay(
             .build_for_world(&universe, world);
         let id = spatial.add_segment(&mut universe, world, segment).unwrap();
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
-            config: StationConfig::new(
+        let pending = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM, 200, true)],
                 SlotLimitConfigId(0),
             ),
@@ -139,7 +139,7 @@ fn build_pipeline_pair_with_delay(
             &mut universe,
             &mut spatial,
             id,
-            StationId::new(0),
+            SlotBankId::new(0),
             10_000,
             10_000,
         );
@@ -184,8 +184,8 @@ fn slot_reserved_incoming(universe: &Universe, segment_id: SegmentId, station_id
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
-        .station_slots(StationId::new(station_idx))
+        .slot_banks()
+        .slot_bank(SlotBankId::new(station_idx))
         .and_then(|s| s.reserved_incoming(0))
         .unwrap_or(0)
 }
@@ -390,7 +390,7 @@ fn availability_rejection_composes_cancel_and_survives_owner_removal() {
         .apply_station_drone_count_change(
             &universe,
             supplier_seg,
-            StationId::new(0),
+            SlotBankId::new(0),
             TransportMode::Local,
             DroneCountChange::Set(0),
         )
@@ -431,7 +431,7 @@ fn availability_rejection_composes_cancel_and_survives_owner_removal() {
     // phantom row (retired at the enqueue tick) — no second cancel for
     // the correlation, no Converted missing-Return assert.
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -466,7 +466,7 @@ fn duplicate_aged_out_cancel_is_idempotent() {
         crate::common::setup_two_segment_pair(2000, 0);
     crate::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(supplier_seg, StationId::new(0)),
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         SlotId(0),
         100,
     );
@@ -602,7 +602,7 @@ fn mirror_demander_releases_on_wire_rejection_cancel() {
         s.apply_station_drone_count_change(
             u,
             s_sup,
-            StationId::new(0),
+            SlotBankId::new(0),
             TransportMode::Local,
             DroneCountChange::Set(0),
         )
@@ -651,7 +651,7 @@ fn seed_pending(
         .insert(
             correlation,
             PendingRequest {
-                station_id: StationId::new(0),
+                station_id: SlotBankId::new(0),
                 submitted_at: submitted,
                 deadline: base_deadline,
                 slot_id: SlotId(0),
@@ -680,8 +680,8 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
         flight_id: FlightId(7),
         request_id: RequestId::from_segment(s_dem, 7),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(s_sup, StationId::new(0)),
-        dst: StationRef::new(s_dem, StationId::new(0)),
+        src: SlotBankRef::new(s_sup, SlotBankId::new(0)),
+        dst: SlotBankRef::new(s_dem, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM,
@@ -723,8 +723,8 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
         flight_id: FlightId(8),
         request_id: RequestId::from_segment(s_dem, 8),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(s_dem, StationId::new(0)),
-        dst: StationRef::new(s_sup, StationId::new(0)),
+        src: SlotBankRef::new(s_dem, SlotBankId::new(0)),
+        dst: SlotBankRef::new(s_sup, SlotBankId::new(0)),
         direction: FlightDirection::Pull,
         transport_mode: TransportMode::Local,
         item_type: ITEM,
@@ -797,7 +797,7 @@ fn owner_removal_in_decide_window_suppresses_decided_flight() {
 
     // The decide→enqueue window: remove the OWNER (supplier) station.
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
         .unwrap()
@@ -880,7 +880,7 @@ fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip
     // The decide→enqueue window: remove the DEMANDER (non-owner) — the
     // cleanup converts the active row instead of freeing it.
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(&mut universe, demander_seg, batch)
         .unwrap()
@@ -957,8 +957,8 @@ fn outgoing_cargo_rejection_composes_flagged_cancel() {
         flight_id: FlightId(3),
         request_id: RequestId::from_segment(demander_seg, 3),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM,

@@ -198,7 +198,7 @@ use factory_protocol::{
     UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{
-    ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId, StationRef, Ticks,
+    ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotBankRef, SlotLimitConfigId, Ticks,
     TransportCostConfigId, WorldId,
 };
 use tracing::{info, warn};
@@ -511,7 +511,7 @@ pub enum ClientOutput {
         /// The station the drop is attributed to: the flight's owner/home for
         /// a PULL bounce or a PUSH re-bounce; the demander where the original
         /// deposit bounced when a PUSH carry-home redirect could not complete.
-        station: factory_types::StationRef,
+        station: factory_types::SlotBankRef,
         item: factory_types::ItemType,
         qty: u16,
     },
@@ -763,7 +763,7 @@ pub struct SimState {
     /// so a removed supplier is dropped from the demander's sub-cache the same
     /// tick the server evicted it. Cleared at every site that clears
     /// `pending_capacity_updates` (full resync / context-install / disconnect).
-    pub(crate) pending_supplier_evictions: Option<(Ticks, Arc<[StationRef]>)>,
+    pub(crate) pending_supplier_evictions: Option<(Ticks, Arc<[SlotBankRef]>)>,
     /// Wire-carried construction-ghost events, stashed under the
     /// SAME replay gate + at the SAME `ReceiveAddonTick` as
     /// [`Self::pending_drone_ingest`] and consumed at the SAME post-mutation
@@ -2556,7 +2556,7 @@ fn apply_drone_outputs(
     server_tick: Ticks,
     outputs: DroneSegmentOutputs,
     capacity_updates: Arc<[CapacityUpdate]>,
-    evicted_suppliers: Arc<[StationRef]>,
+    evicted_suppliers: Arc<[SlotBankRef]>,
     construction_events: Arc<[ConstructionEvent]>,
     cargo_dropped: Arc<[CargoDropped]>,
 ) {

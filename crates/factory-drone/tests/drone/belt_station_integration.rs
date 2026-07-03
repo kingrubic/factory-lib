@@ -1,10 +1,10 @@
 //! Integration tests for station sleep/wake behavior and belt↔drone end-to-end pipelines.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, SlotBankSpec,
 };
 use factory_core::world::{StorageSpec, Universe};
 use factory_drone::{CAPACITY_BROADCAST_INTERVAL, SpatialSim, TransportCostConfig};
@@ -12,8 +12,8 @@ use factory_drone::{CancelFlightRef, CancelOp, FlightDirection, FlightDispositio
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FactoryId, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    PowerNetworkRef, PowerNodeRef, RequestId, SegmentId, SlotId, SlotLimitConfigId, StationId,
-    StationRef, StorageId, StorageRef, TICK_NEVER, TransportMode, WorldId,
+    PowerNetworkRef, PowerNodeRef, RequestId, SegmentId, SlotBankId, SlotBankRef, SlotId,
+    SlotLimitConfigId, StorageId, StorageRef, TICK_NEVER, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -85,7 +85,7 @@ fn slot_items(
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
@@ -103,7 +103,7 @@ fn station_is_awake(
         .lock()
         .unwrap()
         .station_index()
-        .is_awake(StationId::new(station_idx))
+        .is_awake(SlotBankId::new(station_idx))
 }
 
 /// Helper to read station wake_at_tick. Reads from the
@@ -119,7 +119,7 @@ fn station_wake_at_tick(
         .lock()
         .unwrap()
         .station_index()
-        .wake_at_tick(StationId::new(station_idx))
+        .wake_at_tick(SlotBankId::new(station_idx))
 }
 
 /// Supply station spec with configurable push and drones. The
@@ -132,10 +132,10 @@ fn supply_station_spec(
     capacity: u16,
     drones: u16,
     power_network: Option<PowerNetworkRef>,
-) -> StationSpec {
+) -> SlotBankSpec {
     let _ = power_network;
-    StationSpec {
-        config: StationConfig::new(
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(item, capacity, true)],
             SlotLimitConfigId(0),
         ),
@@ -154,10 +154,10 @@ fn demand_station_spec(
     min_batch: u16,
     drones: u16,
     power_network: Option<PowerNetworkRef>,
-) -> StationSpec {
+) -> SlotBankSpec {
     let _ = power_network;
-    StationSpec {
-        config: StationConfig::new(
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
             SlotLimitConfigId(0),
         ),
@@ -183,7 +183,7 @@ fn link_charged_buffer(
         universe,
         spatial,
         seg,
-        StationId::new(station),
+        SlotBankId::new(station),
         10_000,
         10_000,
     );
@@ -212,7 +212,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
         // Add supply station with pre-filled items
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
@@ -220,9 +220,9 @@ fn drone_delivers_items_belt_carries_to_storage() {
     .unwrap();
     link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 50);
 
@@ -238,7 +238,8 @@ fn drone_delivers_items_belt_carries_to_storage() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        let station =
+            batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
 
         // station slot → belt → storage (StorageId(1) is the second storage)
         let storage = batch.add_storage(StorageSpec::new(1000, cfg));
@@ -307,7 +308,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
+        let station = batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
 
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
@@ -332,7 +333,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 100, 10, 2, Some(power_net_b)));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 10, 2, Some(power_net_b)));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -382,8 +383,8 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
     // Add demand station → belt → storage
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 20)], SlotLimitConfigId(0)),
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 20)], SlotLimitConfigId(0)),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::default(),
@@ -402,12 +403,12 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
         local: local_id,
     };
@@ -455,8 +456,8 @@ fn station_timed_wake_retries_demand() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 50)], SlotLimitConfigId(0)),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 50)], SlotLimitConfigId(0)),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::new(2),
@@ -544,8 +545,8 @@ fn belt_sleeps_when_slot_full_wakes_when_space_opens() {
     // Add demand station with small capacity, connected from source via belt
     let result = {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_A, 5)], SlotLimitConfigId(0)),
+        let station = batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::demand(ITEM_A, 5)], SlotLimitConfigId(0)),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             local_drones: DroneModeConfig::default(),
@@ -565,7 +566,7 @@ fn belt_sleeps_when_slot_full_wakes_when_space_opens() {
     .unwrap();
 
     let local_id = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
@@ -633,7 +634,7 @@ fn slot_reserved_incoming(
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_reserved_incoming(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
@@ -694,16 +695,16 @@ fn drone_delivery_wakes_sleeping_output_belt() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 100, 3, Some(power_net_a)));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 100, 3, Some(power_net_a)));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
     link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 50);
 
@@ -717,7 +718,8 @@ fn drone_delivery_wakes_sleeping_output_belt() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        let station =
+            batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
 
         // station slot → belt → storage
         batch.add_edge(PendingEdgeSpec {
@@ -786,16 +788,16 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
     link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
 
-    let supply_ref = StationRef {
+    let supply_ref = SlotBankRef {
         segment: seg_a_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 100);
 
@@ -810,7 +812,8 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        let station =
+            batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
 
         // storage → belt → demand station slot
         batch.add_edge(PendingEdgeSpec {
@@ -907,7 +910,7 @@ fn delivery_onto_boundary_blocked_sleeping_belt_stays_capacity_safe() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -915,9 +918,9 @@ fn delivery_onto_boundary_blocked_sleeping_belt_stays_capacity_safe() {
     link_charged_buffer(&mut universe, &mut spatial, seg_a_id, 0);
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef {
+        SlotBankRef {
             segment: seg_a_id,
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         },
         SlotId(0),
         150,
@@ -931,7 +934,8 @@ fn delivery_onto_boundary_blocked_sleeping_belt_stays_capacity_safe() {
         .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        let station =
+            batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
         batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::storage(StorageId::new(0)),
             to: BeltEndpointRef::pending_port(station, SlotId(0)),
@@ -1023,9 +1027,9 @@ fn concurrent_drone_deliveries_respect_capacity() {
     {
         let mut batch = SegmentMutationBatch::new();
         // Supply station 0: 100 items available
-        batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
         // Supply station 1: 100 items available (same coordinates for simplicity)
-        batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        batch.add_slot_bank(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
         spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
@@ -1035,9 +1039,9 @@ fn concurrent_drone_deliveries_respect_capacity() {
 
     // Pre-fill both supply stations
     for station_local in 0..2 {
-        let supply_ref = StationRef {
+        let supply_ref = SlotBankRef {
             segment: seg_a_id,
-            local: StationId(station_local),
+            local: SlotBankId(station_local),
         };
         super::super::common::slot_add_items_via_queue(&mut universe, supply_ref, SlotId(0), 100);
     }
@@ -1052,7 +1056,7 @@ fn concurrent_drone_deliveries_respect_capacity() {
 
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
         spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
@@ -1101,7 +1105,7 @@ fn slot_reserved_outgoing(
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_reserved_outgoing(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
@@ -1128,13 +1132,13 @@ fn build_supply_with_output_belt(
     let seg_id = spatial.add_segment(universe, world, segment).unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        let station = batch.add_station(StationSpec {
+        let station = batch.add_slot_bank(SlotBankSpec {
             // push_enabled = false so the SCHEDULER never dispatches a
             // competing PUSH flight; the synthetic flight is injected
             // directly via `enqueue_flight_events`. `local_drones = 2`
             // gives the synthetic flight's Dispatch an available drone to
             // decrement (the demander has 0 drones, so no PULL either).
-            config: StationConfig::new(
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_A, 200, false)],
                 SlotLimitConfigId(0),
             ),
@@ -1155,7 +1159,7 @@ fn build_supply_with_output_belt(
     .unwrap();
     super::super::common::slot_add_items_via_queue(
         universe,
-        StationRef::new(seg_id, StationId::new(0)),
+        SlotBankRef::new(seg_id, SlotBankId::new(0)),
         SlotId(0),
         items,
     );
@@ -1164,7 +1168,7 @@ fn build_supply_with_output_belt(
         universe,
         spatial,
         seg_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         energy,
         energy,
     );
@@ -1184,8 +1188,8 @@ fn synthetic_push(
         flight_id: FlightId(idx),
         request_id: RequestId::from_segment(src_seg, idx),
         network_id: DroneNetworkId(0),
-        src: StationRef::new(src_seg, StationId::new(0)),
-        dst: StationRef::new(dst_seg, StationId::new(0)),
+        src: SlotBankRef::new(src_seg, SlotBankId::new(0)),
+        dst: SlotBankRef::new(dst_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM_A,
@@ -1220,7 +1224,7 @@ fn build_demander(
     let seg_id = spatial.add_segment(universe, world, segment).unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(demand_station_spec(ITEM_A, 100, 1, 0, Some(power_net)));
+        batch.add_slot_bank(demand_station_spec(ITEM_A, 100, 1, 0, Some(power_net)));
         spatial.commit_segment_batch_paired(universe, seg_id, batch)
     }
     .unwrap()
@@ -1344,7 +1348,7 @@ fn cancel_before_pickup_resumes_blocked_output_belt() {
         flight: Some(CancelFlightRef {
             src_segment: seg_a,
             dst_segment: seg_b,
-            src_station: StationId::new(0),
+            src_station: SlotBankId::new(0),
             transport_mode: TransportMode::Local,
             direction: FlightDirection::Push,
         }),
@@ -1415,7 +1419,7 @@ fn add_to_fully_reserved_supply_slot_resumes_blocked_output_belt() {
     // sleeping output belt must wake on that available transition.
     super::super::common::slot_add_items_via_queue(
         &mut universe,
-        StationRef::new(seg_a, StationId::new(0)),
+        SlotBankRef::new(seg_a, SlotBankId::new(0)),
         SlotId(0),
         15,
     );

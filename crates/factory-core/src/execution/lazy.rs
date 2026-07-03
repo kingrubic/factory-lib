@@ -32,11 +32,11 @@ impl ExecutionStep {
             ExecutionStep::Node(GraphNode::Factory(id)) => (2, id.idx()),
             ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.idx()),
             ExecutionStep::Node(GraphNode::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             })) => {
                 // Bit-pack station and slot IDs to avoid collision
-                (4, (station_id.0 as usize) << 32 | slot_id.0 as usize)
+                (4, (slot_bank_id.0 as usize) << 32 | slot_id.0 as usize)
             }
         }
     }

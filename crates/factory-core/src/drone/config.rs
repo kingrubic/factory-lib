@@ -226,14 +226,14 @@ impl SlotConfig {
 /// `slots` heap without needing to enumerate every field. Any future
 /// heap-owning field added here is automatically cleared on removal.
 #[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct StationConfig {
+pub struct SlotBankConfig {
     /// Slot configurations for this station.
     pub slots: Vec<SlotConfig>,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
 }
 
-impl StationConfig {
+impl SlotBankConfig {
     /// Creates a new station configuration with the given slots.
     pub fn new(slots: Vec<SlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {

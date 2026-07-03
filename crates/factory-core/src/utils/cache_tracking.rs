@@ -42,7 +42,7 @@
 //! binary depending on `factory-client` automatically pulls it in.
 
 use crate::utils::PackedBitmap;
-use factory_types::{BeltId, FactoryId, FluidTankId, RouterId, StationId, StorageId};
+use factory_types::{BeltId, FactoryId, FluidTankId, RouterId, SlotBankId, StorageId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Per-segment dirty / removed tracking bitmaps for client cache sync.
@@ -67,14 +67,14 @@ pub struct CacheTracking {
     pub(crate) factory_dirty: PackedBitmap,
     pub(crate) router_dirty: PackedBitmap,
     pub(crate) storage_dirty: PackedBitmap,
-    pub(crate) station_dirty: PackedBitmap,
+    pub(crate) slot_bank_dirty: PackedBitmap,
     pub(crate) belt_dirty: PackedBitmap,
 
     // Removed bitmaps — tombstoned-this-tick signal for cache pruning.
     pub(crate) factory_removed: PackedBitmap,
     pub(crate) router_removed: PackedBitmap,
     pub(crate) storage_removed: PackedBitmap,
-    pub(crate) station_removed: PackedBitmap,
+    pub(crate) slot_bank_removed: PackedBitmap,
     pub(crate) belt_removed: PackedBitmap,
     pub(crate) tank_removed: PackedBitmap,
 
@@ -94,7 +94,7 @@ pub struct ArenaLens {
     pub factories: usize,
     pub routers: usize,
     pub storages: usize,
-    pub stations: usize,
+    pub slot_banks: usize,
     pub belts: usize,
     pub tanks: usize,
 }
@@ -114,12 +114,12 @@ impl CacheTracking {
             self.factory_dirty.resize(lens.factories);
             self.router_dirty.resize(lens.routers);
             self.storage_dirty.resize(lens.storages);
-            self.station_dirty.resize(lens.stations);
+            self.slot_bank_dirty.resize(lens.slot_banks);
             self.belt_dirty.resize(lens.belts);
             self.factory_removed.resize(lens.factories);
             self.router_removed.resize(lens.routers);
             self.storage_removed.resize(lens.storages);
-            self.station_removed.resize(lens.stations);
+            self.slot_bank_removed.resize(lens.slot_banks);
             self.belt_removed.resize(lens.belts);
             self.tank_removed.resize(lens.tanks);
             self.factory_buffer_ids_changed.resize(lens.factories);
@@ -137,12 +137,12 @@ impl CacheTracking {
             self.factory_dirty.clear();
             self.router_dirty.clear();
             self.storage_dirty.clear();
-            self.station_dirty.clear();
+            self.slot_bank_dirty.clear();
             self.belt_dirty.clear();
             self.factory_removed.clear();
             self.router_removed.clear();
             self.storage_removed.clear();
-            self.station_removed.clear();
+            self.slot_bank_removed.clear();
             self.belt_removed.clear();
             self.tank_removed.clear();
             self.factory_buffer_ids_changed.clear();
@@ -164,8 +164,8 @@ impl CacheTracking {
         &self.storage_dirty
     }
     #[inline]
-    pub fn station_dirty(&self) -> &PackedBitmap {
-        &self.station_dirty
+    pub fn slot_bank_dirty(&self) -> &PackedBitmap {
+        &self.slot_bank_dirty
     }
     #[inline]
     pub fn belt_dirty(&self) -> &PackedBitmap {
@@ -184,8 +184,8 @@ impl CacheTracking {
         &self.storage_removed
     }
     #[inline]
-    pub fn station_removed(&self) -> &PackedBitmap {
-        &self.station_removed
+    pub fn slot_bank_removed(&self) -> &PackedBitmap {
+        &self.slot_bank_removed
     }
     #[inline]
     pub fn belt_removed(&self) -> &PackedBitmap {
@@ -229,9 +229,9 @@ impl CacheTracking {
         let _ = (arena_len, id);
     }
     #[inline]
-    pub fn mark_station_dirty(&mut self, arena_len: usize, id: StationId) {
+    pub fn mark_slot_bank_dirty(&mut self, arena_len: usize, id: SlotBankId) {
         #[cfg(feature = "client-cache-tracking")]
-        self.station_dirty.set_with_grow(arena_len, id.idx());
+        self.slot_bank_dirty.set_with_grow(arena_len, id.idx());
         #[cfg(not(feature = "client-cache-tracking"))]
         let _ = (arena_len, id);
     }
@@ -264,9 +264,9 @@ impl CacheTracking {
         let _ = (arena_len, id);
     }
     #[inline]
-    pub fn mark_station_removed(&mut self, arena_len: usize, id: StationId) {
+    pub fn mark_slot_bank_removed(&mut self, arena_len: usize, id: SlotBankId) {
         #[cfg(feature = "client-cache-tracking")]
-        self.station_removed.set_with_grow(arena_len, id.idx());
+        self.slot_bank_removed.set_with_grow(arena_len, id.idx());
         #[cfg(not(feature = "client-cache-tracking"))]
         let _ = (arena_len, id);
     }

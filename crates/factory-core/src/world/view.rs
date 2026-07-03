@@ -181,11 +181,11 @@ impl<'a> WorldRef<'a> {
     }
 
     /// Number of stations in `segment`.
-    pub fn station_count(&self, segment: SegmentId) -> Option<usize> {
+    pub fn slot_bank_count(&self, segment: SegmentId) -> Option<usize> {
         if !self.contains_segment(segment) {
             return None;
         }
-        self.universe.station_count(segment)
+        self.universe.slot_bank_count(segment)
     }
 
     // -------------------------------------------------------------------------

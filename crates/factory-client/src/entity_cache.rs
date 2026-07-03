@@ -50,7 +50,7 @@ impl EntityId for factory_types::BeltId {
     }
 }
 
-impl EntityId for factory_types::StationId {
+impl EntityId for factory_types::SlotBankId {
     fn idx(&self) -> usize {
         (*self).idx()
     }

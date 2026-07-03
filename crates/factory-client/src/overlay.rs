@@ -60,7 +60,7 @@ use factory_core::logistics::{
 use factory_core::production::{FactoryBufferInfo, FactoryBufferPort, Recipe};
 use factory_protocol::ScheduledMutationHandle;
 use factory_types::{
-    FactoryId, ItemBatch, ItemType, SegmentId, SlotId, SlotLimitConfigId, StationId, StorageId,
+    FactoryId, ItemBatch, ItemType, SegmentId, SlotBankId, SlotId, SlotLimitConfigId, StorageId,
 };
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
@@ -110,7 +110,7 @@ pub enum DomainKey {
     /// One station (all slots) + its slot config. Add/remove on any slot
     /// and the slot-config ops on the same station all compose; the slot
     /// is a replay attribute, not a key.
-    Station(StationId),
+    Station(SlotBankId),
 }
 
 /// Predicted return value for a **value-class** overlayable op. Mirrors
@@ -253,12 +253,12 @@ pub enum PendingOpInputs {
         target_outputs: usize,
     },
     SlotAddItems {
-        station_id: StationId,
+        station_id: SlotBankId,
         slot: SlotId,
         quantity: u16,
     },
     SlotRemoveItems {
-        station_id: StationId,
+        station_id: SlotBankId,
         slot: SlotId,
         quantity: u16,
     },
@@ -267,14 +267,14 @@ pub enum PendingOpInputs {
     /// new filter shows (and later same-slot value ops compose against
     /// the new config). Mirrors core `set_slot_item_type`.
     SetSlotItemType {
-        station_id: StationId,
+        station_id: SlotBankId,
         slot: SlotId,
         item_type: Option<ItemType>,
     },
     /// Config op: set a station slot's mode (supply/demand). No return
     /// value. Mirrors core `set_slot_mode`.
     SetSlotMode {
-        station_id: StationId,
+        station_id: SlotBankId,
         slot: SlotId,
         mode: SlotMode,
     },
@@ -282,7 +282,7 @@ pub enum PendingOpInputs {
     /// all slots). No return value. Mirrors core
     /// `set_slot_bank_limit_config_id`.
     SetSlotBankLimitConfigId {
-        station_id: StationId,
+        station_id: SlotBankId,
         config_id: SlotLimitConfigId,
     },
 }

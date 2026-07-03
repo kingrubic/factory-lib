@@ -92,10 +92,10 @@ impl Segment {
                 self.wake_storage_neighbors(storage_id, current_tick);
             }
             NodeId::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             }) => {
-                self.execute_port_slot(station_id, slot_id, current_tick, slot_limit_registry);
+                self.execute_port_slot(slot_bank_id, slot_id, current_tick, slot_limit_registry);
             }
             NodeId::Router(_) => {
                 // Routers are executed separately via run_routers, not through run_node_scalar
@@ -582,11 +582,11 @@ impl Segment {
                 slot_limit_registry,
             ),
             GraphNode::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             }) => self.run_node_scalar(
                 NodeId::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }),
                 current_tick,

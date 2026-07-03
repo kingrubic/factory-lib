@@ -3,7 +3,7 @@
 //! Stations are universe-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
-use super::config::{SlotConfig, SlotMode, StationConfig};
+use super::config::{SlotBankConfig, SlotConfig, SlotMode};
 use crate::logistics::buffer::ConnectionBufferArrays;
 use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
@@ -11,8 +11,8 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    ConnectionBufferId, DroneNetworkId, ItemType, SegmentId, SlotId, SlotLimitConfigId,
-    StationGeneration, StationId, StationRef,
+    ConnectionBufferId, DroneNetworkId, ItemType, SegmentId, SlotBankGeneration, SlotBankId,
+    SlotBankRef, SlotId, SlotLimitConfigId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, Default)]
 pub struct StationInfo {
     /// Station configuration.
-    pub config: StationConfig,
+    pub config: SlotBankConfig,
     /// Station coordinates.
     pub coordinates: GlobalPosition,
     /// Drone network ID.
@@ -65,36 +65,36 @@ pub struct SlotInfo {
 /// `factory_drone::SegmentStationSpatialIndex` (closed-core
 /// boundary).
 ///
-/// Built by [`crate::world::Segment::station_info_core_fields`];
+/// Built by [`crate::world::Segment::slot_bank_info`];
 /// `factory_drone::SpatialSim::station_info` joins it with the
 /// spatial-side `coordinates` / `network_id` / 4 drone counts to
 /// rebuild the full [`StationInfo`]. Cache freshness for the joined
 /// view is maintained by the per-flight `mark_stations_dirty_batch`
 /// calls in `factory_drone::SpatialSim`.
 #[derive(Debug, Clone, Default)]
-pub struct StationInfoCoreFields {
+pub struct SlotBankInfo {
     /// Station configuration.
-    pub config: StationConfig,
+    pub config: SlotBankConfig,
     /// Per-slot state.
     pub slots: Vec<SlotInfo>,
 }
 
 // =============================================================================
-// StationSlots - Per-Station SoA Storage for Slot State
+// SlotBank - Per-Station SoA Storage for Slot State
 // =============================================================================
 
-/// Per-station SoA storage for slot state. One `StationSlots` instance lives
-/// per live station in `SegmentStationArrays::slot_states`, indexed by
+/// Per-station SoA storage for slot state. One `SlotBank` instance lives
+/// per live station in `SlotBankArrays::slot_states`, indexed by
 /// `StationId`. Dead (tombstoned) stations hold an empty (default)
-/// `StationSlots` whose inner `Vec`s carry no heap.
+/// `SlotBank` whose inner `Vec`s carry no heap.
 ///
 /// # Layout
 ///
 /// Each station owns its own set of parallel `Vec`s — one entry per slot.
 /// All accessors take a single `slot_idx: usize` argument; the station
-/// dimension is implicit in whichever `StationSlots` reference the caller
+/// dimension is implicit in whichever `SlotBank` reference the caller
 /// holds. For hot loops that touch multiple slot fields in a row, callers
-/// should borrow `&StationSlots` / `&mut StationSlots` once outside the
+/// should borrow `&SlotBank` / `&mut SlotBank` once outside the
 /// loop and reuse it across all per-slot reads.
 ///
 /// # Why per-station indirection (not a flat layout)
@@ -106,14 +106,14 @@ pub struct StationInfoCoreFields {
 /// architecturally impossible: reusing a freed station slot with a different
 /// `slot_count` would require memmove-sliding the tail of every flat
 /// column. The per-station indirection lets
-/// `SegmentStationArrays` support real tombstone+reuse via
+/// `SlotBankArrays` support real tombstone+reuse via
 /// `TombstonedArrays`. The extra pointer dereference per station is the
 /// accepted cost; if profiling shows pressure in phase-2 hot loops
 /// (`drain_input_buffers` / `fill_output_buffers`), the followup is to build
 /// an auxiliary flat cache rebuilt on segment tick, not to reintroduce the
 /// flat canonical form.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct StationSlots {
+pub struct SlotBank {
     item_counts: Vec<u16>,
     reserved_outgoing: Vec<u16>,
     reserved_incoming: Vec<u16>,
@@ -130,8 +130,8 @@ pub struct StationSlots {
     slot_output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
 }
 
-impl StationSlots {
-    /// Creates a new `StationSlots` with `slot_count` zero-initialized slots.
+impl SlotBank {
+    /// Creates a new `SlotBank` with `slot_count` zero-initialized slots.
     pub fn new(slot_count: usize) -> Self {
         Self {
             item_counts: vec![0; slot_count],
@@ -555,19 +555,23 @@ impl StationSlots {
 }
 
 // =============================================================================
-// Per-slot query / reserve helpers on SegmentStationArrays
+// Per-slot query / reserve helpers on SlotBankArrays
 // =============================================================================
 //
 // Previously the default methods of a single-implementor slot-ops trait;
-// folded to inherent methods here. `station_slots` / `station_slots_mut`
+// folded to inherent methods here. `slot_bank` / `station_slots_mut`
 // (and the `slot_states` / `slot_states_mut` accessors they use) are the
 // inherent methods defined on the main `impl` block below.
 
-impl SegmentStationArrays {
+impl SlotBankArrays {
     /// Returns items available to supply for a slot.
     #[inline]
-    pub fn slot_available_to_supply(&self, station_id: StationId, slot_id: SlotId) -> Option<u16> {
-        self.station_slots(station_id)?
+    pub fn slot_available_to_supply(
+        &self,
+        slot_bank_id: SlotBankId,
+        slot_id: SlotId,
+    ) -> Option<u16> {
+        self.slot_bank(slot_bank_id)?
             .available_to_supply(slot_id.idx())
     }
 
@@ -575,11 +579,11 @@ impl SegmentStationArrays {
     #[inline]
     pub fn slot_available_to_receive(
         &self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         capacity: u16,
     ) -> Option<u16> {
-        self.station_slots(station_id)?
+        self.slot_bank(slot_bank_id)?
             .available_to_receive(slot_id.idx(), capacity)
     }
 
@@ -587,11 +591,11 @@ impl SegmentStationArrays {
     #[inline]
     pub fn slot_space_needed(
         &self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         capacity: u16,
     ) -> Option<u16> {
-        self.station_slots(station_id)?
+        self.slot_bank(slot_bank_id)?
             .space_needed(slot_id.idx(), capacity)
     }
 
@@ -603,11 +607,11 @@ impl SegmentStationArrays {
     #[must_use]
     pub fn slot_reserve_outgoing(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         quantity: u16,
     ) -> bool {
-        match self.station_slots_mut(station_id) {
+        match self.slot_bank_mut(slot_bank_id) {
             Some(slots) => slots.reserve_outgoing(slot_id.idx(), quantity),
             None => false,
         }
@@ -620,11 +624,11 @@ impl SegmentStationArrays {
     #[must_use]
     pub fn slot_reserve_incoming(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         quantity: u16,
     ) -> bool {
-        match self.station_slots_mut(station_id) {
+        match self.slot_bank_mut(slot_bank_id) {
             Some(slots) => slots.reserve_incoming(slot_id.idx(), quantity),
             None => false,
         }
@@ -635,11 +639,11 @@ impl SegmentStationArrays {
     #[inline]
     pub fn slot_clear_incoming_reservation(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         quantity: u16,
     ) -> bool {
-        match self.station_slots_mut(station_id) {
+        match self.slot_bank_mut(slot_bank_id) {
             Some(slots) => slots.clear_incoming_reservation(slot_id.idx(), quantity),
             None => false,
         }
@@ -647,7 +651,7 @@ impl SegmentStationArrays {
 
     /// Releases an outgoing reservation without removing items (the
     /// cancel-lane release of an unfired pickup). Returns `true` if the release
-    /// UNDERFLOWED (see [`StationSlots::clear_outgoing_reservation`] — surfaced
+    /// UNDERFLOWED (see [`SlotBank::clear_outgoing_reservation`] — surfaced
     /// for a post-lock `debug_assert!`; a panic under the lock would
     /// poison the `Mutex`); a missing
     /// station/slot is a silent no-op (`false`). Outgoing analog of
@@ -655,11 +659,11 @@ impl SegmentStationArrays {
     #[inline]
     pub fn slot_clear_outgoing_reservation(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         quantity: u16,
     ) -> bool {
-        match self.station_slots_mut(station_id) {
+        match self.slot_bank_mut(slot_bank_id) {
             Some(slots) => slots.clear_outgoing_reservation(slot_id.idx(), quantity),
             None => false,
         }
@@ -667,8 +671,8 @@ impl SegmentStationArrays {
 
     /// Adds items to a station slot.
     #[inline]
-    pub fn slot_add_items(&mut self, station_id: StationId, slot_id: SlotId, quantity: u16) {
-        if let Some(slots) = self.station_slots_mut(station_id) {
+    pub fn slot_add_items(&mut self, slot_bank_id: SlotBankId, slot_id: SlotId, quantity: u16) {
+        if let Some(slots) = self.slot_bank_mut(slot_bank_id) {
             slots.add_items(slot_id.idx(), quantity);
         }
     }
@@ -678,10 +682,10 @@ impl SegmentStationArrays {
     // `remove_items_with_reservation`) — an "external remove" wired to
     // such a method would drain cargo a drone flight committed to
     // (over-delivery). Drone pickup fulfils-and-clears via
-    // `SegmentStationArrays::remove_items` in
+    // `SlotBankArrays::remove_items` in
     // `Segment::apply_due_port_effects`'s `PortWithdraw` arm; external
     // removal clamps to available via
-    // `SegmentStationArrays::remove_unreserved_items`.
+    // `SlotBankArrays::remove_unreserved_items`.
 }
 
 // =============================================================================
@@ -700,23 +704,23 @@ impl SegmentStationArrays {
 ///
 /// `StationId` is a narrow `u16` slot index. The per-slot `generations:
 /// Vec<StationGeneration>` sidecar is consulted only at
-/// wire ingress via `Universe::validate_station_ref`
+/// wire ingress via `Universe::validate_slot_bank_ref`
 /// and by `station_aba_ok` against drone-effect stamps.
 /// Internal `is_valid` checks are pure liveness.
 ///
 /// Stations participate in the standard `TombstonedArrays` lifecycle:
 /// `add` consumes freed slots from `free_list` (bumping the per-slot
-/// generation on reuse) and `remove_station` tombstones in place. Slot
-/// reuse works because `slot_states: Vec<StationSlots>` is a plain
-/// parallel column — each station owns its own `StationSlots`, so a
+/// generation on reuse) and `remove_slot_bank` tombstones in place. Slot
+/// reuse works because `slot_states: Vec<SlotBank>` is a plain
+/// parallel column — each station owns its own `SlotBank`, so a
 /// reused slot simply overwrites the previous inhabitant's inner SoA
 /// without disturbing other stations' layouts.
 ///
-/// The hand-rolled `add` and `remove_station` are the only sanctioned
+/// The hand-rolled `add` and `remove_slot_bank` are the only sanctioned
 /// slot-lifecycle mutators and must honor the atomicity contract documented
 /// in `crates/factory-core/src/utils/soa_lifecycle.rs`.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct SegmentStationArrays {
+pub struct SlotBankArrays {
     // === HOT PATH (every drone scheduling tick) ===
     // The per-station `is_awake`
     // and `wake_at_tick` SoA columns live on
@@ -729,7 +733,7 @@ pub struct SegmentStationArrays {
     // (`CommitResult::port_observables` for the per-op apply helpers
     // in `world/mutation.rs`) and tick-time
     // (`Segment::port_observables` for the per-tick
-    // `wake_slot_neighbors` + `wake_station` sites);
+    // `wake_slot_neighbors` + `wake_slot_bank` sites);
     // `SpatialSim::commit_segment_batch_paired` / `post_core` drain
     // them respectively.
     //
@@ -747,9 +751,9 @@ pub struct SegmentStationArrays {
     // directly via the pub
     // `SpatialSim::apply_station_drone_count_change` seam — no core
     // bridging.
-    /// Per-station slot state. One `StationSlots` entry per slot (live or
-    /// tombstoned). Dead slots hold an empty `StationSlots::default()`.
-    slot_states: Vec<StationSlots>,
+    /// Per-station slot state. One `SlotBank` entry per slot (live or
+    /// tombstoned). Dead slots hold an empty `SlotBank::default()`.
+    slot_states: Vec<SlotBank>,
 
     // === WARM PATH (scheduling decisions) ===
     // The per-station `coordinates`
@@ -762,9 +766,9 @@ pub struct SegmentStationArrays {
 
     // === COLD PATH (configuration) ===
     /// Station configurations.
-    configs: Vec<StationConfig>,
+    configs: Vec<SlotBankConfig>,
     /// Maps to global identity (segment + local_id).
-    global_ids: Vec<StationRef>,
+    global_ids: Vec<SlotBankRef>,
 
     // === TOMBSTONE STATE ===
     /// Bitmap tracking live (non-tombstoned) slots.
@@ -772,28 +776,28 @@ pub struct SegmentStationArrays {
     /// Per-slot generation counters for stale ID detection (wire ABA defense),
     /// typed as `StationGeneration` — the only in-sim producer of
     /// the stamp `CoreEffect` / `SchedulerEventKind` carriers propagate.
-    generations: Vec<StationGeneration>,
+    generations: Vec<SlotBankGeneration>,
     /// Min-first set of reusable slot indices.
     free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-// NOTE: `SegmentStationArrays::add` is hand-rolled, so
+// NOTE: `SlotBankArrays::add` is hand-rolled, so
 // every column named below must also appear in BOTH branches of `add` (reuse
 // and append) to keep the parallel arrays in lockstep. Column drift is caught
 // centrally by `TombstonedArrays::check_column_lens_against` under the
 // `sanity-check` feature.
 impl_tombstoned_arrays!(
-    SegmentStationArrays,
-    StationId,
+    SlotBankArrays,
+    SlotBankId,
     narrow,
     u16,
-    generation = StationGeneration,
+    generation = SlotBankGeneration,
     columns = [slot_states, configs, global_ids]
 );
 
-impl SegmentStationArrays {
+impl SlotBankArrays {
     /// Creates a new empty station arrays structure.
     pub fn new() -> Self {
         Self::default()
@@ -832,8 +836,8 @@ impl SegmentStationArrays {
     /// Centralizes the predicate shared by the spatial-side drone apply /
     /// cancel-release seams. See `docs/claude/closed-core-boundary.md`.
     #[inline]
-    pub fn station_aba_ok(&self, station: StationId, stamp: StationGeneration) -> bool {
-        self.is_valid(station) && self.generation(station.idx()) == Some(stamp)
+    pub fn slot_bank_aba_ok(&self, bank: SlotBankId, stamp: SlotBankGeneration) -> bool {
+        self.is_valid(bank) && self.generation(bank.idx()) == Some(stamp)
     }
 
     /// Adds a station and returns its segment-local ID.
@@ -843,13 +847,13 @@ impl SegmentStationArrays {
     /// appends a new slot at the tail. All parallel columns are written
     /// atomically in one function body per the lifecycle contract in
     /// [`crate::utils::soa_lifecycle`].
-    pub fn add(&mut self, segment: SegmentId, config: StationConfig) -> StationId {
+    pub fn add(&mut self, segment: SegmentId, config: SlotBankConfig) -> SlotBankId {
         let slot_count = config.slots.len();
-        let station_slots = StationSlots::new(slot_count);
+        let slot_bank = SlotBank::new(slot_count);
 
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            let local = StationId::new(reuse_idx);
+            let local = SlotBankId::new(reuse_idx);
             self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             // The `is_awake`/`wake_at_tick` reuse-branch overwrites
@@ -863,23 +867,23 @@ impl SegmentStationArrays {
             // reading `local_drones` / `global_drones`
             // from the `StationSpec` (via `commit_segment_batch_paired`'s
             // `add_seeds` extraction).
-            self.slot_states[idx] = station_slots;
+            self.slot_states[idx] = slot_bank;
             self.configs[idx] = config;
-            self.global_ids[idx] = StationRef { segment, local };
+            self.global_ids[idx] = SlotBankRef { segment, local };
             self.dead_count -= 1;
             local
         } else {
             let idx = self.generations.len();
-            let local = StationId::new(idx as u16);
+            let local = SlotBankId::new(idx as u16);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(StationGeneration::ZERO);
+            self.generations.push(SlotBankGeneration::ZERO);
             // The `is_awake`/`wake_at_tick` + reservoir tail-pushes
             // happen in `SegmentStationSpatialIndex::add`
             // (spatial-owned).
-            self.slot_states.push(station_slots);
+            self.slot_states.push(slot_bank);
             self.configs.push(config);
-            self.global_ids.push(StationRef { segment, local });
+            self.global_ids.push(SlotBankRef { segment, local });
             local
         }
     }
@@ -889,7 +893,7 @@ impl SegmentStationArrays {
     /// Returns `true` if the slot was alive and has been marked dead.
     /// Heap-owning parallel columns at `idx` are reset per the lifecycle
     /// contract in [`crate::utils::soa_lifecycle`]: the station's
-    /// `StationSlots` inner SoA is dropped (all per-slot Vecs freed) and
+    /// `SlotBank` inner SoA is dropped (all per-slot Vecs freed) and
     /// the `StationConfig` is swapped for `Default`, freeing `slots` and
     /// any future heap-owning config fields in one step. Callers are
     /// responsible for any cross-container cleanup (e.g., unlinking
@@ -899,9 +903,9 @@ impl SegmentStationArrays {
     /// `station_removed` so client cache pruning can observe the
     /// tombstone. Pass `None` for server-only builds that don't track
     /// cache state.
-    pub fn remove_station(
+    pub fn remove_slot_bank(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
         if !self.is_valid(id) {
@@ -915,15 +919,15 @@ impl SegmentStationArrays {
         // prevents reads on tombstoned slots, and slot reuse via
         // `free_list.pop_first()` overwrites all four spatial columns
         // through the spatial-side `add` reuse branch.
-        // Drop all heap owned by this slot: StationSlots' inner Vecs and
+        // Drop all heap owned by this slot: SlotBank' inner Vecs and
         // StationConfig.slots. `add` overwrites both on reuse.
-        self.slot_states[idx] = StationSlots::default();
-        self.configs[idx] = StationConfig::default();
+        self.slot_states[idx] = SlotBank::default();
+        self.configs[idx] = SlotBankConfig::default();
         // After the early-return on `!is_valid`, `mark_removed` always
         // succeeds.
         self.mark_removed(id);
         if let Some(t) = tracking {
-            t.mark_station_removed(self.generations.len(), id);
+            t.mark_slot_bank_removed(self.generations.len(), id);
         }
         true
     }
@@ -932,10 +936,10 @@ impl SegmentStationArrays {
     ///
     /// Used for the sleep decision: stations with no actionable demand sleep immediately.
     /// Uses `available_to_receive` (which accounts for `reserved_incoming`) to avoid
-    /// duplicate requests for slots with in-flight deliveries. The `StationSlots`
+    /// duplicate requests for slots with in-flight deliveries. The `SlotBank`
     /// borrow is hoisted once outside the per-slot loop so the per-station
     /// indirection is paid once per call, not once per slot.
-    pub fn has_actionable_demand(&self, id: StationId) -> bool {
+    pub fn has_actionable_demand(&self, id: SlotBankId) -> bool {
         let Some(config) = self.configs.get(id.idx()) else {
             return false;
         };
@@ -962,7 +966,7 @@ impl SegmentStationArrays {
     /// Used to schedule timed retries: the station has some space but not enough
     /// for a full batch, so it should wake later to re-check after belts drain items.
     /// Shares `has_actionable_demand`'s borrow-once hoisting.
-    pub fn has_sub_threshold_demand(&self, id: StationId) -> bool {
+    pub fn has_sub_threshold_demand(&self, id: SlotBankId) -> bool {
         let Some(config) = self.configs.get(id.idx()) else {
             return false;
         };
@@ -999,12 +1003,12 @@ impl SegmentStationArrays {
 
     /// Returns the global station ID.
     #[inline]
-    pub fn global_id(&self, id: StationId) -> Option<StationRef> {
+    pub fn global_id(&self, id: SlotBankId) -> Option<SlotBankRef> {
         self.global_ids.get(id.idx()).copied()
     }
 
     /// Returns a reference to the station config.
-    pub fn config(&self, id: StationId) -> Option<&StationConfig> {
+    pub fn config(&self, id: SlotBankId) -> Option<&SlotBankConfig> {
         self.configs.get(id.idx())
     }
 
@@ -1018,7 +1022,7 @@ impl SegmentStationArrays {
     /// re-typed to B between the decision and the withdraw — otherwise the
     /// pickup removes B and the flight delivers it as A.
     #[inline]
-    pub fn slot_item_type(&self, id: StationId, slot: SlotId) -> Option<ItemType> {
+    pub fn slot_item_type(&self, id: SlotBankId, slot: SlotId) -> Option<ItemType> {
         self.configs
             .get(id.idx())
             .and_then(|cfg| cfg.slots.get(slot.0 as usize))
@@ -1042,7 +1046,7 @@ impl SegmentStationArrays {
     /// reopen the 0-lead race.
     pub(crate) fn set_slot_item_type(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         slot: SlotId,
         item_type: Option<ItemType>,
     ) -> Option<Option<ItemType>> {
@@ -1064,7 +1068,7 @@ impl SegmentStationArrays {
     /// not a drone lock drain).
     pub(crate) fn set_slot_mode(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         slot: SlotId,
         mode: SlotMode,
     ) -> Option<SlotMode> {
@@ -1085,7 +1089,7 @@ impl SegmentStationArrays {
     /// `ConnectionBuffer::set_slot_limit_config_id`.
     pub fn set_slot_limit_config_id(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         config_id: SlotLimitConfigId,
     ) -> Option<SlotLimitConfigId> {
         let cfg = self.configs.get_mut(id.idx())?;
@@ -1096,57 +1100,65 @@ impl SegmentStationArrays {
 
     /// Returns the per-station slot slice for direct access.
     #[inline]
-    pub fn slot_states(&self) -> &[StationSlots] {
+    pub fn slot_states(&self) -> &[SlotBank] {
         &self.slot_states
     }
 
     /// Returns the per-station slot slice for direct mutable access.
     #[inline]
-    pub fn slot_states_mut(&mut self) -> &mut [StationSlots] {
+    pub fn slot_states_mut(&mut self) -> &mut [SlotBank] {
         &mut self.slot_states
     }
 
-    /// Returns a reference to the `StationSlots` for one station, or
+    /// Returns a reference to the `SlotBank` for one station, or
     /// `None` if the station index is out of range.
     #[inline]
-    pub fn station_slots(&self, station_id: StationId) -> Option<&StationSlots> {
-        self.slot_states.get(station_id.idx())
+    pub fn slot_bank(&self, slot_bank_id: SlotBankId) -> Option<&SlotBank> {
+        self.slot_states.get(slot_bank_id.idx())
     }
 
     /// Convenience: item count for a station slot by raw `usize` indices.
     ///
     /// Returns `None` if either index is out of range. Callers holding
     /// typed `StationId` / `SlotId` values should prefer
-    /// [`Self::station_slots`] followed by the per-slot accessors on
-    /// `StationSlots`.
+    /// [`Self::slot_bank`] followed by the per-slot accessors on
+    /// `SlotBank`.
     #[inline]
-    pub fn slot_state_item_count(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
+    pub fn slot_state_item_count(&self, slot_bank_idx: usize, slot_idx: usize) -> Option<u16> {
         self.slot_states
-            .get(station_idx)
+            .get(slot_bank_idx)
             .and_then(|slots| slots.item_count(slot_idx))
     }
 
     /// Convenience: reserved incoming for a station slot by raw indices.
     #[inline]
-    pub fn slot_state_reserved_incoming(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
+    pub fn slot_state_reserved_incoming(
+        &self,
+        slot_bank_idx: usize,
+        slot_idx: usize,
+    ) -> Option<u16> {
         self.slot_states
-            .get(station_idx)
+            .get(slot_bank_idx)
             .and_then(|slots| slots.reserved_incoming(slot_idx))
     }
 
     /// Convenience: reserved outgoing for a station slot by raw indices.
     #[inline]
-    pub fn slot_state_reserved_outgoing(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
+    pub fn slot_state_reserved_outgoing(
+        &self,
+        slot_bank_idx: usize,
+        slot_idx: usize,
+    ) -> Option<u16> {
         self.slot_states
-            .get(station_idx)
+            .get(slot_bank_idx)
             .and_then(|slots| slots.reserved_outgoing(slot_idx))
     }
 
-    /// Returns a mutable reference to the `StationSlots` for one station,
+    /// Returns a mutable reference to the `SlotBank` for one station,
     /// or `None` if the station index is out of range.
     #[inline]
-    pub fn station_slots_mut(&mut self, station_id: StationId) -> Option<&mut StationSlots> {
-        self.slot_states.get_mut(station_id.idx())
+    pub fn slot_bank_mut(&mut self, slot_bank_id: SlotBankId) -> Option<&mut SlotBank> {
+        self.slot_states.get_mut(slot_bank_id.idx())
     }
 
     /// Adds items to a station slot.
@@ -1162,9 +1174,9 @@ impl SegmentStationArrays {
     /// drone-supplier slot whose cargo is committed to a flight — this is the
     /// ADD-side half of the belt-wake pairing (the cancel-release half is
     /// `SpatialSim::cancel` → `Segment::wake_supply_slot_output_belts`).
-    pub fn add_items(&mut self, station_id: StationId, slot_id: SlotId, quantity: u16) {
+    pub fn add_items(&mut self, slot_bank_id: SlotBankId, slot_id: SlotId, quantity: u16) {
         let sl = slot_id.idx();
-        if let Some(slots) = self.slot_states.get_mut(station_id.idx())
+        if let Some(slots) = self.slot_states.get_mut(slot_bank_id.idx())
             && sl < slots.slot_count()
         {
             let supply_was_empty = slots.available_to_supply_unchecked(sl) == 0;
@@ -1178,8 +1190,8 @@ impl SegmentStationArrays {
     /// Removes items from a station slot (for pickup by drones).
     /// Also clears the corresponding outgoing reservation.
     /// Sets the `became_non_full` transition flag if the slot was at capacity.
-    pub fn remove_items(&mut self, station_id: StationId, slot_id: SlotId, quantity: u16) {
-        let si = station_id.idx();
+    pub fn remove_items(&mut self, slot_bank_id: SlotBankId, slot_id: SlotId, quantity: u16) {
+        let si = slot_bank_id.idx();
         let sl = slot_id.idx();
         let capacity = self
             .configs
@@ -1206,11 +1218,11 @@ impl SegmentStationArrays {
     /// A nonexistent station/slot is a silent no-op.
     pub fn release_outgoing_reservation(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         quantity: u16,
     ) {
-        if let Some(slots) = self.slot_states.get_mut(station_id.idx()) {
+        if let Some(slots) = self.slot_states.get_mut(slot_bank_id.idx()) {
             let _ = slots.clear_outgoing_reservation(slot_id.idx(), quantity);
         }
     }
@@ -1235,11 +1247,11 @@ impl SegmentStationArrays {
     /// kit.
     pub fn remove_unreserved_items(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         quantity: u16,
     ) -> u16 {
-        let si = station_id.idx();
+        let si = slot_bank_id.idx();
         let sl = slot_id.idx();
         let capacity = self
             .configs
@@ -1284,12 +1296,12 @@ impl SegmentStationArrays {
     /// Registers an input buffer ID for a station slot.
     pub fn add_slot_input_buffer(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         buf_id: ConnectionBufferId,
     ) {
         let sl = slot_id.idx();
-        if let Some(slots) = self.slot_states.get_mut(station_id.idx())
+        if let Some(slots) = self.slot_states.get_mut(slot_bank_id.idx())
             && sl < slots.slot_count()
         {
             slots.add_input_buffer(sl, buf_id);
@@ -1299,12 +1311,12 @@ impl SegmentStationArrays {
     /// Registers an output buffer ID for a station slot.
     pub fn add_slot_output_buffer(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         buf_id: ConnectionBufferId,
     ) {
         let sl = slot_id.idx();
-        if let Some(slots) = self.slot_states.get_mut(station_id.idx())
+        if let Some(slots) = self.slot_states.get_mut(slot_bank_id.idx())
             && sl < slots.slot_count()
         {
             slots.add_output_buffer(sl, buf_id);
@@ -1322,13 +1334,13 @@ impl SegmentStationArrays {
     /// (`item_count - reserved_outgoing`) rises 0 → positive.
     pub fn drain_input_buffers(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         capacity: u16,
         buffers: &mut ConnectionBufferArrays,
     ) {
         let sl = slot_id.idx();
-        let slots = match self.slot_states.get_mut(station_id.idx()) {
+        let slots = match self.slot_states.get_mut(slot_bank_id.idx()) {
             Some(s) if sl < s.slot_count() => s,
             _ => return,
         };
@@ -1343,7 +1355,7 @@ impl SegmentStationArrays {
     /// Sets the `became_non_full` transition flag if the slot was at capacity and items left.
     pub fn fill_output_buffers(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         capacity: u16,
         item_type: ItemType,
@@ -1351,7 +1363,7 @@ impl SegmentStationArrays {
         slot_limit_config: &SlotLimitConfig,
     ) {
         let sl = slot_id.idx();
-        let slots = match self.slot_states.get_mut(station_id.idx()) {
+        let slots = match self.slot_states.get_mut(slot_bank_id.idx()) {
             Some(s) if sl < s.slot_count() => s,
             _ => return,
         };
@@ -1359,13 +1371,13 @@ impl SegmentStationArrays {
         Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers, slot_limit_config);
     }
 
-    /// Combined drain + fill for one station slot in a single `StationSlots`
+    /// Combined drain + fill for one station slot in a single `SlotBank`
     /// lookup. The segment-level per-slot execution loop calls this so the
     /// per-station indirection is paid once per slot instead of twice
     /// (once for drain, once for fill).
     pub fn execute_slot_transfer(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         capacity: u16,
         item_type: ItemType,
@@ -1373,7 +1385,7 @@ impl SegmentStationArrays {
         slot_limit_config: &SlotLimitConfig,
     ) {
         let sl = slot_id.idx();
-        let slots = match self.slot_states.get_mut(station_id.idx()) {
+        let slots = match self.slot_states.get_mut(slot_bank_id.idx()) {
             Some(s) if sl < s.slot_count() => s,
             _ => return,
         };
@@ -1382,12 +1394,12 @@ impl SegmentStationArrays {
         Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers, slot_limit_config);
     }
 
-    /// Inner drain helper that operates on a pre-borrowed `StationSlots`
+    /// Inner drain helper that operates on a pre-borrowed `SlotBank`
     /// and a validated slot index. Used by both the single-slot
     /// `drain_input_buffers` shim and the combined `execute_slot_transfer`
     /// path so the lookup stays in one place.
     fn drain_input_buffers_into(
-        slots: &mut StationSlots,
+        slots: &mut SlotBank,
         sl: usize,
         capacity: u16,
         buffers: &mut ConnectionBufferArrays,
@@ -1427,7 +1439,7 @@ impl SegmentStationArrays {
 
     /// Inner fill helper; see [`drain_input_buffers_into`](Self::drain_input_buffers_into).
     fn fill_output_buffers_into(
-        slots: &mut StationSlots,
+        slots: &mut SlotBank,
         sl: usize,
         capacity: u16,
         item_type: ItemType,
@@ -1473,7 +1485,7 @@ impl SegmentStationArrays {
     ///
     /// Substrate-only checks: length parity (`configs` / `global_ids`
     /// / `slot_states`) + the per-slot
-    /// slot_count parity + the inner `StationSlots::sanity_check`.
+    /// slot_count parity + the inner `SlotBank::sanity_check`.
     /// The canonical length is `generations.len()` (matches `len()`).
     /// The spatial-side columns (`is_awake` / `wake_at_tick` / the 4
     /// reservoir columns) and the conservation invariant
@@ -1497,7 +1509,7 @@ impl SegmentStationArrays {
             debug_assert_eq!(
                 self.slot_states[i].slot_count(),
                 self.configs[i].slots.len(),
-                "station {i}: slot_states slot_count ({}) != config slots.len() ({})",
+                "bank {i}: slot_states slot_count ({}) != config slots.len() ({})",
                 self.slot_states[i].slot_count(),
                 self.configs[i].slots.len(),
             );
@@ -1516,12 +1528,12 @@ mod tests {
     use super::*;
 
     // =========================================================================
-    // StationSlots Tests
+    // SlotBank Tests
     // =========================================================================
 
     #[test]
-    fn station_slots_basic() {
-        let slots = StationSlots::new(3);
+    fn slot_bank_basic() {
+        let slots = SlotBank::new(3);
         assert_eq!(slots.slot_count(), 3);
         assert!(!slots.is_empty());
 
@@ -1532,16 +1544,16 @@ mod tests {
     }
 
     #[test]
-    fn station_slots_default_is_empty() {
-        let slots = StationSlots::default();
+    fn slot_bank_default_is_empty() {
+        let slots = SlotBank::default();
         assert_eq!(slots.slot_count(), 0);
         assert!(slots.is_empty());
         assert_eq!(slots.item_count(0), None);
     }
 
     #[test]
-    fn station_slots_out_of_bounds_returns_none() {
-        let slots = StationSlots::new(2);
+    fn slot_bank_out_of_bounds_returns_none() {
+        let slots = SlotBank::new(2);
         assert_eq!(slots.item_count(2), None);
         assert_eq!(slots.item_count(10), None);
         assert_eq!(slots.available_to_supply(5), None);
@@ -1550,8 +1562,8 @@ mod tests {
     }
 
     #[test]
-    fn station_slots_reserve_out_of_bounds_returns_false() {
-        let mut slots = StationSlots::new(2);
+    fn slot_bank_reserve_out_of_bounds_returns_false() {
+        let mut slots = SlotBank::new(2);
         assert!(!slots.reserve_incoming(5, 10));
         assert!(!slots.reserve_outgoing(5, 10));
         assert!(!slots.clear_incoming_reservation(5, 10));
@@ -1560,19 +1572,19 @@ mod tests {
     }
 
     #[test]
-    fn station_slots_default_reserve_returns_false() {
-        // Tombstoned stations hold a `StationSlots::default()` (zero-slot).
+    fn slot_bank_default_reserve_returns_false() {
+        // Tombstoned stations hold a `SlotBank::default()` (zero-slot).
         // Every reservation on such a station must return false so callers
         // know the capacity reservation did not land.
-        let mut slots = StationSlots::default();
+        let mut slots = SlotBank::default();
         assert!(!slots.reserve_incoming(0, 5));
         assert!(!slots.reserve_outgoing(0, 5));
         assert!(!slots.clear_incoming_reservation(0, 5));
     }
 
     #[test]
-    fn station_slots_derived_values() {
-        let mut slots = StationSlots::new(2);
+    fn slot_bank_derived_values() {
+        let mut slots = SlotBank::new(2);
 
         // Set up: item_count=50, reserved_outgoing=10, reserved_incoming=5
         slots.set_item_count(0, 50);
@@ -1590,8 +1602,8 @@ mod tests {
     }
 
     #[test]
-    fn station_slots_mutations() {
-        let mut slots = StationSlots::new(1);
+    fn slot_bank_mutations() {
+        let mut slots = SlotBank::new(1);
 
         // Test add_items
         slots.add_items(0, 50);
@@ -1627,8 +1639,8 @@ mod tests {
     }
 
     #[test]
-    fn station_slots_unchecked_access() {
-        let mut slots = StationSlots::new(3);
+    fn slot_bank_unchecked_access() {
+        let mut slots = SlotBank::new(3);
 
         slots.add_items_unchecked(1, 100);
         assert_eq!(slots.item_count_unchecked(1), 100);
@@ -1643,11 +1655,11 @@ mod tests {
     }
 
     #[test]
-    fn station_slots_independent_per_station() {
-        // Two separate StationSlots instances are entirely independent
+    fn slot_bank_independent_per_bank() {
+        // Two separate SlotBank instances are entirely independent
         // heaps; mutating one never touches the other.
-        let mut a = StationSlots::new(2);
-        let mut b = StationSlots::new(3);
+        let mut a = SlotBank::new(2);
+        let mut b = SlotBank::new(3);
 
         a.set_item_count(0, 10);
         b.set_item_count(1, 20);
@@ -1660,7 +1672,7 @@ mod tests {
     }
 
     // =========================================================================
-    // SegmentStationArrays Tests
+    // SlotBankArrays Tests
     // =========================================================================
 
     use super::super::config::SlotConfig;
@@ -1670,11 +1682,11 @@ mod tests {
     /// No drone-count parameter — drone-count config
     /// lives on `factory_drone::SegmentStationSpatialIndex`. Tests that need
     /// drone-count semantics live alongside the spatial-side methods.
-    fn simple_config(slot_count: usize) -> StationConfig {
+    fn simple_config(slot_count: usize) -> SlotBankConfig {
         let slots: Vec<SlotConfig> = (0..slot_count)
             .map(|_| SlotConfig::unconfigured(100))
             .collect();
-        StationConfig::new(slots, SlotLimitConfigId(0))
+        SlotBankConfig::new(slots, SlotLimitConfigId(0))
     }
 
     fn test_segment_id() -> SegmentId {
@@ -1690,12 +1702,12 @@ mod tests {
     // state (slot_states / configs).
 
     #[test]
-    fn segment_station_add_initializes_slots() {
-        let mut arrays = SegmentStationArrays::new();
+    fn slot_bank_add_initializes_slots() {
+        let mut arrays = SlotBankArrays::new();
         let id = arrays.add(test_segment_id(), simple_config(3));
 
         // Slot states should have 3 slots for this station, all zero.
-        let slots = arrays.station_slots(id).expect("station slots exist");
+        let slots = arrays.slot_bank(id).expect("bank slots exist");
         assert_eq!(slots.slot_count(), 3);
         assert_eq!(slots.item_count(0), Some(0));
         assert_eq!(slots.item_count(1), Some(0));
@@ -1703,8 +1715,8 @@ mod tests {
     }
 
     #[test]
-    fn segment_station_add_returns_sequential_ids() {
-        let mut arrays = SegmentStationArrays::new();
+    fn slot_bank_add_returns_sequential_ids() {
+        let mut arrays = SlotBankArrays::new();
         let id0 = arrays.add(test_segment_id(), simple_config(1));
         let id1 = arrays.add(test_segment_id(), simple_config(1));
 

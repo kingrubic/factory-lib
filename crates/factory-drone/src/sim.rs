@@ -20,17 +20,17 @@ use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
     CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
 };
-use factory_core::drone::{DepositBounce, DroneError, StationConfig, StationInfo};
+use factory_core::drone::{DepositBounce, DroneError, SlotBankConfig, StationInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
-    CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
+    CommitFailures, CommitResult, DroneCountChange, PendingSlotBankId, Segment,
     SegmentMutationBatch, Universe,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, PowerBufferGeneration,
-    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, SlotId, StationGeneration,
-    StationId, StationRef, Ticks, TransportCostConfigId, TransportMode, WorldId, tick_later,
+    PowerBufferId, RequestId, ScheduledMutationHandle, SegmentId, SlotBankGeneration, SlotBankId,
+    SlotBankRef, SlotId, Ticks, TransportCostConfigId, TransportMode, WorldId, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -72,15 +72,15 @@ use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 /// scheduler" — this function implements exactly that.
 fn return_scheduler_event(
     correlation: factory_core::drone::effect::CoreCorrelationId,
-    src_station: StationId,
+    src_station: SlotBankId,
     transport_mode: TransportMode,
-    station_generation: StationGeneration,
+    station_generation: SlotBankGeneration,
 ) -> SchedulerApplyEvent {
     SchedulerApplyEvent {
         correlation,
         kind: SchedulerEventKind::Return {
             owner: PortId {
-                station: src_station,
+                bank: src_station,
                 slot: SlotId(0),
             },
             station_generation,
@@ -115,7 +115,7 @@ fn return_scheduler_event(
 fn core_effect_for(
     kind: EffectKind,
     flight: &FlightInfo,
-    station_generation: StationGeneration,
+    station_generation: SlotBankGeneration,
 ) -> CoreEffect {
     match kind {
         EffectKind::EnergyWithdraw => CoreEffect::PowerBufferDrain {
@@ -133,9 +133,12 @@ fn core_effect_for(
             CoreEffect::PortWithdraw {
                 port: CorePort {
                     segment,
-                    port: PortId { station, slot },
+                    port: PortId {
+                        bank: station,
+                        slot,
+                    },
                 },
-                station_generation,
+                bank_generation: station_generation,
                 item: flight.item_type,
                 qty: flight.quantity,
             }
@@ -148,9 +151,12 @@ fn core_effect_for(
             CoreEffect::PortDeposit {
                 port: CorePort {
                     segment,
-                    port: PortId { station, slot },
+                    port: PortId {
+                        bank: station,
+                        slot,
+                    },
                 },
-                station_generation,
+                bank_generation: station_generation,
                 item: flight.item_type,
                 qty: flight.quantity,
             }
@@ -164,7 +170,7 @@ fn core_effect_for(
 /// takes the `(station, slot)` and `target_station_for(Withdraw, _)` delegates
 /// here for the `(segment, station)`, so the Push/Pull selection lives in one
 /// place.
-fn flight_supplier(flight: &FlightInfo) -> (SegmentId, StationId, SlotId) {
+fn flight_supplier(flight: &FlightInfo) -> (SegmentId, SlotBankId, SlotId) {
     match flight.direction {
         FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
         FlightDirection::Pull => (flight.dst.segment, flight.dst.local, flight.dst_slot),
@@ -175,7 +181,7 @@ fn flight_supplier(flight: &FlightInfo) -> (SegmentId, StationId, SlotId) {
 /// `(segment, station_id)` for a given `(kind, flight)`. Pure routing —
 /// no segment access — so callers can decide which segment lock to
 /// take before reading the generation.
-fn target_station_for(kind: EffectKind, flight: &FlightInfo) -> (SegmentId, StationId) {
+fn target_station_for(kind: EffectKind, flight: &FlightInfo) -> (SegmentId, SlotBankId) {
     match kind {
         EffectKind::EnergyWithdraw => (flight.src.segment, flight.src.local),
         EffectKind::Withdraw => {
@@ -352,7 +358,10 @@ fn compose_delivery_cleanup(flight: &FlightInfo) -> (SegmentId, Ticks, Scheduler
     let event = SchedulerApplyEvent {
         correlation: flight.request_id,
         kind: SchedulerEventKind::DeliveryCleanup {
-            demander: PortId { station, slot },
+            demander: PortId {
+                bank: station,
+                slot,
+            },
         },
     };
     (segment, delivery_tick, event)
@@ -367,7 +376,7 @@ fn compose_delivery_cleanup(flight: &FlightInfo) -> (SegmentId, Ticks, Scheduler
 /// resolve identically within a tick, on every peer. Duplicate bill
 /// items resolve to the same slot (their reservations and withdraws
 /// stack).
-fn resolve_bill_slots(config: &StationConfig, bill: &[(ItemType, u16)]) -> Option<Vec<SlotId>> {
+fn resolve_bill_slots(config: &SlotBankConfig, bill: &[(ItemType, u16)]) -> Option<Vec<SlotId>> {
     let mut slots = Vec::with_capacity(bill.len());
     for &(item, _) in bill {
         let idx = config
@@ -407,7 +416,7 @@ fn construction_material_gate(
         return false;
     };
     let seg = seg_arc.lock().expect("segment lock poisoned");
-    let arrays = seg.port_state().station_arrays();
+    let arrays = seg.port_state().slot_banks();
     // Owner identity: live + the depot's place-time generation claim (a
     // removed/reused link never dispatches a bill-carrying ghost).
     if !arrays.is_valid(station)
@@ -422,7 +431,7 @@ fn construction_material_gate(
     else {
         return false;
     };
-    let Some(slot_states) = arrays.station_slots(station) else {
+    let Some(slot_states) = arrays.slot_bank(station) else {
         return false;
     };
     // Trial debits so duplicate items WITHIN one bill stack correctly;
@@ -468,7 +477,7 @@ fn reserve_and_enqueue_pickups(
     let port = seg.port_state_mut();
     // Owner identity + resolution (immutable reads, scoped).
     let (generation, slots) = {
-        let arrays = port.station_arrays();
+        let arrays = port.slot_banks();
         let generation = if arrays.is_valid(station) {
             arrays
                 .generation(station.idx())
@@ -483,15 +492,15 @@ fn reserve_and_enqueue_pickups(
     };
     // Checked reserves, unwound as a unit on the first short line.
     let mut reserved: Vec<(SlotId, u16)> = Vec::with_capacity(bill.len());
-    let arrays = port.station_arrays_mut();
+    let arrays = port.slot_banks_mut();
     for (&(_, qty), &slot) in bill.iter().zip(&slots) {
         let ok = arrays
-            .station_slots(station)
+            .slot_bank(station)
             .and_then(|s| s.available_to_supply(slot.idx()))
             .unwrap_or(0)
             >= qty
             && arrays
-                .station_slots_mut(station)
+                .slot_bank_mut(station)
                 .is_some_and(|s| s.reserve_outgoing(slot.idx(), qty));
         if !ok {
             for &(pslot, pqty) in &reserved {
@@ -511,9 +520,12 @@ fn reserve_and_enqueue_pickups(
                 effect: CoreEffect::PortWithdraw {
                     port: CorePort {
                         segment: mseg,
-                        port: PortId { station, slot },
+                        port: PortId {
+                            bank: station,
+                            slot,
+                        },
                     },
-                    station_generation: generation,
+                    bank_generation: generation,
                     item,
                     qty,
                 },
@@ -523,7 +535,7 @@ fn reserve_and_enqueue_pickups(
     }
     // `reserved_outgoing` is client-visible (`SlotInfo`) — the
     // logistics reserve marks the station dirty, so this one does too.
-    seg.mark_stations_dirty_batch(&[station]);
+    seg.mark_slot_banks_dirty_batch(&[station]);
     Some(lines)
 }
 
@@ -801,7 +813,7 @@ pub struct SpatialSim {
     /// `reconfig_rejected` skip-set, so the lock store itself needs no
     /// client/hash plumbing. Always empty on a client mirror (no scheduler, no
     /// installs).
-    reconfig_locks: BTreeMap<(StationRef, SlotId, ScheduledMutationHandle), ReconfigLock>,
+    reconfig_locks: BTreeMap<(SlotBankRef, SlotId, ScheduledMutationHandle), ReconfigLock>,
     /// **Non-projected transient scratch** (carrier, server side).
     /// This tick's gathered capacity batch (`all_capacity_updates` from
     /// `sync_capacity_and_swap`), stashed for the per-client wire carrier and
@@ -826,13 +838,13 @@ pub struct SpatialSim {
     /// lifecycle as `last_capacity_updates` (never crosses a tick boundary,
     /// excluded from snapshot/hash/save/wire by construction). Only populated on
     /// the server (`!is_client_mirror`); empty on a mirror.
-    last_supplier_evictions: Vec<StationRef>,
+    last_supplier_evictions: Vec<SlotBankRef>,
     /// **Non-projected transient scratch** (eviction carrier,
     /// client/mirror side). Wire-carried supplier evictions stashed by
     /// [`Self::ingest_wire_evictions`] before a paired `tick()`, applied to the
     /// per-segment supplier caches inside `pre_core` and cleared there.
     /// Excluded from snapshot/hash/save by construction. Empty on the server.
-    pending_wire_evictions: Vec<StationRef>,
+    pending_wire_evictions: Vec<SlotBankRef>,
     /// **Non-projected transient scratch** (cargo-bounce carrier, server
     /// side). This tick's PUSH carry-home redirects decided by the deposit-bounce
     /// react in `post_core`; stashed for the per-client
@@ -1114,7 +1126,7 @@ impl SpatialSim {
     /// [`Self::take_capacity_updates`]). `mem::take` of the non-projected
     /// `last_supplier_evictions` scratch — empty on a mirror and if called
     /// twice. See the field doc.
-    pub fn take_supplier_evictions(&mut self) -> Vec<StationRef> {
+    pub fn take_supplier_evictions(&mut self) -> Vec<SlotBankRef> {
         std::mem::take(&mut self.last_supplier_evictions)
     }
 
@@ -1151,7 +1163,7 @@ impl SpatialSim {
     /// the NEXT `tick()` to apply before its run. Client/mirror ingress only;
     /// call before the paired `tick()`. Overwrites any un-consumed stash (one
     /// carrier per tick by the wire's replay gate).
-    pub fn ingest_wire_evictions(&mut self, evicted: Vec<StationRef>) {
+    pub fn ingest_wire_evictions(&mut self, evicted: Vec<SlotBankRef>) {
         self.pending_wire_evictions = evicted;
     }
 
@@ -1228,15 +1240,15 @@ impl SpatialSim {
     /// lock-order entanglement. Stations added AFTER this point are
     /// registered by the station-add mirror instead.
     fn backfill_station_coords(&mut self, id: DroneNetworkId) {
-        let mut entries: Vec<(StationRef, GlobalPosition)> = Vec::new();
+        let mut entries: Vec<(SlotBankRef, GlobalPosition)> = Vec::new();
         for (seg_id, spatial_mutex) in self.segment_spatial.iter() {
             let spatial = spatial_mutex.lock().expect("spatial lock poisoned");
             let index = spatial.station_index();
             for i in 0..index.len() {
-                let sid = StationId::new(i as u16);
+                let sid = SlotBankId::new(i as u16);
                 if index.network_id(sid) == id {
                     entries.push((
-                        StationRef {
+                        SlotBankRef {
                             segment: *seg_id,
                             local: sid,
                         },
@@ -2578,7 +2590,7 @@ impl SpatialSim {
                 .segment_arc(mseg)
                 .and_then(|arc| {
                     let seg = arc.lock().expect("segment lock poisoned");
-                    let arrays = seg.port_state().station_arrays();
+                    let arrays = seg.port_state().slot_banks();
                     if arrays.is_valid(mstation) {
                         arrays.generation(mstation.idx())
                     } else {
@@ -2712,11 +2724,11 @@ impl SpatialSim {
                             port: CorePort {
                                 segment: *material_segment,
                                 port: PortId {
-                                    station: *material_station,
+                                    bank: *material_station,
                                     slot: db.slot,
                                 },
                             },
-                            station_generation: *material_station_generation,
+                            bank_generation: *material_station_generation,
                             item: db.item,
                             qty: db.qty,
                         },
@@ -2805,12 +2817,12 @@ impl SpatialSim {
                     }
                 }
             }
-            let arrays = port.station_arrays_mut();
+            let arrays = port.slot_banks_mut();
             for &(slot, qty) in &swept_reservations {
                 arrays.release_outgoing_reservation(mstation, slot, qty);
             }
             if !swept_reservations.is_empty() {
-                seg.mark_stations_dirty_batch(&[mstation]);
+                seg.mark_slot_banks_dirty_batch(&[mstation]);
             }
             return;
         }
@@ -2825,7 +2837,7 @@ impl SpatialSim {
             return;
         };
         let live_generation = {
-            let arrays = port.station_arrays();
+            let arrays = port.slot_banks();
             if arrays.is_valid(mstation) {
                 arrays.generation(mstation.idx())
             } else {
@@ -2845,11 +2857,11 @@ impl SpatialSim {
                                 port: CorePort {
                                     segment: mseg,
                                     port: PortId {
-                                        station: mstation,
+                                        bank: mstation,
                                         slot: line.slot,
                                     },
                                 },
-                                station_generation: generation,
+                                bank_generation: generation,
                                 item,
                                 qty,
                             },
@@ -3127,7 +3139,7 @@ impl SpatialSim {
         let (_supplier_seg, supplier_station, supplier_slot) = flight_supplier(flight);
         let available = seg
             .port_state()
-            .station_arrays()
+            .slot_banks()
             .slot_available_to_supply(supplier_station, supplier_slot);
         match available {
             None => OutgoingReserveOutcome::InvalidSlot,
@@ -3144,24 +3156,25 @@ impl SpatialSim {
                 if flight.quantity > 0
                     && seg
                         .port_state()
-                        .station_arrays()
+                        .slot_banks()
                         .slot_item_type(supplier_station, supplier_slot)
                         != Some(flight.item_type) =>
             {
                 OutgoingReserveOutcome::ItemTypeMismatch
             }
             Some(_) => {
-                let ok = seg
-                    .port_state_mut()
-                    .station_arrays_mut()
-                    .slot_reserve_outgoing(supplier_station, supplier_slot, flight.quantity);
+                let ok = seg.port_state_mut().slot_banks_mut().slot_reserve_outgoing(
+                    supplier_station,
+                    supplier_slot,
+                    flight.quantity,
+                );
                 debug_assert!(
                     ok,
                     "slot_reserve_outgoing failed after a Some(available) read \
                      (flight {:?}, supplier {:?} slot {:?})",
                     flight.request_id, supplier_station, supplier_slot
                 );
-                seg.mark_stations_dirty_batch(&[supplier_station]);
+                seg.mark_slot_banks_dirty_batch(&[supplier_station]);
                 OutgoingReserveOutcome::Reserved
             }
         }
@@ -3221,7 +3234,7 @@ impl SpatialSim {
     ) -> HashSet<RequestId> {
         // Bucket every (flight, target) pair by the target's segment so
         // each held segment is locked once below.
-        let mut targets_per_segment: BTreeMap<SegmentId, Vec<(RequestId, StationId, EffectKind)>> =
+        let mut targets_per_segment: BTreeMap<SegmentId, Vec<(RequestId, SlotBankId, EffectKind)>> =
             BTreeMap::new();
         for flight in flights {
             for kind in [
@@ -3240,7 +3253,7 @@ impl SpatialSim {
         let mut rejected: HashSet<RequestId> = HashSet::new();
         // Dead/OOB held-segment targets, collected so the dev-loud
         // `debug_assert!` fires only AFTER every segment lock is released.
-        let mut dead: Vec<(RequestId, StationId, SegmentId, EffectKind)> = Vec::new();
+        let mut dead: Vec<(RequestId, SlotBankId, SegmentId, EffectKind)> = Vec::new();
         for (seg_id, targets) in targets_per_segment {
             // Segment absent → not this gate's concern; leave it to the
             // existing owner-`else` / substrate-skip handling (see doc).
@@ -3249,7 +3262,7 @@ impl SpatialSim {
             };
             {
                 let seg = seg_arc.lock().expect("segment lock poisoned");
-                let arrays = seg.port_state().station_arrays();
+                let arrays = seg.port_state().slot_banks();
                 for (request_id, station, kind) in targets {
                     if !arrays.is_valid(station) {
                         rejected.insert(request_id);
@@ -3376,12 +3389,12 @@ impl SpatialSim {
         // down (and by Pass-2 substrate stamping on `flight.src.segment`'s
         // lock). Captured once here so the Dispatch/Return stamps match
         // one consistent read of the owner slot.
-        let owner_station_generation: Option<StationGeneration> =
+        let owner_station_generation: Option<SlotBankGeneration> =
             if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
                 let seg = seg_arc.lock().expect("segment lock poisoned");
                 let owner_gen = seg
                     .port_state()
-                    .station_arrays()
+                    .slot_banks()
                     .generation(flight.src.local.idx())
                     .unwrap_or_else(|| {
                         // Fail-soft: unreachable here — the pre-pass
@@ -3394,7 +3407,7 @@ impl SpatialSim {
                          (pre-pass should have rejected)",
                             flight.src.local.idx()
                         );
-                        StationGeneration::ZERO
+                        SlotBankGeneration::ZERO
                     });
                 Some(owner_gen)
             } else {
@@ -3558,7 +3571,7 @@ impl SpatialSim {
                         kind, target_seg, seg_id
                     );
                     let station_generation = port_state
-                        .station_arrays()
+                        .slot_banks()
                         .generation(target_station.idx())
                         .unwrap_or_else(|| {
                             // Fail-soft: unreachable (pre-pass
@@ -3571,7 +3584,7 @@ impl SpatialSim {
                                  (pre-pass should have rejected)",
                                 target_station.idx()
                             );
-                            StationGeneration::ZERO
+                            SlotBankGeneration::ZERO
                         });
                     port_state.enqueue_effect(
                         tick,
@@ -3606,7 +3619,7 @@ impl SpatialSim {
                     correlation: flight.request_id,
                     kind: SchedulerEventKind::Dispatch {
                         owner: PortId {
-                            station: flight.src.local,
+                            bank: flight.src.local,
                             slot: SlotId(0),
                         },
                         station_generation: owner_station_generation,
@@ -3807,11 +3820,11 @@ impl SpatialSim {
                     port: CorePort {
                         segment: op.origin_seg,
                         port: PortId {
-                            station: op.station,
+                            bank: op.station,
                             slot: op.slot,
                         },
                     },
-                    station_generation: op.station_generation,
+                    bank_generation: op.station_generation,
                     item: op.item,
                     qty: op.qty,
                 },
@@ -3896,7 +3909,7 @@ impl SpatialSim {
         // `react_to_deposit_bounces` does).
         let station_generation = core.segment_arc(cand.origin_seg).and_then(|arc| {
             let seg = arc.lock().expect("segment lock poisoned");
-            let arrays = seg.port_state().station_arrays();
+            let arrays = seg.port_state().slot_banks();
             if arrays.is_valid(cand.station) {
                 arrays.generation(cand.station.idx())
             } else {
@@ -3977,7 +3990,7 @@ impl SpatialSim {
                     // non-owner demander). PULL (bounce at owner) and a PUSH
                     // re-bounce (bounce port == owner port) drop.
                     flight.direction == FlightDirection::Push
-                        && (bounce_seg, bounce.station, bounce.slot)
+                        && (bounce_seg, bounce.bank, bounce.slot)
                             != (flight.src.segment, flight.src.local, flight.src_slot)
                 });
             if let Some(flight) = redirect {
@@ -3991,7 +4004,7 @@ impl SpatialSim {
                 // a drop instead, conserving the invariant.
                 let owner_gen = core.segment_arc(origin_seg).and_then(|arc| {
                     let seg = arc.lock().expect("segment lock poisoned");
-                    let arrays = seg.port_state().station_arrays();
+                    let arrays = seg.port_state().slot_banks();
                     if arrays.is_valid(flight.src.local) {
                         arrays.generation(flight.src.local.idx())
                     } else {
@@ -4037,7 +4050,7 @@ impl SpatialSim {
                 drops.push(CargoDropped {
                     correlation: bounce.correlation,
                     world,
-                    station: StationRef::new(bounce_seg, bounce.station),
+                    station: SlotBankRef::new(bounce_seg, bounce.bank),
                     item: bounce.item,
                     qty: bounce.qty,
                 });
@@ -4328,7 +4341,7 @@ impl SpatialSim {
                 .remove(&op.correlation);
             if let Some(pending) = pending {
                 seg.port_state
-                    .station_arrays_mut()
+                    .slot_banks_mut()
                     .slot_clear_incoming_reservation(
                         pending.station_id,
                         pending.slot_id,
@@ -4343,7 +4356,7 @@ impl SpatialSim {
                 // mutation dirties the segment. Symmetric to the
                 // dirty-mark on the Dispatch/Return path
                 // in `pre_core`'s due-effect drain.
-                seg.mark_stations_dirty_batch(&[pending.station_id]);
+                seg.mark_slot_banks_dirty_batch(&[pending.station_id]);
                 // `is_awake` lives on
                 // the spatial-owned `station_index`. The
                 // earlier spatial guard above was
@@ -4444,8 +4457,8 @@ impl SpatialSim {
                 // (for the cache dirty-mark), and the subset whose
                 // `available_to_supply` went 0 → positive (for the
                 // output-belt wake — see below).
-                let mut released_suppliers: Vec<StationId> = Vec::new();
-                let mut belt_wake_slots: Vec<(StationId, SlotId)> = Vec::new();
+                let mut released_suppliers: Vec<SlotBankId> = Vec::new();
+                let mut belt_wake_slots: Vec<(SlotBankId, SlotId)> = Vec::new();
                 let current_tick = {
                     let (port_state, _power, _, ctick) = seg.port_power_parts_mut();
                     let swept = port_state.sweep_effects(op.correlation, masks.substrate);
@@ -4481,32 +4494,32 @@ impl SpatialSim {
                             // untouched.
                             CoreEffect::PortWithdraw {
                                 port: cp,
-                                station_generation,
+                                bank_generation: station_generation,
                                 qty,
                                 ..
                             } => {
-                                let st = cp.port.station;
+                                let st = cp.port.bank;
                                 if !port_state
-                                    .station_arrays()
-                                    .station_aba_ok(st, station_generation)
+                                    .slot_banks()
+                                    .slot_bank_aba_ok(st, station_generation)
                                 {
                                     continue;
                                 }
                                 let slot = cp.port.slot;
                                 let avail_before = port_state
-                                    .station_arrays()
-                                    .station_slots(st)
+                                    .slot_banks()
+                                    .slot_bank(st)
                                     .and_then(|s| s.available_to_supply(slot.idx()))
                                     .unwrap_or(0);
                                 if port_state
-                                    .station_arrays_mut()
+                                    .slot_banks_mut()
                                     .slot_clear_outgoing_reservation(st, slot, qty)
                                 {
                                     outgoing_release_underflow = true;
                                 }
                                 let avail_after = port_state
-                                    .station_arrays()
-                                    .station_slots(st)
+                                    .slot_banks()
+                                    .slot_bank(st)
                                     .and_then(|s| s.available_to_supply(slot.idx()))
                                     .unwrap_or(0);
                                 released_suppliers.push(st);
@@ -4528,7 +4541,7 @@ impl SpatialSim {
                 // to the demander-side `slot_clear_incoming_reservation` +
                 // `mark_stations_dirty_batch` above.
                 if !released_suppliers.is_empty() {
-                    seg.mark_stations_dirty_batch(&released_suppliers);
+                    seg.mark_slot_banks_dirty_batch(&released_suppliers);
                     released_any = true;
                 }
                 // A release raises `available_to_supply` without a raw
@@ -4671,7 +4684,7 @@ impl SpatialSim {
         &mut self,
         core: &Universe,
         network_id: DroneNetworkId,
-        removed: StationRef,
+        removed: SlotBankRef,
     ) {
         let Some(arc) = self.drone_networks.get(network_id) else {
             return;
@@ -4790,7 +4803,7 @@ impl SpatialSim {
                                 arc.lock()
                                     .expect("segment lock poisoned")
                                     .port_state()
-                                    .peek_deposit_to_station(op.correlation, removed.local)
+                                    .peek_deposit_to_slot_bank(op.correlation, removed.local)
                             })
                             .or_else(|| staged.map(|r| (r.item, r.qty)))
                     }
@@ -4858,8 +4871,8 @@ impl SpatialSim {
         let StructuralEvent::PortRemoved(port) = event else {
             return;
         };
-        let station_id = port.port.station;
-        let station_ref = StationRef {
+        let station_id = port.port.bank;
+        let station_ref = SlotBankRef {
             segment: port.segment,
             local: station_id,
         };
@@ -4971,13 +4984,13 @@ impl SpatialSim {
         &self,
         core: &Universe,
         seg_id: SegmentId,
-    ) -> Vec<(StationRef, DroneNetworkId)> {
-        let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
+    ) -> Vec<(SlotBankRef, DroneNetworkId)> {
+        let mut to_clean: Vec<(SlotBankRef, DroneNetworkId)> = Vec::new();
         let Some(segment_arc) = core.segment_arc(seg_id) else {
             return to_clean;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let stations = segment.port_state().station_arrays();
+        let stations = segment.port_state().slot_banks();
         use factory_core::utils::soa_lifecycle::TombstonedArrays;
         // `network_id` lives on the
         // spatial-owned `station_index`. Lock the paired `SegmentSpatialState`
@@ -4987,7 +5000,7 @@ impl SpatialSim {
             .get(&seg_id)
             .map(|m| m.lock().expect("spatial lock poisoned"));
         for idx in stations.is_alive().iter_set_bits() {
-            let sid = StationId::new(idx as u16);
+            let sid = SlotBankId::new(idx as u16);
             let Some(station_ref) = stations.global_id(sid) else {
                 continue;
             };
@@ -5112,7 +5125,7 @@ impl SpatialSim {
     /// so its carriers are the only ones that can hold a parked update
     /// for this supplier (all three producers push to the supplier's own
     /// segment queues).
-    fn scrub_supplier_slot_advertisements(&mut self, station: StationRef, slot: SlotId) {
+    fn scrub_supplier_slot_advertisements(&mut self, station: SlotBankRef, slot: SlotId) {
         for (_, arc) in self.drone_networks.iter() {
             let mut network = arc.lock().expect("drone network lock poisoned");
             network.drop_supplier_slot(station, slot);
@@ -5138,7 +5151,7 @@ impl SpatialSim {
     /// removed station's surviving-segment carriers (a parked update
     /// would otherwise re-insert the ghost into the network cache one
     /// tick after the network scrub).
-    fn scrub_supplier_station_advertisements(&mut self, station: StationRef) {
+    fn scrub_supplier_station_advertisements(&mut self, station: SlotBankRef) {
         self.for_each_segment_supplier_cache(&BTreeSet::new(), |cache| {
             cache.drop_supplier_entries(station);
         });
@@ -5231,7 +5244,7 @@ impl SpatialSim {
         // the cleanup mutates only network/buffer state (never the station
         // arrays or `station_index` a later collect reads), so the cleanup
         // call sequence is deterministic.
-        let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
+        let mut to_clean: Vec<(SlotBankRef, DroneNetworkId)> = Vec::new();
         for seg_id in core.segment_ids() {
             if core.world_for_segment(seg_id) != Some(world_id) {
                 continue;
@@ -5393,7 +5406,7 @@ impl SpatialSim {
     /// called on a client mirror (which runs no scheduler).
     pub fn install_reconfig_lock(
         &mut self,
-        station: StationRef,
+        station: SlotBankRef,
         slot: SlotId,
         handle: ScheduledMutationHandle,
         apply_at_tick: Ticks,
@@ -5435,7 +5448,7 @@ impl SpatialSim {
     /// `docs/claude/reconfiguration-lockout.md`.
     pub fn station_slot_reconfig_pending(
         &self,
-        station: StationRef,
+        station: SlotBankRef,
         slot: SlotId,
         current_tick: Ticks,
     ) -> Option<Ticks> {
@@ -5455,7 +5468,7 @@ impl SpatialSim {
     /// than one slot. Same `apply_at_tick > current_tick` window.
     pub fn station_reconfig_pending(
         &self,
-        station: StationRef,
+        station: SlotBankRef,
         current_tick: Ticks,
     ) -> Option<Ticks> {
         self.reconfig_locks
@@ -5929,10 +5942,10 @@ impl SpatialSim {
         // satisfiable only after this tick's Return is rejected; the
         // demander re-requests). Moving the read after the drain would
         // silently change accepted sets across peers' replays.
-        let mut reservoir: BTreeMap<(SegmentId, StationId, TransportMode), (u16, u16)> =
+        let mut reservoir: BTreeMap<(SegmentId, SlotBankId, TransportMode), (u16, u16)> =
             BTreeMap::new();
         {
-            let mut keys_per_segment: BTreeMap<SegmentId, Vec<(StationId, TransportMode)>> =
+            let mut keys_per_segment: BTreeMap<SegmentId, Vec<(SlotBankId, TransportMode)>> =
                 BTreeMap::new();
             for flight in &outputs.flights {
                 if rejected_flights.contains(&flight.request_id) {
@@ -5960,7 +5973,7 @@ impl SpatialSim {
                 }
             }
         }
-        let mut accepted_this_batch: BTreeMap<(SegmentId, StationId, TransportMode), u32> =
+        let mut accepted_this_batch: BTreeMap<(SegmentId, SlotBankId, TransportMode), u32> =
             BTreeMap::new();
         for flight in &outputs.flights {
             if rejected_flights.contains(&flight.request_id) {
@@ -6009,7 +6022,7 @@ impl SpatialSim {
         // The owner-station generation is captured under the same
         // segment lock (stashed by `request_id` for Pass 2's
         // Dispatch/Return stamps, as before).
-        let mut owner_generations: BTreeMap<RequestId, StationGeneration> = BTreeMap::new();
+        let mut owner_generations: BTreeMap<RequestId, SlotBankGeneration> = BTreeMap::new();
         let mut owner_buckets: BTreeMap<SegmentId, Vec<usize>> = BTreeMap::new();
         for (i, flight) in outputs.flights.iter().enumerate() {
             if rejected_flights.contains(&flight.request_id) {
@@ -6073,7 +6086,7 @@ impl SpatialSim {
                 // + Return stamps in Pass 2 below.
                 let owner_gen = seg
                     .port_state()
-                    .station_arrays()
+                    .slot_banks()
                     .generation(src_local.idx())
                     .unwrap_or_else(|| {
                         // Fail-soft: unreachable (pre-pass
@@ -6084,7 +6097,7 @@ impl SpatialSim {
                              (pre-pass should have rejected)",
                             src_local.idx()
                         );
-                        StationGeneration::ZERO
+                        SlotBankGeneration::ZERO
                     });
                 owner_generations.insert(request_id, owner_gen);
                 if energy_cost == 0 {
@@ -6351,7 +6364,7 @@ impl SpatialSim {
                         kind, target_seg, seg_id
                     );
                     let station_generation = port_state
-                        .station_arrays()
+                        .slot_banks()
                         .generation(target_station.idx())
                         .unwrap_or_else(|| {
                             // Fail-soft: unreachable (pre-pass
@@ -6364,7 +6377,7 @@ impl SpatialSim {
                                  (pre-pass should have rejected)",
                                 target_station.idx()
                             );
-                            StationGeneration::ZERO
+                            SlotBankGeneration::ZERO
                         });
                     port_state.enqueue_effect(
                         tick,
@@ -6453,7 +6466,7 @@ impl SpatialSim {
         &mut self,
         flight: &FlightInfo,
         flight_idx: usize,
-        owner_station_generation: StationGeneration,
+        owner_station_generation: SlotBankGeneration,
         substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>>,
         spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
     ) {
@@ -6505,7 +6518,7 @@ impl SpatialSim {
         // Spatial scheduler events — Dispatch + Return on owner
         // (= flight.src).
         let owner = PortId {
-            station: flight.src.local,
+            bank: flight.src.local,
             slot: SlotId(0),
         };
         let owner_bucket = spatial_per_segment.entry(flight.src.segment).or_default();
@@ -7352,7 +7365,7 @@ impl SpatialSim {
                 .lock()
                 .expect("segment lock poisoned")
                 .port_state()
-                .station_arrays()
+                .slot_banks()
                 .len();
             debug_assert_eq!(
                 core_station_count, 0,
@@ -7370,17 +7383,17 @@ impl SpatialSim {
         //     `SegmentStationSpatialIndex::add` (which writes the
         //     column-mirror).
         let add_seeds: HashMap<
-            PendingStationId,
+            PendingSlotBankId,
             (
                 GlobalPosition,
                 DroneNetworkId,
                 DroneModeConfig,
                 DroneModeConfig,
             ),
-        > = batch.station_specs_by_pending_id().collect();
+        > = batch.slot_bank_specs_by_pending_id().collect();
         // 1b. The `PendingStationId` order matching `added_stations`.
-        let add_pending_order: Vec<PendingStationId> =
-            batch.station_pending_ids_in_order().collect();
+        let add_pending_order: Vec<PendingSlotBankId> =
+            batch.slot_bank_pending_ids_in_order().collect();
         // 2. Drive core's commit via the paired-internal entry
         //    (bypasses the bare-commit station-op assertion). The
         //    `port → network_id` join happens spatial-side in
@@ -7418,11 +7431,11 @@ impl SpatialSim {
                 .lock()
                 .expect("segment lock poisoned")
                 .port_state()
-                .station_arrays()
+                .slot_banks()
                 .len();
             if let Some(m) = self.segment_spatial.get(&segment) {
                 let mut s = m.lock().expect("spatial lock poisoned");
-                for (idx, station) in cr_mut.added_stations.iter().enumerate() {
+                for (idx, station) in cr_mut.added_slot_banks.iter().enumerate() {
                     if let Some((sid, _gen)) = station {
                         let pending = add_pending_order[idx];
                         let (coords, network_id, local_drones, global_drones) = add_seeds[&pending];
@@ -7444,7 +7457,7 @@ impl SpatialSim {
                                 .lock()
                                 .expect("drone network lock poisoned")
                                 .register_station_coords(
-                                    StationRef {
+                                    SlotBankRef {
                                         segment,
                                         local: *sid,
                                     },
@@ -7468,13 +7481,13 @@ impl SpatialSim {
                 // bucket (no `set_current_tick` happens
                 // between core's commit and this synchronous drain).
                 for obs in &cr_mut.port_observables {
-                    s.station_index_mut().wake(obs.port.port.station);
+                    s.station_index_mut().wake(obs.port.port.bank);
                 }
                 #[cfg(feature = "sanity-check")]
                 debug_assert_eq!(
                     s.station_index().len(),
                     core_len_post,
-                    "spatial station_index length drifted from core station_arrays",
+                    "spatial station_index length drifted from core slot_banks",
                 );
             }
         }
@@ -7524,7 +7537,7 @@ impl SpatialSim {
         // a `SetItemType` and a `SetMode` in one batch appears twice, and
         // each scrub walks every network + segment, so collapsing duplicates
         // avoids a redundant O(networks + segments) pass.
-        let slot_config_changes: BTreeSet<(StationId, SlotId)> = result
+        let slot_config_changes: BTreeSet<(SlotBankId, SlotId)> = result
             .as_ref()
             .map(|r| match r {
                 Ok(cr) => cr.slot_config_changes.iter().copied().collect(),
@@ -7538,7 +7551,7 @@ impl SpatialSim {
             .unwrap_or_default();
         for (station_id, slot_id) in slot_config_changes {
             self.scrub_supplier_slot_advertisements(
-                StationRef {
+                SlotBankRef {
                     segment,
                     local: station_id,
                 },
@@ -7554,7 +7567,7 @@ impl SpatialSim {
     /// or an absent segment, yields `None`),
     /// then reads `coordinates` from the spatial
     /// `station_index` via [`Self::station_info`].
-    pub fn station_coords(&self, core: &Universe, station: StationRef) -> Option<GlobalPosition> {
+    pub fn station_coords(&self, core: &Universe, station: SlotBankRef) -> Option<GlobalPosition> {
         self.station_info(core, station)
             .map(|info| info.coordinates)
     }
@@ -7566,14 +7579,14 @@ impl SpatialSim {
     /// the spatial-owned `available_*` / `in_flight_*` drone counts.
     /// `None` if the segment/station is absent or
     /// tombstoned.
-    pub fn station_info(&self, core: &Universe, station: StationRef) -> Option<StationInfo> {
+    pub fn station_info(&self, core: &Universe, station: SlotBankRef) -> Option<StationInfo> {
         // Lock the core segment FIRST (segment-then-spatial order),
         // extract the owned core half, release, then lock spatial.
         let core_fields = core
             .segment_arc(station.segment)?
             .lock()
             .expect("segment lock poisoned")
-            .station_info_core_fields(station.local)?;
+            .slot_bank_info(station.local)?;
         let spatial = self
             .segment_spatial
             .get(&station.segment)?
@@ -7605,7 +7618,7 @@ impl SpatialSim {
     pub fn station_drone_counts(
         &self,
         core: &Universe,
-        station: StationRef,
+        station: SlotBankRef,
         mode: TransportMode,
     ) -> Option<(u16, u16, u16)> {
         // Validate against core's liveness first — `is_valid` gates the
@@ -7613,11 +7626,7 @@ impl SpatialSim {
         // yield `None`).
         let core_segment = core.segment_arc(station.segment)?;
         let core_seg = core_segment.lock().expect("segment lock poisoned");
-        if !core_seg
-            .port_state()
-            .station_arrays()
-            .is_valid(station.local)
-        {
+        if !core_seg.port_state().slot_banks().is_valid(station.local) {
             return None;
         }
         drop(core_seg);
@@ -7673,7 +7682,7 @@ impl SpatialSim {
         &mut self,
         core: &Universe,
         segment: SegmentId,
-        sid: StationId,
+        sid: SlotBankId,
         mode: TransportMode,
         change: DroneCountChange,
     ) -> Result<(), DroneError> {
@@ -7682,7 +7691,7 @@ impl SpatialSim {
         };
         {
             let core_seg = core_segment_arc.lock().expect("segment lock poisoned");
-            if !core_seg.port_state().station_arrays().is_valid(sid) {
+            if !core_seg.port_state().slot_banks().is_valid(sid) {
                 return Err(DroneError::StationNotFound);
             }
         }
@@ -7747,7 +7756,7 @@ impl SpatialSim {
         }
         // Phase 2: post-spatial-drop, cross-crate cache-dirty mark.
         let mut seg = core_segment_arc.lock().expect("segment lock poisoned");
-        seg.mark_stations_dirty_batch(&[sid]);
+        seg.mark_slot_banks_dirty_batch(&[sid]);
         Ok(())
     }
 
@@ -7778,7 +7787,7 @@ impl SpatialSim {
         &mut self,
         core: &Universe,
         segment: SegmentId,
-        sid: StationId,
+        sid: SlotBankId,
         source: Option<(PowerBufferId, PowerBufferGeneration)>,
     ) -> Result<(), DroneError> {
         let Some(core_segment_arc) = core.segment_arc(segment) else {
@@ -7786,7 +7795,7 @@ impl SpatialSim {
         };
         {
             let core_seg = core_segment_arc.lock().expect("segment lock poisoned");
-            if !core_seg.port_state().station_arrays().is_valid(sid) {
+            if !core_seg.port_state().slot_banks().is_valid(sid) {
                 return Err(DroneError::StationNotFound);
             }
         }
@@ -8573,7 +8582,7 @@ impl crate::composition::Addon for SpatialSim {
                 // without the feature, so the alloc + sort + dedup +
                 // mark is pure waste on server-only builds.
                 #[cfg(feature = "client-cache-tracking")]
-                let mut affected_stations: Vec<StationId> =
+                let mut affected_stations: Vec<SlotBankId> =
                     Vec::with_capacity(scheduler_events.len());
                 let port = segment.port_state_mut();
                 for se in &scheduler_events {
@@ -8588,7 +8597,7 @@ impl crate::composition::Addon for SpatialSim {
                     match se.kind {
                         SchedulerEventKind::Dispatch { owner, .. }
                         | SchedulerEventKind::Return { owner, .. } => {
-                            affected_stations.push(owner.station);
+                            affected_stations.push(owner.bank);
                         }
                         SchedulerEventKind::DeliveryCleanup { demander } => {
                             // The cleanup clears the demander slot's
@@ -8596,7 +8605,7 @@ impl crate::composition::Addon for SpatialSim {
                             // mirrors via `reserved_incoming` —
                             // symmetric to the Dispatch/Return
                             // dirty-tracking.
-                            affected_stations.push(demander.station);
+                            affected_stations.push(demander.bank);
                         }
                     }
                 }
@@ -8604,7 +8613,7 @@ impl crate::composition::Addon for SpatialSim {
                 if !affected_stations.is_empty() {
                     affected_stations.sort_unstable();
                     affected_stations.dedup();
-                    segment.mark_stations_dirty_batch(&affected_stations);
+                    segment.mark_slot_banks_dirty_batch(&affected_stations);
                 }
             }
         }
@@ -8726,7 +8735,7 @@ impl crate::composition::Addon for SpatialSim {
                 // workers is irrelevant).
                 let observables = segment.take_port_observables();
                 for obs in observables {
-                    spatial.station_index_mut().wake(obs.port.port.station);
+                    spatial.station_index_mut().wake(obs.port.port.bank);
                 }
                 let (port, power, id, ctick) = segment.port_power_parts_mut();
                 // Re-advertise the capacity of every supplier station this
@@ -8770,7 +8779,7 @@ impl crate::composition::Addon for SpatialSim {
                 // gated inside the method ⇒ zero release cost.
                 spatial
                     .station_index()
-                    .sanity_check_against_is_alive(port.station_arrays().is_alive_bitmap());
+                    .sanity_check_against_is_alive(port.slot_banks().is_alive_bitmap());
             });
         }
 

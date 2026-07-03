@@ -6,18 +6,18 @@
 //! `crates/factory-drone/tests/drone/station_mutation.rs` cover the
 //! pub `SpatialSim::apply_station_drone_count_change` seam directly.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch, StationSpec};
+use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch, SlotBankSpec};
 use factory_drone::SpatialSim;
 use factory_drone::mutation::{
     SpatialSegmentOp, SpatialWireApplyError, StationWireRef, apply_wire_spatial_segment_batch,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
+    DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotBankId, SlotBankRef, SlotLimitConfigId,
     TransportMode, WorldId,
 };
 
@@ -59,9 +59,9 @@ fn setup_world() -> (
     (universe, spatial, world, power_node, cfg, segment_id)
 }
 
-fn supply_station_spec() -> StationSpec {
-    StationSpec {
-        config: StationConfig::new(
+fn supply_station_spec() -> SlotBankSpec {
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         ),
@@ -75,14 +75,14 @@ fn supply_station_spec() -> StationSpec {
 /// Reads the per-station generation sidecar at the core side. The
 /// first add yields generation 0, but reading it here makes the test
 /// robust if a fixture changes (don't hard-code 0).
-fn station_generation(universe: &Universe, segment: SegmentId, sid: StationId) -> u16 {
+fn station_generation(universe: &Universe, segment: SegmentId, sid: SlotBankId) -> u16 {
     universe
         .segment_arc(segment)
         .expect("segment present")
         .lock()
         .expect("segment lock")
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(sid.idx())
         .expect("station id in range")
         .raw()
@@ -94,16 +94,16 @@ fn add_station(
     universe: &mut Universe,
     spatial: &mut SpatialSim,
     segment_id: SegmentId,
-) -> StationRef {
+) -> SlotBankRef {
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(supply_station_spec());
+    batch.add_slot_bank(supply_station_spec());
     spatial
         .commit_segment_batch_paired(universe, segment_id, batch)
         .expect("commit succeeded")
         .expect("no failures");
-    StationRef {
+    SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     }
 }
 
@@ -158,7 +158,7 @@ fn apply_wire_spatial_set_station_drone_count_success() {
     // the feature; the bare `cargo test` workflow doesn't).
     let seg_arc = universe.segment_arc(segment_id).unwrap();
     let seg = seg_arc.lock().unwrap();
-    let bitmap = seg.dirty_stations_bitmap();
+    let bitmap = seg.dirty_slot_banks_bitmap();
     if bitmap.len() > station_ref.local.idx() {
         assert!(
             bitmap.get(station_ref.local.idx()),
@@ -271,7 +271,7 @@ fn apply_wire_spatial_segment_missing_whole_request_abort() {
         bogus_segment,
         vec![SpatialSegmentOp::SetStationDroneCount {
             station: StationWireRef {
-                id: StationId::new(0),
+                id: SlotBankId::new(0),
                 generation: 0,
             },
             mode: TransportMode::Local,
@@ -363,7 +363,7 @@ fn apply_wire_spatial_tombstoned_station_via_wire_is_stale_ref() {
 
     // Remove the station.
     let mut remove_batch = SegmentMutationBatch::new();
-    remove_batch.remove_station(station_ref.local);
+    remove_batch.remove_slot_bank(station_ref.local);
     spatial
         .commit_segment_batch_paired(&mut universe, segment_id, remove_batch)
         .expect("commit")
@@ -420,21 +420,21 @@ fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_t
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(99),
+        SlotBankId::new(99),
         TransportMode::Local,
         DroneCountChange::Add(3),
     );
     assert_eq!(
         result,
         Err(DroneError::StationNotFound),
-        "post-D1: out-of-range StationId returns StationNotFound, got: {result:?}"
+        "post-D1: out-of-range SlotBankId returns StationNotFound, got: {result:?}"
     );
     // Bonus: also test against a non-existent segment.
     let bogus_segment = SegmentId::new(9999, 0);
     let result = spatial.apply_station_drone_count_change(
         &universe,
         bogus_segment,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Add(3),
     );
@@ -465,7 +465,7 @@ fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Add(u16::MAX),
     );
@@ -489,7 +489,7 @@ fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
 fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
     use factory_core::drone::DroneError;
     use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-    use factory_types::{PortId, RequestId, SlotId, StationGeneration};
+    use factory_types::{PortId, RequestId, SlotBankGeneration, SlotId};
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -503,7 +503,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
             .expect("segment spatial state");
         let mut s = arc.lock().expect("spatial lock");
         let owner = PortId {
-            station: StationId::new(0),
+            bank: SlotBankId::new(0),
             slot: SlotId(0),
         };
         s.enqueue_scheduler_event(
@@ -512,7 +512,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
                 correlation: RequestId::new(0, 0, 0),
                 kind: SchedulerEventKind::Dispatch {
                     owner,
-                    station_generation: StationGeneration::ZERO,
+                    station_generation: SlotBankGeneration::ZERO,
                     mode: TransportMode::Local,
                 },
             },
@@ -524,7 +524,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Set(0),
     );
@@ -543,7 +543,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Set(1),
     );
@@ -569,7 +569,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
 fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor() {
     use factory_core::drone::DroneError;
     use factory_drone::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-    use factory_types::{PortId, RequestId, SlotId, StationGeneration};
+    use factory_types::{PortId, RequestId, SlotBankGeneration, SlotId};
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -587,10 +587,10 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
                 correlation: RequestId::new(0, 0, 0),
                 kind: SchedulerEventKind::Dispatch {
                     owner: PortId {
-                        station: StationId::new(0),
+                        bank: SlotBankId::new(0),
                         slot: SlotId(0),
                     },
-                    station_generation: StationGeneration::ZERO,
+                    station_generation: SlotBankGeneration::ZERO,
                     mode: TransportMode::Local,
                 },
             },
@@ -602,7 +602,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Remove(2),
     );
@@ -622,7 +622,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
-        StationId::new(0),
+        SlotBankId::new(0),
         TransportMode::Local,
         DroneCountChange::Remove(1),
     );

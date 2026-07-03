@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 
 use factory_core::world::{
     BeltIdRef, FactoryIdRef, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, RouterIdRef,
-    StationIdRef, StorageIdRef,
+    SlotBankIdRef, StorageIdRef,
 };
 use factory_protocol::ScheduledMutationHandle;
 use factory_protocol::mutation::SegmentOp;
@@ -58,7 +58,7 @@ pub enum RemovalSpec {
     Factory(FactoryIdRef),
     Storage(StorageIdRef),
     Router(RouterIdRef),
-    Station(StationIdRef),
+    SlotBank(SlotBankIdRef),
     Belt(BeltIdRef),
     FluidNode(FluidNodeIdRef),
     Tank(FluidTankIdRef),
@@ -73,7 +73,7 @@ impl RemovalSpec {
             Self::Factory(_) => "Factory",
             Self::Storage(_) => "Storage",
             Self::Router(_) => "Router",
-            Self::Station(_) => "Station",
+            Self::SlotBank(_) => "SlotBank",
             Self::Belt(_) => "Belt",
             Self::FluidNode(_) => "FluidNode",
             Self::Tank(_) => "Tank",
@@ -88,7 +88,7 @@ impl RemovalSpec {
             SegmentOp::RemoveFactory { factory, .. } => Some(Self::Factory(*factory)),
             SegmentOp::RemoveStorage { storage, .. } => Some(Self::Storage(*storage)),
             SegmentOp::RemoveRouter { router, .. } => Some(Self::Router(*router)),
-            SegmentOp::RemoveStation { station, .. } => Some(Self::Station(*station)),
+            SegmentOp::RemoveSlotBank { bank, .. } => Some(Self::SlotBank(*bank)),
             SegmentOp::RemoveBelt { belt } => Some(Self::Belt(*belt)),
             SegmentOp::RemoveFluidNode { node } => Some(Self::FluidNode(*node)),
             SegmentOp::RemoveTank { tank } => Some(Self::Tank(*tank)),

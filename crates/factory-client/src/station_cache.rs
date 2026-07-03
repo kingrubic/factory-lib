@@ -11,13 +11,13 @@
 //! for every observed station. Observation gates sync — unobserved stations
 //! incur zero memory and zero per-tick cost.
 
-use factory_core::drone::config::StationConfig;
+use factory_core::drone::config::SlotBankConfig;
 use factory_core::drone::{SlotInfo, StationInfo};
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::segment::Segment;
 use factory_drone::SegmentSpatialState;
 use factory_spatial::GlobalPosition;
-use factory_types::{DroneNetworkId, StationId, Ticks};
+use factory_types::{DroneNetworkId, SlotBankId, Ticks};
 
 use crate::entity_cache::SyncFromSegmentAndSpatial;
 
@@ -51,7 +51,7 @@ impl StationCacheEntry {
         self.info.network_id
     }
 
-    pub fn config(&self) -> &StationConfig {
+    pub fn config(&self) -> &SlotBankConfig {
         &self.info.config
     }
 
@@ -82,7 +82,7 @@ impl StationCacheEntry {
 }
 
 impl SyncFromSegmentAndSpatial for StationCacheEntry {
-    type Id = StationId;
+    type Id = SlotBankId;
 
     /// Rebuilds the cached
     /// [`StationInfo`] by joining core's `station_info_core_fields`
@@ -94,13 +94,13 @@ impl SyncFromSegmentAndSpatial for StationCacheEntry {
     /// station is gone from the segment.
     fn sync_from_segment_and_spatial(
         &mut self,
-        id: StationId,
+        id: SlotBankId,
         segment: &Segment,
         spatial: &SegmentSpatialState,
         _slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) -> bool {
-        let Some(core) = segment.station_info_core_fields(id) else {
+        let Some(core) = segment.slot_bank_info(id) else {
             return false;
         };
         let idx = spatial.station_index();

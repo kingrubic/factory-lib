@@ -14,7 +14,7 @@ use crate::messages::CapacityUpdate;
 use crate::transport::TransportDistance;
 use factory_spatial::{Fixed, GlobalPosition};
 use factory_types::{
-    CompactEnergy, ItemType, SlotId, StationRef, Ticks, TransportMode, tick_is_after, tick_later,
+    CompactEnergy, ItemType, SlotBankRef, SlotId, Ticks, TransportMode, tick_is_after, tick_later,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -86,7 +86,7 @@ pub struct StationMeta {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupplierCandidate {
     /// Supplier station.
-    pub station: StationRef,
+    pub station: SlotBankRef,
     /// Supplier slot.
     pub slot: SlotId,
     /// Quantity available to supply at the slot.
@@ -129,7 +129,7 @@ pub struct SupplierCache {
     /// (`fulfill_demand` in `network.rs`), so any save/load that zeroed it
     /// would produce divergent dispatch decisions during the window before
     /// the next `CAPACITY_BROADCAST_INTERVAL`.
-    rows: BTreeMap<(ItemType, StationRef, SlotId), SlotCapacity>,
+    rows: BTreeMap<(ItemType, SlotBankRef, SlotId), SlotCapacity>,
     /// Map: StationRef → [`StationMeta`] — the station-scoped sidecar.
     /// Created by the first update that names the station (the decrement
     /// helpers no-op when the meta is absent — a matched supplier always
@@ -139,7 +139,7 @@ pub struct SupplierCache {
     /// energy / coordinates are config-independent). The honest
     /// steady-state bound is therefore live stations that have ever
     /// advertised; GC of row-less metas is an optional nicety.
-    metas: BTreeMap<StationRef, StationMeta>,
+    metas: BTreeMap<SlotBankRef, StationMeta>,
 }
 
 /// Local distance from a demander to a candidate, used as the sort key in
@@ -173,10 +173,10 @@ impl SupplierCache {
     /// fabricated coordinates).
     fn candidate(
         &self,
-        station: StationRef,
+        station: SlotBankRef,
         slot: SlotId,
         row: &SlotCapacity,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
+        coords: &BTreeMap<SlotBankRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
         if row.available == 0 {
             return None;
@@ -226,7 +226,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
+        coords: &BTreeMap<SlotBankRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
         let mut best: Option<(SupplierCandidate, Fixed)> = None;
 
@@ -278,7 +278,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
+        coords: &BTreeMap<SlotBankRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
         // First, try same-global-position suppliers (prefer local transport)
         if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords, coords) {
@@ -334,7 +334,7 @@ impl SupplierCache {
         min_qty: u16,
         demander_coords: GlobalPosition,
         min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
+        coords: &BTreeMap<SlotBankRef, GlobalPosition>,
     ) -> Vec<SupplierCandidate> {
         let mut results: Vec<SupplierCandidate> = self
             .rows
@@ -385,7 +385,7 @@ impl SupplierCache {
         min_qty: u16,
         demander_coords: GlobalPosition,
         min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
-        coords: &BTreeMap<StationRef, GlobalPosition>,
+        coords: &BTreeMap<SlotBankRef, GlobalPosition>,
     ) -> Vec<SupplierCandidate> {
         // First, get same-global-position suppliers (existing behavior)
         let mut results = self.find_push_suppliers(
@@ -540,7 +540,7 @@ impl SupplierCache {
     pub fn decrement_capacity(
         &mut self,
         item_type: ItemType,
-        supplier: StationRef,
+        supplier: SlotBankRef,
         slot_id: SlotId,
         quantity: u16,
         stamp: Ticks,
@@ -565,7 +565,7 @@ impl SupplierCache {
     /// it).
     pub fn decrement_drone_availability(
         &mut self,
-        supplier: StationRef,
+        supplier: SlotBankRef,
         mode: TransportMode,
         stamp: Ticks,
     ) {
@@ -590,7 +590,7 @@ impl SupplierCache {
     /// as [`Self::decrement_drone_availability`]; PUSH-only.
     pub fn decrement_energy_reserve(
         &mut self,
-        supplier: StationRef,
+        supplier: SlotBankRef,
         amount: CompactEnergy,
         stamp: Ticks,
     ) {
@@ -607,7 +607,7 @@ impl SupplierCache {
     /// would otherwise let the scheduler match new demands to a
     /// non-existent supplier and emit dispatches against it. Cheap
     /// `BTreeMap::retain` walk; the cache is small per network.
-    pub fn drop_supplier_entries(&mut self, removed: StationRef) {
+    pub fn drop_supplier_entries(&mut self, removed: SlotBankRef) {
         self.rows.retain(|(_, station, _), _| *station != removed);
         // Station removal also drops the station meta (drones / energy /
         // coordinates) — the station is gone.
@@ -626,7 +626,7 @@ impl SupplierCache {
     /// revisits the old key. Retaining on the `(station, slot)` key
     /// components drops the stale row whatever its (now-unknown) old item
     /// type was.
-    pub fn drop_supplier_slot_entries(&mut self, station: StationRef, slot: SlotId) -> usize {
+    pub fn drop_supplier_slot_entries(&mut self, station: SlotBankRef, slot: SlotId) -> usize {
         let before = self.rows.len();
         self.rows
             .retain(|(_, s, sl), _| !(*s == station && *sl == slot));
@@ -675,12 +675,12 @@ impl SupplierCache {
 mod tests {
     use super::*;
     use factory_spatial::{LocalCoords, WorldCoords};
-    use factory_types::{DroneNetworkId, SegmentId, StationId};
+    use factory_types::{DroneNetworkId, SegmentId, SlotBankId};
 
-    fn make_station(segment: usize, local: u16) -> StationRef {
-        StationRef {
+    fn make_station(segment: usize, local: u16) -> SlotBankRef {
+        SlotBankRef {
             segment: SegmentId::new(segment as u16, 0),
-            local: StationId::new(local),
+            local: SlotBankId::new(local),
         }
     }
 
@@ -691,8 +691,8 @@ mod tests {
     /// its `CapacityUpdate`. `candidate()` skips any station with no entry,
     /// so every supplier a test expects to match must be listed here.
     fn coord_registry(
-        pairs: &[(StationRef, GlobalPosition)],
-    ) -> BTreeMap<StationRef, GlobalPosition> {
+        pairs: &[(SlotBankRef, GlobalPosition)],
+    ) -> BTreeMap<SlotBankRef, GlobalPosition> {
         pairs.iter().copied().collect()
     }
 
@@ -701,7 +701,7 @@ mod tests {
     /// keep passing it so they can mirror it into the `find_*` coord
     /// registry.
     fn make_capacity_update(
-        supplier: StationRef,
+        supplier: SlotBankRef,
         slot_id: SlotId,
         item_type: ItemType,
         available: u16,
@@ -727,7 +727,7 @@ mod tests {
     /// the per-scope stamp tests. The supplier's coords (for the `find_*`
     /// registry) are fixed at `at_origin(10, 0)`; see [`cap_coords`].
     fn cap(
-        st: StationRef,
+        st: SlotBankRef,
         available: u16,
         drones: u16,
         energy: CompactEnergy,
@@ -973,7 +973,7 @@ mod tests {
     /// `coordinates` is no longer stored; callers keep passing it
     /// to mirror into the `find_*` registry.
     fn make_capacity_update_with_global(
-        supplier: StationRef,
+        supplier: SlotBankRef,
         slot_id: SlotId,
         item_type: ItemType,
         available: u16,
@@ -1436,7 +1436,7 @@ mod tests {
     // Per-scope stamp tests
     // =========================================================================
 
-    fn available_of(cache: &SupplierCache, st: StationRef) -> Option<u16> {
+    fn available_of(cache: &SupplierCache, st: SlotBankRef) -> Option<u16> {
         // The per-scope stamp fixtures stage `st` via `cap` at `cap_coords()`.
         let registry = coord_registry(&[(st, cap_coords())]);
         cache

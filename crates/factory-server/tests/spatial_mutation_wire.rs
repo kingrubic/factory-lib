@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 use factory_addon_types::{AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_client::NetworkedClient;
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::mutation::StationIdRef;
-use factory_core::world::mutation::{DroneCountChange, StationSpec};
+use factory_core::world::mutation::SlotBankIdRef;
+use factory_core::world::mutation::{DroneCountChange, SlotBankSpec};
 use factory_core::world::wire_ops::SegmentOp;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::SPATIAL_ADDON_TAG;
@@ -38,8 +38,8 @@ use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::SlotId;
 use factory_types::{
-    DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationGeneration,
-    StationId, StationRef, TransportMode, WorldId,
+    DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotBankGeneration, SlotBankId, SlotBankRef,
+    SlotLimitConfigId, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -80,7 +80,7 @@ struct Setup {
     server: DedicatedServer,
     clients: Vec<(ClientHandle, NetworkedClient)>,
     segment_id: SegmentId,
-    station_ref: StationRef,
+    station_ref: SlotBankRef,
     station_generation: u16,
     world_id: WorldId,
 }
@@ -115,8 +115,8 @@ fn setup(num_clients: usize) -> Setup {
         spatial.add_segment(universe, world, segment).unwrap()
     };
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
-        config: StationConfig::new(
+    batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         ),
@@ -132,9 +132,9 @@ fn setup(num_clients: usize) -> Setup {
             .expect("commit succeeded")
             .expect("no failures");
     }
-    let station_ref = StationRef {
+    let station_ref = SlotBankRef {
         segment: segment_id,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     };
     let station_generation = {
         let arc = server
@@ -143,7 +143,7 @@ fn setup(num_clients: usize) -> Setup {
             .expect("segment present");
         let seg = arc.lock().expect("segment lock");
         seg.port_state()
-            .station_arrays()
+            .slot_banks()
             .generation(station_ref.local.idx())
             .expect("station id in range")
             .raw()
@@ -683,9 +683,9 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
         request_id: 100,
         segment_id: s.segment_id,
         operations: vec![SegmentOp::SlotAddItems {
-            station: StationIdRef::External {
+            bank: SlotBankIdRef::External {
                 id: s.station_ref.local,
-                generation: StationGeneration::from_raw(s.station_generation),
+                generation: SlotBankGeneration::from_raw(s.station_generation),
             },
             slot: SlotId(0),
             quantity: 17,
@@ -732,8 +732,8 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
         .lock()
         .expect("segment lock")
         .port_state()
-        .station_arrays()
-        .station_slots(s.station_ref.local)
+        .slot_banks()
+        .slot_bank(s.station_ref.local)
         .expect("station slots present")
         .item_count(0)
         .expect("slot 0 present");

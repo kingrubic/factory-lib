@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::cache::SupplierCache;
 use crate::messages::{CapacityUpdate, DemandRequest, DispatchFailure};
-use factory_types::{DroneNetworkId, RequestId, SegmentId, SlotId, StationId, StationRef, Ticks};
+use factory_types::{DroneNetworkId, RequestId, SegmentId, SlotBankId, SlotBankRef, SlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Interval between capacity broadcasts (in ticks).
@@ -27,7 +27,7 @@ pub const CAPACITY_BROADCAST_INTERVAL: Ticks = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingRequest {
     /// The station that made this request.
-    pub station_id: StationId,
+    pub station_id: SlotBankId,
     /// When the request was submitted.
     pub submitted_at: Ticks,
     /// Message-loss sweep deadline (wrapping; compare with
@@ -257,7 +257,7 @@ impl DroneQueues {
     /// ticks but the retain is uniform and free.
     pub fn scrub_capacity_carriers_for_slot(
         &mut self,
-        supplier: StationRef,
+        supplier: SlotBankRef,
         slot: SlotId,
     ) -> usize {
         let before = self.pending_capacity.len() + self.outgoing_capacity.len();
@@ -275,7 +275,7 @@ impl DroneQueues {
     /// survives the station removal, so a parked update would otherwise
     /// re-insert the removed station into the network cache one tick
     /// after the network-cache scrub.
-    pub fn scrub_capacity_carriers_for_station(&mut self, supplier: StationRef) -> usize {
+    pub fn scrub_capacity_carriers_for_station(&mut self, supplier: SlotBankRef) -> usize {
         let before = self.pending_capacity.len() + self.outgoing_capacity.len();
         self.pending_capacity.retain(|u| u.supplier != supplier);
         self.outgoing_capacity.retain(|u| u.supplier != supplier);
@@ -295,7 +295,7 @@ impl DroneQueues {
     /// entry. Dropping it here closes that window; runs per-segment, NOT
     /// network-gated, so it fires even when the network is absent at
     /// removal.
-    pub fn scrub_demand_requests_for_station(&mut self, demander: StationRef) -> usize {
+    pub fn scrub_demand_requests_for_station(&mut self, demander: SlotBankRef) -> usize {
         let before = self.outgoing_demand_requests.len() + self.pending_demand_requests.len();
         self.outgoing_demand_requests
             .retain(|r| r.demander != demander);
@@ -367,8 +367,8 @@ mod tests {
     use super::*;
     use crate::messages::*;
 
-    fn station(index: u16) -> StationRef {
-        StationRef::new(SegmentId::new(index, 0), StationId::new(0))
+    fn station(index: u16) -> SlotBankRef {
+        SlotBankRef::new(SegmentId::new(index, 0), SlotBankId::new(0))
     }
 
     fn capacity_update(tick: Ticks) -> CapacityUpdate {
@@ -542,7 +542,7 @@ mod tests {
         );
     }
 
-    fn cap_for(supplier: StationRef, slot: SlotId) -> CapacityUpdate {
+    fn cap_for(supplier: SlotBankRef, slot: SlotId) -> CapacityUpdate {
         CapacityUpdate {
             supplier,
             slot_id: slot,
@@ -622,7 +622,7 @@ mod tests {
         let mut q = DroneQueues::new();
         let a = station(0);
         let b = station(1);
-        let dr = |id: u32, demander: StationRef| DemandRequest {
+        let dr = |id: u32, demander: SlotBankRef| DemandRequest {
             request_id: RequestId::new(0, 0, id),
             network_id: DroneNetworkId(0),
             demander,

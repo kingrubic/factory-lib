@@ -9,11 +9,11 @@
 //! - Drone logistics
 
 use super::super::common::{add_linked_power_buffer, run_checked, run_checked_multi};
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_core::world::mutation::{FactorySpec, SegmentMutationBatch, StationSpec};
+use factory_core::world::mutation::{FactorySpec, SegmentMutationBatch, SlotBankSpec};
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
@@ -843,13 +843,13 @@ fn drone_logistics_end_to_end() {
     let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Create supplier station at origin with items (using segment-local API)
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(1, 100, false)],
         SlotLimitConfigId(0),
     );
     let supplier_global_id = {
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
+        let pending = batch.add_slot_bank(SlotBankSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
@@ -860,8 +860,8 @@ fn drone_logistics_end_to_end() {
             .commit_segment_batch_paired(&mut universe, segment, batch)
             .unwrap()
             .unwrap();
-        let local = result.station(pending).unwrap();
-        factory_types::StationRef {
+        let local = result.slot_bank(pending).unwrap();
+        factory_types::SlotBankRef {
             segment: SegmentId::new(0, 0),
             local,
         }
@@ -886,10 +886,10 @@ fn drone_logistics_end_to_end() {
 
     // Create demander station at (30, 40) - distance 50
     let demander_config =
-        StationConfig::new(vec![SlotConfig::demand(1, 100)], SlotLimitConfigId(0));
+        SlotBankConfig::new(vec![SlotConfig::demand(1, 100)], SlotLimitConfigId(0));
     let demander_global_id = {
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
+        let pending = batch.add_slot_bank(SlotBankSpec {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 40),
             network_id: DroneNetworkId(0),
@@ -900,8 +900,8 @@ fn drone_logistics_end_to_end() {
             .commit_segment_batch_paired(&mut universe, segment, batch)
             .unwrap()
             .unwrap();
-        let local = result.station(pending).unwrap();
-        factory_types::StationRef {
+        let local = result.slot_bank(pending).unwrap();
+        factory_types::SlotBankRef {
             segment: SegmentId::new(0, 0),
             local,
         }
@@ -924,7 +924,7 @@ fn drone_logistics_end_to_end() {
             .lock()
             .unwrap()
             .port_state()
-            .station_arrays()
+            .slot_banks()
             .slot_state_item_count(demander_global_id.local.0 as usize, 0)
             .unwrap(),
         0
@@ -944,7 +944,7 @@ fn drone_logistics_end_to_end() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(demander_global_id.local.0 as usize, 0)
         .unwrap();
     assert!(
@@ -960,7 +960,7 @@ fn drone_logistics_end_to_end() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(supplier_global_id.local.0 as usize, 0)
         .unwrap();
     assert!(
@@ -1006,7 +1006,7 @@ fn segment_local_capacity_broadcasting() {
 
     // Add a supplier station to segment 0 using segment-local API
     let item_type = 42;
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     );
@@ -1014,7 +1014,7 @@ fn segment_local_capacity_broadcasting() {
     // Add station via the spatial-aware paired commit
     let supplier_global_id = {
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
+        let pending = batch.add_slot_bank(SlotBankSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(10, 20),
             network_id: DroneNetworkId(0),
@@ -1025,8 +1025,8 @@ fn segment_local_capacity_broadcasting() {
             .commit_segment_batch_paired(&mut universe, segment_0_id, batch)
             .unwrap()
             .unwrap();
-        let local = result.station(pending).unwrap();
-        factory_types::StationRef {
+        let local = result.slot_bank(pending).unwrap();
+        factory_types::SlotBankRef {
             segment: SegmentId::new(0, 0),
             local,
         }
@@ -1047,8 +1047,8 @@ fn segment_local_capacity_broadcasting() {
     // dispatches and the supplier's advertised capacity stays 50.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::demand(item_type + 1, 50)],
                 SlotLimitConfigId(0),
             ),
@@ -1102,7 +1102,7 @@ fn segment_local_capacity_broadcasting() {
     // scheduler joins in at match time; build the equivalent here from the
     // supplier's known coords (the station was added at at_origin(10, 20)).
     let demander_coords = GlobalPosition::at_origin(50, 50);
-    let registry: std::collections::BTreeMap<factory_types::StationRef, GlobalPosition> =
+    let registry: std::collections::BTreeMap<factory_types::SlotBankRef, GlobalPosition> =
         std::iter::once((supplier_global_id, GlobalPosition::at_origin(10, 20))).collect();
     let found = cache.find_supplier(item_type, 1, demander_coords, &registry);
 
@@ -1464,8 +1464,8 @@ fn setup_supplier_demander() -> (
     Universe,
     SpatialSim,
     SegmentId,
-    factory_types::StationRef,
-    factory_types::StationRef,
+    factory_types::SlotBankRef,
+    factory_types::SlotBankRef,
 ) {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
@@ -1489,13 +1489,13 @@ fn setup_supplier_demander() -> (
     let segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
     let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(1, 100, false)],
         SlotLimitConfigId(0),
     );
     let supplier_ref = {
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
+        let pending = batch.add_slot_bank(SlotBankSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
@@ -1506,8 +1506,8 @@ fn setup_supplier_demander() -> (
             .commit_segment_batch_paired(&mut universe, segment, batch)
             .unwrap()
             .unwrap();
-        let local = result.station(pending).unwrap();
-        factory_types::StationRef {
+        let local = result.slot_bank(pending).unwrap();
+        factory_types::SlotBankRef {
             segment: SegmentId::new(0, 0),
             local,
         }
@@ -1526,10 +1526,10 @@ fn setup_supplier_demander() -> (
     );
 
     let demander_config =
-        StationConfig::new(vec![SlotConfig::demand(1, 100)], SlotLimitConfigId(0));
+        SlotBankConfig::new(vec![SlotConfig::demand(1, 100)], SlotLimitConfigId(0));
     let demander_ref = {
         let mut batch = SegmentMutationBatch::new();
-        let pending = batch.add_station(StationSpec {
+        let pending = batch.add_slot_bank(SlotBankSpec {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 40),
             network_id: DroneNetworkId(0),
@@ -1540,8 +1540,8 @@ fn setup_supplier_demander() -> (
             .commit_segment_batch_paired(&mut universe, segment, batch)
             .unwrap()
             .unwrap();
-        let local = result.station(pending).unwrap();
-        factory_types::StationRef {
+        let local = result.slot_bank(pending).unwrap();
+        factory_types::SlotBankRef {
             segment: SegmentId::new(0, 0),
             local,
         }
@@ -1606,7 +1606,7 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     // path skips side-effects, so without this the network cleanup never
     // runs and the bug doesn't reproduce.
     let mut batch = factory_core::world::SegmentMutationBatch::new();
-    batch.remove_station(supplier_ref.local);
+    batch.remove_slot_bank(supplier_ref.local);
     spatial
         .commit_segment_batch_paired(&mut universe, segment, batch)
         .expect("segment must exist")
@@ -1638,8 +1638,8 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     let seg = arc.lock().unwrap();
     assert!(
         seg.port_state()
-            .station_arrays()
-            .station_slots(demander_ref.local)
+            .slot_banks()
+            .slot_bank(demander_ref.local)
             .is_some(),
         "demander station must remain alive after supplier removal",
     );
@@ -1685,7 +1685,7 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
     // Returning at current_tick + travel_ticks.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.remove_station(supplier_ref.local);
+        batch.remove_slot_bank(supplier_ref.local);
         spatial
             .commit_segment_batch_paired(&mut universe, segment, batch)
             .unwrap()
@@ -1845,9 +1845,9 @@ fn demand_for_segment(
     factory_drone::DemandRequest {
         request_id: factory_types::RequestId::from_segment(segment, sequence),
         network_id,
-        demander: factory_types::StationRef {
+        demander: factory_types::SlotBankRef {
             segment,
-            local: factory_types::StationId::new(0),
+            local: factory_types::SlotBankId::new(0),
         },
         demander_slot: SlotId(0),
         item_type: 42,

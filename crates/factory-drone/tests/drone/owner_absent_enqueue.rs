@@ -20,21 +20,21 @@
 //! tests completing under `--features sanity-check` without panicking is
 //! itself the proof the skip is clean.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
-use factory_core::world::{StationSpec, Universe};
+use factory_core::world::{SlotBankSpec, Universe};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim, WithdrawBounceSweep};
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId, SlotId,
-    SlotLimitConfigId, StationId, StationRef, Ticks, TransportMode,
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotBankId, SlotBankRef, SlotId, SlotLimitConfigId, Ticks, TransportMode,
 };
 
 /// Reads a station's scheduled `wake_at_tick` off the spatial station index
 /// (`TICK_NEVER` = no scheduled wake).
-fn demander_wake_at_tick(spatial: &SpatialSim, seg: SegmentId, station: StationId) -> Ticks {
+fn demander_wake_at_tick(spatial: &SpatialSim, seg: SegmentId, station: SlotBankId) -> Ticks {
     spatial
         .segment_spatial(seg)
         .expect("segment spatial")
@@ -51,12 +51,12 @@ const ITEM: factory_types::ItemType = 1;
 /// Reads slot-0 `item_count` for a station on `seg_id` (copy of the read
 /// pattern in `station_slot_aba.rs::station_item_count` — test modules can't
 /// cross-import sibling helpers).
-fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
+fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: SlotBankId) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station_id)
+        .slot_banks()
+        .slot_bank(station_id)
         .map(|s| s.item_count_unchecked(0))
         .unwrap_or(0)
 }
@@ -80,8 +80,8 @@ fn build_demander_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
         .build_for_world(&universe, world);
     let demander_seg = spatial.add_segment(&mut universe, world, segment).unwrap();
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(StationSpec {
-        config: StationConfig::new(
+    batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::demand(ITEM, 50).with_min_batch_size(1)],
             SlotLimitConfigId(0),
         ),
@@ -119,8 +119,8 @@ fn build_supplier_only_mirror() -> (Universe, SpatialSim, SegmentId, DroneNetwor
     // push_enabled can be either value here; PULL routes the `Withdraw` to
     // this slot regardless, and the held supplier does not own drones in the
     // owner-absent scenario.
-    let pending = batch.add_station(StationSpec {
-        config: StationConfig::new(
+    let pending = batch.add_slot_bank(SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(ITEM, 200, false)],
             SlotLimitConfigId(0),
         ),
@@ -163,9 +163,9 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
         request_id: RequestId::from_segment(demander_seg, 7),
         network_id: drone_net,
         // Owner/supplier on an ABSENT segment (never subscribed).
-        src: StationRef::new(SegmentId::new(99, 0), StationId::new(0)),
+        src: SlotBankRef::new(SegmentId::new(99, 0), SlotBankId::new(0)),
         // Demander = dst, HELD by this mirror.
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM,
@@ -201,7 +201,7 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, demander_seg, StationId::new(0)),
+        station_item_count(&universe, demander_seg, SlotBankId::new(0)),
         7,
         "held demander Deposit applied (M2 fall-through; pre-fix the owner-absent \
          return dropped it)",
@@ -233,9 +233,9 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         request_id: RequestId::from_segment(supplier_seg, 8),
         network_id: drone_net,
         // Owner/demander on an ABSENT segment (never subscribed).
-        src: StationRef::new(SegmentId::new(99, 0), StationId::new(0)),
+        src: SlotBankRef::new(SegmentId::new(99, 0), SlotBankId::new(0)),
         // Supplier = dst, HELD by this mirror.
-        dst: StationRef::new(supplier_seg, StationId::new(0)),
+        dst: SlotBankRef::new(supplier_seg, SlotBankId::new(0)),
         direction: FlightDirection::Pull,
         transport_mode: TransportMode::Local,
         item_type: ITEM,
@@ -271,7 +271,7 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        station_item_count(&universe, supplier_seg, SlotBankId::new(0)),
         193,
         "held supplier Withdraw applied at dst_arrival_tick (200 - 7; M2 fall-through; \
          pre-fix the owner-absent return dropped it)",
@@ -293,8 +293,8 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         request_id: RequestId::from_segment(demander_seg, 9),
         network_id: drone_net,
         // Owner/supplier on an ABSENT segment.
-        src: StationRef::new(SegmentId::new(99, 0), StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
+        src: SlotBankRef::new(SegmentId::new(99, 0), SlotBankId::new(0)),
+        dst: SlotBankRef::new(demander_seg, SlotBankId::new(0)),
         direction: FlightDirection::Push,
         transport_mode: TransportMode::Local,
         item_type: ITEM,
@@ -321,7 +321,7 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         &WithdrawBounceSweep {
             correlation: flight.request_id,
             demander_seg,
-            demander_station: StationId::new(0),
+            demander_station: SlotBankId::new(0),
             deliver_tick: flight.dst_arrival_tick,
         },
     );
@@ -332,7 +332,7 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
     // scheduled wake is observable directly (and would be `TICK_NEVER` without
     // the fix).
     assert_eq!(
-        demander_wake_at_tick(&spatial, demander_seg, StationId::new(0)),
+        demander_wake_at_tick(&spatial, demander_seg, SlotBankId::new(0)),
         flight.dst_arrival_tick,
         "withdraw-bounce sweep must schedule the demander's re-request wake at the delivery tick",
     );
@@ -343,7 +343,7 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        station_item_count(&universe, demander_seg, StationId::new(0)),
+        station_item_count(&universe, demander_seg, SlotBankId::new(0)),
         0,
         "paired deposit swept on the demander mirror — no phantom landed",
     );
@@ -363,7 +363,7 @@ fn supplier_only_mirror_withdraw_bounce_sweep_noops() {
         &WithdrawBounceSweep {
             correlation: RequestId::from_segment(SegmentId::new(42, 0), 1),
             demander_seg: SegmentId::new(42, 0),
-            demander_station: StationId::new(0),
+            demander_station: SlotBankId::new(0),
             deliver_tick: 10,
         },
     );

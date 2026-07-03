@@ -7,7 +7,7 @@ use crate::execution::{BatchSchedule, ExecutionStep};
 use crate::logistics::buffer::BufferRef;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, PortId, RouterId, SlotId, StationId, StorageId};
+use factory_types::{BeltId, FactoryId, PortId, RouterId, SlotBankId, SlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::graph_algorithms::{analyze_scc_dag, tarjan_scc};
@@ -83,17 +83,17 @@ impl Segment {
         }
 
         // Add station slots discovered from graph_edges (they're sparse, so scan edges)
-        let mut seen_station_slots: HashSet<(StationId, SlotId)> = HashSet::new();
+        let mut seen_ports: HashSet<(SlotBankId, SlotId)> = HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
                 && let GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }) = from.node()
-                && seen_station_slots.insert((station_id, slot_id))
+                && seen_ports.insert((slot_bank_id, slot_id))
             {
                 let step = ExecutionStep::Node(GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }));
                 step_to_vertex.insert(step, vertex_to_step.len());
@@ -101,13 +101,13 @@ impl Segment {
             }
             if let Some(ref to) = edge.to
                 && let GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }) = to.node()
-                && seen_station_slots.insert((station_id, slot_id))
+                && seen_ports.insert((slot_bank_id, slot_id))
             {
                 let step = ExecutionStep::Node(GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }));
                 step_to_vertex.insert(step, vertex_to_step.len());
@@ -151,7 +151,7 @@ impl Segment {
 
         for (idx, step) in self.execution_order.iter().enumerate() {
             if let ExecutionStep::Node(GraphNode::Port(PortId {
-                station: global_id,
+                bank: global_id,
                 slot: slot_id,
             })) = step
             {
@@ -261,41 +261,45 @@ impl Segment {
     pub(super) fn derive_port_adjacency(&mut self) {
         self.slot_input_belts.clear();
         self.slot_output_belts.clear();
-        self.port_state.station_arrays_mut().clear_buffer_topology();
+        self.port_state.slot_banks_mut().clear_buffer_topology();
 
         for edge in &self.graph_edges {
             // Belt feeds INTO station slot (station slot is consumer)
             if let Some(ref to) = edge.to
                 && let GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }) = to.node()
             {
                 self.slot_input_belts
-                    .entry((station_id, slot_id))
+                    .entry((slot_bank_id, slot_id))
                     .or_default()
                     .push(edge.belt);
                 if let BufferRef::Buffer(buf_id) = to.buffer {
-                    self.port_state
-                        .station_arrays_mut()
-                        .add_slot_input_buffer(station_id, slot_id, buf_id);
+                    self.port_state.slot_banks_mut().add_slot_input_buffer(
+                        slot_bank_id,
+                        slot_id,
+                        buf_id,
+                    );
                 }
             }
             // Station slot feeds OUT to belt (station slot is producer)
             if let Some(ref from) = edge.from
                 && let GraphNode::Port(PortId {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 }) = from.node()
             {
                 self.slot_output_belts
-                    .entry((station_id, slot_id))
+                    .entry((slot_bank_id, slot_id))
                     .or_default()
                     .push(edge.belt);
                 if let BufferRef::Buffer(buf_id) = from.buffer {
-                    self.port_state
-                        .station_arrays_mut()
-                        .add_slot_output_buffer(station_id, slot_id, buf_id);
+                    self.port_state.slot_banks_mut().add_slot_output_buffer(
+                        slot_bank_id,
+                        slot_id,
+                        buf_id,
+                    );
                 }
             }
         }

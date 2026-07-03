@@ -49,7 +49,7 @@ use factory_core::world::{DroneCountChange, Universe};
 use factory_spatial::GlobalPosition;
 use factory_types::{
     PowerBufferGeneration, PowerBufferId, PowerBufferRef, ScheduledMutationHandle,
-    ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks, TransportMode, WorldId,
+    ScheduledMutationOrigin, SegmentId, SlotBankId, SlotBankRef, Ticks, TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -128,7 +128,7 @@ pub struct PowerSourceWireRef {
 }
 
 /// External-only validated station reference for spatial wire ops.
-/// Mirrors `factory_core::world::wire_ops::StationIdRef::External`
+/// Mirrors `factory_core::world::wire_ops::SlotBankIdRef::External`
 /// (the only variant the spatial wire pipeline accepts); the in-batch
 /// / cross-batch Pending variants don't exist here (rationale:
 /// `StationSpec` already carries initial drone counts via
@@ -137,11 +137,11 @@ pub struct PowerSourceWireRef {
 /// no functional loss).
 ///
 /// Validation happens at apply time via pub
-/// [`Universe::validate_station_ref`] — same ABA-validation primitive
+/// [`Universe::validate_slot_bank_ref`] — same ABA-validation primitive
 /// `factory-protocol`'s wire pipeline uses internally.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StationWireRef {
-    pub id: StationId,
+    pub id: SlotBankId,
     pub generation: u16,
 }
 
@@ -340,7 +340,7 @@ pub struct AppliedSpatialSegmentOutcome {
 /// 1. Apply-time `SegmentMissing` check → whole-request abort via
 ///    [`SpatialWireApplyError::SegmentMissing`].
 /// 2. Per-op walk in wire (input) order:
-///    a. ABA validation via pub [`Universe::validate_station_ref`].
+///    a. ABA validation via pub [`Universe::validate_slot_bank_ref`].
 ///    Stale refs go to per-op failures
 ///    ([`SpatialOperationFailureInfo`]).
 ///    b. Apply via pub [`SpatialSim::apply_station_drone_count_change`]
@@ -385,8 +385,8 @@ pub fn apply_wire_spatial_segment_batch(
                 // ABA validation against the universe's per-array
                 // generation sidecar — same primitive
                 // `factory_protocol`'s wire pipeline uses internally.
-                let station_ref = StationRef::new(segment_id, station.id);
-                if let Err(e) = universe.validate_station_ref(station_ref, station.generation) {
+                let station_ref = SlotBankRef::new(segment_id, station.id);
+                if let Err(e) = universe.validate_slot_bank_ref(station_ref, station.generation) {
                     failures.push((
                         op_index as u32,
                         SpatialOperationFailureInfo {
@@ -418,8 +418,8 @@ pub fn apply_wire_spatial_segment_batch(
             SpatialSegmentOp::SetStationPowerSource { station, source } => {
                 // Station ABA validation — same primitive as the
                 // drone-count arm.
-                let station_ref = StationRef::new(segment_id, station.id);
-                if let Err(e) = universe.validate_station_ref(station_ref, station.generation) {
+                let station_ref = SlotBankRef::new(segment_id, station.id);
+                if let Err(e) = universe.validate_slot_bank_ref(station_ref, station.generation) {
                     failures.push((
                         op_index as u32,
                         SpatialOperationFailureInfo {
@@ -644,7 +644,7 @@ pub enum GhostOp {
         /// generation) unless it is the
         /// [`ConstructionDepot::NO_MATERIAL_STATION`] sentinel — an
         /// unbacked depot dispatches bill-less ghosts only.
-        material_station: StationRef,
+        material_station: SlotBankRef,
         /// The material station's ABA generation claim (validated at
         /// apply; recall/abort compose paths re-gate against it — the
         /// kit's owner identity).
@@ -1501,7 +1501,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                         continue;
                     }
                     if let Err(e) = universe
-                        .validate_station_ref(*material_station, *material_station_generation)
+                        .validate_slot_bank_ref(*material_station, *material_station_generation)
                     {
                         failures.push((
                             op_index,

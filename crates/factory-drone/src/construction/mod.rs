@@ -39,7 +39,7 @@ use factory_core::world::ConstructionSpec;
 use factory_spatial::GlobalPosition;
 use factory_types::{
     CompactEnergy, FlightId, ItemType, PowerBufferGeneration, PowerBufferId,
-    ScheduledMutationHandle, SegmentId, SlotId, StationGeneration, StationId, StationRef, Ticks,
+    ScheduledMutationHandle, SegmentId, SlotBankGeneration, SlotBankId, SlotBankRef, SlotId, Ticks,
     WorldId, tick_is_after,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -565,11 +565,11 @@ pub enum ConstructionEvent {
         /// enqueue).
         material_segment: SegmentId,
         /// The depot material station (the deposit-backs' target).
-        material_station: StationId,
+        material_station: SlotBankId,
         /// The material station's generation — the deposit-backs' ABA
         /// stamp (== the depot's place-time claim, re-read + gated live
         /// at compose).
-        material_station_generation: StationGeneration,
+        material_station_generation: SlotBankGeneration,
         /// Absolute future-stamped tick every deposit-back applies at
         /// (`tick_later(return_tick, react_tick + 1)`), shared by the
         /// server's local enqueue and every mirror's ingest enqueue so
@@ -802,7 +802,7 @@ pub struct ConstructionDepot {
     /// an unbacked depot — only bill-less ghosts can dispatch (the
     /// material gate skips every ghost with a non-empty bill), the P1a
     /// zero-cost-test shape.
-    pub material_station: StationRef,
+    pub material_station: SlotBankRef,
     /// The material station's ABA generation stamp claimed at place time.
     /// The kit's owner identity: a removed-and-reused station slot fails
     /// the stamp and recall paths notify (`CargoDropped`) instead of
@@ -813,12 +813,12 @@ pub struct ConstructionDepot {
 impl ConstructionDepot {
     /// The "no material station" sentinel ref (an unbacked depot — see
     /// [`Self::material_station`]).
-    pub const NO_MATERIAL_STATION: StationRef = StationRef {
+    pub const NO_MATERIAL_STATION: SlotBankRef = SlotBankRef {
         segment: SegmentId {
             index: u16::MAX,
             generation: u16::MAX,
         },
-        local: StationId::NONE,
+        local: SlotBankId::NONE,
     };
 
     /// `true` iff this depot links a material station (bill-carrying

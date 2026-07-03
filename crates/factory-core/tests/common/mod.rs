@@ -17,7 +17,7 @@ use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::{Segment, Universe};
 use factory_types::{
     CompactPower, ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
-    SegmentId, SlotId, SlotLimitConfigId, StationRef, StorageRef, WorldId,
+    SegmentId, SlotBankRef, SlotId, SlotLimitConfigId, StorageRef, WorldId,
 };
 
 // =============================================================================
@@ -254,14 +254,14 @@ pub fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
 /// `Universe::slot_add_items`'s `Option<u16>` return.
 pub fn slot_add_items_via_queue(
     universe: &mut Universe,
-    station: StationRef,
+    bank: SlotBankRef,
     slot: SlotId,
     quantity: u16,
 ) -> Option<u16> {
     let mut batch = SegmentMutationBatch::new();
-    batch.slot_add_items(station.local, slot, quantity);
+    batch.slot_add_items(bank.local, slot, quantity);
     let commit = universe
-        .commit_segment_batch(station.segment, batch)
+        .commit_segment_batch(bank.segment, batch)
         .expect("segment exists")
         .expect("slot_add_items should not fail at commit level");
     match commit.op_results.into_iter().next().flatten() {
@@ -277,14 +277,14 @@ pub fn slot_add_items_via_queue(
 /// `Universe::slot_remove_items`'s `Option<u16>` return.
 pub fn slot_remove_items_via_queue(
     universe: &mut Universe,
-    station: StationRef,
+    bank: SlotBankRef,
     slot: SlotId,
     quantity: u16,
 ) -> Option<u16> {
     let mut batch = SegmentMutationBatch::new();
-    batch.slot_remove_items(station.local, slot, quantity);
+    batch.slot_remove_items(bank.local, slot, quantity);
     let commit = universe
-        .commit_segment_batch(station.segment, batch)
+        .commit_segment_batch(bank.segment, batch)
         .expect("segment exists")
         .expect("slot_remove_items should not fail at commit level");
     match commit.op_results.into_iter().next().flatten() {

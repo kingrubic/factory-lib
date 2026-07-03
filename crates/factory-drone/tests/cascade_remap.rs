@@ -26,13 +26,13 @@ mod cascade_remap_drone_tests {
     /// observe the post-add state in wire order within a single batch.
     #[test]
     fn wire_slot_item_ops_round_trip_emit_op_results() {
-        use factory_core::drone::{SlotConfig, StationConfig};
+        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
         use factory_core::utils::builders::SegmentBuilder;
-        use factory_core::world::mutation::{OpResult, StationSpec};
-        use factory_core::world::{StationIdRef, Universe};
+        use factory_core::world::mutation::{OpResult, SlotBankSpec};
+        use factory_core::world::{SlotBankIdRef, Universe};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
-        use factory_types::{ItemType, PowerNodeRef, SlotId, StationGeneration, StationId};
+        use factory_types::{ItemType, PowerNodeRef, SlotBankGeneration, SlotBankId, SlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
@@ -56,8 +56,8 @@ mod cascade_remap_drone_tests {
         let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 local_drones: DroneModeConfig::new(2),
@@ -67,12 +67,12 @@ mod cascade_remap_drone_tests {
         }
         .unwrap()
         .unwrap();
-        let station_id = StationId::new(0);
-        let station_ref = StationIdRef::existing(station_id, StationGeneration::ZERO);
+        let station_id = SlotBankId::new(0);
+        let station_ref = SlotBankIdRef::existing(station_id, SlotBankGeneration::ZERO);
 
         // Add 25 items to slot 0 — predicted new count = 25.
         let add_ops = vec![SegmentOp::SlotAddItems {
-            station: station_ref,
+            bank: station_ref,
             slot: SlotId(0),
             quantity: 25,
         }];
@@ -90,7 +90,7 @@ mod cascade_remap_drone_tests {
 
         // Remove 10 items — should return 10.
         let remove_ops = vec![SegmentOp::SlotRemoveItems {
-            station: station_ref,
+            bank: station_ref,
             slot: SlotId(0),
             quantity: 10,
         }];
@@ -108,7 +108,7 @@ mod cascade_remap_drone_tests {
 
         // Remove-too-many: clamp to current count.
         let drain_ops = vec![SegmentOp::SlotRemoveItems {
-            station: station_ref,
+            bank: station_ref,
             slot: SlotId(0),
             quantity: 999,
         }];
@@ -131,13 +131,13 @@ mod cascade_remap_drone_tests {
     /// the station-ref validation arm).
     #[test]
     fn wire_slot_item_ops_stale_ref_validates() {
-        use factory_core::drone::{SlotConfig, StationConfig};
+        use factory_core::drone::{SlotBankConfig, SlotConfig};
         use factory_core::logistics::SlotLimitConfig;
         use factory_core::utils::builders::SegmentBuilder;
-        use factory_core::world::mutation::StationSpec;
-        use factory_core::world::{StationIdRef, Universe};
+        use factory_core::world::mutation::SlotBankSpec;
+        use factory_core::world::{SlotBankIdRef, Universe};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
-        use factory_types::{ItemType, PowerNodeRef, SlotId, StationGeneration, StationId};
+        use factory_types::{ItemType, PowerNodeRef, SlotBankGeneration, SlotBankId, SlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
@@ -161,8 +161,8 @@ mod cascade_remap_drone_tests {
         let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 local_drones: DroneModeConfig::new(2),
@@ -172,10 +172,10 @@ mod cascade_remap_drone_tests {
         }
         .unwrap()
         .unwrap();
-        let station_id = StationId::new(0);
+        let station_id = SlotBankId::new(0);
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.remove_station(station_id);
+            batch.remove_slot_bank(station_id);
             // Remove and re-add the station to bump the generation.
             spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
@@ -183,8 +183,8 @@ mod cascade_remap_drone_tests {
         .unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
+            batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 local_drones: DroneModeConfig::new(2),
@@ -194,15 +194,15 @@ mod cascade_remap_drone_tests {
         }
         .unwrap()
         .unwrap();
-        let stale = StationIdRef::existing(station_id, StationGeneration::ZERO);
+        let stale = SlotBankIdRef::existing(station_id, SlotBankGeneration::ZERO);
         let cases: Vec<SegmentOp> = vec![
             SegmentOp::SlotAddItems {
-                station: stale,
+                bank: stale,
                 slot: SlotId(0),
                 quantity: 1,
             },
             SegmentOp::SlotRemoveItems {
-                station: stale,
+                bank: stale,
                 slot: SlotId(0),
                 quantity: 1,
             },
@@ -217,7 +217,7 @@ mod cascade_remap_drone_tests {
             );
             match &failures[0] {
                 WireValidationError::StaleRef { kind, .. } => {
-                    assert_eq!(*kind, WireRefKind::Station);
+                    assert_eq!(*kind, WireRefKind::SlotBank);
                 }
                 other => panic!("expected StaleRef, got {other:?}"),
             }

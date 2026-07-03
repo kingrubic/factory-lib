@@ -3,7 +3,7 @@
 //! Tests that drone systems (networks, flights, stations) survive
 //! snapshot serialization and that execution continues identically.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
@@ -14,12 +14,12 @@ use factory_core::world::graph::{
 };
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
+use factory_core::world::{SlotBankSpec, Universe, UniverseSnapshot};
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkRef, PowerNodeRef, SegmentId, SlotId, SlotLimitConfigId, StationId, StorageId,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotBankId, SlotId, SlotLimitConfigId, StorageId,
     WorldId,
 };
 
@@ -148,12 +148,12 @@ fn build_supplier_segment(
         .add_segment(core, world, segment)
         .expect("supplier segment add should succeed");
 
-    let supplier_config = StationConfig::new(
+    let supplier_config = SlotBankConfig::new(
         vec![SlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
     );
     let mut batch = SegmentMutationBatch::new();
-    let pending = batch.add_station(StationSpec {
+    let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: DroneNetworkId(0),
@@ -170,7 +170,7 @@ fn build_supplier_segment(
 
     // #191: charged linked trip-energy buffer (also exercises the
     // power-buffer arrays across the snapshot round-trip).
-    add_linked_power_buffer(core, spatial, seg_id, StationId::new(0), 1000, 1000);
+    add_linked_power_buffer(core, spatial, seg_id, SlotBankId::new(0), 1000, 1000);
 
     seg_id
 }
@@ -202,11 +202,11 @@ fn build_demander_segment(
 
     let mut batch = SegmentMutationBatch::new();
     for (item_type, coords) in demand_items {
-        let demander_config = StationConfig::new(
+        let demander_config = SlotBankConfig::new(
             vec![SlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         );
-        batch.add_station(StationSpec {
+        batch.add_slot_bank(SlotBankSpec {
             config: demander_config,
             coordinates: *coords,
             network_id: DroneNetworkId(0),
@@ -222,7 +222,7 @@ fn build_demander_segment(
     // #191: the demanders own the PULL drones — back each with a
     // charged linked trip-energy buffer.
     for i in 0..demand_items.len() {
-        add_linked_power_buffer(core, spatial, seg_id, StationId::new(i as u16), 1000, 1000);
+        add_linked_power_buffer(core, spatial, seg_id, SlotBankId::new(i as u16), 1000, 1000);
     }
 
     seg_id
@@ -326,7 +326,7 @@ fn drone_mid_flight_roundtrip() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
     assert!(

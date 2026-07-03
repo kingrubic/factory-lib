@@ -14,7 +14,7 @@ use factory_core::world::{ConstructionSpec, SegmentMutationBatch, StorageSpec, U
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{
-    FactoryGeneration, RouterGeneration, SegmentId, SlotLimitConfigId, StationGeneration,
+    FactoryGeneration, RouterGeneration, SegmentId, SlotBankGeneration, SlotLimitConfigId,
     StorageGeneration, StorageId, StorageRef, WorldId,
 };
 
@@ -4896,12 +4896,12 @@ mod overlay_abort {
     use super::*;
     use factory_client::FactoryBufferPort;
     use factory_client::overlay::OpPrediction;
-    use factory_core::drone::{SlotConfig, StationConfig};
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::Stack;
-    use factory_core::world::mutation::StationSpec;
-    use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
+    use factory_core::world::mutation::SlotBankSpec;
+    use factory_core::world::{FactoryIdRef, SlotBankIdRef, StorageIdRef};
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{DroneNetworkId, FactoryId, ItemType, SlotId, StationId, WorldId};
+    use factory_types::{DroneNetworkId, FactoryId, ItemType, SlotBankId, SlotId, WorldId};
 
     const ITEM_X: ItemType = 7;
     const WORLD: WorldId = WorldId(0);
@@ -5036,8 +5036,8 @@ mod overlay_abort {
                 .unwrap();
             client.spatial_mut().seed_segment_spatial(segment_id);
             let mut station_batch = SegmentMutationBatch::new();
-            station_batch.add_station(StationSpec {
-                config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
+            station_batch.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: client_drone_net,
                 local_drones: DroneModeConfig::new(2),
@@ -5076,8 +5076,8 @@ mod overlay_abort {
         cfg: SlotLimitConfigId,
     ) {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(vec![SlotConfig::supply(ITEM_X, SLOT_CAP, false)], cfg),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             local_drones: DroneModeConfig::new(2),
@@ -5089,8 +5089,8 @@ mod overlay_abort {
             .unwrap();
     }
 
-    fn station_ref_external() -> StationIdRef {
-        StationIdRef::existing(StationId::new(0), StationGeneration::ZERO)
+    fn station_ref_external() -> SlotBankIdRef {
+        SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO)
     }
 
     fn chest_ref() -> StorageIdRef {
@@ -5107,7 +5107,7 @@ mod overlay_abort {
         client
             .observation_mut(WORLD)
             .unwrap()
-            .observe_station(segment, StationId::new(0));
+            .observe_station(segment, SlotBankId::new(0));
     }
 
     fn observe_chest(h: &mut TestHarness, client_index: usize) {
@@ -5184,7 +5184,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotAddItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 25,
             },
@@ -5222,7 +5222,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotRemoveItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 5,
             },
@@ -5261,12 +5261,12 @@ mod overlay_abort {
                 segment,
                 vec![
                     SegmentOp::SlotAddItems {
-                        station: station_ref_external(),
+                        bank: station_ref_external(),
                         slot: SlotId(0),
                         quantity: 30,
                     },
                     SegmentOp::SlotRemoveItems {
-                        station: station_ref_external(),
+                        bank: station_ref_external(),
                         slot: SlotId(0),
                         quantity: 12,
                     },
@@ -5347,7 +5347,7 @@ mod overlay_abort {
                     },
                     // Bin 2: slot_item_ops.
                     SegmentOp::SlotAddItems {
-                        station: station_ref_external(),
+                        bank: station_ref_external(),
                         slot: SlotId(0),
                         quantity: 7,
                     },
@@ -5401,7 +5401,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotAddItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 7,
             },
@@ -5448,7 +5448,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotAddItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 7,
             },
@@ -5505,7 +5505,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotAddItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 1,
             },
@@ -5520,7 +5520,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotRemoveItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 1,
             },
@@ -5529,7 +5529,7 @@ mod overlay_abort {
             &mut h,
             1,
             SegmentOp::SlotRemoveItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 1,
             },
@@ -5588,7 +5588,7 @@ mod overlay_abort {
             &mut h,
             0,
             SegmentOp::SlotAddItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 8,
             },
@@ -5616,7 +5616,7 @@ mod overlay_abort {
             &mut h,
             1,
             SegmentOp::SlotRemoveItems {
-                station: station_ref_external(),
+                bank: station_ref_external(),
                 slot: SlotId(0),
                 quantity: 2,
             },
@@ -6200,14 +6200,14 @@ mod subscribe_protocol_tests {
 #[cfg(test)]
 mod world_removal_cascade_wire_routing {
     use super::*;
-    use factory_core::drone::{SlotConfig, StationConfig};
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
     use factory_core::utils::builders::FactoryBuilder;
     use factory_core::world::graph::{
         GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
     };
-    use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+    use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
     use factory_core::world::segment::Segment;
     use factory_drone::{FlightDirection, FlightDisposition};
     use factory_protocol::mutation::UniverseOp;
@@ -6215,7 +6215,7 @@ mod world_removal_cascade_wire_routing {
     use factory_spatial::{GlobalPosition, WorldCoords};
     use factory_types::{
         BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,
-        ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SlotId, SlotLimitConfigId, StationId,
+        ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SlotBankId, SlotId, SlotLimitConfigId,
         StorageId, Ticks, TransportMode,
     };
 
@@ -6325,10 +6325,10 @@ mod world_removal_cascade_wire_routing {
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         coords: GlobalPosition,
-    ) -> StationId {
+    ) -> SlotBankId {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
                 SlotLimitConfigId(0),
             ),
@@ -6345,7 +6345,7 @@ mod world_removal_cascade_wire_routing {
             .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
-        let station_local = result.added_stations[0].as_ref().unwrap().0;
+        let station_local = result.added_slot_banks[0].as_ref().unwrap().0;
         let (buffer, generation) = result.added_power_buffers[0].expect("power-buffer add");
         {
             let seg_arc = universe.segment(segment_id).unwrap();
@@ -6367,7 +6367,7 @@ mod world_removal_cascade_wire_routing {
         // core commit, no spatial mirror).
         let mut batch = SegmentMutationBatch::new();
         batch.slot_add_items(
-            factory_core::world::StationIdRef::existing(station_local, StationGeneration::ZERO),
+            factory_core::world::SlotBankIdRef::existing(station_local, SlotBankGeneration::ZERO),
             SlotId(0),
             SUPPLIER_INITIAL_ITEMS,
         );
@@ -6387,8 +6387,11 @@ mod world_removal_cascade_wire_routing {
         coords: GlobalPosition,
     ) {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0)),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_X, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: coords,
             network_id: drone_network,
             local_drones: DroneModeConfig::default(),
@@ -6606,7 +6609,7 @@ mod world_removal_cascade_wire_routing {
         }
 
         // Touch a few unused identifiers to keep the lints quiet.
-        let _ = (TransportMode::Local, StationId::new(0));
+        let _ = (TransportMode::Local, SlotBankId::new(0));
     }
 }
 
@@ -6638,16 +6641,16 @@ mod scheduler_pipeline_wire_lockstep {
         build_push_supplier_segment, build_two_world_drone_server,
     };
     use super::*;
-    use factory_core::drone::{SlotConfig, StationConfig};
+    use factory_core::drone::{SlotBankConfig, SlotConfig};
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
-    use factory_core::world::StationIdRef;
-    use factory_core::world::mutation::StationSpec;
+    use factory_core::world::SlotBankIdRef;
+    use factory_core::world::mutation::SlotBankSpec;
     use factory_core::world::segment::Segment;
     use factory_drone_protocol::SpatialTick;
     use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
     use factory_types::{
-        DroneNetworkId, SegmentId, SlotId, SlotLimitConfigId, StationId, Ticks, WorldId,
+        DroneNetworkId, SegmentId, SlotBankId, SlotId, SlotLimitConfigId, Ticks, WorldId,
     };
 
     /// Wire-delivery counters for the non-vacuity asserts.
@@ -6912,19 +6915,19 @@ mod scheduler_pipeline_wire_lockstep {
                 let remove = SegmentMutationRequest {
                     request_id: 100,
                     segment_id: dem_seg,
-                    operations: vec![SegmentOp::RemoveStation {
-                        station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+                    operations: vec![SegmentOp::RemoveSlotBank {
+                        bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
                         cascade: true,
                     }],
                 };
                 let re_add = SegmentMutationRequest {
                     request_id: 101,
                     segment_id: dem_seg,
-                    operations: vec![SegmentOp::AddStation {
+                    operations: vec![SegmentOp::AddSlotBank {
                         // Replicates the fixture's demander spec — the
                         // reused slot picks up generation 1.
-                        spec: StationSpec {
-                            config: StationConfig::new(
+                        spec: SlotBankSpec {
+                            config: SlotBankConfig::new(
                                 vec![SlotConfig::demand(ITEM_X, 100)],
                                 SlotLimitConfigId(0),
                             ),
@@ -6944,7 +6947,7 @@ mod scheduler_pipeline_wire_lockstep {
                     request_id: 102,
                     segment_id: sup_seg,
                     operations: vec![SegmentOp::SlotAddItems {
-                        station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+                        bank: SlotBankIdRef::existing(SlotBankId::new(0), SlotBankGeneration::ZERO),
                         slot: SlotId(0),
                         quantity: 100,
                     }],
@@ -7060,10 +7063,10 @@ mod scheduler_pipeline_wire_lockstep {
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         coords: GlobalPosition,
-    ) -> StationId {
+    ) -> SlotBankId {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
                 vec![SlotConfig::supply(ITEM_X, 100, false)], // push_enabled=false
                 SlotLimitConfigId(0),
             ),
@@ -7077,11 +7080,11 @@ mod scheduler_pipeline_wire_lockstep {
             .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
-        let station_local = result.added_stations[0].as_ref().unwrap().0;
+        let station_local = result.added_slot_banks[0].as_ref().unwrap().0;
 
         let mut batch = SegmentMutationBatch::new();
         batch.slot_add_items(
-            StationIdRef::existing(station_local, StationGeneration::ZERO),
+            SlotBankIdRef::existing(station_local, SlotBankGeneration::ZERO),
             SlotId(0),
             SUPPLIER_INITIAL_ITEMS,
         );
@@ -7105,8 +7108,11 @@ mod scheduler_pipeline_wire_lockstep {
         drones: u16,
     ) {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
-            config: StationConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0)),
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::demand(ITEM_X, 100)],
+                SlotLimitConfigId(0),
+            ),
             coordinates: coords,
             network_id: drone_network,
             // N drones — the demander OWNS the drones ⇒ PULL owner.
@@ -7118,7 +7124,7 @@ mod scheduler_pipeline_wire_lockstep {
             .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
-        let station_local = result.added_stations[0].as_ref().unwrap().0;
+        let station_local = result.added_slot_banks[0].as_ref().unwrap().0;
         let (buffer, generation) = result.added_power_buffers[0].expect("power-buffer add");
         {
             let seg_arc = universe.segment(segment_id).unwrap();
@@ -8007,10 +8013,10 @@ mod scheduler_pipeline_wire_lockstep {
                     .schedule_server_mutation(
                         world_a,
                         sup_seg,
-                        vec![SegmentOp::RemoveStation {
-                            station: StationIdRef::existing(
-                                StationId::new(0),
-                                StationGeneration::ZERO,
+                        vec![SegmentOp::RemoveSlotBank {
+                            bank: SlotBankIdRef::existing(
+                                SlotBankId::new(0),
+                                SlotBankGeneration::ZERO,
                             ),
                             cascade: true,
                         }],
@@ -10946,8 +10952,8 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
         let (u, s) = server.universe_and_spatial_both_mut();
         let net = s.add_drone_network();
         let mut batch = factory_core::world::mutation::SegmentMutationBatch::new();
-        let pending = batch.add_station(factory_core::world::mutation::StationSpec {
-            config: factory_core::drone::StationConfig::new(
+        let pending = batch.add_slot_bank(factory_core::world::mutation::SlotBankSpec {
+            config: factory_core::drone::SlotBankConfig::new(
                 vec![
                     factory_core::drone::SlotConfig::demand(IRON, 200).with_min_batch_size(200),
                     factory_core::drone::SlotConfig::demand(COPPER, 200).with_min_batch_size(200),
@@ -10965,8 +10971,8 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
             .commit_segment_batch_paired(u, segment_id, batch)
             .unwrap()
             .unwrap();
-        let local = result.added_stations[0].as_ref().unwrap().0;
-        factory_types::StationRef::new(segment_id, local)
+        let local = result.added_slot_banks[0].as_ref().unwrap().0;
+        factory_types::SlotBankRef::new(segment_id, local)
     };
     let station_generation = server
         .universe()
@@ -10975,7 +10981,7 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
         .lock()
         .unwrap()
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .generation(station.local.idx())
         .unwrap()
         .raw();
@@ -11013,8 +11019,8 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
             .lock()
             .unwrap()
             .port_state()
-            .station_arrays()
-            .station_slots(station.local)
+            .slot_banks()
+            .slot_bank(station.local)
             .map(|s| s.item_count_unchecked(slot))
             .unwrap_or(0)
     };
@@ -11032,9 +11038,9 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
             world,
             segment_id,
             vec![SegmentOp::SetSlotItemType {
-                station: factory_core::world::StationIdRef::existing(
+                bank: factory_core::world::SlotBankIdRef::existing(
                     station.local,
-                    factory_types::StationGeneration::ZERO,
+                    factory_types::SlotBankGeneration::ZERO,
                 ),
                 slot: factory_types::SlotId(0),
                 item_type: Some(BOGUS),
@@ -11139,9 +11145,9 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
             world,
             segment_id,
             vec![SegmentOp::SetSlotItemType {
-                station: factory_core::world::StationIdRef::existing(
+                bank: factory_core::world::SlotBankIdRef::existing(
                     station.local,
-                    factory_types::StationGeneration::ZERO,
+                    factory_types::SlotBankGeneration::ZERO,
                 ),
                 slot: factory_types::SlotId(0),
                 item_type: Some(IRON),

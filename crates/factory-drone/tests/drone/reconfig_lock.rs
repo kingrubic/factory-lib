@@ -16,7 +16,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_drone::SpatialSim;
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    ItemType, Power, ScheduledMutationHandle, SegmentId, SlotId, StationId, StationRef, Ticks,
+    ItemType, Power, ScheduledMutationHandle, SegmentId, SlotBankId, SlotBankRef, SlotId, Ticks,
 };
 
 use super::super::common::{
@@ -29,10 +29,10 @@ const SUPPLIER_SEG: SegmentId = SegmentId::new(0, 0);
 const DEMANDER_SEG: SegmentId = SegmentId::new(1, 0);
 const POWER: Power = 5_000;
 
-fn supplier_ref() -> StationRef {
-    StationRef {
+fn supplier_ref() -> SlotBankRef {
+    SlotBankRef {
         segment: SUPPLIER_SEG,
-        local: StationId::new(0),
+        local: SlotBankId::new(0),
     }
 }
 
@@ -144,7 +144,7 @@ fn reconfig_lock_cleared_on_station_removal() {
     assert_eq!(spatial.reconfig_lock_count(), 1);
 
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(&mut universe, SUPPLIER_SEG, batch)
         .expect("supplier segment exists")

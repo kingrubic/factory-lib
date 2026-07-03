@@ -6,13 +6,13 @@
 //! `set_station_coords` API — `StationSpec.coordinates` is the only
 //! place a station's location is set.
 
-use factory_core::drone::{SlotConfig, StationConfig};
+use factory_core::drone::{SlotBankConfig, SlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
-use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
-use factory_types::{DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, WorldId};
+use factory_types::{DroneNetworkId, ItemType, SlotBankRef, SlotLimitConfigId, WorldId};
 
 const ITEM_A: ItemType = 1;
 
@@ -38,9 +38,9 @@ fn setup_world_with_drone_network() -> (Universe, SpatialSim, WorldId) {
     (universe, spatial, world)
 }
 
-fn supply_station(item: ItemType, coords: GlobalPosition) -> StationSpec {
-    StationSpec {
-        config: StationConfig::new(
+fn supply_station(item: ItemType, coords: GlobalPosition) -> SlotBankSpec {
+    SlotBankSpec {
+        config: SlotBankConfig::new(
             vec![SlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
         ),
@@ -74,19 +74,19 @@ fn station_coords_returns_construction_position() {
 
     // Add station at (10, 20)
     let mut batch = SegmentMutationBatch::new();
-    batch.add_station(supply_station(ITEM_A, GlobalPosition::at_origin(10, 20)));
+    batch.add_slot_bank(supply_station(ITEM_A, GlobalPosition::at_origin(10, 20)));
     let result = spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)
         .unwrap()
         .unwrap();
 
     let station_local = result
-        .added_stations
+        .added_slot_banks
         .iter()
         .filter_map(|s| s.as_ref().map(|(id, _)| *id))
         .next()
         .unwrap();
-    let station_ref = StationRef::new(segment_id, station_local);
+    let station_ref = SlotBankRef::new(segment_id, station_local);
 
     let coords = spatial.station_coords(&universe, station_ref).unwrap();
     assert_eq!(coords, GlobalPosition::at_origin(10, 20));

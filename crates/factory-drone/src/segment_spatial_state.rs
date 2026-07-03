@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 
 use factory_core::power::PowerBufferArrays;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, RequestId, SegmentId, SlotId, StationGeneration, StationId,
-    StationRef, Ticks, TransportCostConfigId, TransportMode,
+    CompactEnergy, DroneNetworkId, RequestId, SegmentId, SlotBankGeneration, SlotBankId,
+    SlotBankRef, SlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -87,7 +87,7 @@ pub enum SchedulerEventKind {
     /// the event was enqueued.
     Dispatch {
         owner: PortId,
-        station_generation: StationGeneration,
+        station_generation: SlotBankGeneration,
         mode: TransportMode,
     },
     /// Return-tick reservoir increment + owner wake
@@ -103,7 +103,7 @@ pub enum SchedulerEventKind {
     /// gen if owner was already reused, defeating the gate.
     Return {
         owner: PortId,
-        station_generation: StationGeneration,
+        station_generation: SlotBankGeneration,
         mode: TransportMode,
     },
     /// Delivery-tick demander-side cleanup.
@@ -434,7 +434,7 @@ impl SegmentSpatialState {
     /// per-tick path; revisit the linear walk if queue depth grows.
     /// Production servers see ~10s of pending dispatches per segment
     /// in steady state; bound is `scheduler_apply_queue.total_events()`.
-    pub fn count_pending_dispatches(&self, station: StationId, mode: TransportMode) -> u16 {
+    pub fn count_pending_dispatches(&self, station: SlotBankId, mode: TransportMode) -> u16 {
         let mut count: u32 = 0;
         for events in self.scheduler_apply_queue.values() {
             for event in events {
@@ -443,7 +443,7 @@ impl SegmentSpatialState {
                     mode: event_mode,
                     ..
                 } = event.kind
-                    && owner.station == station
+                    && owner.bank == station
                     && event_mode == mode
                 {
                     count = count.saturating_add(1);
@@ -593,8 +593,8 @@ pub fn apply_scheduler_event(
             // alone matches a tombstoned-but-not-yet-reused slot
             // (`generations[idx]` only bumps on REUSE, not on tombstone).
             if !port
-                .station_arrays
-                .station_aba_ok(owner.station, station_generation)
+                .slot_banks
+                .slot_bank_aba_ok(owner.bank, station_generation)
             {
                 return;
             }
@@ -611,7 +611,7 @@ pub fn apply_scheduler_event(
             // gate.
             let ok = spatial
                 .station_index
-                .dispatch_drone_for_mode(owner.station, mode);
+                .dispatch_drone_for_mode(owner.bank, mode);
             debug_assert!(
                 ok,
                 "Scheduled Dispatch fired with no available drone for \
@@ -622,7 +622,7 @@ pub fn apply_scheduler_event(
                  invalidated the dispatch but failed to enqueue cancellation. \
                  Investigate by tracing back the originating FlightInfo's \
                  schedule-time supplier state.",
-                owner.station, mode, current_tick,
+                owner.bank, mode, current_tick,
             );
         }
         SchedulerEventKind::Return {
@@ -638,15 +638,15 @@ pub fn apply_scheduler_event(
             // verbatim, so the gate fires correctly even on the
             // re-queued event.
             if !port
-                .station_arrays
-                .station_aba_ok(owner.station, station_generation)
+                .slot_banks
+                .slot_bank_aba_ok(owner.bank, station_generation)
             {
                 return;
             }
             spatial
                 .station_index
-                .return_drone_for_mode(owner.station, mode);
-            spatial.station_index.wake(owner.station);
+                .return_drone_for_mode(owner.bank, mode);
+            spatial.station_index.wake(owner.bank);
         }
         SchedulerEventKind::DeliveryCleanup { demander } => {
             // Drone-private cleanup for a
@@ -677,10 +677,10 @@ pub fn apply_scheduler_event(
             // `if let Some` guard short-circuits.
             if let Some(pending) = spatial.pending_requests.remove(&event.correlation) {
                 debug_assert_eq!(
-                    pending.station_id, demander.station,
+                    pending.station_id, demander.bank,
                     "DeliveryCleanup demander/pending station mismatch (correlation {:?}): \
                      pending {:?}, event {:?}",
-                    event.correlation, pending.station_id, demander.station,
+                    event.correlation, pending.station_id, demander.bank,
                 );
                 debug_assert_eq!(
                     pending.slot_id, demander.slot,
@@ -688,7 +688,7 @@ pub fn apply_scheduler_event(
                      pending {:?}, event {:?}",
                     event.correlation, pending.slot_id, demander.slot,
                 );
-                port.station_arrays.slot_clear_incoming_reservation(
+                port.slot_banks.slot_clear_incoming_reservation(
                     pending.station_id,
                     pending.slot_id,
                     pending.reserved_quantity,
@@ -741,7 +741,7 @@ pub fn generate_demand_requests(
     // receiver borrow — Rust 2024 disjoint capture allows this because
     // `pending_requests` and `station_index` are disjoint fields of
     // `spatial`.
-    let station_arrays = &mut port.station_arrays;
+    let slot_banks = &mut port.slot_banks;
     let station_index = &mut spatial.station_index;
     spatial.pending_requests.retain(|request_id, pr| {
         if factory_types::tick_is_after(current_tick, pr.deadline) {
@@ -753,7 +753,7 @@ pub fn generate_demand_requests(
                  the segment)",
                 current_tick.wrapping_sub(pr.submitted_at)
             );
-            station_arrays.slot_clear_incoming_reservation(
+            slot_banks.slot_clear_incoming_reservation(
                 pr.station_id,
                 pr.slot_id,
                 pr.reserved_quantity,
@@ -766,14 +766,14 @@ pub fn generate_demand_requests(
         }
     });
 
-    for station_idx in 0..port.station_arrays.len() {
-        let station_id = StationId::new(station_idx as u16);
+    for station_idx in 0..port.slot_banks.len() {
+        let station_id = SlotBankId::new(station_idx as u16);
 
         // Explicit liveness skip BEFORE reading
         // `is_awake` / `wake_at_tick` — stale spatial wake state on a
         // tombstoned slot is never read (lets
         // `SegmentStationSpatialIndex` removal stay a no-op).
-        if !port.station_arrays.is_valid(station_id) {
+        if !port.slot_banks.is_valid(station_id) {
             continue;
         }
 
@@ -793,8 +793,8 @@ pub fn generate_demand_requests(
         }
 
         // No actionable demand → sleep (with timed retry for sub-threshold demand)
-        if !port.station_arrays.has_actionable_demand(station_id) {
-            if port.station_arrays.has_sub_threshold_demand(station_id) {
+        if !port.slot_banks.has_actionable_demand(station_id) {
+            if port.slot_banks.has_sub_threshold_demand(station_id) {
                 spatial.station_index.schedule_wake(
                     station_id,
                     current_tick.wrapping_add(SUB_THRESHOLD_DEMAND_RETRY_TICKS),
@@ -851,7 +851,7 @@ pub fn generate_demand_requests(
 fn station_advertised_energy(
     station_index: &SegmentStationSpatialIndex,
     power_buffer_arrays: &PowerBufferArrays,
-    station_id: StationId,
+    station_id: SlotBankId,
 ) -> CompactEnergy {
     match station_index.power_source(station_id) {
         Some((buffer, generation))
@@ -869,7 +869,7 @@ fn station_advertised_energy(
 fn process_station_demand_requests(
     port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
-    station_id: StationId,
+    station_id: SlotBankId,
     segment: SegmentId,
     tick: Ticks,
     power_buffer_arrays: &PowerBufferArrays,
@@ -985,7 +985,7 @@ fn process_station_demand_requests(
             let request = DemandRequest {
                 request_id,
                 network_id,
-                demander: StationRef {
+                demander: SlotBankRef {
                     segment,
                     local: station_id,
                 },
@@ -1013,7 +1013,7 @@ fn process_station_demand_requests(
                 CorePort {
                     segment,
                     port: factory_types::PortId {
-                        station: station_id,
+                        bank: station_id,
                         slot: info.slot_id,
                     },
                 },
@@ -1083,7 +1083,7 @@ pub fn rebuild_pickup_broadcasts(
     segment: SegmentId,
     tick: Ticks,
     power_buffer_arrays: &PowerBufferArrays,
-    log: &[(StationId, StationGeneration)],
+    log: &[(SlotBankId, SlotBankGeneration)],
 ) {
     if spatial.drone_queues.will_broadcast_this_tick() {
         return;
@@ -1092,12 +1092,12 @@ pub fn rebuild_pickup_broadcasts(
     // station's slots more than once); all entries for a station share its
     // generation (structural mutation is between-tick). `BTreeMap` gives
     // both the dedup and the deterministic station iteration order.
-    let mut touched: BTreeMap<StationId, StationGeneration> = BTreeMap::new();
+    let mut touched: BTreeMap<SlotBankId, SlotBankGeneration> = BTreeMap::new();
     for &(station, generation) in log {
         touched.insert(station, generation);
     }
     for (station, generation) in touched {
-        if !port.station_arrays.station_aba_ok(station, generation) {
+        if !port.slot_banks.slot_bank_aba_ok(station, generation) {
             continue;
         }
         broadcast_station_capacity(port, spatial, station, segment, tick, power_buffer_arrays);
@@ -1122,8 +1122,8 @@ pub fn maybe_broadcast_capacity_updates(
     }
     spatial.drone_queues.reset_broadcast_countdown();
 
-    for station_idx in 0..port.station_arrays.len() {
-        let station_id = StationId::new(station_idx as u16);
+    for station_idx in 0..port.slot_banks.len() {
+        let station_id = SlotBankId::new(station_idx as u16);
         broadcast_station_capacity(
             port,
             spatial,
@@ -1143,15 +1143,15 @@ pub fn maybe_broadcast_capacity_updates(
 fn broadcast_station_capacity(
     port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
-    station_id: StationId,
+    station_id: SlotBankId,
     segment: SegmentId,
     tick: Ticks,
     power_buffer_arrays: &PowerBufferArrays,
 ) {
-    let Some(config) = port.station_arrays.config(station_id) else {
+    let Some(config) = port.slot_banks.config(station_id) else {
         return;
     };
-    let Some(slots) = port.station_arrays.station_slots(station_id) else {
+    let Some(slots) = port.slot_banks.slot_bank(station_id) else {
         return;
     };
     if slots.slot_count() < config.slots.len() {
@@ -1190,7 +1190,7 @@ fn broadcast_station_capacity(
         let available = slots.available_to_supply_unchecked(slot_idx);
 
         let update = CapacityUpdate {
-            supplier: StationRef {
+            supplier: SlotBankRef {
                 segment,
                 local: station_id,
             },
@@ -1212,10 +1212,10 @@ fn broadcast_station_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::drone::config::{SlotConfig, StationConfig};
+    use factory_core::drone::config::{SlotBankConfig, SlotConfig};
     use factory_core::power::PowerBufferArrays;
     use factory_spatial::{DroneModeConfig, GlobalPosition};
-    use factory_types::{DroneNetworkId, SegmentId, SlotLimitConfigId, StationId};
+    use factory_types::{DroneNetworkId, SegmentId, SlotBankId, SlotLimitConfigId};
 
     fn segment_id() -> SegmentId {
         SegmentId::new(0, 0)
@@ -1247,7 +1247,7 @@ mod tests {
             slot_config = slot_config.with_max_batch_size(max_batch_size);
         }
 
-        let config = StationConfig::new(vec![slot_config], SlotLimitConfigId(0));
+        let config = SlotBankConfig::new(vec![slot_config], SlotLimitConfigId(0));
 
         // Core's `add_station` takes no coordinates /
         // network_id; the spatial `station_index` mirrors them so the
@@ -1256,7 +1256,7 @@ mod tests {
         // index (`local_drones` / `global_drones` columns), not
         // `StationConfig`; the trip-energy `power_source` link (#191)
         // does too.
-        let station_id = port.add_station(segment_id(), config);
+        let station_id = port.add_slot_bank(segment_id(), config);
         spatial.station_index.add(
             station_id,
             GlobalPosition::at_origin(0, 0),
@@ -1276,9 +1276,9 @@ mod tests {
             .station_index
             .set_power_source(station_id, Some((buffer, generation)));
 
-        let supplier = StationRef {
+        let supplier = SlotBankRef {
             segment: SegmentId::new(1, 0),
-            local: StationId::new(0),
+            local: SlotBankId::new(0),
         };
         let update = crate::messages::CapacityUpdate {
             supplier,
@@ -1539,13 +1539,13 @@ mod tests {
         SegmentPortState,
         SegmentSpatialState,
         PowerBufferArrays,
-        StationId,
+        SlotBankId,
     ) {
         let mut port = SegmentPortState::new();
         let mut spatial = SegmentSpatialState::new();
         let mut power_buffer_arrays = PowerBufferArrays::new();
 
-        let config = StationConfig::new(
+        let config = SlotBankConfig::new(
             vec![
                 SlotConfig::supply(42, 1000, false),
                 SlotConfig::supply(43, 1000, false),
@@ -1553,7 +1553,7 @@ mod tests {
             SlotLimitConfigId(0),
         );
 
-        let station_id = port.add_station(segment_id(), config);
+        let station_id = port.add_slot_bank(segment_id(), config);
         spatial.station_index.add(
             station_id,
             GlobalPosition::at_origin(7, 0),
@@ -1572,8 +1572,8 @@ mod tests {
             .set_power_source(station_id, Some((buffer, generation)));
 
         // Seed both supply slots so `available_to_supply` is positive.
-        port.station_arrays.add_items(station_id, SlotId(0), 800);
-        port.station_arrays.add_items(station_id, SlotId(1), 600);
+        port.slot_banks.add_items(station_id, SlotId(0), 800);
+        port.slot_banks.add_items(station_id, SlotId(1), 600);
 
         (port, spatial, power_buffer_arrays, station_id)
     }
@@ -1586,8 +1586,8 @@ mod tests {
     fn rebuild_pickup_dedups_multi_withdraw_to_one_per_station_batch() {
         let (mut port, mut spatial, power, station) = setup_supply_for_rebuild();
         let log = [
-            (station, StationGeneration::ZERO),
-            (station, StationGeneration::ZERO),
+            (station, SlotBankGeneration::ZERO),
+            (station, SlotBankGeneration::ZERO),
         ];
         rebuild_pickup_broadcasts(&mut port, &mut spatial, segment_id(), 5, &power, &log);
 
@@ -1623,7 +1623,7 @@ mod tests {
             segment_id(),
             5,
             &pw2,
-            &[(station, StationGeneration::ZERO)],
+            &[(station, SlotBankGeneration::ZERO)],
         );
         let rebuilt = s2.drone_queues.get_outgoing_capacity();
 
@@ -1641,7 +1641,7 @@ mod tests {
     fn rebuild_pickup_skips_aba_stale_station() {
         let (mut port, mut spatial, power, station) = setup_supply_for_rebuild();
 
-        let stale = StationGeneration::from_raw(1);
+        let stale = SlotBankGeneration::from_raw(1);
         rebuild_pickup_broadcasts(
             &mut port,
             &mut spatial,
@@ -1662,7 +1662,7 @@ mod tests {
             segment_id(),
             5,
             &power,
-            &[(station, StationGeneration::ZERO)],
+            &[(station, SlotBankGeneration::ZERO)],
         );
         assert_eq!(
             spatial.drone_queues.get_outgoing_capacity().len(),
@@ -1688,7 +1688,7 @@ mod tests {
             segment_id(),
             5,
             &power,
-            &[(station, StationGeneration::ZERO)],
+            &[(station, SlotBankGeneration::ZERO)],
         );
         assert!(
             spatial.drone_queues.get_outgoing_capacity().is_empty(),

@@ -59,7 +59,7 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
-use crate::drone::{CorePort, PortObservable, SlotMode, StationConfig, StructuralEvent};
+use crate::drone::{CorePort, PortObservable, SlotBankConfig, SlotMode, StructuralEvent};
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidNodeError,
     FluidNodeRemovalResult, PassiveFluidSourceError,
@@ -88,7 +88,7 @@ use factory_types::{
     FluidTankGeneration, FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration,
     PassiveFluidSourceId, PortId, Power, PowerBufferGeneration, PowerBufferId, PowerNetworkId,
     PowerNodeId, PowerRole, ResearchContribution, RouterGeneration, RouterId,
-    ScheduledMutationHandle, SlotId, SlotLimitConfigId, StationGeneration, StationId,
+    ScheduledMutationHandle, SlotBankGeneration, SlotBankId, SlotId, SlotLimitConfigId,
     StorageGeneration, StorageId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -175,7 +175,7 @@ pending_id!(
     /// Pending station ID for a station that will be created on commit.
     ///
     /// See [`PendingFactoryId`] for sizing rationale.
-    PendingStationId
+    PendingSlotBankId
 );
 
 pending_id!(
@@ -376,7 +376,7 @@ id_ref!(
 id_ref!(
     /// Reference to a station: either an existing one, or a station being added
     /// earlier in the same mutation batch.
-    StationIdRef, StationId, PendingStationId, StationGeneration
+    SlotBankIdRef, SlotBankId, PendingSlotBankId, SlotBankGeneration
 );
 
 id_ref!(
@@ -509,8 +509,8 @@ builder_ref!(
 );
 
 builder_ref!(
-    /// Builder-side reference to a station. Paired with [`StationIdRef`] on the wire.
-    BuilderStationRef, StationIdRef, StationId, PendingStationId
+    /// Builder-side reference to a station. Paired with [`SlotBankIdRef`] on the wire.
+    BuilderSlotBankRef, SlotBankIdRef, SlotBankId, PendingSlotBankId
 );
 
 builder_ref!(
@@ -567,16 +567,16 @@ pub enum BufferedNodeRef {
     },
     /// An existing station slot in the segment.
     ExistingPort {
-        id: StationId,
+        id: SlotBankId,
         slot: SlotId,
-        generation: StationGeneration,
+        generation: SlotBankGeneration,
     },
     /// A factory that will be created by this mutation.
     PendingFactory(PendingFactoryId),
     /// A storage container that will be created by this mutation.
     PendingStorage(PendingStorageId),
     /// A station slot on a station that will be created by this mutation.
-    PendingPort(PendingStationId, SlotId),
+    PendingPort(PendingSlotBankId, SlotId),
     /// A factory created by an earlier scheduled batch (cross-batch
     /// ref). Apply-time resolver rewrites this into `ExistingFactory
     /// { id, generation }`.
@@ -609,7 +609,7 @@ impl BufferedNodeRef {
     }
 
     /// Construct a wire `ExistingPort` ref with an explicit generation claim.
-    pub fn existing_port(id: StationId, slot: SlotId, generation: StationGeneration) -> Self {
+    pub fn existing_port(id: SlotBankId, slot: SlotId, generation: SlotBankGeneration) -> Self {
         Self::ExistingPort {
             id,
             slot,
@@ -727,19 +727,19 @@ impl ConnectionTarget {
 
     /// Create a wire connection target for an existing station slot.
     /// Defaults `generation = 0`; see [`ConnectionTarget::factory`].
-    pub fn port(id: StationId, slot: SlotId) -> Self {
+    pub fn port(id: SlotBankId, slot: SlotId) -> Self {
         ConnectionTarget::Buffered {
             node: BufferedNodeRef::ExistingPort {
                 id,
                 slot,
-                generation: StationGeneration::ZERO,
+                generation: SlotBankGeneration::ZERO,
             },
             index: 0,
         }
     }
 
     /// Create a connection target for a pending station slot.
-    pub fn pending_port(id: PendingStationId, slot: SlotId) -> Self {
+    pub fn pending_port(id: PendingSlotBankId, slot: SlotId) -> Self {
         ConnectionTarget::Buffered {
             node: BufferedNodeRef::PendingPort(id, slot),
             index: 0,
@@ -835,12 +835,12 @@ impl BeltEndpointRef {
     }
 
     /// Creates a connected endpoint targeting an existing station slot.
-    pub fn port(id: StationId, slot: SlotId) -> Self {
+    pub fn port(id: SlotBankId, slot: SlotId) -> Self {
         Self::Connected(ConnectionTarget::port(id, slot))
     }
 
     /// Creates a connected endpoint targeting a pending station slot.
-    pub fn pending_port(id: PendingStationId, slot: SlotId) -> Self {
+    pub fn pending_port(id: PendingSlotBankId, slot: SlotId) -> Self {
         Self::Connected(ConnectionTarget::pending_port(id, slot))
     }
 }
@@ -863,10 +863,10 @@ impl BeltEndpointRef {
 pub enum BuilderBufferedNodeRef {
     ExistingFactory(FactoryId),
     ExistingStorage(StorageId),
-    ExistingPort(StationId, SlotId),
+    ExistingPort(SlotBankId, SlotId),
     PendingFactory(PendingFactoryId),
     PendingStorage(PendingStorageId),
-    PendingPort(PendingStationId, SlotId),
+    PendingPort(PendingSlotBankId, SlotId),
 }
 
 impl From<FactoryId> for BuilderBufferedNodeRef {
@@ -976,14 +976,14 @@ impl BuilderConnectionTarget {
         }
     }
 
-    pub fn port(id: StationId, slot: SlotId) -> Self {
+    pub fn port(id: SlotBankId, slot: SlotId) -> Self {
         Self::Buffered {
             node: BuilderBufferedNodeRef::ExistingPort(id, slot),
             index: 0,
         }
     }
 
-    pub fn pending_port(id: PendingStationId, slot: SlotId) -> Self {
+    pub fn pending_port(id: PendingSlotBankId, slot: SlotId) -> Self {
         Self::Buffered {
             node: BuilderBufferedNodeRef::PendingPort(id, slot),
             index: 0,
@@ -1058,11 +1058,11 @@ impl BuilderBeltEndpointRef {
         ))
     }
 
-    pub fn port(id: StationId, slot: SlotId) -> Self {
+    pub fn port(id: SlotBankId, slot: SlotId) -> Self {
         Self::Connected(BuilderConnectionTarget::port(id, slot))
     }
 
-    pub fn pending_port(id: PendingStationId, slot: SlotId) -> Self {
+    pub fn pending_port(id: PendingSlotBankId, slot: SlotId) -> Self {
         Self::Connected(BuilderConnectionTarget::pending_port(id, slot))
     }
 }
@@ -1156,11 +1156,11 @@ pub enum MutationError {
     /// Belt end is already dangling (cannot disconnect an already-dangling end).
     BeltEndAlreadyDangling { belt: BeltId, end: BeltEnd },
     /// Referenced station slot was not found.
-    SlotNotFound { station: StationId, slot: SlotId },
+    SlotNotFound { bank: SlotBankId, slot: SlotId },
     /// Referenced station was not found (defensive — the commit pipeline
     /// already silent-skips ops on tombstoned stations, so this only
     /// surfaces if internal SoA state diverges).
-    StationNotFound(StationId),
+    SlotBankNotFound(SlotBankId),
     /// Reconnection would create a forbidden router-to-router edge.
     RouterToRouterEdge { belt: BeltId },
     /// Shrink amount exceeds belt length.
@@ -1201,7 +1201,7 @@ pub enum MutationError {
     /// lead time before the slot's config changes — a 0-lead retype races
     /// in-flight withdraws and orphans the paired deposit.
     /// Resubmit the op through the scheduled-mutation path.
-    ReconfigRequiresScheduling { station: StationId, slot: SlotId },
+    ReconfigRequiresScheduling { bank: SlotBankId, slot: SlotId },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1230,11 +1230,11 @@ impl std::fmt::Display for MutationError {
                     end, belt
                 )
             }
-            Self::SlotNotFound { station, slot } => {
-                write!(f, "Slot not found: station {:?}, slot {:?}", station, slot)
+            Self::SlotNotFound { bank, slot } => {
+                write!(f, "Slot not found: bank {:?}, slot {:?}", bank, slot)
             }
-            Self::StationNotFound(station) => {
-                write!(f, "Station not found: {:?}", station)
+            Self::SlotBankNotFound(bank) => {
+                write!(f, "SlotBank not found: {:?}", bank)
             }
             Self::BeltEndNotDangling { belt, end } => {
                 write!(
@@ -1295,12 +1295,12 @@ impl std::fmt::Display for MutationError {
                     pending,
                 )
             }
-            Self::ReconfigRequiresScheduling { station, slot } => {
+            Self::ReconfigRequiresScheduling { bank, slot } => {
                 write!(
                     f,
-                    "Station {:?} slot {:?} retype rejected: slot reconfiguration must be \
+                    "SlotBank {:?} slot {:?} retype rejected: slot reconfiguration must be \
                      scheduled (drone reconfiguration lock + lead time), not applied directly",
-                    station, slot
+                    bank, slot
                 )
             }
         }
@@ -1360,7 +1360,7 @@ pub struct ItemLossReport {
     /// Items lost from removed station slots. Each slot's item count is
     /// paired with its configured item type to form a `Stack`; slots with
     /// `item_type: None` or `item_count: 0` are skipped.
-    pub slots: Vec<(StationId, Vec<Stack>)>,
+    pub slots: Vec<(SlotBankId, Vec<Stack>)>,
 }
 
 impl ItemLossReport {
@@ -1398,13 +1398,13 @@ impl ItemLossReport {
             .iter()
             .map(|(_, s)| s.item_count as u64)
             .sum();
-        let station_count: u64 = self
+        let slot_bank_count: u64 = self
             .slots
             .iter()
             .flat_map(|(_, stacks)| stacks.iter())
             .map(|s| s.item_count as u64)
             .sum();
-        belt_count + storage_count + factory_count + router_count + station_count
+        belt_count + storage_count + factory_count + router_count + slot_bank_count
     }
 }
 
@@ -1562,7 +1562,7 @@ pub struct CommitResult {
     /// Per-position results for queued `AddStation` ops. The generation is
     /// the typed `StationGeneration` captured at allocation; lowered to
     /// `u16` at the wire boundary.
-    pub added_stations: Vec<Option<(StationId, StationGeneration)>>,
+    pub added_slot_banks: Vec<Option<(SlotBankId, SlotBankGeneration)>>,
     /// Per-position results for queued `AddPowerBuffer` ops (GH #191). See
     /// [`Self::added_factories`] for the shape rationale.
     pub added_power_buffers: Vec<Option<(PowerBufferId, PowerBufferGeneration)>>,
@@ -1625,7 +1625,7 @@ pub struct CommitResult {
     /// factory/storage/router removal).
     pub removed_belts: Vec<BeltId>,
     /// Stations removed during this mutation (including cascade removals).
-    pub removed_stations: Vec<StationId>,
+    pub removed_slot_banks: Vec<SlotBankId>,
     /// Commit-time wake channel. PortObservables
     /// pushed by the per-op apply helpers (`apply_slot_add_items`,
     /// `apply_slot_remove_items`) during the inner commit pass.
@@ -1689,7 +1689,7 @@ pub struct CommitResult {
     /// commits are legal — a bare caller receives this field, has no
     /// spatial state, and ignores it harmlessly.
     /// See `StructuralEvent::PortConfigChanged` (reserved, no producer).
-    pub slot_config_changes: Vec<(StationId, SlotId)>,
+    pub slot_config_changes: Vec<(SlotBankId, SlotId)>,
     /// Fluid nodes removed during this mutation. Each entry pairs the removed
     /// node id with the full `FluidNodeRemovalResult` describing network
     /// splits, resulting-network ids, and affected factories.
@@ -1770,8 +1770,8 @@ impl CommitResult {
     }
 
     /// Looks up the allocated station ID for a pending ID.
-    pub fn station(&self, pending: PendingStationId) -> Option<StationId> {
-        lookup_id(&self.added_stations, pending.0)
+    pub fn slot_bank(&self, pending: PendingSlotBankId) -> Option<SlotBankId> {
+        lookup_id(&self.added_slot_banks, pending.0)
     }
 
     /// Looks up the allocated fluid node ID for a pending ID.
@@ -2074,12 +2074,12 @@ pub struct RouterSpec {
 /// (`SpatialSim::commit_segment_batch_paired`) pre-extracts the
 /// drone-count fields into its `add_seeds` before driving core's commit.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct StationSpec {
+pub struct SlotBankSpec {
     /// Station configuration (slots, slot-limit-config-id). No energy
     /// fields (GH #191): trip energy is a segment `PowerBufferArrays`
     /// row the embedder composes (`AddPowerBuffer` + world-tier attach)
     /// and links via the spatial `SetStationPowerSource` op.
-    pub config: StationConfig,
+    pub config: SlotBankConfig,
     /// 2D coordinates for distance-based drone matching.
     pub coordinates: GlobalPosition,
     /// Drone network this station belongs to.
@@ -2092,7 +2092,7 @@ pub struct StationSpec {
     pub global_drones: DroneModeConfig,
 }
 
-impl StationSpec {
+impl SlotBankSpec {
     /// Sets the number of local drones (Local-mode convenience).
     pub fn with_drones(mut self, count: u16) -> Self {
         self.local_drones.drone_count = count;
@@ -2169,8 +2169,8 @@ pub(crate) enum PendingOperation {
         cascade: bool,
     },
     /// Remove a station (cascade = remove connected edges across every slot).
-    RemoveStation {
-        station: BuilderStationRef,
+    RemoveSlotBank {
+        bank: BuilderSlotBankRef,
         cascade: bool,
     },
     /// Remove a belt.
@@ -2251,9 +2251,9 @@ pub(crate) enum PendingOperation {
         target: RouterPortSlot,
     },
     /// Add a new station.
-    AddStation {
-        pending_id: PendingStationId,
-        spec: StationSpec,
+    AddSlotBank {
+        pending_id: PendingSlotBankId,
+        spec: SlotBankSpec,
     },
     /// Add a fluid node (pipe junction) to the segment. The node is created in
     /// its own singleton network; subsequent `ConnectFluidNodes` ops can merge
@@ -2353,7 +2353,7 @@ pub(crate) enum PendingOperation {
     /// `BufferFilter` on every connected belt buffer, displacing any
     /// incompatible items into `CommitResult::item_loss.slots`.
     SetSlotItemType {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         slot: SlotId,
         item_type: Option<factory_types::ItemType>,
     },
@@ -2361,7 +2361,7 @@ pub(crate) enum PendingOperation {
     /// (Disabled ↔ Supply/Demand) the connected belt buffers' filters are
     /// rebuilt and any incompatible items are displaced.
     SetSlotMode {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         slot: SlotId,
         mode: SlotMode,
     },
@@ -2371,7 +2371,7 @@ pub(crate) enum PendingOperation {
     /// (limits resolve at runtime; existing items drain naturally rather
     /// than being silently displaced on swap).
     SetSlotBankLimitConfigId {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         config_id: SlotLimitConfigId,
     },
     /// Replace a storage container's `slot_limit_config_id`. Storage
@@ -2468,7 +2468,7 @@ pub(crate) enum PendingOperation {
     /// evaluate dispatch opportunities. Returns the new item count via
     /// `OpResult::SlotAddItems`.
     SlotAddItems {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         slot: SlotId,
         quantity: u16,
     },
@@ -2476,7 +2476,7 @@ pub(crate) enum PendingOperation {
     /// re-evaluate demand. Returns the count actually removed via
     /// `OpResult::SlotRemoveItems`.
     SlotRemoveItems {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         slot: SlotId,
         quantity: u16,
     },
@@ -2535,7 +2535,7 @@ pub struct SegmentMutationBatch {
     pending_storage_count: u16,
     pending_router_count: u16,
     pending_belt_count: u16,
-    pending_station_count: u16,
+    pending_slot_bank_count: u16,
     pending_fluid_node_count: u16,
     pending_fluid_tank_count: u16,
     pending_fluid_source_count: u16,
@@ -2588,7 +2588,7 @@ impl SegmentMutationBatch {
             pending_storage_count: 0,
             pending_router_count: 0,
             pending_belt_count: 0,
-            pending_station_count: 0,
+            pending_slot_bank_count: 0,
             pending_fluid_node_count: 0,
             pending_fluid_tank_count: 0,
             pending_fluid_source_count: 0,
@@ -2621,7 +2621,7 @@ impl SegmentMutationBatch {
             && self.pending_storage_count == 0
             && self.pending_router_count == 0
             && self.pending_belt_count == 0
-            && self.pending_station_count == 0
+            && self.pending_slot_bank_count == 0
             && self.pending_fluid_node_count == 0
             && self.pending_fluid_tank_count == 0
             && self.pending_fluid_source_count == 0
@@ -2829,10 +2829,10 @@ impl<'a> SegmentMutation<'a> {
         // `factory_drone::SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
         debug_assert!(
-            batch.station_adds_iter().next().is_none()
-                && batch.station_removals_iter().next().is_none(),
+            batch.slot_bank_adds_iter().next().is_none()
+                && batch.slot_bank_removals_iter().next().is_none(),
             "bare SegmentMutation::commit / commit_default / Universe::commit_segment_batch \
-             called with station adds or removals — use \
+             called with bank adds or removals — use \
              SpatialSim::commit_segment_batch_paired so the spatial-side station_index can \
              mirror coordinates/network_id/reservoir. The remove-side reason (spatial-side \
              network_id lookup in SpatialSim::consume_structural) is permanent; the add-side \
@@ -2920,7 +2920,7 @@ impl SegmentMutationBatch {
     // `categorize_operations`, which walks `pending` in this same order.
 
     /// Iterates
-    /// `(PendingStationId, (coordinates, network_id, local_drones, global_drones))`
+    /// `(PendingSlotBankId, (coordinates, network_id, local_drones, global_drones))`
     /// for each queued station add, in input (builder-call) order.
     ///
     /// The tuple carries `local_drones` / `global_drones`
@@ -2928,11 +2928,11 @@ impl SegmentMutationBatch {
     /// so `SpatialSim::commit_segment_batch_paired`'s add-mirror loop
     /// can seed the reservoir + drone-count config columns
     /// on `SegmentStationSpatialIndex`.
-    pub fn station_specs_by_pending_id(
+    pub fn slot_bank_specs_by_pending_id(
         &self,
     ) -> impl Iterator<
         Item = (
-            PendingStationId,
+            PendingSlotBankId,
             (
                 GlobalPosition,
                 DroneNetworkId,
@@ -2942,7 +2942,7 @@ impl SegmentMutationBatch {
         ),
     > + '_ {
         self.pending.iter().filter_map(|op| match op {
-            PendingOperation::AddStation { pending_id, spec } => Some((
+            PendingOperation::AddSlotBank { pending_id, spec } => Some((
                 *pending_id,
                 (
                     spec.coordinates,
@@ -2955,23 +2955,23 @@ impl SegmentMutationBatch {
         })
     }
 
-    /// Iterates queued station-add [`PendingStationId`]s in the order
+    /// Iterates queued station-add [`PendingSlotBankId`]s in the order
     /// they index `CommitResult.added_stations` — `added_stations[i]`
-    /// holds the add whose `PendingStationId.0 == i`, and builder-call
+    /// holds the add whose `PendingSlotBankId.0 == i`, and builder-call
     /// order assigns ids `0, 1, 2, …`, so this is simply that order.
-    pub fn station_pending_ids_in_order(&self) -> impl Iterator<Item = PendingStationId> + '_ {
+    pub fn slot_bank_pending_ids_in_order(&self) -> impl Iterator<Item = PendingSlotBankId> + '_ {
         self.pending.iter().filter_map(|op| match op {
-            PendingOperation::AddStation { pending_id, .. } => Some(*pending_id),
+            PendingOperation::AddSlotBank { pending_id, .. } => Some(*pending_id),
             _ => None,
         })
     }
 
-    /// Iterates the [`BuilderStationRef`] of each queued `RemoveStation`
+    /// Iterates the [`BuilderSlotBankRef`] of each queued `RemoveStation`
     /// op, in input order — the paired API pre-snapshots `Existing`-ref
     /// `network_id`s before core's commit tombstones the slots.
-    pub fn station_removals_iter(&self) -> impl Iterator<Item = BuilderStationRef> + '_ {
+    pub fn slot_bank_removals_iter(&self) -> impl Iterator<Item = BuilderSlotBankRef> + '_ {
         self.pending.iter().filter_map(|op| match op {
-            PendingOperation::RemoveStation { station, .. } => Some(*station),
+            PendingOperation::RemoveSlotBank { bank, .. } => Some(*bank),
             _ => None,
         })
     }
@@ -2979,9 +2979,9 @@ impl SegmentMutationBatch {
     /// Iterates one `()` per queued station add — for the bare-`commit`
     /// symmetric `debug_assert` (station-add detection without caring
     /// about the spec contents).
-    pub fn station_adds_iter(&self) -> impl Iterator<Item = ()> + '_ {
+    pub fn slot_bank_adds_iter(&self) -> impl Iterator<Item = ()> + '_ {
         self.pending.iter().filter_map(|op| match op {
-            PendingOperation::AddStation { .. } => Some(()),
+            PendingOperation::AddSlotBank { .. } => Some(()),
             _ => None,
         })
     }
@@ -3029,8 +3029,8 @@ impl SegmentMutationBatch {
             .added_belts
             .resize_with(self.pending_belt_count as usize, || None);
         result
-            .added_stations
-            .resize_with(self.pending_station_count as usize, || None);
+            .added_slot_banks
+            .resize_with(self.pending_slot_bank_count as usize, || None);
         result
             .added_fluid_nodes
             .resize_with(self.pending_fluid_node_count as usize, || None);
@@ -3086,7 +3086,7 @@ impl SegmentMutationBatch {
         let mut failed_factories: HashSet<PendingFactoryId> = HashSet::new();
         let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
         let failed_routers: HashSet<PendingRouterId> = HashSet::new();
-        let failed_stations: HashSet<PendingStationId> = HashSet::new();
+        let failed_slot_banks: HashSet<PendingSlotBankId> = HashSet::new();
         // `apply_tank_add` populates `result.added_fluid_tanks` on success
         // and is silent on the rare unresolvable-node-ref path. Track both
         // the `Err` and the silent-skip cases so a downstream
@@ -3120,8 +3120,8 @@ impl SegmentMutationBatch {
                 failed_storages.insert(pending_id);
             }
         }
-        for (_, pending_id, spec) in ops.station_adds {
-            add_station_to_segment(segment, pending_id, spec, &mut result);
+        for (_, pending_id, spec) in ops.slot_bank_adds {
+            add_slot_bank_to_segment(segment, pending_id, spec, &mut result);
         }
         // Power-buffer adds are infallible (no spec validation — an
         // unattached buffer starts at charge 0 / network NONE).
@@ -3245,7 +3245,7 @@ impl SegmentMutationBatch {
                 &failed_factories,
                 &failed_storages,
                 &failed_routers,
-                &failed_stations,
+                &failed_slot_banks,
             )
             .or_else(|| {
                 endpoint_depends_on_failed(
@@ -3253,7 +3253,7 @@ impl SegmentMutationBatch {
                     &failed_factories,
                     &failed_storages,
                     &failed_routers,
-                    &failed_stations,
+                    &failed_slot_banks,
                 )
             }) {
                 failures.push((
@@ -3329,8 +3329,8 @@ impl SegmentMutationBatch {
         // Same dep_failed → resolve+is_valid silent-skip → apply shape
         // recipe_ops uses.
         for (op_index, op) in ops.slot_config_ops {
-            let station_ref = op.station_ref();
-            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
+            let slot_bank_ref = op.slot_bank_ref();
+            if let Some(dep_error) = slot_bank_ref_dep_failed(&slot_bank_ref, &failed_slot_banks) {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -3341,10 +3341,10 @@ impl SegmentMutationBatch {
                 continue;
             }
             // Silently skip ops on stations removed earlier in the same batch.
-            let Some(sid) = station_ref.resolve(&result.added_stations) else {
+            let Some(sid) = slot_bank_ref.resolve(&result.added_slot_banks) else {
                 continue;
             };
-            if !segment.port_state().station_arrays().is_valid(sid) {
+            if !segment.port_state().slot_banks().is_valid(sid) {
                 continue;
             }
             // 0-lead op-gate. A slot retype (item-type / mode) on the
@@ -3363,7 +3363,7 @@ impl SegmentMutationBatch {
                 failures.push((
                     op_index,
                     OperationFailure {
-                        error: MutationError::ReconfigRequiresScheduling { station: sid, slot },
+                        error: MutationError::ReconfigRequiresScheduling { bank: sid, slot },
                         kind: FailureKind::Direct,
                     },
                 ));
@@ -3567,16 +3567,16 @@ impl SegmentMutationBatch {
         // within the bin, same shape as the storage_item_ops and
         // factory_buffer_item_ops loops above.
         for (op_index, op) in ops.slot_item_ops {
-            let station_ref = *op.station_ref();
-            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
+            let slot_bank_ref = *op.slot_bank_ref();
+            if let Some(dep_error) = slot_bank_ref_dep_failed(&slot_bank_ref, &failed_slot_banks) {
                 push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
             // Silently skip ops on stations removed earlier in the same batch.
-            let Some(sid) = station_ref.resolve(&result.added_stations) else {
+            let Some(sid) = slot_bank_ref.resolve(&result.added_slot_banks) else {
                 continue;
             };
-            if !segment.port_state().station_arrays().is_valid(sid) {
+            if !segment.port_state().slot_banks().is_valid(sid) {
                 continue;
             }
             match op {
@@ -3616,7 +3616,7 @@ impl SegmentMutationBatch {
                 RemovalOp::Factory(r, _) => factory_ref_dep_failed(r, &failed_factories),
                 RemovalOp::Storage(r, _) => storage_ref_dep_failed(r, &failed_storages),
                 RemovalOp::Router(r, _) => router_ref_dep_failed(r, &failed_routers),
-                RemovalOp::Station(r, _) => station_ref_dep_failed(r, &failed_stations),
+                RemovalOp::SlotBank(r, _) => slot_bank_ref_dep_failed(r, &failed_slot_banks),
                 RemovalOp::Belt(r) => belt_ref_dep_failed(r, &result),
             };
             if let Some(dep_error) = dep_error {
@@ -3729,7 +3729,7 @@ impl SegmentMutationBatch {
                 &failed_factories,
                 &failed_storages,
                 &failed_routers,
-                &failed_stations,
+                &failed_slot_banks,
             ) {
                 failures.push((
                     op_index,
@@ -3906,12 +3906,12 @@ impl SegmentMutationBatch {
     ///
     /// Returns a pending ID that can be used in edge specifications to connect
     /// belts to the station's slots via `BeltEndpointRef::pending_port`.
-    pub fn add_station(&mut self, spec: StationSpec) -> PendingStationId {
-        let id = PendingStationId::from_position(Self::alloc_pending(
-            &mut self.pending_station_count,
-            "station",
+    pub fn add_slot_bank(&mut self, spec: SlotBankSpec) -> PendingSlotBankId {
+        let id = PendingSlotBankId::from_position(Self::alloc_pending(
+            &mut self.pending_slot_bank_count,
+            "bank",
         ));
-        self.pending.push(PendingOperation::AddStation {
+        self.pending.push(PendingOperation::AddSlotBank {
             pending_id: id,
             spec,
         });
@@ -4268,9 +4268,9 @@ impl SegmentMutationBatch {
     /// any of the station's slots is removed and its items reported under
     /// `CommitResult::item_loss.belt_items`. Items held in the station's
     /// own slot buffers are reported under `item_loss.slots`.
-    pub fn remove_station(&mut self, station: impl Into<BuilderStationRef>) -> &mut Self {
-        self.pending.push(PendingOperation::RemoveStation {
-            station: station.into(),
+    pub fn remove_slot_bank(&mut self, bank: impl Into<BuilderSlotBankRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveSlotBank {
+            bank: bank.into(),
             cascade: true,
         });
         self
@@ -4280,9 +4280,9 @@ impl SegmentMutationBatch {
     /// the station's slots are disconnected and left alive with dangling
     /// endpoints. Items held in the station's own slot buffers are still
     /// reported under `item_loss.slots`.
-    pub fn remove_station_only(&mut self, station: impl Into<BuilderStationRef>) -> &mut Self {
-        self.pending.push(PendingOperation::RemoveStation {
-            station: station.into(),
+    pub fn remove_slot_bank_only(&mut self, bank: impl Into<BuilderSlotBankRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveSlotBank {
+            bank: bank.into(),
             cascade: false,
         });
         self
@@ -4309,12 +4309,12 @@ impl SegmentMutationBatch {
     /// `item_type` are preserved.
     pub fn set_slot_item_type(
         &mut self,
-        station: impl Into<BuilderStationRef>,
+        bank: impl Into<BuilderSlotBankRef>,
         slot: SlotId,
         item_type: Option<factory_types::ItemType>,
     ) -> &mut Self {
         self.pending.push(PendingOperation::SetSlotItemType {
-            station: station.into(),
+            bank: bank.into(),
             slot,
             item_type,
         });
@@ -4331,12 +4331,12 @@ impl SegmentMutationBatch {
     /// `CommitResult::item_loss.slots`.
     pub fn set_slot_mode(
         &mut self,
-        station: impl Into<BuilderStationRef>,
+        bank: impl Into<BuilderSlotBankRef>,
         slot: SlotId,
         mode: SlotMode,
     ) -> &mut Self {
         self.pending.push(PendingOperation::SetSlotMode {
-            station: station.into(),
+            bank: bank.into(),
             slot,
             mode,
         });
@@ -4357,12 +4357,12 @@ impl SegmentMutationBatch {
     /// `MutationError::InvalidSlotLimitConfigId`.
     pub fn set_slot_bank_limit_config_id(
         &mut self,
-        station: impl Into<BuilderStationRef>,
+        bank: impl Into<BuilderSlotBankRef>,
         config_id: SlotLimitConfigId,
     ) -> &mut Self {
         self.pending
             .push(PendingOperation::SetSlotBankLimitConfigId {
-                station: station.into(),
+                bank: bank.into(),
                 config_id,
             });
         self
@@ -4796,12 +4796,12 @@ impl SegmentMutationBatch {
     /// the add.
     pub fn slot_add_items(
         &mut self,
-        station: impl Into<BuilderStationRef>,
+        bank: impl Into<BuilderSlotBankRef>,
         slot: SlotId,
         quantity: u16,
     ) -> &mut Self {
         self.pending.push(PendingOperation::SlotAddItems {
-            station: station.into(),
+            bank: bank.into(),
             slot,
             quantity,
         });
@@ -4813,12 +4813,12 @@ impl SegmentMutationBatch {
     /// removed (clamped to the slot's current count).
     pub fn slot_remove_items(
         &mut self,
-        station: impl Into<BuilderStationRef>,
+        bank: impl Into<BuilderSlotBankRef>,
         slot: SlotId,
         quantity: u16,
     ) -> &mut Self {
         self.pending.push(PendingOperation::SlotRemoveItems {
-            station: station.into(),
+            bank: bank.into(),
             slot,
             quantity,
         });
@@ -4940,7 +4940,7 @@ pub enum FailureKind {
 struct CategorizedOps {
     factory_adds: Vec<(usize, PendingFactoryId, FactorySpec)>,
     storage_adds: Vec<(usize, PendingStorageId, StorageSpec)>,
-    station_adds: Vec<(usize, PendingStationId, StationSpec)>,
+    slot_bank_adds: Vec<(usize, PendingSlotBankId, SlotBankSpec)>,
     router_adds: Vec<(usize, PendingRouterId, RouterSpec)>,
     edge_adds: Vec<(usize, PendingBeltId, BuilderPendingEdgeSpec)>,
     recipe_ops: Vec<(usize, RecipeOp)>,
@@ -5006,7 +5006,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut storage_adds = Vec::new();
     let mut edge_adds = Vec::new();
     let mut router_adds = Vec::new();
-    let mut station_adds = Vec::new();
+    let mut slot_bank_adds = Vec::new();
     let mut removals = Vec::new();
     let mut reconnects = Vec::new();
     let mut recipe_ops = Vec::new();
@@ -5075,8 +5075,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::RemoveRouter { router, cascade } => {
                 removals.push((op_index, RemovalOp::Router(router, cascade)));
             }
-            PendingOperation::RemoveStation { station, cascade } => {
-                removals.push((op_index, RemovalOp::Station(station, cascade)));
+            PendingOperation::RemoveSlotBank { bank, cascade } => {
+                removals.push((op_index, RemovalOp::SlotBank(bank, cascade)));
             }
             PendingOperation::RemoveBelt { belt } => {
                 removals.push((op_index, RemovalOp::Belt(belt)));
@@ -5150,8 +5150,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::ShrinkBelt { belt, end, amount } => {
                 belt_modifications.push((op_index, belt, end, amount, false)); // false = shrink
             }
-            PendingOperation::AddStation { pending_id, spec } => {
-                station_adds.push((op_index, pending_id, spec));
+            PendingOperation::AddSlotBank { pending_id, spec } => {
+                slot_bank_adds.push((op_index, pending_id, spec));
             }
             PendingOperation::ReassignRouterPortKind {
                 router,
@@ -5215,26 +5215,19 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 fluid_port_output_disconnects.push((op_index, factory, port));
             }
             PendingOperation::SetSlotItemType {
-                station,
+                bank,
                 slot,
                 item_type,
             } => {
+                slot_config_ops.push((op_index, SlotConfigOp::SetItemType(bank, slot, item_type)));
+            }
+            PendingOperation::SetSlotMode { bank, slot, mode } => {
+                slot_config_ops.push((op_index, SlotConfigOp::SetMode(bank, slot, mode)));
+            }
+            PendingOperation::SetSlotBankLimitConfigId { bank, config_id } => {
                 slot_config_ops.push((
                     op_index,
-                    SlotConfigOp::SetItemType(station, slot, item_type),
-                ));
-            }
-            PendingOperation::SetSlotMode {
-                station,
-                slot,
-                mode,
-            } => {
-                slot_config_ops.push((op_index, SlotConfigOp::SetMode(station, slot, mode)));
-            }
-            PendingOperation::SetSlotBankLimitConfigId { station, config_id } => {
-                slot_config_ops.push((
-                    op_index,
-                    SlotConfigOp::SetSlotLimitConfigId(station, config_id),
+                    SlotConfigOp::SetSlotLimitConfigId(bank, config_id),
                 ));
             }
             PendingOperation::SetStorageSlotLimitConfigId { storage, config_id } => {
@@ -5326,28 +5319,28 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 ));
             }
             PendingOperation::SlotAddItems {
-                station,
+                bank,
                 slot,
                 quantity,
             } => {
                 slot_item_ops.push((
                     op_index,
                     SlotItemOp::Add {
-                        station,
+                        bank,
                         slot,
                         quantity,
                     },
                 ));
             }
             PendingOperation::SlotRemoveItems {
-                station,
+                bank,
                 slot,
                 quantity,
             } => {
                 slot_item_ops.push((
                     op_index,
                     SlotItemOp::Remove {
-                        station,
+                        bank,
                         slot,
                         quantity,
                     },
@@ -5359,7 +5352,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     CategorizedOps {
         factory_adds,
         storage_adds,
-        station_adds,
+        slot_bank_adds,
         router_adds,
         edge_adds,
         recipe_ops,
@@ -5534,26 +5527,26 @@ fn add_storage_to_segment(
 }
 
 /// Adds a station to the segment. Infallible.
-fn add_station_to_segment(
+fn add_slot_bank_to_segment(
     segment: &mut Segment,
-    pending_id: PendingStationId,
-    spec: StationSpec,
+    pending_id: PendingSlotBankId,
+    spec: SlotBankSpec,
     result: &mut CommitResult,
 ) {
     // `spec.coordinates` / `spec.network_id` are mirrored
     // into the spatial-owned `SegmentStationSpatialIndex` by
     // `SpatialSim::commit_segment_batch_paired`; core's `add_station`
     // does not take them.
-    let station_ref = segment.add_station(spec.config);
+    let slot_bank_ref = segment.add_slot_bank(spec.config);
     let generation = segment
         .port_state
-        .station_arrays()
-        .generation(station_ref.local.idx())
+        .slot_banks()
+        .generation(slot_bank_ref.local.idx())
         .expect("slot just allocated has a generation");
     set_slot(
-        &mut result.added_stations,
+        &mut result.added_slot_banks,
         pending_id.0,
-        (station_ref.local, generation),
+        (slot_bank_ref.local, generation),
     );
 }
 
@@ -6314,7 +6307,7 @@ fn apply_clear_factory_recipe_inner(
 /// sleeping due to filter rejection re-evaluates on the next tick.
 fn apply_slot_config_op(
     segment: &mut Segment,
-    sid: StationId,
+    sid: SlotBankId,
     op: SlotConfigOp,
     registry: &SlotLimitConfigRegistry,
     result: &mut CommitResult,
@@ -6323,10 +6316,10 @@ fn apply_slot_config_op(
         SlotConfigOp::SetItemType(_, slot_id, new_item_type) => {
             let prev = segment
                 .port_state
-                .station_arrays_mut()
+                .slot_banks_mut()
                 .set_slot_item_type(sid, slot_id, new_item_type)
                 .ok_or(MutationError::SlotNotFound {
-                    station: sid,
+                    bank: sid,
                     slot: slot_id,
                 })?;
             if prev != new_item_type {
@@ -6339,7 +6332,7 @@ fn apply_slot_config_op(
                 result.slot_config_changes.push((sid, slot_id));
             }
             // global_id is needed for downstream wake/cache; mark dirty after.
-            segment.mark_station_dirty(sid);
+            segment.mark_slot_bank_dirty(sid);
         }
         SlotConfigOp::SetMode(_, slot_id, new_mode) => {
             // Capture the slot's item_type *before* mutating mode so we can
@@ -6347,26 +6340,26 @@ fn apply_slot_config_op(
             // Typed(item_type) for any non-Disabled mode whose slot has
             // item_type=Some, RejectAll otherwise.)
             let (prev_mode, item_type) = {
-                let arrays = segment.port_state().station_arrays();
+                let arrays = segment.port_state().slot_banks();
                 let cfg = arrays.config(sid).ok_or(MutationError::SlotNotFound {
-                    station: sid,
+                    bank: sid,
                     slot: slot_id,
                 })?;
                 let slot_cfg =
                     cfg.slots
                         .get(slot_id.0 as usize)
                         .ok_or(MutationError::SlotNotFound {
-                            station: sid,
+                            bank: sid,
                             slot: slot_id,
                         })?;
                 (slot_cfg.mode, slot_cfg.item_type)
             };
             segment
                 .port_state
-                .station_arrays_mut()
+                .slot_banks_mut()
                 .set_slot_mode(sid, slot_id, new_mode)
                 .ok_or(MutationError::SlotNotFound {
-                    station: sid,
+                    bank: sid,
                     slot: slot_id,
                 })?;
             // Filter only changes when crossing the Disabled boundary.
@@ -6389,7 +6382,7 @@ fn apply_slot_config_op(
                 // idempotent `(station, slot)` retain.
                 result.slot_config_changes.push((sid, slot_id));
             }
-            segment.mark_station_dirty(sid);
+            segment.mark_slot_bank_dirty(sid);
         }
         SlotConfigOp::SetSlotLimitConfigId(_, new_config_id) => {
             if registry.try_get(new_config_id).is_none() {
@@ -6399,15 +6392,15 @@ fn apply_slot_config_op(
             }
             segment
                 .port_state
-                .station_arrays_mut()
+                .slot_banks_mut()
                 .set_slot_limit_config_id(sid, new_config_id)
-                .ok_or(MutationError::StationNotFound(sid))?;
+                .ok_or(MutationError::SlotBankNotFound(sid))?;
             // Walk every belt buffer attached to ANY slot of this station
             // and update its stored config_id.
             let slot_count = segment
                 .port_state()
-                .station_arrays()
-                .station_slots(sid)
+                .slot_banks()
+                .slot_bank(sid)
                 .map(|s| s.slot_count())
                 .unwrap_or(0);
             for slot_idx in 0..slot_count {
@@ -6419,7 +6412,7 @@ fn apply_slot_config_op(
                     }
                 }
             }
-            segment.mark_station_dirty(sid);
+            segment.mark_slot_bank_dirty(sid);
         }
     }
     Ok(())
@@ -6432,7 +6425,7 @@ fn apply_slot_config_op(
 /// re-evaluate filter acceptance on the next tick.
 fn rebuild_slot_filters(
     segment: &mut Segment,
-    sid: StationId,
+    sid: SlotBankId,
     slot_id: SlotId,
     new_filter: BufferFilter,
     result: &mut CommitResult,
@@ -6447,7 +6440,7 @@ fn rebuild_slot_filters(
     // — the caller already guarded against that).
     let global = match segment
         .port_state()
-        .station_arrays()
+        .slot_banks()
         .global_id(sid)
         .map(|r| r.local)
     {
@@ -6776,22 +6769,22 @@ fn apply_factory_buffer_pull(
 /// `result.op_results[op_index]`.
 fn apply_slot_add_items(
     segment: &mut Segment,
-    station_id: StationId,
+    slot_bank_id: SlotBankId,
     slot: SlotId,
     quantity: u16,
     op_index: usize,
     result: &mut CommitResult,
 ) {
     let sl = slot.0 as usize;
-    let arrays = segment.port_state.station_arrays_mut();
-    let Some(slots) = arrays.station_slots(station_id) else {
+    let arrays = segment.port_state.slot_banks_mut();
+    let Some(slots) = arrays.slot_bank(slot_bank_id) else {
         return;
     };
     let Some(count_before) = slots.item_count(sl) else {
         return;
     };
-    arrays.add_items(station_id, slot, quantity);
-    segment.mark_station_dirty(station_id);
+    arrays.add_items(slot_bank_id, slot, quantity);
+    segment.mark_slot_bank_dirty(slot_bank_id);
     // Push a `PortObservable` onto
     // `result.port_observables`. Commit-time channel
     // — rides `CommitResult` (return value), bare callers ignore
@@ -6812,10 +6805,10 @@ fn apply_slot_add_items(
     let observable = {
         let segment_id = segment.id();
         let port = &segment.port_state;
-        port.snapshot_port_observable(segment_id, station_id, slot)
+        port.snapshot_port_observable(segment_id, slot_bank_id, slot)
     };
     result.port_observables.push(observable);
-    // Saturating mirrors `StationSlots::add_items` and the overlay
+    // Saturating mirrors `SlotBank::add_items` and the overlay
     // predictor; defense-in-depth against u16 overflow on wire input.
     result.op_results[op_index] = Some(OpResult::SlotAddItems(
         count_before.saturating_add(quantity),
@@ -6829,17 +6822,17 @@ fn apply_slot_add_items(
 /// `result.op_results[op_index]`.
 fn apply_slot_remove_items(
     segment: &mut Segment,
-    station_id: StationId,
+    slot_bank_id: SlotBankId,
     slot: SlotId,
     quantity: u16,
     op_index: usize,
     result: &mut CommitResult,
 ) {
     let sl = slot.0 as usize;
-    let arrays = segment.port_state.station_arrays_mut();
+    let arrays = segment.port_state.slot_banks_mut();
     // Skip (no `OpResult`) if the station or slot is gone.
     if arrays
-        .station_slots(station_id)
+        .slot_bank(slot_bank_id)
         .and_then(|s| s.item_count(sl))
         .is_none()
     {
@@ -6853,13 +6846,13 @@ fn apply_slot_remove_items(
     // pickup time). Drone pickup uses `remove_items`
     // (fulfil + clear) in `Segment::apply_due_port_effects`'s
     // `PortWithdraw` arm.
-    let removed = arrays.remove_unreserved_items(station_id, slot, quantity);
-    segment.mark_station_dirty(station_id);
+    let removed = arrays.remove_unreserved_items(slot_bank_id, slot, quantity);
+    segment.mark_slot_bank_dirty(slot_bank_id);
     // Commit-time observable: see `apply_slot_add_items` above.
     let observable = {
         let segment_id = segment.id();
         let port = &segment.port_state;
-        port.snapshot_port_observable(segment_id, station_id, slot)
+        port.snapshot_port_observable(segment_id, slot_bank_id, slot)
     };
     result.port_observables.push(observable);
     result.op_results[op_index] = Some(OpResult::SlotRemoveItems(removed));
@@ -7394,11 +7387,11 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             }
             result.removed_routers.push(id);
         }
-        RemovalOp::Station(station_ref, cascade) => {
-            let Some(id) = station_ref.resolve(&result.added_stations) else {
+        RemovalOp::SlotBank(slot_bank_ref, cascade) => {
+            let Some(id) = slot_bank_ref.resolve(&result.added_slot_banks) else {
                 return;
             };
-            if !segment.port_state.station_arrays().is_valid(id) {
+            if !segment.port_state.slot_banks().is_valid(id) {
                 return; // Already removed or invalid
             }
 
@@ -7406,24 +7399,24 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // station's slots. `GraphNode::Port` carries a `PortId`
             // (`station` + `slot`); we match on the station id and ignore
             // the slot id so every connected slot is covered in one pass.
-            let node_matches_station =
-                |node: GraphNode| -> bool { matches!(node, GraphNode::Port(p) if p.station == id) };
-            let station_belts: Vec<BeltId> = segment
+            let node_matches_slot_bank =
+                |node: GraphNode| -> bool { matches!(node, GraphNode::Port(p) if p.bank == id) };
+            let slot_bank_belts: Vec<BeltId> = segment
                 .graph_edges()
                 .iter()
                 .filter(|e| {
                     e.from
                         .as_ref()
-                        .is_some_and(|f| node_matches_station(f.node()))
+                        .is_some_and(|f| node_matches_slot_bank(f.node()))
                         || e.to
                             .as_ref()
-                            .is_some_and(|t| node_matches_station(t.node()))
+                            .is_some_and(|t| node_matches_slot_bank(t.node()))
                 })
                 .map(|e| e.belt)
                 .collect();
 
             if cascade {
-                for belt_id in station_belts {
+                for belt_id in slot_bank_belts {
                     if let Some(belt) = segment.belts().get(belt_id.idx()) {
                         let items: Vec<MultiStack> =
                             belt.items_iter().map(|(s, _, _)| *s).collect();
@@ -7442,19 +7435,19 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 // station but leave belts alive with dangling ends. Wake
                 // affected belts so they don't stay permanently asleep.
                 let next_tick = segment.current_tick + 1;
-                for belt_id in station_belts {
+                for belt_id in slot_bank_belts {
                     if let Some(edge) = segment.graph_edge_mut(belt_id) {
                         if edge
                             .from
                             .as_ref()
-                            .is_some_and(|f| node_matches_station(f.node()))
+                            .is_some_and(|f| node_matches_slot_bank(f.node()))
                         {
                             edge.disconnect_source();
                         }
                         if edge
                             .to
                             .as_ref()
-                            .is_some_and(|t| node_matches_station(t.node()))
+                            .is_some_and(|t| node_matches_slot_bank(t.node()))
                         {
                             edge.disconnect_sink();
                         }
@@ -7474,9 +7467,9 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // Slots with no configured item_type or zero item count are
             // skipped — there is nothing to displace.
             {
-                let station_arrays = segment.port_state.station_arrays();
+                let slot_banks = segment.port_state.slot_banks();
                 if let (Some(config), Some(slots)) =
-                    (station_arrays.config(id), station_arrays.station_slots(id))
+                    (slot_banks.config(id), slot_banks.slot_bank(id))
                 {
                     let mut stacks = Vec::new();
                     for (slot_idx, slot_cfg) in config.slots.iter().enumerate() {
@@ -7523,20 +7516,20 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 .push(StructuralEvent::PortRemoved(CorePort {
                     segment: segment_id,
                     port: PortId {
-                        station: id,
+                        bank: id,
                         slot: SlotId(0),
                     },
                 }));
 
-            // Tombstone the station slot. `SegmentStationArrays::remove_station`
-            // drops the per-station `StationSlots` heap and resets the cold
+            // Tombstone the station slot. `SlotBankArrays::remove_slot_bank`
+            // drops the per-station `SlotBank` heap and resets the cold
             // `StationConfig` via `Default`, freeing `slots` in one step.
-            // remove_station folds in the cache-removal mark.
+            // remove_slot_bank folds in the cache-removal mark.
             segment
                 .port_state
-                .station_arrays_mut()
-                .remove_station(id, Some(&mut segment.cache_tracking));
-            result.removed_stations.push(id);
+                .slot_banks_mut()
+                .remove_slot_bank(id, Some(&mut segment.cache_tracking));
+            result.removed_slot_banks.push(id);
         }
         RemovalOp::Belt(belt_ref) => {
             let Some(id) = belt_ref.resolve(&result.added_belts) else {
@@ -7912,12 +7905,12 @@ fn router_ref_dep_failed(
     }
 }
 
-fn station_ref_dep_failed(
-    r: &BuilderStationRef,
-    failed: &HashSet<PendingStationId>,
+fn slot_bank_ref_dep_failed(
+    r: &BuilderSlotBankRef,
+    failed: &HashSet<PendingSlotBankId>,
 ) -> Option<MutationError> {
     match r {
-        BuilderStationRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
+        BuilderSlotBankRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
             BuilderBufferedNodeRef::PendingPort(*p, SlotId::new(0)),
         )),
         _ => None,
@@ -7964,7 +7957,7 @@ fn endpoint_depends_on_failed(
     failed_factories: &HashSet<PendingFactoryId>,
     failed_storages: &HashSet<PendingStorageId>,
     failed_routers: &HashSet<PendingRouterId>,
-    failed_stations: &HashSet<PendingStationId>,
+    failed_slot_banks: &HashSet<PendingSlotBankId>,
 ) -> Option<MutationError> {
     let target = match endpoint {
         BuilderBeltEndpointRef::Dangling => return None,
@@ -7978,7 +7971,7 @@ fn endpoint_depends_on_failed(
             BuilderBufferedNodeRef::PendingStorage(pid) if failed_storages.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
-            BuilderBufferedNodeRef::PendingPort(pid, _) if failed_stations.contains(pid) => {
+            BuilderBufferedNodeRef::PendingPort(pid, _) if failed_slot_banks.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
             _ => None,
@@ -7999,7 +7992,7 @@ fn reconnect_depends_on_failed(
     failed_factories: &HashSet<PendingFactoryId>,
     failed_storages: &HashSet<PendingStorageId>,
     failed_routers: &HashSet<PendingRouterId>,
-    failed_stations: &HashSet<PendingStationId>,
+    failed_slot_banks: &HashSet<PendingSlotBankId>,
 ) -> Option<MutationError> {
     if let EndpointChange::Connect(target) = new_from {
         let endpoint_ref = BuilderBeltEndpointRef::Connected(*target);
@@ -8008,7 +8001,7 @@ fn reconnect_depends_on_failed(
             failed_factories,
             failed_storages,
             failed_routers,
-            failed_stations,
+            failed_slot_banks,
         ) {
             return Some(e);
         }
@@ -8020,7 +8013,7 @@ fn reconnect_depends_on_failed(
             failed_factories,
             failed_storages,
             failed_routers,
-            failed_stations,
+            failed_slot_banks,
         ) {
             return Some(e);
         }
@@ -8333,22 +8326,22 @@ fn resolve_buffered_node_ref(
                 Err(MutationError::StorageNotFound(id))
             }
         }
-        BuilderBufferedNodeRef::ExistingPort(station_id, slot_id) => {
-            let slot_arrays = segment.port_state().station_arrays().slot_states();
-            let Some(station_slots) = slot_arrays.get(station_id.0 as usize) else {
+        BuilderBufferedNodeRef::ExistingPort(slot_bank_id, slot_id) => {
+            let slot_arrays = segment.port_state().slot_banks().slot_states();
+            let Some(slot_bank) = slot_arrays.get(slot_bank_id.0 as usize) else {
                 return Err(MutationError::SlotNotFound {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 });
             };
-            if slot_id.0 as usize >= station_slots.slot_count() {
+            if slot_id.0 as usize >= slot_bank.slot_count() {
                 return Err(MutationError::SlotNotFound {
-                    station: station_id,
+                    bank: slot_bank_id,
                     slot: slot_id,
                 });
             }
             Ok(NodeId::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             }))
         }
@@ -8373,28 +8366,28 @@ fn resolve_buffered_node_ref(
         BuilderBufferedNodeRef::PendingPort(pending_id, slot_id) => {
             let local_id =
                 result
-                    .station(pending_id)
+                    .slot_bank(pending_id)
                     .ok_or(MutationError::InvalidEdgeEndpoint {
                         endpoint: BuilderConnectionTarget::Buffered {
                             node: node_ref,
                             index: 0,
                         },
                     })?;
-            let slot_arrays = segment.port_state().station_arrays().slot_states();
-            let Some(station_slots) = slot_arrays.get(local_id.0 as usize) else {
+            let slot_arrays = segment.port_state().slot_banks().slot_states();
+            let Some(slot_bank) = slot_arrays.get(local_id.0 as usize) else {
                 return Err(MutationError::SlotNotFound {
-                    station: local_id,
+                    bank: local_id,
                     slot: slot_id,
                 });
             };
-            if slot_id.0 as usize >= station_slots.slot_count() {
+            if slot_id.0 as usize >= slot_bank.slot_count() {
                 return Err(MutationError::SlotNotFound {
-                    station: local_id,
+                    bank: local_id,
                     slot: slot_id,
                 });
             }
             Ok(NodeId::Port(PortId {
-                station: local_id,
+                bank: local_id,
                 slot: slot_id,
             }))
         }
@@ -8442,14 +8435,14 @@ fn resolve_router_ref(
 ///   slots both report `item_type: None`.
 fn slot_buffer_params(
     segment: &Segment,
-    station_id: StationId,
+    slot_bank_id: SlotBankId,
     slot_id: SlotId,
 ) -> (SlotLimitConfigId, BufferFilter) {
-    let station_cfg = segment.port_state().station_arrays().config(station_id);
-    let config_id = station_cfg
+    let slot_bank_cfg = segment.port_state().slot_banks().config(slot_bank_id);
+    let config_id = slot_bank_cfg
         .map(|c| c.slot_limit_config_id)
         .unwrap_or(SlotLimitConfigId(0));
-    let filter = station_cfg
+    let filter = slot_bank_cfg
         .and_then(|c| c.slots.get(slot_id.0 as usize))
         .and_then(|s| s.item_type)
         .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
@@ -8467,11 +8460,11 @@ fn slot_buffer_params(
 /// per-tick hot path.
 fn slot_attached_buffers(
     segment: &Segment,
-    station_id: StationId,
+    slot_bank_id: SlotBankId,
     slot_id: SlotId,
 ) -> Vec<ConnectionBufferId> {
     let target = GraphNode::Port(PortId {
-        station: station_id,
+        bank: slot_bank_id,
         slot: slot_id,
     });
     let mut bufs = Vec::new();
@@ -8515,10 +8508,10 @@ fn allocate_buffer_for_node(
                 BufferRef::Buffer(id)
             }
             NodeId::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             }) => {
-                let (config_id, filter) = slot_buffer_params(segment, station_id, slot_id);
+                let (config_id, filter) = slot_buffer_params(segment, slot_bank_id, slot_id);
                 let id = segment
                     .connection_buffers
                     .allocate_input_item(config_id, filter);
@@ -8541,10 +8534,10 @@ fn allocate_buffer_for_node(
                 BufferRef::Buffer(id)
             }
             NodeId::Port(PortId {
-                station: station_id,
+                bank: slot_bank_id,
                 slot: slot_id,
             }) => {
-                let (config_id, filter) = slot_buffer_params(segment, station_id, slot_id);
+                let (config_id, filter) = slot_buffer_params(segment, slot_bank_id, slot_id);
                 let id = segment.connection_buffers.allocate_output_item(
                     config_id,
                     Some(DEFAULT_OUTPUT_STACK_SIZE),
@@ -8631,7 +8624,7 @@ enum RemovalOp {
     Factory(BuilderFactoryRef, bool),
     Storage(BuilderStorageRef, bool),
     Router(BuilderRouterRef, bool),
-    Station(BuilderStationRef, bool),
+    SlotBank(BuilderSlotBankRef, bool),
     Belt(BuilderBeltRef),
 }
 
@@ -8778,23 +8771,23 @@ impl FactoryBufferItemOp {
 #[derive(Debug, Clone)]
 enum SlotItemOp {
     Add {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         slot: SlotId,
         quantity: u16,
     },
     Remove {
-        station: BuilderStationRef,
+        bank: BuilderSlotBankRef,
         slot: SlotId,
         quantity: u16,
     },
 }
 
 impl SlotItemOp {
-    /// Returns the `BuilderStationRef` this op targets — used by the
+    /// Returns the `BuilderSlotBankRef` this op targets — used by the
     /// commit pipeline's dep_failed → resolve → is_valid pre-pass.
-    fn station_ref(&self) -> &BuilderStationRef {
+    fn slot_bank_ref(&self) -> &BuilderSlotBankRef {
         match self {
-            Self::Add { station, .. } | Self::Remove { station, .. } => station,
+            Self::Add { bank, .. } | Self::Remove { bank, .. } => bank,
         }
     }
 }
@@ -8804,13 +8797,13 @@ impl SlotItemOp {
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)] // all "Set*" because these are setters
 enum SlotConfigOp {
-    SetItemType(BuilderStationRef, SlotId, Option<factory_types::ItemType>),
-    SetMode(BuilderStationRef, SlotId, SlotMode),
-    SetSlotLimitConfigId(BuilderStationRef, SlotLimitConfigId),
+    SetItemType(BuilderSlotBankRef, SlotId, Option<factory_types::ItemType>),
+    SetMode(BuilderSlotBankRef, SlotId, SlotMode),
+    SetSlotLimitConfigId(BuilderSlotBankRef, SlotLimitConfigId),
 }
 
 impl SlotConfigOp {
-    fn station_ref(&self) -> BuilderStationRef {
+    fn slot_bank_ref(&self) -> BuilderSlotBankRef {
         match self {
             SlotConfigOp::SetItemType(s, _, _)
             | SlotConfigOp::SetMode(s, _, _)
@@ -9325,8 +9318,8 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_station_reports_slot_items() {
-        use crate::drone::{SlotConfig, StationConfig};
+    fn test_remove_slot_bank_reports_slot_items() {
+        use crate::drone::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
@@ -9334,10 +9327,10 @@ mod tests {
 
         // Add a one-slot supply station with no power (buffer won't charge).
         const ITEM: ItemType = 42;
-        let station_pending = {
+        let slot_bank_pending = {
             let mut mutation = segment.begin_mutation();
-            let pending = mutation.add_station(StationSpec {
-                config: StationConfig::new(
+            let pending = mutation.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(
                     vec![SlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
                 ),
@@ -9349,48 +9342,45 @@ mod tests {
             mutation.commit_default_no_assert().unwrap();
             pending
         };
-        let station_id = StationId::new(0);
-        assert!(segment.port_state().station_arrays().is_valid(station_id));
+        let slot_bank_id = SlotBankId::new(0);
+        assert!(segment.port_state().slot_banks().is_valid(slot_bank_id));
 
         // Directly stage items in the slot buffer so removal has
         // something to displace.
         {
-            let slot_states = segment
-                .port_state_mut()
-                .station_arrays_mut()
-                .slot_states_mut();
-            slot_states[station_id.idx()].set_item_count(0, 37);
+            let slot_states = segment.port_state_mut().slot_banks_mut().slot_states_mut();
+            slot_states[slot_bank_id.idx()].set_item_count(0, 37);
         }
 
         // Remove the station.
         let result = {
             let mut mutation = segment.begin_mutation();
-            mutation.remove_station(station_id);
+            mutation.remove_slot_bank(slot_bank_id);
             mutation.commit_default_no_assert().unwrap()
         };
 
         // Slot is tombstoned.
-        assert!(!segment.port_state().station_arrays().is_valid(station_id));
+        assert!(!segment.port_state().slot_banks().is_valid(slot_bank_id));
 
         // Removal is tracked.
-        assert_eq!(result.removed_stations, vec![station_id]);
+        assert_eq!(result.removed_slot_banks, vec![slot_bank_id]);
 
         // Item displacement is reported with the configured item type.
         assert!(result.item_loss.has_losses());
         assert_eq!(result.item_loss.slots.len(), 1);
         let (reported_id, ref stacks) = result.item_loss.slots[0];
-        assert_eq!(reported_id, station_id);
+        assert_eq!(reported_id, slot_bank_id);
         assert_eq!(stacks.len(), 1);
         assert_eq!(stacks[0].item_type, ITEM);
         assert_eq!(stacks[0].item_count, 37);
 
         // The ignored `pending` handle maps to the same id.
-        assert_eq!(result.station(station_pending), None); // remove result has no new mapping
+        assert_eq!(result.slot_bank(slot_bank_pending), None); // remove result has no new mapping
     }
 
     #[test]
-    fn test_remove_station_cascade_drops_connected_belts() {
-        use crate::drone::{SlotConfig, StationConfig};
+    fn test_remove_slot_bank_cascade_drops_connected_belts() {
+        use crate::drone::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
@@ -9398,10 +9388,10 @@ mod tests {
         const ITEM: ItemType = 7;
 
         // Station with a supply slot and a belt pulling from it.
-        let station_pending = {
+        let slot_bank_pending = {
             let mut mutation = segment.begin_mutation();
-            let station = mutation.add_station(StationSpec {
-                config: StationConfig::new(
+            let bank = mutation.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(
                     vec![SlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
                 ),
@@ -9412,35 +9402,35 @@ mod tests {
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_port(station, SlotId(0)),
+                from: BuilderBeltEndpointRef::pending_port(bank, SlotId(0)),
                 to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
             mutation.commit_default_no_assert().unwrap();
-            station
+            bank
         };
-        let _ = station_pending;
-        let station_id = StationId::new(0);
+        let _ = slot_bank_pending;
+        let slot_bank_id = SlotBankId::new(0);
         let belt_id = BeltId::new(0);
         assert!(segment.belt_sleep_arrays().is_valid(belt_id));
 
         // Cascade remove — the belt should be dropped alongside the station.
         let result = {
             let mut mutation = segment.begin_mutation();
-            mutation.remove_station(station_id);
+            mutation.remove_slot_bank(slot_bank_id);
             mutation.commit_default_no_assert().unwrap()
         };
 
-        assert!(!segment.port_state().station_arrays().is_valid(station_id));
+        assert!(!segment.port_state().slot_banks().is_valid(slot_bank_id));
         assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
-        assert_eq!(result.removed_stations, vec![station_id]);
+        assert_eq!(result.removed_slot_banks, vec![slot_bank_id]);
         assert!(result.removed_belts.contains(&belt_id));
     }
 
     #[test]
-    fn test_remove_station_only_leaves_belts_dangling() {
-        use crate::drone::{SlotConfig, StationConfig};
+    fn test_remove_slot_bank_only_leaves_belts_dangling() {
+        use crate::drone::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
@@ -9449,8 +9439,8 @@ mod tests {
 
         let _ = {
             let mut mutation = segment.begin_mutation();
-            let station = mutation.add_station(StationSpec {
-                config: StationConfig::new(
+            let bank = mutation.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(
                     vec![SlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
                 ),
@@ -9461,28 +9451,28 @@ mod tests {
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_port(station, SlotId(0)),
+                from: BuilderBeltEndpointRef::pending_port(bank, SlotId(0)),
                 to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
             mutation.commit_default_no_assert().unwrap();
-            station
+            bank
         };
-        let station_id = StationId::new(0);
+        let slot_bank_id = SlotBankId::new(0);
         let belt_id = BeltId::new(0);
 
         // Non-cascade remove — the belt should stay alive with a dangling
         // source endpoint.
         let result = {
             let mut mutation = segment.begin_mutation();
-            mutation.remove_station_only(station_id);
+            mutation.remove_slot_bank_only(slot_bank_id);
             mutation.commit_default_no_assert().unwrap()
         };
 
-        assert!(!segment.port_state().station_arrays().is_valid(station_id));
+        assert!(!segment.port_state().slot_banks().is_valid(slot_bank_id));
         assert!(segment.belt_sleep_arrays().is_valid(belt_id));
-        assert_eq!(result.removed_stations, vec![station_id]);
+        assert_eq!(result.removed_slot_banks, vec![slot_bank_id]);
         assert!(!result.removed_belts.contains(&belt_id));
 
         // The belt's source end should now be dangling.
@@ -9493,7 +9483,7 @@ mod tests {
             .expect("belt edge still present");
         assert!(
             edge.from.is_none(),
-            "source endpoint should be disconnected after remove_station_only"
+            "source endpoint should be disconnected after remove_slot_bank_only"
         );
     }
 
@@ -10163,15 +10153,15 @@ mod tests {
     fn segment_with_supply_slot_and_outbound_belt(
         item: factory_types::ItemType,
     ) -> (Segment, ConnectionBufferId) {
-        use crate::drone::{SlotConfig, StationConfig};
+        use crate::drone::{SlotBankConfig, SlotConfig};
         use factory_spatial::{DroneModeConfig, GlobalPosition};
         use factory_types::DroneNetworkId;
 
         let mut segment = empty_segment();
         {
             let mut mutation = segment.begin_mutation();
-            let station = mutation.add_station(StationSpec {
-                config: StationConfig::new(
+            let bank = mutation.add_slot_bank(SlotBankSpec {
+                config: SlotBankConfig::new(
                     vec![SlotConfig::supply(item, 100, false)],
                     TEST_CONFIG_ID,
                 ),
@@ -10182,7 +10172,7 @@ mod tests {
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_port(station, SlotId(0)),
+                from: BuilderBeltEndpointRef::pending_port(bank, SlotId(0)),
                 to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
@@ -10202,7 +10192,7 @@ mod tests {
                 }
                 None
             })
-            .expect("station slot must have an outbound buffer");
+            .expect("bank slot must have an outbound buffer");
         (segment, buf_id)
     }
 
@@ -10230,7 +10220,7 @@ mod tests {
         // displaced and reported under item_loss.slots.
         let result = {
             let mut mutation = segment.begin_mutation();
-            mutation.set_slot_item_type(StationId::new(0), SlotId(0), Some(ITEM_B));
+            mutation.set_slot_item_type(SlotBankId::new(0), SlotId(0), Some(ITEM_B));
             // Slot retypes are scheduled-only; use the scheduled
             // commit entry so the op-gate accepts the item-type change.
             mutation.commit_default_scheduled().unwrap()
@@ -10239,10 +10229,10 @@ mod tests {
         assert_eq!(
             result.item_loss.slots.len(),
             1,
-            "exactly one station should appear in item_loss.slots"
+            "exactly one bank should appear in item_loss.slots"
         );
         let (sid, stacks) = &result.item_loss.slots[0];
-        assert_eq!(*sid, StationId::new(0));
+        assert_eq!(*sid, SlotBankId::new(0));
         assert_eq!(stacks.len(), 1);
         assert_eq!(stacks[0].item_type, ITEM_A);
         assert_eq!(stacks[0].item_count, 5);
@@ -10273,7 +10263,7 @@ mod tests {
         // displaced.
         let result = {
             let mut mutation = segment.begin_mutation();
-            mutation.set_slot_mode(StationId::new(0), SlotId(0), SlotMode::Disabled);
+            mutation.set_slot_mode(SlotBankId::new(0), SlotId(0), SlotMode::Disabled);
             // Slot retypes are scheduled-only.
             mutation.commit_default_scheduled().unwrap()
         };
@@ -10307,7 +10297,7 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.set_slot_mode(
-                StationId::new(0),
+                SlotBankId::new(0),
                 SlotId(0),
                 SlotMode::Supply { push_enabled: true },
             );
@@ -10332,22 +10322,18 @@ mod tests {
     fn reconfig_op_gate_rejects_direct_retype_accepts_scheduled() {
         const ITEM_A: factory_types::ItemType = 1;
         const ITEM_B: factory_types::ItemType = 2;
-        let station = StationId::new(0);
+        let bank = SlotBankId::new(0);
         let slot = SlotId(0);
         let (mut segment, _buf_id) = segment_with_supply_slot_and_outbound_belt(ITEM_A);
 
-        let read_item_type = |segment: &Segment| {
-            segment
-                .port_state()
-                .station_arrays()
-                .slot_item_type(station, slot)
-        };
+        let read_item_type =
+            |segment: &Segment| segment.port_state().slot_banks().slot_item_type(bank, slot);
         assert_eq!(read_item_type(&segment), Some(ITEM_A));
 
         // Direct item-type retype: rejected, and NOT applied.
         let failures = {
             let mut m = segment.begin_mutation();
-            m.set_slot_item_type(station, slot, Some(ITEM_B));
+            m.set_slot_item_type(bank, slot, Some(ITEM_B));
             m.commit_default()
                 .expect_err("direct slot retype must be rejected by the op-gate")
                 .failures
@@ -10356,8 +10342,8 @@ mod tests {
         assert!(
             matches!(
                 failures[0].1.error,
-                MutationError::ReconfigRequiresScheduling { station: s, slot: sl }
-                    if s == station && sl == slot
+                MutationError::ReconfigRequiresScheduling { bank: s, slot: sl }
+                    if s == bank && sl == slot
             ),
             "expected ReconfigRequiresScheduling, got {:?}",
             failures[0].1.error
@@ -10371,7 +10357,7 @@ mod tests {
         // Same retype via the scheduled entry: accepted and applied.
         {
             let mut m = segment.begin_mutation();
-            m.set_slot_item_type(station, slot, Some(ITEM_B));
+            m.set_slot_item_type(bank, slot, Some(ITEM_B));
             m.commit_default_scheduled()
                 .expect("scheduled slot retype must be accepted");
         }
@@ -10380,7 +10366,7 @@ mod tests {
         // Mode retypes are gated identically (not just item-type changes).
         let failures = {
             let mut m = segment.begin_mutation();
-            m.set_slot_mode(station, slot, SlotMode::Disabled);
+            m.set_slot_mode(bank, slot, SlotMode::Disabled);
             m.commit_default()
                 .expect_err("direct mode retype must be rejected")
                 .failures
@@ -10413,7 +10399,7 @@ mod tests {
 
         let result = {
             let mut mutation = segment.begin_mutation();
-            mutation.set_slot_bank_limit_config_id(StationId::new(0), new_id);
+            mutation.set_slot_bank_limit_config_id(SlotBankId::new(0), new_id);
             mutation.commit(&registry).unwrap()
         };
         assert!(
@@ -10425,8 +10411,8 @@ mod tests {
         assert_eq!(
             segment
                 .port_state()
-                .station_arrays()
-                .config(StationId::new(0))
+                .slot_banks()
+                .config(SlotBankId::new(0))
                 .unwrap()
                 .slot_limit_config_id,
             new_id
@@ -10449,7 +10435,7 @@ mod tests {
         let registry = SlotLimitConfigRegistry::with_unlimited().0;
 
         let mut mutation = segment.begin_mutation();
-        mutation.set_slot_bank_limit_config_id(StationId::new(0), unregistered);
+        mutation.set_slot_bank_limit_config_id(SlotBankId::new(0), unregistered);
         let result = mutation.commit(&registry);
         match result {
             Err(failures) => {

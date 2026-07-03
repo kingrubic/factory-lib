@@ -1,7 +1,7 @@
-use crate::drone::config::StationConfig;
+use crate::drone::config::SlotBankConfig;
 use crate::drone::{
-    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState, SlotInfo,
-    StationInfoCoreFields,
+    CoreCorrelationId, CoreEffect, DepositBounce, PortObservable, SegmentPortState, SlotBankInfo,
+    SlotInfo,
 };
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
@@ -23,8 +23,8 @@ use crate::utils::{CacheTracking, TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, DenseId, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId, SlotId,
-    StationGeneration, StationId, StationRef, StorageId, Ticks,
+    BeltId, DenseId, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId,
+    SlotBankGeneration, SlotBankId, SlotBankRef, SlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -222,7 +222,7 @@ pub struct Segment {
     /// * `wake_slot_neighbors` upstream branch (only when
     ///   `wake_upstream == became_non_full` is true at the per-slot
     ///   destructive consume).
-    /// * `wake_station` (unconditional per call, sole caller
+    /// * `wake_slot_bank` (unconditional per call, sole caller
     ///   `prepare_and_run_segment` for power-buffer-charged stations).
     ///
     /// **Drain**: `factory_drone::SpatialSim::post_core` calls
@@ -285,7 +285,7 @@ pub struct Segment {
     /// in `SpatialSim::pre_core` enforces "empty at tick start" via
     /// [`Self::applied_port_withdraws_len_for_sanity_check`].
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) applied_port_withdraws: Vec<(StationId, StationGeneration)>,
+    pub(super) applied_port_withdraws: Vec<(SlotBankId, SlotBankGeneration)>,
     /// Channel-ownership debug counter for
     /// [`Self::take_applied_port_withdraws`] (same shape as
     /// [`Self::port_observables_drain_count`]). Reset by
@@ -470,13 +470,13 @@ pub struct Segment {
     pub(super) belt_to_graph_edge: Vec<usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) slot_to_order_index: HashMap<(StationId, SlotId), usize>,
+    pub(super) slot_to_order_index: HashMap<(SlotBankId, SlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) slot_input_belts: HashMap<(StationId, SlotId), Vec<BeltId>>,
+    pub(super) slot_input_belts: HashMap<(SlotBankId, SlotId), Vec<BeltId>>,
     /// Precomputed output belts for each station slot (belts that slot feeds into).
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) slot_output_belts: HashMap<(StationId, SlotId), Vec<BeltId>>,
+    pub(super) slot_output_belts: HashMap<(SlotBankId, SlotId), Vec<BeltId>>,
 
     // === Pre-computed Belt Endpoint Flags (derived — rebuilt on deserialization) ===
     /// Cached bitmap: belt at index `bid.idx()` has an input source.
@@ -1377,14 +1377,14 @@ impl Segment {
     /// [`PowerBufferArrays`] row the spatial addon links via its
     /// per-station `power_source` config (`SetStationPowerSource`), so
     /// there is no power-consumer registration here.
-    pub(in crate::world) fn add_station(&mut self, config: StationConfig) -> StationRef {
+    pub(in crate::world) fn add_slot_bank(&mut self, config: SlotBankConfig) -> SlotBankRef {
         // Add to station arrays with segment ID for StationRef construction.
         // `coordinates` / `network_id` do not flow through core —
         // `SpatialSim::commit_segment_batch_paired` mirrors them
         // into the spatial-owned `SegmentStationSpatialIndex`.
-        let local = self.port_state.add_station(self.id, config);
+        let local = self.port_state.add_slot_bank(self.id, config);
 
-        StationRef {
+        SlotBankRef {
             segment: self.id,
             local,
         }
@@ -1878,19 +1878,19 @@ impl Segment {
     /// fills output buffers from item_count, and wakes neighboring belts on transitions.
     pub(super) fn execute_port_slot(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         current_tick: Ticks,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         self.batch_metrics.components_executed += 1;
         // Slot drain/fill may move items; mark the station dirty for the cache.
-        self.mark_station_dirty(station_id);
+        self.mark_slot_bank_dirty(slot_bank_id);
 
         // Read config for this slot (capacity, item_type)
         let sl = slot_id.0 as usize;
-        let station_cfg = self.port_state.station_arrays().config(station_id);
-        let slot_cfg = match station_cfg.and_then(|c| c.slots.get(sl)) {
+        let slot_bank_cfg = self.port_state.slot_banks().config(slot_bank_id);
+        let slot_cfg = match slot_bank_cfg.and_then(|c| c.slots.get(sl)) {
             Some(cfg) => cfg,
             None => return,
         };
@@ -1899,18 +1899,18 @@ impl Segment {
             Some(t) => t,
             None => return, // Unconfigured slot — nothing to transfer
         };
-        let slot_limit_config_id = station_cfg
+        let slot_limit_config_id = slot_bank_cfg
             .map(|c| c.slot_limit_config_id)
-            .expect("station_cfg checked above");
+            .expect("slot_bank_cfg checked above");
         let slot_limit_config = slot_limit_registry.get(slot_limit_config_id);
 
         // Phase 1+2: Drain input buffers + fill output buffers in one pass.
-        // `execute_slot_transfer` looks the station's `StationSlots` up once
+        // `execute_slot_transfer` looks the station's `SlotBank` up once
         // and runs both phases over the borrow (rather than re-fetching per
         // phase like the separate `drain_input_buffers` / `fill_output_buffers`
         // helpers do).
-        self.port_state.station_arrays_mut().execute_slot_transfer(
-            station_id,
+        self.port_state.slot_banks_mut().execute_slot_transfer(
+            slot_bank_id,
             slot_id,
             capacity,
             item_type,
@@ -1919,7 +1919,7 @@ impl Segment {
         );
 
         // Phase 3: Wake neighboring belts on state transitions
-        self.wake_slot_neighbors(station_id, slot_id, current_tick);
+        self.wake_slot_neighbors(slot_bank_id, slot_id, current_tick);
     }
 
     /// Wakes belt neighbors of a station slot based on transition flags.
@@ -1928,14 +1928,14 @@ impl Segment {
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
     pub(super) fn wake_slot_neighbors(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         current_tick: Ticks,
     ) {
-        let si = station_id.0 as usize;
+        let si = slot_bank_id.0 as usize;
         let sl = slot_id.0 as usize;
 
-        let slot_states = self.port_state.station_arrays_mut().slot_states_mut();
+        let slot_states = self.port_state.slot_banks_mut().slot_states_mut();
         let (wake_downstream, wake_upstream) = match slot_states
             .get_mut(si)
             .and_then(|slots| slots.check_and_clear_transitions(sl))
@@ -1948,7 +1948,7 @@ impl Segment {
             return;
         }
 
-        let key = (station_id, slot_id);
+        let key = (slot_bank_id, slot_id);
         let next_tick = current_tick + 1;
 
         if wake_downstream && let Some(belts) = self.slot_output_belts.get(&key) {
@@ -1982,7 +1982,7 @@ impl Segment {
             let observable = {
                 let segment_id = self.id();
                 let port = &self.port_state;
-                let mut obs = port.snapshot_port_observable(segment_id, station_id, slot_id);
+                let mut obs = port.snapshot_port_observable(segment_id, slot_bank_id, slot_id);
                 obs.became_non_full = wake_upstream;
                 obs.became_non_empty = wake_downstream;
                 obs
@@ -2024,11 +2024,11 @@ impl Segment {
     /// / `cache_tracking` / `batch_metrics` (write).
     pub fn wake_supply_slot_output_belts(
         &mut self,
-        station_id: StationId,
+        slot_bank_id: SlotBankId,
         slot_id: SlotId,
         current_tick: Ticks,
     ) {
-        let key = (station_id, slot_id);
+        let key = (slot_bank_id, slot_id);
         let next_tick = current_tick + 1;
         if let Some(belts) = self.slot_output_belts.get(&key) {
             let belt_sleep_arrays = &mut self.belt_sleep_arrays;
@@ -2055,12 +2055,12 @@ impl Segment {
     /// transition-driven one) — the consumer wakes per observable
     /// regardless of bits. The cache dirty mark is made explicitly
     /// here, not bundled into a wake call.
-    pub fn wake_station(&mut self, station_id: StationId) {
-        self.mark_station_dirty(station_id);
+    pub fn wake_slot_bank(&mut self, slot_bank_id: SlotBankId) {
+        self.mark_slot_bank_dirty(slot_bank_id);
         let observable = {
             let segment_id = self.id();
             let port = &self.port_state;
-            port.snapshot_port_observable(segment_id, station_id, SlotId(0))
+            port.snapshot_port_observable(segment_id, slot_bank_id, SlotId(0))
         };
         self.port_observables.push(observable);
     }
@@ -2095,7 +2095,7 @@ impl Segment {
     ///   the station's capacity live for the rebroadcast) → station cache
     ///   dirty mark. **No wake.**
     /// * `PortDeposit` — `add_items` (sets `became_non_empty`) →
-    ///   [`Self::wake_station`] (the same core wake the in-wave
+    ///   [`Self::wake_slot_bank`] (the same core wake the in-wave
     ///   charging path uses: dirty mark + a [`PortObservable`] push;
     ///   the spatial `is_awake` flip happens at the addon's `post_core`
     ///   observable drain, before demand-gen reads it). ABA skip
@@ -2132,7 +2132,7 @@ impl Segment {
             match ee.effect {
                 CoreEffect::PortWithdraw {
                     port: cp,
-                    station_generation,
+                    bank_generation,
                     item,
                     qty,
                 } => {
@@ -2153,11 +2153,11 @@ impl Segment {
                     // would falsely match. No `remove_items`, no applied-
                     // withdraw record (so no rebroadcast against the
                     // stale identity), no dirty mark.
-                    let st = cp.port.station;
+                    let st = cp.port.bank;
                     if !self
                         .port_state
-                        .station_arrays
-                        .station_aba_ok(st, station_generation)
+                        .slot_banks
+                        .slot_bank_aba_ok(st, bank_generation)
                     {
                         continue;
                     }
@@ -2181,18 +2181,14 @@ impl Segment {
                     // This mirrors the demander-side deposit cross-item guard
                     // below.
                     if qty > 0
-                        && self
-                            .port_state
-                            .station_arrays
-                            .slot_item_type(st, cp.port.slot)
-                            != Some(item)
+                        && self.port_state.slot_banks.slot_item_type(st, cp.port.slot) != Some(item)
                     {
-                        self.port_state.station_arrays.release_outgoing_reservation(
+                        self.port_state.slot_banks.release_outgoing_reservation(
                             st,
                             cp.port.slot,
                             qty,
                         );
-                        self.mark_station_dirty(st);
+                        self.mark_slot_bank_dirty(st);
                         // Report the bounce so the spatial addon
                         // sweeps the paired (future-keyed) `PortDeposit`
                         // before it fabricates phantom cargo at the demander.
@@ -2202,7 +2198,7 @@ impl Segment {
                         continue;
                     }
                     self.port_state
-                        .station_arrays
+                        .slot_banks
                         .remove_items(st, cp.port.slot, qty);
                     // Record only the supplier station + the ABA stamp
                     // just validated above. The spatial addon's
@@ -2211,16 +2207,16 @@ impl Segment {
                     // replay any value captured here — so the log needs
                     // no observable, item, or slot, just the identity to
                     // rebroadcast and re-gate against.
-                    self.applied_port_withdraws.push((st, station_generation));
+                    self.applied_port_withdraws.push((st, bank_generation));
                     // Slot state (`item_count`, `reserved_outgoing`)
                     // changed — mark for the client cache sync (the
                     // `client-cache-tracking` cfg lives in the
                     // `CacheTracking` method body, never at callsites).
-                    self.mark_station_dirty(st);
+                    self.mark_slot_bank_dirty(st);
                 }
                 CoreEffect::PortDeposit {
                     port: cp,
-                    station_generation,
+                    bank_generation,
                     item,
                     qty,
                 } => {
@@ -2236,11 +2232,11 @@ impl Segment {
                     // wake — a stale wake on the NEW demander would
                     // advertise wake-state on a slot that didn't
                     // actually receive items.
-                    let st = cp.port.station;
+                    let st = cp.port.bank;
                     if !self
                         .port_state
-                        .station_arrays
-                        .station_aba_ok(st, station_generation)
+                        .slot_banks
+                        .slot_bank_aba_ok(st, bank_generation)
                     {
                         continue;
                     }
@@ -2260,30 +2256,24 @@ impl Segment {
                     // is ATTEMPTED at apply against live slot state and
                     // BOUNCES on failure rather than fabricating items.
                     if qty > 0
-                        && self
-                            .port_state
-                            .station_arrays
-                            .slot_item_type(st, cp.port.slot)
-                            != Some(item)
+                        && self.port_state.slot_banks.slot_item_type(st, cp.port.slot) != Some(item)
                     {
                         self.deposit_bounces.push(DepositBounce {
                             correlation: ee.correlation,
                             item,
                             qty,
-                            station: st,
+                            bank: st,
                             slot: cp.port.slot,
                         });
                         continue;
                     }
-                    self.port_state
-                        .station_arrays
-                        .add_items(st, cp.port.slot, qty);
+                    self.port_state.slot_banks.add_items(st, cp.port.slot, qty);
                     // Wake intrinsic to items arriving
                     // (`docs/claude/closed-core-boundary.md` §2.4
                     // "Wake") — dirty mark + observable push;
                     // the spatial `is_awake` flip rides the `post_core`
                     // observable drain, before demand-gen reads it.
-                    self.wake_station(st);
+                    self.wake_slot_bank(st);
                 }
                 CoreEffect::PowerBufferDrain {
                     buffer,
@@ -2304,8 +2294,8 @@ impl Segment {
                     // pre-tombstone generation).
                     if !self
                         .port_state
-                        .station_arrays
-                        .station_aba_ok(owner, owner_generation)
+                        .slot_banks
+                        .slot_bank_aba_ok(owner, owner_generation)
                     {
                         continue;
                     }
@@ -2384,7 +2374,7 @@ impl Segment {
     /// drain this channel per orchestrator tick; a second tick-time call
     /// fires `debug_assert!`. Reset per tick by
     /// [`Self::reset_per_tick_drain_counters`].
-    pub fn take_applied_port_withdraws(&mut self) -> Vec<(StationId, StationGeneration)> {
+    pub fn take_applied_port_withdraws(&mut self) -> Vec<(SlotBankId, SlotBankGeneration)> {
         #[cfg(debug_assertions)]
         {
             self.applied_port_withdraws_drain_count =
@@ -2533,28 +2523,24 @@ impl Segment {
     /// otherwise return a default-initialized `StationConfig` for a
     /// tombstoned-but-in-bounds slot, silently producing a "ghost"
     /// `StationInfoCoreFields`.
-    pub fn station_info_core_fields(&self, id: StationId) -> Option<StationInfoCoreFields> {
-        let arrays = self.port_state.station_arrays();
+    pub fn slot_bank_info(&self, id: SlotBankId) -> Option<SlotBankInfo> {
+        let arrays = self.port_state.slot_banks();
         if !arrays.is_valid(id) {
             return None;
         }
         let config = arrays.config(id)?.clone();
 
-        let station_slots = arrays.station_slots(id);
+        let slot_bank = arrays.slot_bank(id);
         let slots: Vec<SlotInfo> = (0..config.slots.len())
             .map(|i| SlotInfo {
                 config: config.slots[i].clone(),
-                item_count: station_slots.and_then(|s| s.item_count(i)).unwrap_or(0),
-                reserved_outgoing: station_slots
-                    .and_then(|s| s.reserved_outgoing(i))
-                    .unwrap_or(0),
-                reserved_incoming: station_slots
-                    .and_then(|s| s.reserved_incoming(i))
-                    .unwrap_or(0),
+                item_count: slot_bank.and_then(|s| s.item_count(i)).unwrap_or(0),
+                reserved_outgoing: slot_bank.and_then(|s| s.reserved_outgoing(i)).unwrap_or(0),
+                reserved_incoming: slot_bank.and_then(|s| s.reserved_incoming(i)).unwrap_or(0),
             })
             .collect();
 
-        Some(StationInfoCoreFields { config, slots })
+        Some(SlotBankInfo { config, slots })
     }
 
     // There is no `Segment::station_drone_counts` — the drone reservoir
@@ -2591,7 +2577,7 @@ impl Segment {
             factories: self.factory_arrays.len(),
             routers: self.router_arrays.len(),
             storages: self.storages.len(),
-            stations: self.port_state.station_arrays().len(),
+            slot_banks: self.port_state.slot_banks().len(),
             belts: self.belt_sleep_arrays.len(),
             tanks: self.fluid_tanks.len(),
         });
@@ -2719,8 +2705,8 @@ impl Segment {
 
     /// Returns the bitmap of stations whose state changed this tick — dirty
     /// signal for the client station cache.
-    pub fn dirty_stations_bitmap(&self) -> &PackedBitmap {
-        self.cache_tracking.station_dirty()
+    pub fn dirty_slot_banks_bitmap(&self) -> &PackedBitmap {
+        self.cache_tracking.slot_bank_dirty()
     }
 
     /// Returns the bitmap of belts whose mutation-time state changed this
@@ -2750,8 +2736,8 @@ impl Segment {
     }
 
     /// Returns the bitmap of stations tombstoned this tick.
-    pub fn removed_stations_bitmap(&self) -> &PackedBitmap {
-        self.cache_tracking.station_removed()
+    pub fn removed_slot_banks_bitmap(&self) -> &PackedBitmap {
+        self.cache_tracking.slot_bank_removed()
     }
 
     /// Returns the bitmap of belts tombstoned this tick (direct removal or
@@ -2845,9 +2831,9 @@ impl Segment {
 
     /// Marks a station dirty.
     #[inline]
-    pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
+    pub(crate) fn mark_slot_bank_dirty(&mut self, id: SlotBankId) {
         self.cache_tracking
-            .mark_station_dirty(self.port_state.station_arrays().len(), id);
+            .mark_slot_bank_dirty(self.port_state.slot_banks().len(), id);
     }
 
     /// Marks a batch of stations dirty for client-cache sync.
@@ -2869,10 +2855,10 @@ impl Segment {
     /// `SpatialSim::pre_core` collects the owner station IDs from
     /// drained Dispatch / Return scheduler events and calls this once
     /// per segment.
-    pub fn mark_stations_dirty_batch(&mut self, ids: &[StationId]) {
-        let arena_len = self.port_state.station_arrays().len();
+    pub fn mark_slot_banks_dirty_batch(&mut self, ids: &[SlotBankId]) {
+        let arena_len = self.port_state.slot_banks().len();
         for &id in ids {
-            self.cache_tracking.mark_station_dirty(arena_len, id);
+            self.cache_tracking.mark_slot_bank_dirty(arena_len, id);
         }
     }
 

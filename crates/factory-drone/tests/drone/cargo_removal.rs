@@ -28,7 +28,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_drone::{FlightDirection, FlightInfo, SpatialSim};
 use factory_spatial::{GlobalPosition, WorldCoords};
-use factory_types::{ItemType, SegmentId, SlotId, StationId, StationRef, WorldId};
+use factory_types::{ItemType, SegmentId, SlotBankId, SlotBankRef, SlotId, WorldId};
 
 use super::super::common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment_with_drones,
@@ -39,12 +39,12 @@ use super::super::common::{
 const ITEM: ItemType = 1;
 
 /// Slot `item_count` for a station (0 if absent/tombstoned).
-fn slot_count(universe: &Universe, seg: SegmentId, station: StationId, slot: SlotId) -> u16 {
+fn slot_count(universe: &Universe, seg: SegmentId, station: SlotBankId, slot: SlotId) -> u16 {
     let seg_arc = universe.segment(seg).unwrap();
     let seg = seg_arc.lock().unwrap();
     seg.port_state()
-        .station_arrays()
-        .station_slots(station)
+        .slot_banks()
+        .slot_bank(station)
         .map(|s| s.item_count_unchecked(slot.0 as usize))
         .unwrap_or(0)
 }
@@ -69,7 +69,7 @@ fn dispatch_one_flight(
 /// (drives `consume_structural` → `cleanup_drone_network_for_removed_station`).
 fn remove_station0(universe: &mut Universe, spatial: &mut SpatialSim, seg: SegmentId) {
     let mut batch = SegmentMutationBatch::new();
-    batch.remove_station(StationId::new(0));
+    batch.remove_slot_bank(SlotBankId::new(0));
     spatial
         .commit_segment_batch_paired(universe, seg, batch)
         .expect("segment present")
@@ -124,7 +124,7 @@ fn build_push_pair(items: u16) -> (Universe, SpatialSim, SegmentId, SegmentId) {
 #[test]
 fn converted_push_carries_cargo_home_to_supplier() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
-    let supplier_station = StationId::new(0);
+    let supplier_station = SlotBankId::new(0);
 
     let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
     assert_eq!(flight.direction, FlightDirection::Push);
@@ -205,7 +205,7 @@ fn converted_push_carries_cargo_home_to_supplier() {
 #[test]
 fn converted_push_pickup_boundary_recovers() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
-    let supplier_station = StationId::new(0);
+    let supplier_station = SlotBankId::new(0);
 
     let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
     assert_eq!(flight.direction, FlightDirection::Push);
@@ -262,7 +262,7 @@ fn converted_push_pickup_boundary_recovers() {
 #[test]
 fn converted_push_carry_home_save_restore_in_window() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_push_pair(50);
-    let supplier_station = StationId::new(0);
+    let supplier_station = SlotBankId::new(0);
 
     let flight = dispatch_one_flight(&mut universe, &mut spatial, 150);
     let qty = flight.quantity;
@@ -361,7 +361,7 @@ fn converted_pull_no_cargo_noop() {
     // Drive past where the home deposit would have fired (return_tick): the
     // PULL Converted sweep must have removed it (no phantom), and nothing is
     // carried home or dropped.
-    let demander_station = StationId::new(0);
+    let demander_station = SlotBankId::new(0);
     while universe.current_tick() <= flight.return_tick + 2 {
         spatial.tick(&mut universe);
         assert!(
@@ -404,7 +404,7 @@ fn pull_owner_removed_returning_drops_cargo() {
     assert_eq!(drops[0].correlation, flight.request_id);
     assert_eq!(
         drops[0].station,
-        StationRef::new(demander_seg, StationId::new(0))
+        SlotBankRef::new(demander_seg, SlotBankId::new(0))
     );
     assert_eq!(drops[0].qty, flight.quantity);
     assert!(
@@ -446,7 +446,7 @@ fn push_carry_home_owner_removed_in_window_drops() {
     assert_eq!(drops[0].correlation, flight.request_id);
     assert_eq!(
         drops[0].station,
-        StationRef::new(supplier_seg, StationId::new(0))
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0))
     );
     assert_eq!(drops[0].qty, flight.quantity);
 }
@@ -464,7 +464,7 @@ fn push_owner_removed_returning_no_redirect_no_drop() {
         spatial.tick(&mut universe);
     }
     assert_eq!(
-        slot_count(&universe, demander_seg, StationId::new(0), flight.dst_slot),
+        slot_count(&universe, demander_seg, SlotBankId::new(0), flight.dst_slot),
         flight.quantity,
         "fixture: cargo delivered to the alive demander",
     );
@@ -518,7 +518,7 @@ fn push_owner_removed_outbound_drops_aboard_cargo() {
     assert_eq!(drops[0].correlation, flight.request_id);
     assert_eq!(
         drops[0].station,
-        StationRef::new(supplier_seg, StationId::new(0))
+        SlotBankRef::new(supplier_seg, SlotBankId::new(0))
     );
     assert_eq!(drops[0].qty, flight.quantity);
 }
@@ -605,7 +605,7 @@ fn pull_owner_removed_at_pickup_boundary_drops() {
     assert_eq!(drops[0].correlation, flight.request_id);
     assert_eq!(
         drops[0].station,
-        StationRef::new(demander_seg, StationId::new(0))
+        SlotBankRef::new(demander_seg, SlotBankId::new(0))
     );
     assert_eq!(drops[0].qty, flight.quantity);
 }
@@ -681,7 +681,7 @@ fn build_two_demander_pair(
     for dem in [dem_a, dem_b] {
         slot_add_items_via_queue(
             &mut universe,
-            StationRef::new(dem, StationId::new(0)),
+            SlotBankRef::new(dem, SlotBankId::new(0)),
             SlotId(0),
             50,
         );
@@ -762,7 +762,7 @@ fn two_carry_homes_same_bucket_stay_lockstep_across_peers() {
     for (u, s) in [(&mut su, &mut ss), (&mut cu, &mut cs)] {
         for seg in [dem_b, dem_a] {
             let mut batch = SegmentMutationBatch::new();
-            batch.remove_station(StationId::new(0));
+            batch.remove_slot_bank(SlotBankId::new(0));
             s.commit_segment_batch_paired(u, seg, batch)
                 .unwrap()
                 .unwrap();
@@ -771,7 +771,7 @@ fn two_carry_homes_same_bucket_stay_lockstep_across_peers() {
 
     // Drive well past the carry-home apply (return leg): the two redirects
     // enqueue + fire; the mirror must never diverge.
-    let sup_before = slot_count(&su, sup, StationId::new(0), SlotId(0));
+    let sup_before = slot_count(&su, sup, SlotBankId::new(0), SlotId(0));
     for _ in 0..80 {
         lockstep(&mut su, &mut ss, &mut cu, &mut cs);
         assert!(
@@ -781,7 +781,7 @@ fn two_carry_homes_same_bucket_stay_lockstep_across_peers() {
         );
     }
     // Both carried home (conserved): the supplier regained the two cargos.
-    let sup_after = slot_count(&su, sup, StationId::new(0), SlotId(0));
+    let sup_after = slot_count(&su, sup, SlotBankId::new(0), SlotId(0));
     assert!(
         sup_after > sup_before,
         "the two carry-home redirects landed back at the supplier (conserved)",

@@ -28,7 +28,7 @@ use factory_core::world::{AddSegmentError, Universe, WorldMut, WorldRef};
 use factory_types::{
     BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId,
     FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, PassiveFluidSourceId,
-    PowerBufferId, PowerBufferRef, RouterId, RouterRef, SegmentId, StationId, StationRef,
+    PowerBufferId, PowerBufferRef, RouterId, RouterRef, SegmentId, SlotBankId, SlotBankRef,
     StorageId, StorageRef, WorldId,
 };
 
@@ -678,7 +678,7 @@ pub struct ObservationSet {
     /// different world are skipped silently. Station sync is gated on
     /// observation — segments with an empty observed list are not cached
     /// at all.
-    pub stations: Vec<StationRef>,
+    pub stations: Vec<SlotBankRef>,
     /// Routers to observe this frame. Refs whose segments belong to a
     /// different world are skipped silently. Router sync is gated on
     /// observation — segments with an empty observed list are not cached
@@ -727,7 +727,7 @@ impl ObservationSet {
     }
 
     /// Creates a set containing only the given stations.
-    pub fn with_stations(stations: Vec<StationRef>) -> Self {
+    pub fn with_stations(stations: Vec<SlotBankRef>) -> Self {
         Self {
             stations,
             ..Self::default()
@@ -1088,7 +1088,7 @@ impl<'a> ObservationMut<'a> {
     /// Replaces the observed-station set for `segment` and immediately syncs
     /// cache entries for the new set. Silently no-ops if the segment doesn't
     /// belong to this world.
-    pub fn set_observed_stations(&mut self, segment: SegmentId, ids: &[StationId]) {
+    pub fn set_observed_stations(&mut self, segment: SegmentId, ids: &[SlotBankId]) {
         if !self.contains_segment(segment) {
             return;
         }
@@ -1100,7 +1100,7 @@ impl<'a> ObservationMut<'a> {
     /// Adds a single station to the observation set and immediately syncs its
     /// cache entry from segment state. Silently no-ops if the segment doesn't
     /// belong to this world.
-    pub fn observe_station(&mut self, segment: SegmentId, id: StationId) {
+    pub fn observe_station(&mut self, segment: SegmentId, id: SlotBankId) {
         if !self.contains_segment(segment) {
             return;
         }
@@ -1111,7 +1111,7 @@ impl<'a> ObservationMut<'a> {
 
     /// Removes a station from the observation set and drops its cache entry.
     /// Silently no-ops if the segment doesn't belong to this world.
-    pub fn unobserve_station(&mut self, segment: SegmentId, id: StationId) {
+    pub fn unobserve_station(&mut self, segment: SegmentId, id: SlotBankId) {
         if !self.contains_segment(segment) {
             return;
         }
@@ -1412,7 +1412,7 @@ impl<'a> ObservationMut<'a> {
         // Stations — same per-segment diff pattern as factories with eager
         // sync of the new set so newly-observed stations have populated
         // cache entries before the next tick.
-        let mut stations_by_segment: HashMap<SegmentId, Vec<StationId>> = HashMap::new();
+        let mut stations_by_segment: HashMap<SegmentId, Vec<SlotBankId>> = HashMap::new();
         for &sref in &set.stations {
             if self.contains_segment(sref.segment) {
                 stations_by_segment

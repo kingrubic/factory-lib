@@ -45,7 +45,7 @@ impl Segment {
         self.router_arrays.sanity_check(&self.connection_buffers);
 
         // 6. Station arrays (drone logistics)
-        self.port_state.station_arrays().sanity_check();
+        self.port_state.slot_banks().sanity_check();
 
         // 6a. Consumer-agnostic power buffers — `charge <= capacity`
         //     invariant + tombstone bookkeeping.
