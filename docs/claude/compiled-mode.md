@@ -185,12 +185,12 @@ tick per executed factory and no partial-power
 - **No auto-compile heuristic.** `Segment::compile()` is manual; the system
   doesn't yet promote stable segments automatically. Adding such a heuristic
   is an explicit follow-up.
-- **Drone-station-fed executed factories are not supported.** A factory whose
-  inputs or outputs go to/from `GraphNode::StationSlot` is treated as
-  internal-side by `validate_and_build_external_io`. If such a factory is
-  also classified as executed (e.g., a power generator with station-slot
+- **Slot-bank-fed executed factories are not supported.** A factory whose
+  inputs or outputs go to/from `GraphNode::Port` (a slot-bank slot) is treated
+  as internal-side by `validate_and_build_external_io`. If such a factory is
+  also classified as executed (e.g., a power generator with slot-bank
   inputs), the mixed-I/O check will reject it. Compiled-mode drain/fill of
-  drone station slots is future work.
+  slot-bank ports is future work.
 - **Power-network mutations outside the segment.** A power-line mutation that
   splits/merges a network can leave a compiled segment with a stale
   `power_network_id`. This is not yet hooked. Today's safeguard is that
