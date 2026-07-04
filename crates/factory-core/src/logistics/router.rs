@@ -772,6 +772,28 @@ impl RouterArrays {
         self.preallocated_buffers_mut(router_id.idx(), port).pop()
     }
 
+    /// Read-only peek: whether a pre-allocated buffer is available for a router
+    /// port (i.e. the next `claim_preallocated_buffer` would return `Some`
+    /// without minting). The entity-cap gate (#211) uses this to count, without
+    /// side effects, whether a belt connecting to this port will mint a fresh
+    /// stack connection buffer.
+    pub(crate) fn has_preallocated_buffer(&self, router_id: RouterId, port: RouterPort) -> bool {
+        let idx = router_id.idx();
+        !match (port.kind, port.direction) {
+            (RouterPortKind::Priority, PortDirection::Input) => {
+                &self.preallocated_priority_inputs[idx]
+            }
+            (RouterPortKind::RoundRobin, PortDirection::Input) => &self.preallocated_rr_inputs[idx],
+            (RouterPortKind::Priority, PortDirection::Output) => {
+                &self.preallocated_priority_outputs[idx]
+            }
+            (RouterPortKind::RoundRobin, PortDirection::Output) => {
+                &self.preallocated_rr_outputs[idx]
+            }
+        }
+        .is_empty()
+    }
+
     fn preallocated_buffers_mut(
         &mut self,
         idx: usize,

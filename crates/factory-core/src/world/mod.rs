@@ -56,7 +56,7 @@ pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
 // network-ref validate on `factory_drone::SpatialSim` can call
 // it cross-crate.
 pub use ref_validation::{StaleRefError, check_dense_map_generation};
-pub use segment::Segment;
+pub use segment::{Segment, SegmentEntityCounts};
 pub use snapshot::{
     SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseContext, UniverseSnapshot, WorldSnapshot,
 };

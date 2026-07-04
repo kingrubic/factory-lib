@@ -663,7 +663,17 @@ pub struct UnsubscribeWorld {
 ///   39 → 40` (the ghost `ConstructionSpec` bills embed the spec) and
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 39 → 40` (the spec
 ///   rides the spatial wire inside `ConstructionSpec`) bump in parallel.
-pub const PROTOCOL_VERSION: u32 = 45;
+/// - `46`: GH #211 S2 — the segment-local entity-cap contract reaches the
+///   wire. `SegmentMutationErrorKind` gains `EntityCapExceeded { kind:
+///   EntityKind }` (the structured "segment full for this family" reject),
+///   and `OperationFailureInfo` gains a `detail: Option<SegmentMutationError
+///   Kind>` field (populated only for the per-op cap failure, `None` for
+///   every other producer) — both reshape the `AppliedSegmentMutation` /
+///   `SegmentMutationRejected` rkyv archives. Core-only shape change:
+///   `factory_core::world::SAVE_VERSION` (40) and
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged
+///   (no save-state or spatial payload).
+pub const PROTOCOL_VERSION: u32 = 46;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

@@ -82,11 +82,11 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactEnergy, CompactFluidVolume,
-    CompactPower, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
+    CompactPower, EntityKind, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
     FluidNodeGeneration, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
     FluidTankGeneration, FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration,
     PassiveFluidSourceId, PortId, Power, PowerBufferGeneration, PowerBufferId, PowerNetworkId,
-    PowerNodeId, PowerRole, ResearchContribution, RouterGeneration, RouterId,
+    PowerNodeId, PowerRole, ResearchContribution, RouterGeneration, RouterId, SEGMENT_LOCAL_ID_CAP,
     ScheduledMutationHandle, SlotBankGeneration, SlotBankId, SlotId, SlotLimitConfigId,
     StorageGeneration, StorageId,
 };
@@ -1201,6 +1201,17 @@ pub enum MutationError {
     /// in-flight withdraws and orphans the paired deposit.
     /// Resubmit the op through the scheduled-mutation path.
     ReconfigRequiresScheduling { bank: SlotBankId, slot: SlotId },
+    /// An add op would mint a segment-local id past
+    /// [`SEGMENT_LOCAL_ID_CAP`] for the
+    /// named [`EntityKind`] family (#211). Segment-local ids are `u16` with
+    /// `u16::MAX` reserved as the `NONE` sentinel, so a family caps at 65,535
+    /// live entities per segment; the next mint would collide with the sentinel
+    /// and then wrap. Raised **before any mutation** by the `commit_inner` arm
+    /// (validate-before-mutate — no partially-applied op), so the segment stays
+    /// valid and the rest of the batch continues (per-op, best-effort). For a
+    /// multi-mint arm (`AddFactory`, `AddRouter`, `AddEdge`, resize) `kind`
+    /// names the **binding** family — the one that ran out of headroom first.
+    EntityCapExceeded { kind: EntityKind },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1302,11 +1313,57 @@ impl std::fmt::Display for MutationError {
                     bank, slot
                 )
             }
+            Self::EntityCapExceeded { kind } => {
+                write!(
+                    f,
+                    "segment entity cap ({}) reached for {:?}: no headroom to mint another id",
+                    SEGMENT_LOCAL_ID_CAP, kind
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for MutationError {}
+
+// =============================================================================
+// Entity-cap gate (#211)
+// =============================================================================
+
+/// Rejects a **single** mint when the container is at
+/// [`SEGMENT_LOCAL_ID_CAP`]. `has_capacity` is the container's inherent
+/// single-mint check (`live_count < cap` — reuse of a tombstoned slot always
+/// keeps room, so this is `true` whenever the free-list is non-empty). Used by
+/// the one-id `commit_inner` arms (`AddStorage`, `AddSlotBank`,
+/// `AddPowerBuffer`, the belt of `AddEdge`, …).
+fn require_capacity(has_capacity: bool, kind: EntityKind) -> Result<(), MutationError> {
+    if has_capacity {
+        Ok(())
+    } else {
+        Err(MutationError::EntityCapExceeded { kind })
+    }
+}
+
+/// Rejects a **multi**-mint arm when the container lacks headroom for `mints`
+/// more ids of `kind`. `live_count` is the container's current live
+/// (non-tombstoned) row count. Free-list reuse means the available mint
+/// capacity is exactly `SEGMENT_LOCAL_ID_CAP - live_count` (each mint either
+/// reuses a tombstoned slot or extends the high-water mark), so
+/// `live_count + mints <= cap` is the exact gate — and checking it up front
+/// keeps the arm atomic (an op that needs 3 buffers with 2 free fails whole,
+/// minting nothing). Used by `AddFactory`, `AddRouter`, `AddEdge`, and the
+/// recipe resizes.
+fn require_capacity_for(
+    live_count: usize,
+    mints: usize,
+    kind: EntityKind,
+) -> Result<(), MutationError> {
+    if live_count + mints <= SEGMENT_LOCAL_ID_CAP {
+        Ok(())
+    } else {
+        Err(MutationError::EntityCapExceeded { kind })
+    }
+}
 
 // =============================================================================
 // Apply Context (the 0-lead op-gate)
@@ -3000,12 +3057,14 @@ impl SegmentMutationBatch {
         let ops = categorize_operations(self.pending);
         let mut routers_to_wake: Vec<RouterId> = Vec::new();
         let mut factories_to_wake: Vec<FactoryId> = Vec::new();
-        // Track failed pending IDs for dependency propagation.
-        // Routers and slot banks are infallible today — make `mut` if that changes.
+        // Track failed pending IDs for dependency propagation. Routers and
+        // slot banks became fallible with the entity-cap gate — a
+        // cap-failed `AddRouter`/`AddSlotBank` inserts here so a same-batch
+        // edge referencing it cascades as `DependencyFailed`.
         let mut failed_factories: HashSet<PendingFactoryId> = HashSet::new();
         let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
-        let failed_routers: HashSet<PendingRouterId> = HashSet::new();
-        let failed_slot_banks: HashSet<PendingSlotBankId> = HashSet::new();
+        let mut failed_routers: HashSet<PendingRouterId> = HashSet::new();
+        let mut failed_slot_banks: HashSet<PendingSlotBankId> = HashSet::new();
         // `apply_tank_add` populates `result.added_fluid_tanks` on success
         // and is silent on the rare unresolvable-node-ref path. Track both
         // the `Err` and the silent-skip cases so a downstream
@@ -3039,12 +3098,26 @@ impl SegmentMutationBatch {
                 failed_storages.insert(pending_id);
             }
         }
-        for (_, pending_id, spec) in ops.slot_bank_adds {
-            add_slot_bank_to_segment(segment, pending_id, spec, &mut result);
+        for (op_index, pending_id, spec) in ops.slot_bank_adds {
+            if let Err(e) = add_slot_bank_to_segment(segment, pending_id, spec, &mut result) {
+                push_direct_failure(&mut failures, op_index, e);
+                failed_slot_banks.insert(pending_id);
+            }
         }
-        // Power-buffer adds are infallible (no spec validation — an
-        // unattached buffer starts at charge 0 / network NONE).
-        for (_, pending_id, capacity, charge_rate) in ops.power_buffer_adds {
+        // Power-buffer adds carry no spec validation (an unattached buffer
+        // starts at charge 0 / network NONE); the only failure is the
+        // entity-cap gate.
+        for (op_index, pending_id, capacity, charge_rate) in ops.power_buffer_adds {
+            if !segment.power_buffer_arrays.has_capacity() {
+                push_direct_failure(
+                    &mut failures,
+                    op_index,
+                    MutationError::EntityCapExceeded {
+                        kind: EntityKind::PowerBuffer,
+                    },
+                );
+                continue;
+            }
             let id = segment.power_buffer_arrays.add(capacity, charge_rate);
             let generation = segment
                 .power_buffer_arrays
@@ -3154,8 +3227,13 @@ impl SegmentMutationBatch {
                 push_direct_failure(&mut failures, op_index, e);
             }
         }
-        for (_, pending_id, spec) in ops.router_adds {
-            add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
+        for (op_index, pending_id, spec) in ops.router_adds {
+            if let Err(e) =
+                add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake)
+            {
+                push_direct_failure(&mut failures, op_index, e);
+                failed_routers.insert(pending_id);
+            }
         }
         // Edge adds with dependency checking
         for (op_index, pending_id, spec) in ops.edge_adds {
@@ -3182,6 +3260,33 @@ impl SegmentMutationBatch {
                         kind: FailureKind::DependencyFailed,
                     },
                 ));
+                continue;
+            }
+            // Entity-cap gate: one belt row plus any connection buffers
+            // the endpoint resolution mints (a slot-bank or a
+            // preallocation-exhausted router endpoint mints one; a router with
+            // a free preallocated buffer, and factory/storage/dangling
+            // endpoints, mint none). Counted read-only from the current state
+            // before minting the belt so a cap-short edge mints nothing. A
+            // cap-failed edge leaves the belt pending id unresolved, so a
+            // same-batch reconnect referencing it skips — identical to the
+            // existing add-edge-failure semantics.
+            if !segment.belt_sleep_arrays.has_capacity() {
+                push_direct_failure(
+                    &mut failures,
+                    op_index,
+                    MutationError::EntityCapExceeded {
+                        kind: EntityKind::Belt,
+                    },
+                );
+                continue;
+            }
+            if let Err(e) = require_capacity_for(
+                segment.connection_buffers.alive_count(),
+                edge_endpoint_buffer_mints(segment, &spec, &result),
+                EntityKind::ConnectionBuffer,
+            ) {
+                push_direct_failure(&mut failures, op_index, e);
                 continue;
             }
             match add_edge_to_segment(
@@ -3659,13 +3764,28 @@ impl SegmentMutationBatch {
             }
             match resolve_reconnect(segment, belt_ref, &new_from, &new_to, &result) {
                 Ok(Some(resolved)) => {
-                    apply_resolved_reconnect(
-                        segment,
-                        resolved,
-                        &mut result,
-                        &mut routers_to_wake,
-                        &mut factories_to_wake,
-                    );
+                    // Entity-cap gate: a reconnect mints connection
+                    // buffers only for the new-connection endpoints (a
+                    // `ConnectBuffered` to a slot bank, or a `ConnectRouter`
+                    // whose preallocated pool is empty); `Keep`/`Disconnect`
+                    // mint none. Counted read-only from the validated
+                    // endpoints before applying so a cap-short reconnect
+                    // leaves the belt untouched.
+                    if let Err(e) = require_capacity_for(
+                        segment.connection_buffers.alive_count(),
+                        reconnect_buffer_mints(segment, &resolved),
+                        EntityKind::ConnectionBuffer,
+                    ) {
+                        push_direct_failure(&mut failures, op_index, e);
+                    } else {
+                        apply_resolved_reconnect(
+                            segment,
+                            resolved,
+                            &mut result,
+                            &mut routers_to_wake,
+                            &mut factories_to_wake,
+                        );
+                    }
                 }
                 Ok(None) => {
                     // Pending belt that didn't get added — the AddEdge failure
@@ -5319,6 +5439,33 @@ fn add_factory_to_segment(
             config_id: spec.slot_limit_config_id,
         });
     }
+    // Entity-cap gate: validate every mint before touching state so the
+    // add is atomic (no partial factory). One factory row, plus connection
+    // buffers for max(recipe slots, io count) inputs+outputs (the recipe
+    // buffers minted by `add_factory_with_buffers` plus the extra-io loop
+    // below), plus one fluid consumer/producer buffer per fluid io entry.
+    // `kind` names the first family without headroom (connection buffers run
+    // ~2× factories, so they bind first in practice).
+    let recipe_inputs = spec.recipe_input_count();
+    let recipe_outputs = spec.recipe_output_count();
+    let connection_buffer_mints =
+        recipe_inputs.max(spec.num_inputs) + recipe_outputs.max(spec.num_outputs);
+    require_capacity(segment.factory_arrays().has_capacity(), EntityKind::Factory)?;
+    require_capacity_for(
+        segment.connection_buffers.alive_count(),
+        connection_buffer_mints,
+        EntityKind::ConnectionBuffer,
+    )?;
+    require_capacity_for(
+        segment.fluid_buffers.consumers.alive_count(),
+        spec.fluid_inputs.len(),
+        EntityKind::FluidConsumerBuffer,
+    )?;
+    require_capacity_for(
+        segment.fluid_buffers.producers.alive_count(),
+        spec.fluid_outputs.len(),
+        EntityKind::FluidProducerBuffer,
+    )?;
     let buffer_config = FactoryBufferConfig {
         slot_limit_config_id: spec.slot_limit_config_id,
         output_stack_size: spec.output_stack_size.map(|s| s as u16),
@@ -5421,6 +5568,8 @@ fn add_storage_to_segment(
             config_id: spec.slot_limit_config_id,
         },
     )?;
+    // Entity-cap gate: one storage row.
+    require_capacity(segment.storage_arrays().has_capacity(), EntityKind::Storage)?;
     let mut storage = Storage::new(spec.capacity, spec.slot_limit_config_id);
     storage.set_mode(spec.mode);
     if let Some(override_size) = spec.output_stack_size {
@@ -5443,17 +5592,27 @@ fn add_storage_to_segment(
     Ok(())
 }
 
-/// Adds a slot bank to the segment. Infallible.
+/// Adds a slot bank to the segment.
+///
+/// Mints exactly one `SlotBankId` — the `u16` bank row (#211/#212: the bank row
+/// is `u16` and cap-subject; its per-bank `SlotId`s are `u32` and exempt). The
+/// per-bank slot connection buffers are minted later by edge/reconnect endpoint
+/// resolution, not here, and `spec.seed` (the opaque `factory_spatial::
+/// TransportSeed` consumer payload) mints no core id — the closed core never
+/// reads it (the consumer mirrors it into its spatial index via
+/// `SpatialSim::commit_segment_batch_paired`), so the sole cap concern is the
+/// bank row.
 fn add_slot_bank_to_segment(
     segment: &mut Segment,
     pending_id: PendingSlotBankId,
     spec: SlotBankSpec,
     result: &mut CommitResult,
-) {
-    // `spec.coordinates` / `spec.network_id` are mirrored
-    // into the consumer's spatial index by
-    // `SpatialSim::commit_segment_batch_paired`; core's `add_slot_bank`
-    // does not take them.
+) -> Result<(), MutationError> {
+    // Entity-cap gate: one slot-bank row.
+    require_capacity(
+        segment.port_state().slot_banks().has_capacity(),
+        EntityKind::SlotBank,
+    )?;
     let slot_bank_ref = segment.add_slot_bank(spec.config);
     let generation = segment
         .port_state
@@ -5465,6 +5624,7 @@ fn add_slot_bank_to_segment(
         pending_id.0,
         (slot_bank_ref.local, generation),
     );
+    Ok(())
 }
 
 /// Adds a fluid node to the segment in its own singleton network.
@@ -5756,18 +5916,32 @@ fn apply_fluid_port_output_disconnect(
     Ok(())
 }
 
-/// Adds a router to the segment with pre-allocated stack buffers. Infallible.
+/// Adds a router to the segment with pre-allocated stack buffers.
 ///
 /// Routers start with empty port lists. Buffers are pre-allocated and stored
 /// in `RouterArrays::preallocated_buffers` so they persist for later runtime
 /// connection. Ports are only registered (via append_port) when a belt connects.
+///
+/// Mints one `RouterId` plus one stack `ConnectionBufferId` per spec port
+/// (Σ of the four port counts), all up front — the entity-cap gate
+/// pre-checks both before any mutation so the arm is atomic.
 fn add_router_to_segment(
     segment: &mut Segment,
     pending_id: PendingRouterId,
     spec: RouterSpec,
     result: &mut CommitResult,
     routers_to_wake: &mut Vec<RouterId>,
-) {
+) -> Result<(), MutationError> {
+    let stack_buffer_mints = spec.priority_input_count
+        + spec.rr_input_count
+        + spec.priority_output_count
+        + spec.rr_output_count;
+    require_capacity(segment.router_arrays().has_capacity(), EntityKind::Router)?;
+    require_capacity_for(
+        segment.connection_buffers.alive_count(),
+        stack_buffer_mints,
+        EntityKind::ConnectionBuffer,
+    )?;
     let router_id = segment.router_arrays.add_buffer_only();
 
     // Pre-allocate stack buffers and store them in the router
@@ -5807,6 +5981,7 @@ fn add_router_to_segment(
     {
         routers_to_wake.push(router_id);
     }
+    Ok(())
 }
 
 /// Adds an edge (belt) to the segment.
@@ -5978,6 +6153,24 @@ fn apply_resize_factory_buffers_inner(
     target_outputs: usize,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
+    // Entity-cap gate: a grow appends one connection buffer per added
+    // input/output slot. The resize frees the tail before appending, so any
+    // same-op shrink returns free-list credit — the exact gate is
+    // `live - shrunk + grown <= cap`. `id` is validated live by the caller.
+    let cur_inputs = segment.factory_arrays().input_buffer_ids(id).len();
+    let cur_outputs = segment.factory_arrays().output_buffer_ids(id).len();
+    let grown =
+        target_inputs.saturating_sub(cur_inputs) + target_outputs.saturating_sub(cur_outputs);
+    let shrunk =
+        cur_inputs.saturating_sub(target_inputs) + cur_outputs.saturating_sub(target_outputs);
+    require_capacity_for(
+        segment
+            .connection_buffers
+            .alive_count()
+            .saturating_sub(shrunk),
+        grown,
+        EntityKind::ConnectionBuffer,
+    )?;
     let r = segment
         .resize_factory_buffers(id, target_inputs, target_outputs, BufferParams::default())
         .map_err(|source| MutationError::RecipeOperationFailed {
@@ -6090,6 +6283,30 @@ fn apply_resize_fluid_buffers_inner(
     producer_capacity: CompactFluidVolume,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
+    // Entity-cap gate: grows mint one consumer/producer fluid buffer per
+    // added slot (same shrink-credit gate as the item-buffer resize).
+    // Consumers and producers are independent containers, so each is checked
+    // against its own headroom. `id` is validated live by the caller.
+    let cur_consumers = segment.factory_arrays().fluid_consumer_ids(id).len();
+    let cur_producers = segment.factory_arrays().fluid_producer_ids(id).len();
+    require_capacity_for(
+        segment
+            .fluid_buffers
+            .consumers
+            .alive_count()
+            .saturating_sub(cur_consumers.saturating_sub(target_consumers)),
+        target_consumers.saturating_sub(cur_consumers),
+        EntityKind::FluidConsumerBuffer,
+    )?;
+    require_capacity_for(
+        segment
+            .fluid_buffers
+            .producers
+            .alive_count()
+            .saturating_sub(cur_producers.saturating_sub(target_producers)),
+        target_producers.saturating_sub(cur_producers),
+        EntityKind::FluidProducerBuffer,
+    )?;
     let r = segment
         .resize_fluid_buffers(
             id,
@@ -8470,6 +8687,102 @@ fn allocate_buffer_for_node(
     }
 }
 
+/// Read-only count of the connection buffers a new belt's two endpoints would
+/// mint (`AddEdge`), mirroring [`resolve_belt_endpoint`]'s allocation decisions
+/// without side effects. The entity-cap gate pre-checks this against
+/// connection-buffer headroom before minting the belt.
+///
+/// An unresolvable endpoint ref counts 0 — `add_edge_to_segment` surfaces the
+/// resolution error on the normal path (its mint-then-tombstone rollback keeps
+/// the belt-slot generation semantics intact), so the cap gate must not
+/// pre-empt that path; it only guards headroom.
+fn edge_endpoint_buffer_mints(
+    segment: &Segment,
+    spec: &BuilderPendingEdgeSpec,
+    result: &CommitResult,
+) -> usize {
+    edge_endpoint_mints(segment, &spec.from, result, false)
+        + edge_endpoint_mints(segment, &spec.to, result, true)
+}
+
+fn edge_endpoint_mints(
+    segment: &Segment,
+    endpoint: &BuilderBeltEndpointRef,
+    result: &CommitResult,
+    is_sink: bool,
+) -> usize {
+    let target = match endpoint {
+        BuilderBeltEndpointRef::Dangling => return 0,
+        BuilderBeltEndpointRef::Connected(target) => target,
+    };
+    match target {
+        BuilderConnectionTarget::Router { router, slot } => {
+            let Ok(router_id) = resolve_router_ref(segment, *router, result, *slot) else {
+                return 0;
+            };
+            let port = RouterPort::new(slot.kind, port_direction(is_sink));
+            usize::from(
+                !segment
+                    .router_arrays()
+                    .has_preallocated_buffer(router_id, port),
+            )
+        }
+        BuilderConnectionTarget::Buffered { node, .. } => {
+            match resolve_buffered_node_ref(segment, *node, result) {
+                Ok(node_id) => node_buffer_mints(node_id),
+                Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Whether [`allocate_buffer_for_node`] mints a connection buffer for
+/// `node_id`: a slot-bank port or a router allocates a fresh item/stack
+/// buffer; a storage or factory endpoint reuses an existing `BufferRef` and
+/// mints none.
+fn node_buffer_mints(node_id: NodeId) -> usize {
+    match node_id {
+        NodeId::Port(_) | NodeId::Router(_) => 1,
+        NodeId::Storage(_) | NodeId::Factory(_) => 0,
+    }
+}
+
+/// Read-only count of the connection buffers a validated reconnect would mint,
+/// mirroring [`apply_resolved_reconnect`]: a `ConnectBuffered` to a slot bank
+/// or a `ConnectRouter` whose preallocated pool is empty mints one; `Keep` /
+/// `Disconnect` mint none. The `from` side connects as an output port, the
+/// `to` side as an input port (matching the apply direction).
+fn reconnect_buffer_mints(segment: &Segment, resolved: &ResolvedReconnect) -> usize {
+    resolved_endpoint_mints(segment, &resolved.from, false)
+        + resolved_endpoint_mints(segment, &resolved.to, true)
+}
+
+fn resolved_endpoint_mints(segment: &Segment, endpoint: &ResolvedEndpoint, is_sink: bool) -> usize {
+    match endpoint {
+        ResolvedEndpoint::Keep | ResolvedEndpoint::Disconnect => 0,
+        ResolvedEndpoint::ConnectBuffered { node_id, .. } => node_buffer_mints(*node_id),
+        ResolvedEndpoint::ConnectRouter { router_id, slot } => {
+            let port = RouterPort::new(slot.kind, port_direction(is_sink));
+            usize::from(
+                !segment
+                    .router_arrays()
+                    .has_preallocated_buffer(*router_id, port),
+            )
+        }
+    }
+}
+
+/// The router port direction a belt endpoint claims: the sink (front) end of a
+/// belt feeds a router **input** port; the source (back) end drains a router
+/// **output** port.
+fn port_direction(is_sink: bool) -> PortDirection {
+    if is_sink {
+        PortDirection::Input
+    } else {
+        PortDirection::Output
+    }
+}
+
 /// Resolves a `BeltEndpointRef` to a graph connection handle and buffer ref.
 ///
 /// Returns `Ok(None)` for dangling endpoints, `Ok(Some(...))` for connected ones.
@@ -10771,5 +11084,175 @@ mod tests {
             dep_count, 4,
             "all four port ops must cascade as DependencyFailed",
         );
+    }
+
+    // =========================================================================
+    // Entity-cap contract (#211): commit_inner arm gates + gate arithmetic.
+    // =========================================================================
+
+    /// Fills `segment.storages` to exactly `SEGMENT_LOCAL_ID_CAP` live rows via
+    /// direct arrays access (fast — no per-op builder overhead). Returns the
+    /// first minted id so callers can tombstone it. All rows use
+    /// `TEST_CONFIG_ID`, so `commit_default`'s unlimited registry accepts them.
+    fn fill_storages_to_cap(segment: &mut Segment) -> StorageId {
+        let cap = SEGMENT_LOCAL_ID_CAP;
+        let mut first = None;
+        for _ in 0..cap {
+            let id = segment.storages.add(Storage::new(1, TEST_CONFIG_ID));
+            first.get_or_insert(id);
+        }
+        assert_eq!(segment.storages.alive_count(), cap);
+        assert!(!segment.storages.has_capacity());
+        first.unwrap()
+    }
+
+    #[test]
+    fn entity_cap_gate_arithmetic_boundary() {
+        let cap = SEGMENT_LOCAL_ID_CAP;
+        // Single-mint gate mirrors the container's `has_capacity` bool.
+        assert!(require_capacity(true, EntityKind::Factory).is_ok());
+        assert!(matches!(
+            require_capacity(false, EntityKind::Factory),
+            Err(MutationError::EntityCapExceeded {
+                kind: EntityKind::Factory
+            })
+        ));
+        // Multi-mint gate: exact `live + mints <= cap`.
+        // The 65,535th entity (index 65,534) still fits.
+        assert!(require_capacity_for(cap - 1, 1, EntityKind::Storage).is_ok());
+        // A zero-mint op at the cap succeeds (e.g. a factory→storage edge that
+        // reuses existing buffers) — the reuse path is never gated.
+        assert!(require_capacity_for(cap, 0, EntityKind::Storage).is_ok());
+        // Needs 3, has exactly 3 → ok; needs 3, has 2 → whole op fails atomically.
+        assert!(require_capacity_for(cap - 3, 3, EntityKind::ConnectionBuffer).is_ok());
+        assert!(matches!(
+            require_capacity_for(cap - 2, 3, EntityKind::ConnectionBuffer),
+            Err(MutationError::EntityCapExceeded {
+                kind: EntityKind::ConnectionBuffer
+            })
+        ));
+        // The 65,536th mint (would collide with the NONE sentinel) fails.
+        assert!(matches!(
+            require_capacity_for(cap, 1, EntityKind::Storage),
+            Err(MutationError::EntityCapExceeded {
+                kind: EntityKind::Storage
+            })
+        ));
+    }
+
+    #[test]
+    fn entity_cap_edge_endpoint_mint_count_by_node_type() {
+        // A slot-bank port or a router endpoint mints a fresh connection buffer;
+        // a storage or factory endpoint reuses an existing ref (0 mints).
+        assert_eq!(
+            node_buffer_mints(NodeId::Port(PortId {
+                bank: SlotBankId::new(0),
+                slot: SlotId::new(0),
+            })),
+            1
+        );
+        assert_eq!(node_buffer_mints(NodeId::Router(RouterId::new(0))), 1);
+        assert_eq!(node_buffer_mints(NodeId::Storage(StorageId::new(0))), 0);
+        assert_eq!(node_buffer_mints(NodeId::Factory(FactoryId::new(0))), 0);
+    }
+
+    #[test]
+    fn entity_cap_single_mint_arm_rejects_but_batch_continues() {
+        let cap = SEGMENT_LOCAL_ID_CAP;
+        let mut segment = empty_segment();
+        fill_storages_to_cap(&mut segment);
+
+        // One AddStorage (its container is full) + one AddFactory (its own
+        // container is empty). Best-effort per-op: the storage op fails typed,
+        // the factory op still applies.
+        let mut mutation = segment.begin_mutation();
+        let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
+        let factory = mutation.add_factory(FactorySpec::simple(
+            vec![],
+            vec![],
+            10,
+            0,
+            0,
+            TEST_CONFIG_ID,
+        ));
+        let err = mutation.commit_default().unwrap_err();
+
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::Storage
+            }
+        ));
+        // Batch continued: the factory committed; the storage did not.
+        assert!(err.partial_result.factory(factory).is_some());
+        assert!(err.partial_result.storage(storage).is_none());
+        assert_eq!(segment.factory_arrays().alive_count(), 1);
+        assert_eq!(segment.storages.alive_count(), cap);
+    }
+
+    #[test]
+    fn entity_cap_multi_mint_arm_is_atomic() {
+        let cap = SEGMENT_LOCAL_ID_CAP;
+        let mut segment = empty_segment();
+        // One connection buffer of headroom, but an AddFactory with 1 input +
+        // 1 output needs two — so the whole op fails, minting nothing.
+        for _ in 0..(cap - 1) {
+            segment
+                .connection_buffers
+                .allocate_input_item(TEST_CONFIG_ID, BufferFilter::RejectAll);
+        }
+        assert_eq!(segment.connection_buffers.alive_count(), cap - 1);
+
+        let mut mutation = segment.begin_mutation();
+        mutation.add_factory(FactorySpec::simple(
+            vec![],
+            vec![],
+            10,
+            1,
+            1,
+            TEST_CONFIG_ID,
+        ));
+        let err = mutation.commit_default().unwrap_err();
+
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::ConnectionBuffer
+            }
+        ));
+        // Nothing minted: no factory row, connection-buffer count unchanged.
+        assert_eq!(segment.factory_arrays().alive_count(), 0);
+        assert_eq!(segment.connection_buffers.alive_count(), cap - 1);
+    }
+
+    #[test]
+    fn entity_cap_adds_before_removes_then_freelist_reuse() {
+        let cap = SEGMENT_LOCAL_ID_CAP;
+        let mut segment = empty_segment();
+        let s0 = fill_storages_to_cap(&mut segment);
+
+        // Adds run before removes (D8): a same-batch remove frees no headroom
+        // for that batch's add, so the add fails even though a slot is removed.
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_storage(s0);
+        let blocked = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
+        let err = mutation.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::Storage
+            }
+        ));
+        assert!(err.partial_result.storage(blocked).is_none());
+        // The remove did apply, tombstoning one slot — reuse is never gated, so
+        // capacity is back and a *later* batch mints into the freed slot.
+        assert_eq!(segment.storages.alive_count(), cap - 1);
+        assert!(segment.storages.has_capacity());
+
+        let mut mutation2 = segment.begin_mutation();
+        let reused = mutation2.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
+        let result = mutation2.commit_default().unwrap();
+        assert!(result.storage(reused).is_some());
+        assert_eq!(segment.storages.alive_count(), cap);
     }
 }

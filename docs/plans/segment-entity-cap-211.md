@@ -1,18 +1,24 @@
 # Entity-cap contract (#211) — implementation plan
 
-**Status: S1 DONE — READY FOR S2.** Design LOCKED (D1–D17); codex constrained
+**Status: S2 DONE — READY FOR S3.** Design LOCKED (D1–D17); codex constrained
 design-review **GO** (6 rounds, §8). **S1 landed** (2026-07-04) the capacity substrate:
 `SEGMENT_LOCAL_ID_CAP` + `EntityKind` in `factory-types`; per-container `has_capacity()`;
 `debug_assert!` backstops in every u16 append branch + both fluid-network allocate paths;
 `Segment::entity_counts() -> SegmentEntityCounts`. Zero behaviour change; goldens unmoved.
-**S1 correction:** the re-anchor pass had **inverted** the `SlotBankId`/`SlotId` widths —
-`SlotBankId` (the bank row) is **`u16`** (cap-subject, `EntityKind::SlotBank`), and `SlotId`
-(the per-bank slot) is the **`u32`** cap-exempt id. D11/§3/§8 corrected below; **S2 must
-guard the `AddSlotBank` arm** (it mints an unchecked `u16` bank row). Cite anchors are
-function names first, line numbers second; if lines drift under parallel work, re-anchor by
-the named functions. Ruling (user, 2026-07-02): the segment-local entity cap is a
-**gameplay-visible typed-error contract** — loud errors on every id-minting path, queryable
-headroom, **no avoidance machinery** (no id widening, no auto-spillover, no cap raise).
+**S2 landed** (2026-07-04) the mutation-ingress guard + wire + facade — the `commit_inner`
+add arms pre-check headroom (`MutationError::EntityCapExceeded { kind }`), the structured
+wire surface (`SegmentMutationErrorKind::EntityCapExceeded { kind }` + the per-op
+`OperationFailureInfo.detail`), `PROTOCOL_VERSION` 45→46, and the `segment_entity_counts`
+facade. Byte-identical below cap (25 parity goldens unmoved). See the S2 note in §8 for the
+as-built scope (the standalone-fluid-entity arms — nodes, networks, tanks, sources — stay for
+S3, since their direct-`Universe`-API twins are S3/D15). **S1 correction (still current):**
+the re-anchor pass had **inverted** the `SlotBankId`/`SlotId` widths — `SlotBankId` (the bank
+row) is **`u16`** (cap-subject, `EntityKind::SlotBank`, guarded in S2), and `SlotId` (the
+per-bank slot) is the **`u32`** cap-exempt id. Cite anchors are function names first, line
+numbers second; if lines drift under parallel work, re-anchor by the named functions. Ruling
+(user, 2026-07-02): the segment-local entity cap is a **gameplay-visible typed-error
+contract** — loud errors on every id-minting path, queryable headroom, **no avoidance
+machinery** (no id widening, no auto-spillover, no cap raise).
 
 ## 1. Problem
 
@@ -213,7 +219,8 @@ reuse-vs-append `has_capacity` truth table.
 Acceptance: zero behavior change (full test suite green unchanged; no golden movement).
 Commit: `feat(#211): S1 — capacity substrate (cap const, EntityKind, live-count/has-capacity, debug_assert backstops)`.
 
-**S2 — core ingress guard + wire + facade.**
+**S2 — core ingress guard + wire + facade. ✅ LANDED 2026-07-04** (see the §8 S2 note
+for the as-built scope + wire-shape decision).
 Per-arm pre-checks in `commit_inner` per §3 (incl. recipe-resize and the multi-mint
 counting for `AddFactory`/`AddEdge`/`AddRouter`; verify the `AddSlotBank` seed stays
 mint-free); `MutationError::EntityCapExceeded`; wire variant + conversion +
@@ -307,11 +314,13 @@ measured ≈ 2.3s; keep boundary tests at the arrays level for speed).
 
 ## 7. Versions / parity / gates
 
-`PROTOCOL_VERSION` **45→46** (S2; 45 = post-#212 P4). **No core `SAVE` bump** (no
-state-shape change; SAVE is 40 post-#212). `SPATIAL_PROTOCOL` expected unchanged at 40
-(S3 verifies). Parity: byte-identical expected at every session; no golden re-records;
-S2 runs the parity binary explicitly (pitfall 7). Perf: one branch per add op on the
-mutation path.
+`PROTOCOL_VERSION` **45→46 ✅ (S2 landed)** — the `SegmentMutationErrorKind::EntityCapExceeded`
+variant + the `OperationFailureInfo.detail` field reshape the `AppliedSegmentMutation` /
+`SegmentMutationRejected` rkyv archives. **No core `SAVE` bump** (no state-shape change; SAVE
+is 40 post-#212). `SPATIAL_PROTOCOL` unchanged at 40 (S2 touched no spatial payload; S3
+re-verifies). Parity: **S2 confirmed byte-identical** (25 goldens unmoved, parity binary run
+explicitly under `--all-features` per pitfall 7); byte-identical expected at every remaining
+session, no golden re-records. Perf: one branch per add op on the mutation path (cold path).
 
 ## 8. Coordination / review
 
@@ -375,6 +384,53 @@ mutation path.
   - `Segment::entity_counts() -> SegmentEntityCounts` (in `world/segment.rs`) has a field
     per family + `cap`, plus `get(EntityKind)` / `headroom(EntityKind)`. The client facade
     read (`segment_entity_counts`) is still S2.
+- **S2 execution (2026-07-04):** landed the mutation-ingress guard, the structured wire
+  surface, and the facade; full pre-commit gate green + 25 parity goldens byte-identical
+  (no re-record). As-built notes for S3:
+  - **Two gate helpers** in `world/mutation.rs`: `require_capacity(has_capacity, kind)`
+    (single mint) and `require_capacity_for(live_count, mints, kind)` (multi-mint —
+    `live + mints <= cap` is the *exact* gate: free-list reuse means available capacity is
+    exactly `cap − alive_count`, so a shrink-then-grow resize uses
+    `live − shrunk + grown <= cap`). All arms funnel through these two.
+  - **Arms guarded (S2):** `AddFactory` (Factory + ConnectionBuffer×`max(recipe,io)` +
+    FluidConsumer/Producer×|fluid io|), `AddStorage`, `AddSlotBank` (the u16 bank row — the
+    seed verified mint-free), `AddPowerBuffer`, `AddRouter` (Router + Σ port stacks),
+    `AddEdge` (Belt + endpoint buffers), `ReconnectEdge` (endpoint buffers), and the recipe
+    `Resize`/`ResizeFluid`/`SetWithBuffers` (via the two `apply_resize_*_inner` helpers).
+    `add_slot_bank_to_segment` / `add_router_to_segment` became fallible; `failed_slot_banks`
+    / `failed_routers` are now `mut` so a cap-failed add cascades to a same-batch edge.
+  - **Edge/reconnect endpoint counting** is read-only (no mint-then-count): `node_buffer_mints`
+    (Port/Router→1, Storage/Factory→0) + a new `RouterArrays::has_preallocated_buffer`
+    peek (a router endpoint mints only when its preallocated pool for the port is empty).
+    An unresolvable ref counts 0 so the gate never pre-empts the normal resolution-error
+    path (which mint-then-tombstones the belt to keep generation semantics).
+  - **Scope split — standalone fluid entities stay for S3.** S2 guards only the
+    *factory-intrinsic* fluid buffers (`FluidConsumerBuffer`/`FluidProducerBuffer` — minted
+    solely via `AddFactory`/`ResizeFluid`, no direct-`Universe`-API ingress, so `commit_inner`
+    is their sole gate). The **standalone** fluid families — `FluidNode`, `FluidNetwork`,
+    `FluidTank`, `FluidSource` — are **NOT** guarded in S2: each has a direct-`Universe`-API
+    twin (D15) and/or the panic-refactor (D12) / op-shaped-bound (D13) work, so guarding
+    their `commit_inner` arm together with the direct API in one place (the shared
+    `fluid_api.rs` helper) during S3's fluid-lane session avoids splitting one entity's cap
+    contract across two sessions or double-guarding the shared helper. So `apply_tank_add`,
+    `apply_passive_fluid_source_add`, `add_fluid_node_to_segment`, the fluid-node
+    remove/disconnect arms, and `ConnectFluidInput`/`ConnectFluidOutput` (which mint an
+    **implicit** node+network via `connect_fluid_*_to_segment`) all remain unguarded until
+    S3. (Confirmed: `connect_fluid_input_to_segment` mints an implicit node at
+    `fluid_api.rs`'s `fluid_graph_add_node` — so the connect-arm *is* a node/network lane.)
+  - **Wire shape — user ruling (2026-07-04):** a hybrid, not pure-D7. Kept D7's
+    `SegmentMutationErrorKind::EntityCapExceeded { kind }` (the whole-request reject surface,
+    for embedders that pre-check headroom via `segment_entity_counts` and reject client-side),
+    AND added a per-op carrier `OperationFailureInfo.detail: Option<SegmentMutationErrorKind>`
+    populated **only** for the cap failure (via `operation_failure_detail` in
+    `factory-protocol`; every other producer sets `None`). This closes the D7 gap the code
+    exposed: cap failures are *per-op* apply failures → they land in `operation_failures`
+    (which used a bare `reason: String`), so a bare reject-enum variant would never be
+    populated on the actual failure path. Cascade discipline: a dependency victim of a
+    cap-failed op keeps `detail: None` automatically (its own error isn't `EntityCapExceeded`).
+    The `reason` string is a diagnostic line, **not** a wire contract — tests assert on
+    `detail`, never on string text. Both shape changes ride the single `PROTOCOL_VERSION`
+    45→46 bump; `SAVE`/`SPATIAL` untouched (40/40).
 - Effort: S1 + S2 ≈ one session each; S3 + S4 ≈ one session each (S3/S4 may merge if S3
   runs short — merging is the executor's call at the S3 gate).
 

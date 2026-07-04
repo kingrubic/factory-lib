@@ -55,7 +55,7 @@ use factory_types::{
 
 use super::mutation::{CommitFailures, CommitResult};
 use super::orchestrator::{AddSegmentError, InsertError, Universe, World};
-use super::segment::Segment;
+use super::segment::{Segment, SegmentEntityCounts};
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
@@ -186,6 +186,21 @@ impl<'a> WorldRef<'a> {
             return None;
         }
         self.universe.slot_bank_count(segment)
+    }
+
+    /// Live (non-tombstoned) entity counts for `segment` — one per
+    /// [`EntityKind`](factory_types::EntityKind) family plus the shared cap
+    /// (#211); `None` if the segment isn't in this world. Unlike the raw
+    /// `*_count` accessors above (which include tombstones), these are the live
+    /// counts headroom is measured against: `counts.headroom(kind)` gives a
+    /// family's remaining mint capacity, so an embedder can pre-check a build
+    /// against the cap before submitting it. A mirror holds the same arrays as
+    /// the server, so this reads identically on both.
+    pub fn segment_entity_counts(&self, segment: SegmentId) -> Option<SegmentEntityCounts> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
+        self.universe.segment_entity_counts(segment)
     }
 
     // -------------------------------------------------------------------------

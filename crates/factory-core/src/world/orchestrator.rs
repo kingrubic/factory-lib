@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
-use super::segment::Segment;
+use super::segment::{Segment, SegmentEntityCounts};
 
 // The cancel-lane effect helpers (`core_effect_for`,
 // `cancel_sweep_kinds`) + the render-only flight registry
@@ -1084,6 +1084,22 @@ impl Universe {
                 .lock()
                 .expect("segment lock poisoned")
                 .factory_count(),
+        )
+    }
+
+    /// Returns the live (non-tombstoned) entity counts for a segment — one per
+    /// [`EntityKind`](factory_types::EntityKind) family plus the shared
+    /// [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP); `None` if
+    /// the segment is unknown. Unlike the raw `*_count` accessors (which report
+    /// the high-water length *including* tombstones), these are the live counts
+    /// the entity-cap contract (#211) measures headroom against —
+    /// `counts.headroom(kind)` gives a family's remaining mint capacity.
+    pub fn segment_entity_counts(&self, segment: SegmentId) -> Option<SegmentEntityCounts> {
+        Some(
+            self.segment(segment)?
+                .lock()
+                .expect("segment lock poisoned")
+                .entity_counts(),
         )
     }
 
@@ -3141,6 +3157,42 @@ mod storage_sidecar_tests {
         let mut mutation = seg.begin_mutation();
         mutation.remove_storage(r.local);
         mutation.commit_default().unwrap();
+    }
+
+    #[test]
+    fn segment_entity_counts_reports_live_counts_and_headroom() {
+        use factory_types::{EntityKind, SEGMENT_LOCAL_ID_CAP};
+        let (universe, seg_id) = make_world_with_segment();
+
+        // Empty segment: every family at 0, full headroom, shared cap.
+        let counts = universe.segment_entity_counts(seg_id).unwrap();
+        assert_eq!(counts.storage, 0);
+        assert_eq!(counts.cap, SEGMENT_LOCAL_ID_CAP);
+        assert_eq!(counts.headroom(EntityKind::Storage), SEGMENT_LOCAL_ID_CAP);
+
+        // Add two storages, remove one → the live count excludes the tombstone
+        // (unlike the raw `storage_count`, which reports the high-water length).
+        let r0 = add_storage(&universe, seg_id);
+        let _r1 = add_storage(&universe, seg_id);
+        remove_storage(&universe, r0);
+        let counts = universe.segment_entity_counts(seg_id).unwrap();
+        assert_eq!(counts.storage, 1, "live count excludes the tombstone");
+        assert_eq!(
+            universe.storage_count(seg_id),
+            Some(2),
+            "raw count includes it"
+        );
+        assert_eq!(
+            counts.headroom(EntityKind::Storage),
+            SEGMENT_LOCAL_ID_CAP - 1
+        );
+
+        // Unknown segment → None.
+        assert!(
+            universe
+                .segment_entity_counts(SegmentId::new(9999, 0))
+                .is_none()
+        );
     }
 
     #[test]

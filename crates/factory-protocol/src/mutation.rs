@@ -13,10 +13,10 @@
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
 use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
-use factory_core::world::{ItemLossReport, SegmentMutationBatch};
+use factory_core::world::{ItemLossReport, MutationError, SegmentMutationBatch};
 use factory_types::{
-    BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, PowerBufferId, RouterId,
-    SegmentId, SlotBankId, StorageId, Ticks,
+    BeltId, EntityKind, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, PowerBufferId,
+    RouterId, SegmentId, SlotBankId, StorageId, Ticks,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -263,6 +263,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
                 OperationFailureInfo {
                     reason: reason.to_string(),
                     is_dependency_failure: true,
+                    detail: None,
                 },
             )),
         }
@@ -313,6 +314,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             OperationFailureInfo {
                 reason: format!("stale {kind:?} ref: {error:?}"),
                 is_dependency_failure: false,
+                detail: None,
             },
         )),
         WireValidationError::SegmentMissing => None,
@@ -331,6 +333,11 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             OperationFailureInfo {
                 reason: failure.error.to_string(),
                 is_dependency_failure: failure.kind == FailureKind::DependencyFailed,
+                // Structured detail for a cap failure (#211); `None` for every
+                // other error, including the dependency-cascade victims of a
+                // cap-failed op (their `failure.error` is the dependency miss,
+                // not the cap).
+                detail: operation_failure_detail(&failure.error),
             },
         )
     }));
@@ -340,6 +347,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             OperationFailureInfo {
                 reason: format!("{kind:?}"),
                 is_dependency_failure: false,
+                detail: None,
             },
         )
     }));
@@ -356,6 +364,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
                 OperationFailureInfo {
                     reason: format!("bank slot is reconfiguring; retry after tick {retry_after}"),
                     is_dependency_failure: false,
+                    detail: None,
                 },
             ));
         }
@@ -534,10 +543,33 @@ pub struct AppliedSegmentMutation {
 /// Describes why a single operation failed during apply.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct OperationFailureInfo {
-    /// Human-readable description of the error.
+    /// Human-readable description of the error. A diagnostic/log line — its
+    /// exact text is **not** a wire contract; match on [`Self::detail`] for
+    /// programmatic handling.
     pub reason: String,
     /// Whether this was a direct failure or cascaded from a dependency.
     pub is_dependency_failure: bool,
+    /// Structured error kind, when one is available. Populated today only for
+    /// [`SegmentMutationErrorKind::EntityCapExceeded`] (#211), so an embedder's
+    /// entity-limit UI can read the `EntityKind` without parsing `reason`;
+    /// every other failure producer leaves this `None`. A dependency-cascade
+    /// victim of a cap-failed op keeps `None` — its own error is the dependency
+    /// miss, not the cap, so the structured detail is not propagated down the
+    /// cascade.
+    pub detail: Option<SegmentMutationErrorKind>,
+}
+
+/// Maps a core [`MutationError`] to the structured wire detail carried on
+/// [`OperationFailureInfo::detail`]. Only [`MutationError::EntityCapExceeded`]
+/// has a structured wire twin today (#211); every other error surfaces through
+/// the human-readable `reason` alone, so this returns `None` for them.
+fn operation_failure_detail(error: &MutationError) -> Option<SegmentMutationErrorKind> {
+    match error {
+        MutationError::EntityCapExceeded { kind } => {
+            Some(SegmentMutationErrorKind::EntityCapExceeded { kind: *kind })
+        }
+        _ => None,
+    }
 }
 
 /// Mapping from pending ids to `(pending_index, actual_id, generation)`.
@@ -1002,6 +1034,16 @@ pub enum SegmentMutationErrorKind {
     RemovalTargetsPending { op_index: u16, kind: WireRefKind },
     /// Internal mutation error from the segment.
     MutationFailed { reason: String },
+    /// An add op would mint a segment-local id past the per-family cap
+    /// (`factory_types::SEGMENT_LOCAL_ID_CAP` = 65,535 — `u16::MAX` is the
+    /// `NONE` sentinel) for the named [`EntityKind`] family (#211). The
+    /// structured form of the per-op apply failure a full segment produces:
+    /// carried on [`OperationFailureInfo::detail`] (the actual apply-time
+    /// path), and available as a whole-request rejection kind for embedders
+    /// that pre-check headroom via `segment_entity_counts` and reject the
+    /// build client-side before submitting. `kind` names the *binding* family
+    /// for a multi-mint op (the first to run out of headroom).
+    EntityCapExceeded { kind: EntityKind },
     /// The client is in `AwaitingResync` and the server
     /// rejects any ingress until a `ResyncComplete` resets the sync
     /// state. The client-side gate blocks well-behaved
@@ -1431,6 +1473,9 @@ mod tests {
                 op_index: 3,
                 kind: WireRefKind::Belt,
             },
+            SegmentMutationErrorKind::EntityCapExceeded {
+                kind: EntityKind::ConnectionBuffer,
+            },
         ];
         for variant in variants {
             let rejected = SegmentMutationRejected {
@@ -1440,6 +1485,42 @@ mod tests {
             let rt = roundtrip!(rejected, SegmentMutationRejected);
             assert_eq!(rt.request_id, 0);
         }
+    }
+
+    /// The entity-cap contract's structured wire surface (#211): the core→wire
+    /// `operation_failure_detail` mapping populates `OperationFailureInfo.detail`
+    /// only for `EntityCapExceeded`, and both the field and the reject-enum
+    /// variant survive an rkyv round-trip carrying their `EntityKind`.
+    #[test]
+    fn entity_cap_detail_conversion_and_roundtrip() {
+        // Only EntityCapExceeded maps to a structured detail; every other core
+        // error stays `None` (the reason string carries it).
+        assert!(matches!(
+            operation_failure_detail(&MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidProducerBuffer,
+            }),
+            Some(SegmentMutationErrorKind::EntityCapExceeded {
+                kind: EntityKind::FluidProducerBuffer,
+            }),
+        ));
+        assert!(operation_failure_detail(&MutationError::BeltNotFound(BeltId::new(3))).is_none());
+
+        // The per-op carrier round-trips with the structured kind intact.
+        let info = OperationFailureInfo {
+            reason: "segment full".into(),
+            is_dependency_failure: false,
+            detail: Some(SegmentMutationErrorKind::EntityCapExceeded {
+                kind: EntityKind::SlotBank,
+            }),
+        };
+        let rt = roundtrip!(info, OperationFailureInfo);
+        assert!(matches!(
+            rt.detail,
+            Some(SegmentMutationErrorKind::EntityCapExceeded {
+                kind: EntityKind::SlotBank
+            })
+        ));
+        assert!(!rt.is_dependency_failure);
     }
 
     /// End-to-end guard for the SOLE production scheduled-apply

@@ -3813,6 +3813,7 @@ fn config_op_reconfig_rejected_snaps_back() {
             factory_protocol::mutation::OperationFailureInfo {
                 reason: "reconfig_rejected".to_string(),
                 is_dependency_failure: false,
+                detail: None,
             },
         )],
         op_results: vec![None],
@@ -4197,6 +4198,7 @@ fn factory_config_op_reconfig_rejected_snaps_back() {
             factory_protocol::mutation::OperationFailureInfo {
                 reason: "reconfig_rejected".to_string(),
                 is_dependency_failure: false,
+                detail: None,
             },
         )],
         op_results: vec![None],
@@ -4688,6 +4690,7 @@ fn station_config_op_reconfig_rejected_snaps_back() {
             factory_protocol::mutation::OperationFailureInfo {
                 reason: "reconfig_rejected".to_string(),
                 is_dependency_failure: false,
+                detail: None,
             },
         )],
         op_results: vec![None],
