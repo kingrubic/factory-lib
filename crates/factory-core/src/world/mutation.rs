@@ -1194,6 +1194,13 @@ pub enum MutationError {
     /// generic error and rely on context to convey the cascade. New code
     /// is preferring this clearer shape.
     FluidTankDependencyFailed { pending: PendingFluidTankId },
+    /// A tank / fluid-port connect / passive-source attach referenced a
+    /// [`PendingFluidNodeId`] whose `AddFluidNode` op failed earlier in the same
+    /// batch. `AddFluidNode` became fallible in the entity-cap workstream (#211
+    /// — the fluid-node or singleton-network cap), so a same-batch dependent must
+    /// cascade as [`FailureKind::DependencyFailed`] rather than silently skip.
+    /// Mirrors [`Self::FluidTankDependencyFailed`].
+    FluidNodeDependencyFailed { pending: PendingFluidNodeId },
     /// A slot retype (item-type or mode change) was
     /// submitted on the `Direct` (0-lead) commit path. Slot retypes MUST be
     /// scheduled so they get a reconfiguration lock plus
@@ -1302,6 +1309,13 @@ impl std::fmt::Display for MutationError {
                 write!(
                     f,
                     "Fluid tank {:?} unavailable: its AddTank failed earlier in the batch",
+                    pending,
+                )
+            }
+            Self::FluidNodeDependencyFailed { pending } => {
+                write!(
+                    f,
+                    "Fluid node {:?} unavailable: its AddFluidNode failed earlier in the batch",
                     pending,
                 )
             }
@@ -3087,6 +3101,13 @@ impl SegmentMutationBatch {
         // `RemoveTank { Pending(p) }` surfaces as `DependencyFailed` via
         // `tank_ref_dep_failed` instead of silently returning `Ok(())`.
         let mut failed_fluid_tanks: HashSet<PendingFluidTankId> = HashSet::new();
+        // #211: `AddFluidNode` is fallible (node / singleton-network cap). A
+        // cap-failed node leaves its pending id unresolved, so a same-batch
+        // tank / fluid-port connect / passive-source attach that references it
+        // must cascade as `DependencyFailed` (via `fluid_node_ref_dep_failed`)
+        // rather than silently skip — the tank arm even has a tripwire
+        // `debug_assert!` guarding exactly this. Track the failed nodes here.
+        let mut failed_fluid_nodes: HashSet<PendingFluidNodeId> = HashSet::new();
 
         for (op_index, pending_id, spec) in ops.factory_adds {
             if let Err(e) = add_factory_to_segment(segment, pending_id, spec, registry, &mut result)
@@ -3142,26 +3163,36 @@ impl SegmentMutationBatch {
             result.added_power_buffers[pending_id.0 as usize] = Some((id, generation));
         }
         for (op_index, pending_id) in ops.fluid_node_adds {
-            // A cap-failed node-add leaves the pending id unresolved, so a
-            // same-batch tank / connect / attach referencing it silently skips
-            // (its ref resolves to `None`) — identical to the existing
-            // failed-node cascade semantics.
+            // #211: a cap-failed node-add leaves its pending id unresolved.
+            // Record it so same-batch dependents (tank / fluid-port connect /
+            // passive-source attach) cascade as `DependencyFailed` instead of
+            // silently skipping (review C4).
             if let Err(e) = add_fluid_node_to_segment(segment, pending_id, &mut result) {
                 push_direct_failure(&mut failures, op_index, e);
+                failed_fluid_nodes.insert(pending_id);
             }
         }
         for (op_index, pending_id, node, capacity) in ops.tank_adds {
-            // `apply_tank_add` returns `Err` only on a Direct failure
-            // (e.g., target node doesn't exist) and `Ok(())` otherwise.
-            // `AddFluidNode` is infallible today, so a pending-node ref
-            // always resolves and `apply_tank_add`'s silent-skip arm is
-            // unreachable — meaning every successful return populates
-            // `result.added_fluid_tanks`. The `debug_assert!` below
-            // pins that invariant: if a future allocator change makes
-            // `AddFluidNode` fallible, the assertion fires and the
-            // author has to extend `failed_fluid_tanks` tracking
-            // before the unhandled silent-skip path produces silently
-            // wrong cascade behavior.
+            // #211 (review C4): `AddFluidNode` is now fallible (node / network
+            // cap). If this tank's node ref is a same-batch pending node whose
+            // add failed, cascade as `DependencyFailed` — otherwise
+            // `apply_tank_add` silently skips (unresolved ref → `Ok(())`) and
+            // trips the tripwire below.
+            if let Some(dep_error) = fluid_node_ref_dep_failed(&node, &failed_fluid_nodes) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                // A downstream `RemoveTank { Pending(p) }` must also cascade.
+                failed_fluid_tanks.insert(pending_id);
+                continue;
+            }
+            // `apply_tank_add` returns `Err` only on a Direct failure (e.g.
+            // target node doesn't exist) and `Ok(())` otherwise. With the
+            // dep-failed cascade above filtering failed pending nodes, a ref
+            // that reaches here always resolves, so `apply_tank_add`'s
+            // silent-skip arm is unreachable and every successful return
+            // populates `result.added_fluid_tanks`. The `debug_assert!` below
+            // pins that invariant: a NEW silent-skip path (another fallible
+            // dependency) would fire it and force `failed_*` tracking before it
+            // can silently drop a tank.
             if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
                 push_direct_failure(&mut failures, op_index, e);
                 failed_fluid_tanks.insert(pending_id);
@@ -3185,6 +3216,11 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, source_ref, node_ref) in ops.fluid_source_attaches {
+            // #211 (review C4): cascade if the target node's add failed.
+            if let Some(dep_error) = fluid_node_ref_dep_failed(&node_ref, &failed_fluid_nodes) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
             if let Err(e) =
                 apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)
             {
@@ -3228,7 +3264,11 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_input_connects {
-            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+            // #211 (review C4): cascade if EITHER the factory or the junction
+            // node's add failed earlier in the batch.
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories)
+                .or_else(|| fluid_node_ref_dep_failed(&node, &failed_fluid_nodes))
+            {
                 push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
@@ -3239,7 +3279,11 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_output_connects {
-            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+            // #211 (review C4): cascade if EITHER the factory or the junction
+            // node's add failed earlier in the batch.
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories)
+                .or_else(|| fluid_node_ref_dep_failed(&node, &failed_fluid_nodes))
+            {
                 push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
@@ -5933,6 +5977,22 @@ fn apply_fluid_port_input_disconnect(
     let Some(factory_id) = factory.resolve(&result.added_factories) else {
         return Ok(());
     };
+    // Entity-cap gate (#211 review C3): removing the implicit node that hosts
+    // this port recomputes components and mints up to `node_degree` fresh
+    // networks BEFORE freeing the old one (mint-before-free, same as
+    // `RemoveFluidNode` — which is already gated). Pre-check that headroom; if
+    // the port isn't connected the lookup returns `None`, the disconnect errors
+    // with no mint, and we skip the gate.
+    if let Some(implicit_node) = segment
+        .fluid_node_graph
+        .node_for_entity(factory_types::FluidEntityId::FactoryInput(factory_id, port))
+    {
+        let degree = segment.fluid_node_graph.node_degree(implicit_node);
+        require_capacity(
+            segment.fluid_networks_have_headroom(degree),
+            EntityKind::FluidNetwork,
+        )?;
+    }
     let removal = super::fluid_api::disconnect_fluid_input_from_segment(segment, factory_id, port)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.fluid_port_disconnections.push(removal);
@@ -5973,6 +6033,22 @@ fn apply_fluid_port_output_disconnect(
     let Some(factory_id) = factory.resolve(&result.added_factories) else {
         return Ok(());
     };
+    // Entity-cap gate (#211 review C3): see `apply_fluid_port_input_disconnect`
+    // — removing the implicit node mints up to `node_degree` fresh networks
+    // before freeing the old one.
+    if let Some(implicit_node) =
+        segment
+            .fluid_node_graph
+            .node_for_entity(factory_types::FluidEntityId::FactoryOutput(
+                factory_id, port,
+            ))
+    {
+        let degree = segment.fluid_node_graph.node_degree(implicit_node);
+        require_capacity(
+            segment.fluid_networks_have_headroom(degree),
+            EntityKind::FluidNetwork,
+        )?;
+    }
     let removal = super::fluid_api::disconnect_fluid_output_from_segment(segment, factory_id, port)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.fluid_port_disconnections.push(removal);
@@ -6216,22 +6292,35 @@ fn apply_resize_factory_buffers_inner(
     target_outputs: usize,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    // Entity-cap gate: a grow appends one connection buffer per added
-    // input/output slot. The resize frees the tail before appending, so any
-    // same-op shrink returns free-list credit — the exact gate is
-    // `live - shrunk + grown <= cap`. `id` is validated live by the caller.
+    // Entity-cap gate (#211): a grow appends one connection buffer per added
+    // input/output slot. Inputs and outputs share ONE `connection_buffers` pool,
+    // and `resize_buffers` executes shrink-in → grow-in → shrink-out → grow-out
+    // — so the input grow appends BEFORE the output shrink frees. Crediting the
+    // pooled output-shrink against the input-grow (a single `live - shrunk +
+    // grown` gate) is non-conservative when inputs grow while outputs shrink: the
+    // transient peak is `live - shrunk_inputs + grown_inputs`, which can hit the
+    // cap even though the net fits (review C1). Two peaks must each fit:
+    //   (1) input phase:  live − shrunk_inputs + grown_inputs
+    //   (2) net / final:  live − (shrunk_inputs + shrunk_outputs) + grown
+    // Within a dimension grow XOR shrink holds, so each phase only ever draws on
+    // its own dimension's shrink credit. `id` is validated live by the caller.
     let cur_inputs = segment.factory_arrays().input_buffer_ids(id).len();
     let cur_outputs = segment.factory_arrays().output_buffer_ids(id).len();
-    let grown =
-        target_inputs.saturating_sub(cur_inputs) + target_outputs.saturating_sub(cur_outputs);
-    let shrunk =
-        cur_inputs.saturating_sub(target_inputs) + cur_outputs.saturating_sub(target_outputs);
+    let grown_inputs = target_inputs.saturating_sub(cur_inputs);
+    let grown_outputs = target_outputs.saturating_sub(cur_outputs);
+    let shrunk_inputs = cur_inputs.saturating_sub(target_inputs);
+    let shrunk_outputs = cur_outputs.saturating_sub(target_outputs);
+    let live = segment.connection_buffers.alive_count();
+    // (1) input-phase peak (grow-inputs runs before shrink-outputs frees).
     require_capacity_for(
-        segment
-            .connection_buffers
-            .alive_count()
-            .saturating_sub(shrunk),
-        grown,
+        live.saturating_sub(shrunk_inputs),
+        grown_inputs,
+        EntityKind::ConnectionBuffer,
+    )?;
+    // (2) net/final count.
+    require_capacity_for(
+        live.saturating_sub(shrunk_inputs + shrunk_outputs),
+        grown_inputs + grown_outputs,
         EntityKind::ConnectionBuffer,
     )?;
     let r = segment
@@ -8149,6 +8238,24 @@ fn tank_ref_dep_failed(
     }
 }
 
+/// Returns a [`MutationError::FluidNodeDependencyFailed`] if `r` is a pending
+/// fluid-node ref whose `AddFluidNode` op failed earlier in the same batch
+/// (#211 — `AddFluidNode` became fallible at the node/network cap). Mirrors
+/// [`tank_ref_dep_failed`]; used by the tank / fluid-port connect /
+/// passive-source attach loops so a dependent surfaces as
+/// [`FailureKind::DependencyFailed`] rather than silently skipping.
+fn fluid_node_ref_dep_failed(
+    r: &BuilderFluidNodeRef,
+    failed: &HashSet<PendingFluidNodeId>,
+) -> Option<MutationError> {
+    match r {
+        BuilderFluidNodeRef::Pending(p) if failed.contains(p) => {
+            Some(MutationError::FluidNodeDependencyFailed { pending: *p })
+        }
+        _ => None,
+    }
+}
+
 fn endpoint_depends_on_failed(
     endpoint: &BuilderBeltEndpointRef,
     failed_factories: &HashSet<PendingFactoryId>,
@@ -8687,6 +8794,12 @@ fn slot_attached_buffers(
 /// `is_sink` indicates whether this is the destination (input) side of the belt.
 /// For factories, uses the pre-allocated buffer at the given `index`.
 /// For other node types, allocates a new buffer on demand.
+///
+/// **Keep [`node_buffer_mints`] in sync (#211 review D4):** it is the read-only
+/// pre-mint predictor the entity-cap edge/reconnect gate counts with. If the
+/// per-node-kind mint decision here changes, update that predictor too — an
+/// under-count is only caught by the append `debug_assert!` (debug-only), an
+/// over-count silently over-rejects a valid build.
 fn allocate_buffer_for_node(
     segment: &mut Segment,
     node_id: NodeId,
@@ -11515,5 +11628,138 @@ mod tests {
         ));
         assert!(err.partial_result.storage(blocked).is_none());
         assert_eq!(segment.storages.alive_count(), cap, "nothing minted");
+    }
+
+    /// Fills `segment.connection_buffers` to exactly `SEGMENT_LOCAL_ID_CAP` live
+    /// rows via direct allocate (array pushes — fast). Used by the resize-gate
+    /// boundary test.
+    fn fill_connection_buffers_to_cap(segment: &mut Segment) {
+        while segment.connection_buffers.has_capacity() {
+            segment.connection_buffers.allocate_input_stack();
+        }
+        assert_eq!(
+            segment.connection_buffers.alive_count(),
+            SEGMENT_LOCAL_ID_CAP
+        );
+    }
+
+    #[test]
+    fn entity_cap_resize_gate_rejects_input_grow_at_pool_cap_despite_output_shrink() {
+        // #211 review C1: inputs and outputs share ONE `connection_buffers` pool,
+        // and `resize_buffers` grows inputs BEFORE freeing shrunk outputs. A
+        // resize that grows inputs by k while shrinking outputs by k has a net
+        // delta of 0 but a transient peak of +k — at the pool cap it must be
+        // rejected, not accepted on the (wrong) net shrink-credit.
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut segment = empty_segment();
+        // Factory with 1 input + 3 output buffers (4 connection buffers).
+        let mut m = segment.begin_mutation();
+        let f = m.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 3, cfg));
+        let factory = m.commit_default().unwrap().factory(f).unwrap();
+        fill_connection_buffers_to_cap(&mut segment);
+
+        // Resize 1in/3out → 3in/1out: grow inputs +2, shrink outputs −2. The old
+        // single `live - shrunk + grown = cap` gate PASSED; the two-peak gate
+        // rejects the transient input-phase peak.
+        let mut m = segment.begin_mutation();
+        m.resize_factory_buffers(factory, 3, 1);
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::ConnectionBuffer
+            }
+        ));
+        // Atomic: nothing minted, factory buffer shape unchanged.
+        assert_eq!(
+            segment.connection_buffers.alive_count(),
+            SEGMENT_LOCAL_ID_CAP
+        );
+        assert_eq!(segment.factory_arrays().input_buffer_ids(factory).len(), 1,);
+        assert_eq!(segment.factory_arrays().output_buffer_ids(factory).len(), 3,);
+    }
+
+    #[test]
+    fn entity_cap_port_disconnect_rejects_at_network_cap() {
+        // #211 review C3: disconnecting a factory fluid port removes the implicit
+        // node hosting it; `remove_node` recomputes components and mints a fresh
+        // network BEFORE freeing the old one. At the network cap that transient
+        // mint must be gated — the `RemoveFluidNode` twin was gated but these
+        // port-disconnect arms were originally missed.
+        use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let water: FluidType = 1;
+        let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+        spec.fluid_inputs = vec![FluidRequirement {
+            fluid_type: water,
+            volume_per_cycle: 100 as CompactFluidVolume,
+            buffer_capacity: 1000 as CompactFluidVolume,
+        }];
+
+        let mut segment = empty_segment();
+        let mut m = segment.begin_mutation();
+        let f = m.add_factory(spec);
+        let n = m.add_fluid_node();
+        let commit = m.commit_default().unwrap();
+        let factory = commit.factory(f).unwrap();
+        let junction = commit.fluid_node(n).unwrap();
+        let mut m = segment.begin_mutation();
+        m.connect_fluid_input(factory, 0, BuilderFluidNodeRef::Existing(junction));
+        m.commit_default().expect("connect succeeds");
+        // Saturate the network id space; the disconnect's split-mint has no room.
+        fill_fluid_networks_to_cap(&mut segment);
+        let nets = segment.entity_counts().fluid_network;
+
+        let mut m = segment.begin_mutation();
+        m.disconnect_fluid_input(factory, 0);
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+        // The disconnect did not apply — network count unchanged.
+        assert_eq!(segment.entity_counts().fluid_network, nets);
+    }
+
+    #[test]
+    fn entity_cap_failed_node_add_cascades_to_dependent_tank() {
+        // #211 review C4: `AddFluidNode` is fallible (node / network cap). A
+        // same-batch `AddTank` referencing the failed pending node must cascade
+        // as `DependencyFailed` (`FluidNodeDependencyFailed`), NOT silently drop
+        // — a silent drop would leave no `operation_failures` entry AND trip the
+        // `tank_adds` tripwire `debug_assert!`.
+        let mut segment = empty_segment();
+        fill_fluid_networks_to_cap(&mut segment);
+
+        let mut m = segment.begin_mutation();
+        let node = m.add_fluid_node();
+        let tank = m.add_tank(node, 1_000);
+        let cf = m.commit_default().unwrap_err();
+
+        // The node add fails Direct with the cap error.
+        assert!(
+            cf.failures.iter().any(|(_, fail)| {
+                matches!(fail.kind, FailureKind::Direct)
+                    && matches!(
+                        fail.error,
+                        MutationError::EntityCapExceeded {
+                            kind: EntityKind::FluidNetwork
+                        }
+                    )
+            }),
+            "node add should fail Direct with EntityCapExceeded",
+        );
+        // The tank cascades as DependencyFailed naming the failed node.
+        assert!(
+            cf.failures.iter().any(|(_, fail)| {
+                matches!(fail.kind, FailureKind::DependencyFailed)
+                    && matches!(fail.error, MutationError::FluidNodeDependencyFailed { .. })
+            }),
+            "tank should cascade as FluidNodeDependencyFailed, not silently drop",
+        );
+        // The tank was not minted.
+        assert!(cf.partial_result.fluid_tank(tank).is_none());
     }
 }

@@ -122,6 +122,31 @@ pub enum EntityKind {
     FluidNetwork,
 }
 
+impl EntityKind {
+    /// Every `EntityKind` variant, in declaration order — the single source of
+    /// truth for iterating the segment-local u16 families. The attach-time
+    /// over-cap scan (`Segment::first_over_cap_container`) and its tests drive
+    /// off this instead of a hand-copied literal (#211 review D2). **A new
+    /// variant must be added here.** The exhaustive `SegmentEntityCounts::get`
+    /// match in `factory-core` is the compile-time backstop that forces the
+    /// author to the cap machinery, where this list lives.
+    pub const ALL: [EntityKind; 13] = [
+        EntityKind::Factory,
+        EntityKind::Belt,
+        EntityKind::Router,
+        EntityKind::Storage,
+        EntityKind::ConnectionBuffer,
+        EntityKind::SlotBank,
+        EntityKind::PowerBuffer,
+        EntityKind::FluidConsumerBuffer,
+        EntityKind::FluidProducerBuffer,
+        EntityKind::FluidTank,
+        EntityKind::FluidSource,
+        EntityKind::FluidNode,
+        EntityKind::FluidNetwork,
+    ];
+}
+
 // =============================================================================
 // ID Type Macros
 // =============================================================================

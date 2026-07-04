@@ -1936,7 +1936,11 @@ impl Universe {
         let commit = self
             .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .unwrap_or_else(|e| panic!("fluid-node add failed inside mutation: {:?}", e));
+            // #211: the `AddFluidNode` arm is fallible (node/network cap), so a
+            // cap failure must surface as `FluidNodeError::EntityCapExceeded`,
+            // not panic — mirrors every sibling shim (`add_tank`, `remove_node`,
+            // …). `expect_fluid_node_error` maps the top-level `EntityCapExceeded`.
+            .map_err(|e| expect_fluid_node_error(e, "add_fluid_node"))?;
         let node_id = commit
             .fluid_node(pending)
             .expect("add_fluid_node populates added_fluid_nodes");
@@ -3054,6 +3058,24 @@ mod sidecar_tests {
         let (mut universe, seg_id) = make_world_with_segment();
         fill_fluid_networks_to(&universe, seg_id, factory_types::SEGMENT_LOCAL_ID_CAP);
         let err = universe.add_fluid_network(seg_id).unwrap_err();
+        assert!(matches!(
+            err,
+            FluidNodeError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+    }
+
+    #[test]
+    fn add_fluid_node_rejects_at_cap_without_panicking() {
+        // #211 review C2: `AddFluidNode` became fallible (node / network cap), so
+        // the direct `Universe::add_fluid_node` must return the typed cap error,
+        // not the old `.unwrap_or_else(|e| panic!(..))` that fired once the arm
+        // could fail. (At network cap, `fluid_graph_add_node` reports the network
+        // family first.)
+        let (mut universe, seg_id) = make_world_with_segment();
+        fill_fluid_networks_to(&universe, seg_id, factory_types::SEGMENT_LOCAL_ID_CAP);
+        let err = universe.add_fluid_node(seg_id).unwrap_err();
         assert!(matches!(
             err,
             FluidNodeError::EntityCapExceeded {

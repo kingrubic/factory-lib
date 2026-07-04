@@ -1162,23 +1162,9 @@ impl Segment {
     /// O(#families) live-count reads.
     pub(crate) fn first_over_cap_container(&self) -> Option<EntityKind> {
         let counts = self.entity_counts();
-        [
-            EntityKind::Factory,
-            EntityKind::Belt,
-            EntityKind::Router,
-            EntityKind::Storage,
-            EntityKind::ConnectionBuffer,
-            EntityKind::SlotBank,
-            EntityKind::PowerBuffer,
-            EntityKind::FluidConsumerBuffer,
-            EntityKind::FluidProducerBuffer,
-            EntityKind::FluidTank,
-            EntityKind::FluidSource,
-            EntityKind::FluidNode,
-            EntityKind::FluidNetwork,
-        ]
-        .into_iter()
-        .find(|&kind| counts.get(kind) > counts.cap)
+        EntityKind::ALL
+            .into_iter()
+            .find(|&kind| counts.get(kind) > counts.cap)
     }
 
     /// Returns connection topology info for a router.
@@ -3873,21 +3859,7 @@ mod entity_cap_tests {
         // Empty segment: every family zero, cap reported, full headroom.
         let counts = seg.entity_counts();
         assert_eq!(counts.cap, cap);
-        for kind in [
-            EntityKind::Factory,
-            EntityKind::Belt,
-            EntityKind::Router,
-            EntityKind::Storage,
-            EntityKind::ConnectionBuffer,
-            EntityKind::SlotBank,
-            EntityKind::PowerBuffer,
-            EntityKind::FluidConsumerBuffer,
-            EntityKind::FluidProducerBuffer,
-            EntityKind::FluidTank,
-            EntityKind::FluidSource,
-            EntityKind::FluidNode,
-            EntityKind::FluidNetwork,
-        ] {
+        for kind in EntityKind::ALL {
             assert_eq!(counts.get(kind), 0, "{kind:?} should start empty");
             assert_eq!(counts.headroom(kind), cap);
         }
