@@ -998,6 +998,10 @@ impl FactoryArrays {
         } else {
             // Append new slot
             let idx = self.wake_at_tick.len();
+            debug_assert!(
+                idx < factory_types::SEGMENT_LOCAL_ID_CAP,
+                "FactoryId space exhausted: append would mint the NONE sentinel"
+            );
             let id = FactoryId::new(idx as u16);
 
             self.is_alive.resize(idx + 1);
@@ -1017,6 +1021,16 @@ impl FactoryArrays {
             self.fluid_producer_ids.push_entity(&[]);
             id
         }
+    }
+
+    /// Returns `true` if another id can be minted without exceeding the
+    /// segment-local id-space cap (`SEGMENT_LOCAL_ID_CAP`): either a tombstoned
+    /// slot is free for reuse, or the high-water length is still below the cap.
+    /// The free-list reuse branch is never gated — a container at the cap with
+    /// freed slots still reports capacity.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        !self.free_list.is_empty() || self.generations.len() < factory_types::SEGMENT_LOCAL_ID_CAP
     }
 
     // === Tombstone Methods ===

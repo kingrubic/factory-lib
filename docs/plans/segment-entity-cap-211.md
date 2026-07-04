@@ -1,13 +1,18 @@
 # Entity-cap contract (#211) — implementation plan
 
-**Status: READY FOR S1.** Design LOCKED (D1–D17); codex constrained design-review **GO**
-(6 rounds, §8); the post-#212 **re-anchor pass is DONE** (2026-07-03) — vocabulary,
-anchors, and the protocol slot below are against **HEAD `782dfd6`** (post-#212 closeout).
-Cite anchors are function names first, line numbers second; if lines drift under parallel
-work, re-anchor by the named functions. Ruling (user, 2026-07-02): the segment-local
-entity cap is a **gameplay-visible typed-error contract** — loud errors on every
-id-minting path, queryable headroom, **no avoidance machinery** (no id widening, no
-auto-spillover, no cap raise).
+**Status: S1 DONE — READY FOR S2.** Design LOCKED (D1–D17); codex constrained
+design-review **GO** (6 rounds, §8). **S1 landed** (2026-07-04) the capacity substrate:
+`SEGMENT_LOCAL_ID_CAP` + `EntityKind` in `factory-types`; per-container `has_capacity()`;
+`debug_assert!` backstops in every u16 append branch + both fluid-network allocate paths;
+`Segment::entity_counts() -> SegmentEntityCounts`. Zero behaviour change; goldens unmoved.
+**S1 correction:** the re-anchor pass had **inverted** the `SlotBankId`/`SlotId` widths —
+`SlotBankId` (the bank row) is **`u16`** (cap-subject, `EntityKind::SlotBank`), and `SlotId`
+(the per-bank slot) is the **`u32`** cap-exempt id. D11/§3/§8 corrected below; **S2 must
+guard the `AddSlotBank` arm** (it mints an unchecked `u16` bank row). Cite anchors are
+function names first, line numbers second; if lines drift under parallel work, re-anchor by
+the named functions. Ruling (user, 2026-07-02): the segment-local entity cap is a
+**gameplay-visible typed-error contract** — loud errors on every id-minting path, queryable
+headroom, **no avoidance machinery** (no id widening, no auto-spillover, no cap raise).
 
 ## 1. Problem
 
@@ -36,7 +41,8 @@ facades have no count accessors at all.
   FluidConsumerBuffer, FluidProducerBuffer, FluidTank, FluidSource, FluidNode,
   FluidNetwork`. No `Ghost` — see D11. Verified: no existing enum fits (`FailureKind` at
   `mutation.rs:4841` is Direct/DependencyFailed classification, not entity families;
-  re-verified absent at `782dfd6`).
+  re-verified absent at `782dfd6`). **S1 confirmed** all 13 variants map 1:1 onto the u16
+  minting containers, `SlotBank` included (`SlotBankId` is `u16` — see the D11 correction).
 - **D3 — enforcement point: the `commit_inner` op arms** (`world/mutation.rs:2927`). All
   batch-mutation add paths funnel there (imperative batches, closure form,
   `SegmentBuilder` → mutation specs, wire-op apply; see `compiled-mode.md` §Mutation
@@ -75,13 +81,15 @@ facades have no count accessors at all.
   on the world-ref facade — none exists today, S2 adds it; mirrors hold the same arrays,
   so no wire change).
 - **D11 — exemptions (verified, not hand-waved):** u32 id spaces are out of scope —
-  power/world ids, the u32 `SlotBankId`/`SlotId` family, and **`GhostId.sequence: u32`**
-  (`factory-drone/src/construction/mod.rs` — per-segment u32 sequence + free-list +
+  power/world ids, the u32 **`SlotId`** (the per-bank slot id), and **`GhostId.sequence:
+  u32`** (`factory-drone/src/construction/mod.rs` — per-segment u32 sequence + free-list +
   generations ⇒ practically inexhaustible; the ghost lane needs **no guard and no
   headroom accessor**). Cap-raise and avoidance machinery are out of scope by ruling.
-  *(Note: `SlotBankArrays` rows are u32-id'd (`SlotBankId`), but the slot **connection
-  buffers** they reference are u16 `ConnectionBufferId`s — those are guarded at the
-  minting arms per §3.)*
+  *(**Correction, S1 2026-07-04:** `SlotBankId` — the `SlotBankArrays` **bank row** id — is
+  **`u16`**, NOT `u32`; the re-anchor pass inverted the pair. It IS cap-subject and is
+  `EntityKind::SlotBank`. Only the per-bank `SlotId` is the `u32`, cap-exempt id. The slot
+  **connection buffers** a bank references are u16 `ConnectionBufferId`s, guarded at the
+  edge/reconnect minting arms per §3.)*
 - **D12 — fluid node mints become fallible.** `reuse_or_mint_node`'s panic is replaced by
   a typed error propagated through the (already-fallible) mutation arms that mint nodes
   (`AddFluidNode`, `ConnectFluidInput/Output` implicit-node path) and the D15 direct
@@ -129,7 +137,14 @@ facades have no count accessors at all.
   **core-internal only** (verified: no users outside `factory-core`) → **demote to
   `pub(crate)`** in S3, closing that route with zero churn; S1's sweep additionally greps
   `pub fn \w+_mut` on `Segment` and classifies every public `&mut` container accessor
-  (demote if internal-only, else addon-seam). (2) `port_state_mut` (`segment.rs:1059`) →
+  (demote if internal-only, else addon-seam). **S1 sweep result (2026-07-04):**
+  `fluid_tanks_mut`/`fluid_sources_mut` — core-internal → demote (confirmed).
+  **`fluid_node_graph_mut`** (reaches `FluidNodeGraph::add_node`, a u16 mint) — **no callers
+  found anywhere → S3 demote to `pub(crate)` or remove** (new to this list; the sweep
+  surfaced it). `port_state_mut` — addon substrate seam (external `factory-drone` users) →
+  keep + D6 backstop, narrowing is #159. `belts_mut` (→`&mut Vec<Belt>`) — **out of cap
+  scope**: the AoS `belts` Vec mints no `BeltId` (the id authority is `belt_sleep_arrays`);
+  `port_power_parts_mut` / `fluid_network_mut(id)` are not container-`add` reaches. (2) `port_state_mut` (`segment.rs:1059`) →
   `SegmentPortState`'s slot-bank surface (`port/segment_state.rs`) is the **addon
   substrate seam** (used by `factory-drone`; part of the spatial-boundary architecture)
   and CANNOT be demoted — it stays backstopped by the D6 `debug_assert!`s, and narrowing
@@ -165,7 +180,7 @@ Every id-minting `commit_inner` arm and what it mints. This table IS the S2 work
 | `ReconnectEdge` / `connect_dangling_end` (**added in review r1**) | endpoint buffers via `allocate_buffer_for_node` + router-stack fallback mints | `apply_resolved_reconnect`, `mutation.rs:7601` (`:7632` fallback) |
 | `AddRouter` (`:2109`) | `RouterId` ×1 + stack `ConnectionBufferId`s ×Σ(spec port counts) — **pre-allocated at add**, stored in `RouterArrays::preallocated_buffers` (**corrected in review r1**) | `add_router_to_segment`, `:5764` (stack alloc `:5785`) |
 | `AddPowerBuffer` (`:2116`, new in #191) | `PowerBufferId` ×1 | `power_buffer_arrays.add(capacity, charge_rate)`, `:3048`; container `power/power_buffer.rs` |
-| `AddSlotBank` (`:2219`; **was `AddStation` pre-#212**) | slot-bank row **only** — slot connection buffers are minted by edge/reconnect endpoint resolution, not here (**corrected in review r1**) | `add_slot_bank_to_segment`, `:5447`; `SlotBankArrays::add`, `port/slot_bank.rs:820` (row id is u32 `SlotBankId` — D11-exempt itself; the arm still pre-checks nothing here unless the seed mints u16 ids — S2 verifies the seed stays mint-free) |
+| `AddSlotBank` (`:2219`; **was `AddStation` pre-#212**) | `SlotBankId` (**u16 bank row** — S1 correction; cap-subject, `EntityKind::SlotBank`) ×1 — slot connection buffers are minted by edge/reconnect endpoint resolution, not here (**corrected in review r1**) | `add_slot_bank_to_segment`, `:5447`; `SlotBankArrays::add`, `port/slot_bank.rs:820`, unchecked `u16` append at `:847`. **S2 guards the arm**: pre-check `slot_banks().has_capacity()` before the add; also verify the `factory_spatial::TransportSeed` consumer seed stays mint-free |
 | `AddFluidNode` (`:2226`) | `FluidNodeId` ×1 **+ singleton `FluidNetworkId` ×1** (node⇒network coupling, **corrected in review r2**) | `add_node`, `node_graph.rs:232`; `reuse_or_mint_node` `:259` |
 | `ConnectFluidNodes` (`:2237`) | **no mints** — connect = merge (may release a network) (**corrected in review r2**) | shared macro `utils/node_graph.rs` |
 | `RemoveFluidNode` / `DisconnectFluidNodes` (**added in review r2**) | fresh `FluidNetworkId`s via component recompute: remove ≤ degree(node), disconnect ≤ 2 — conservative pre-mutation bounds; S3 confirms exact re-mint-vs-reuse | `remove_node` → `recompute_networks_for_components_returning_ids`, `node_graph.rs:301`; `disconnect_nodes`, `utils/node_graph.rs:218` |
@@ -176,8 +191,9 @@ Every id-minting `commit_inner` arm and what it mints. This table IS the S2 work
 | **Direct fluid APIs (bypass `commit_inner` — D15, added in review r2)** | per-API worst-case sets; `connect_factory_fluid_ports` = 2 nodes + 2 networks | `fluid_api.rs` family, see D15 |
 | **Detached-Segment constructors (D16, added in review r3)** | caller-supplied collections appended via `BeltSleepArrays::add`/`StorageArrays::add` loops | `Segment::with_id`/`new`, `segment.rs:658,821`; guarded by constructor `assert!` + typed attach-time check in `insert_segment_internal` |
 
-Out of the map by D11: ghost ops (u32 sequence), power/world u32 ids, `SlotBankId`/`SlotId`
-(u32 post-#212).
+Out of the map by D11: ghost ops (u32 sequence), power/world u32 ids, and the per-bank
+`SlotId` (u32). **NB `SlotBankId` (the bank row) is `u16` and in-scope** — `EntityKind::SlotBank`
+(S1 correction; the re-anchor pass had it as u32-exempt).
 **S1 closes the sweep**: `rg "::new\(\s*\w+\s+as u16" crates/factory-core/src crates/factory-drone/src`
 + audit every container in `storage-strategies.md`'s inventory + grep `pub fn \w+_mut` on
 `Segment` (D17 classification); any newly-found mint site gets a row here and an arm
@@ -185,7 +201,8 @@ guard in S2.
 
 ## 4. Session breakdown (one Opus session ≈ one commit, each ends green through the full pre-commit gate)
 
-**S1 — capacity substrate (no behavior change).**
+**S1 — capacity substrate (no behavior change). ✅ LANDED 2026-07-04** (sweep + SlotBank
+correction folded; see the status header + §8 S1 note).
 `factory-types`: `SEGMENT_LOCAL_ID_CAP` + `EntityKind` (rkyv derives). `factory-core`:
 `has_capacity()`/`live_count()` on the §3 containers (+ `FluidNodeGraph` node headroom +
 the two fluid-network allocate paths); `debug_assert!` backstops in every append branch;
@@ -256,8 +273,9 @@ the D17 contract-boundary statement); update the #210 umbrella "Decided so far";
     debug/test build).
 12. **Ghost lane is exempt by design** (u32 sequence, D11) — do not add a ghost guard or
     accessor; the construction test in S3 exercises the *core* AddFactory guard through
-    the bridge, not a ghost-side check. Same for the u32 `SlotBankId`/`SlotId` rows —
-    only their u16 slot *connection buffers* are guarded.
+    the bridge, not a ghost-side check. NB (S1 correction): `SlotBankId` (the **bank row**)
+    is **u16 and cap-guarded** (`EntityKind::SlotBank`); only the per-bank **`SlotId`** is
+    the u32 exempt id. The bank's slot *connection buffers* are separately u16-guarded.
 13. **Router buffer preallocation vs edge claims:** `AddRouter` mints Σ(spec port counts)
     stack buffers up front; edge/reconnect arms **claim** preallocated buffers first and
     allocate only on exhaustion. The edge-family pre-check must count worst-case *new*
@@ -298,12 +316,14 @@ mutation path.
 ## 8. Coordination / review
 
 - **Sequencing: RESOLVED.** #212 (generic Slot) landed and closed 2026-07-03
-  (`AddStation`→`AddSlotBank`, `drone/`→`port/`, `SegmentStationArrays`→`SlotBankArrays`
-  with u32 `SlotBankId`/`SlotId` ids, `StationSpec`→`SlotBankSpec{config, seed}`;
-  PROTOCOL 45 / SAVE 40 / SPATIAL 40). The §8 re-anchor checklist was run against
-  `782dfd6`: §3 rows renamed + line-refreshed, D2's variant is `SlotBank`, the slot-bank
-  row family moved to u32 (D11-exempt; its u16 slot buffers stay guarded), protocol slot
-  is 46. #212 was rename-only — the review verdict stands, no re-review.
+  (`AddStation`→`AddSlotBank`, `drone/`→`port/`, `SegmentStationArrays`→`SlotBankArrays`;
+  ids `StationId`→`SlotBankId` (**u16** bank row) and `StationSlotId`→`SlotId` (**u32** per
+  slot), `StationSpec`→`SlotBankSpec{config, seed}`; PROTOCOL 45 / SAVE 40 / SPATIAL 40).
+  The §8 re-anchor checklist was run against `782dfd6`: §3 rows renamed + line-refreshed,
+  D2's variant is `SlotBank`, protocol slot is 46. **The re-anchor pass mis-stated the
+  bank-row id as `u32`** (it stays `u16` — #212 was byte-identical/rename-only and did not
+  widen it); **S1 caught and corrected this** (see the status header + the S1-execution
+  note below). #212 was rename-only — the review verdict stands, no re-review.
 - **Review history:** codex constrained design-review (per `docs/claude/design-review.md`),
   gpt-5.5 high effort. **Round 1 (2026-07-03): NO-GO, 5 BLOCKING** — all verified real vs
   HEAD and folded: (1) `AddRouter` also mints per-spec-port stack buffers; (2)
@@ -334,6 +354,27 @@ mutation path.
   external users), no new fatal flaw, no remaining uncovered u16 mint/install path.
   Total: 10 BLOCKINGs found and folded across rounds 1–5; the §3 map + D13/D15/D16/D17
   are review-derived and verified against HEAD.
+- **S1 execution (2026-07-04):** the substrate landed and the §3 sweep caught a re-anchor
+  error the 6 review rounds missed — `SlotBankId` is `u16` (not `u32`, as D11/§3 stated),
+  so `AddSlotBank` mints an **unchecked u16 bank row** subject to the cap. User ruled
+  (2026-07-04) to treat it as the `u16` guarded family D2/D6/D10 already encode; D11/§3/§8
+  + the status header corrected. **As-built substrate notes for S2:**
+  - `live_count` (D5) maps to the pre-existing `TombstonedArrays::alive_count()` — no new
+    method was added; `entity_counts()` and the guard arms should call `alive_count()`.
+  - `has_capacity()` is **inherent per-container** (`!self.free_list.is_empty() ||
+    self.generations.len() < SEGMENT_LOCAL_ID_CAP`), NOT a trait default: the 4 u32
+    universe-level power arrays in `power_api.rs` share `TombstonedArrays`, so a
+    `SEGMENT_LOCAL_ID_CAP`-keyed default would mis-cap them — this is *why* D5's "no trait"
+    is right (the stated rationale differs but the conclusion holds).
+  - `FluidNodeGraph` got `has_capacity()` + `alive_node_count()`; the node mint keeps its
+    existing `.expect()` (adding a `debug_assert` there breaks the `should_panic` test —
+    D12/S3 replaces the `.expect()` with the typed error).
+  - Fluid-network headroom is arm-level (D13): `CAP - fluid_networks.len()`; `debug_assert!`
+    sits at both allocate callers (`Segment::allocate_fluid_network`, `FluidNetAlloc::allocate`),
+    NOT inside the generic `DenseMap` (u32 world/power maps share it).
+  - `Segment::entity_counts() -> SegmentEntityCounts` (in `world/segment.rs`) has a field
+    per family + `cap`, plus `get(EntityKind)` / `headroom(EntityKind)`. The client facade
+    read (`segment_entity_counts`) is still S2.
 - Effort: S1 + S2 ≈ one session each; S3 + S4 ≈ one session each (S3/S4 may merge if S3
   runs short — merging is the executor's call at the S3 gate).
 

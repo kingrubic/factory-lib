@@ -1550,6 +1550,10 @@ impl ConnectionBufferArrays {
             ConnectionBufferId(reuse_idx)
         } else {
             let idx = self.buffers.len();
+            debug_assert!(
+                idx < factory_types::SEGMENT_LOCAL_ID_CAP,
+                "ConnectionBufferId space exhausted: append would mint the NONE sentinel"
+            );
             self.buffers.push(buffer);
             self.generations.push(ConnectionBufferGeneration::ZERO);
             // Resize bitmap to accommodate new index
@@ -1559,6 +1563,16 @@ impl ConnectionBufferArrays {
             self.is_alive.set(idx);
             ConnectionBufferId(idx as u16)
         }
+    }
+
+    /// Returns `true` if another id can be minted without exceeding the
+    /// segment-local id-space cap (`SEGMENT_LOCAL_ID_CAP`): either a tombstoned
+    /// slot is free for reuse, or the high-water length is still below the cap.
+    /// The free-list reuse branch is never gated — a container at the cap with
+    /// freed slots still reports capacity.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        !self.free_list.is_empty() || self.generations.len() < factory_types::SEGMENT_LOCAL_ID_CAP
     }
 
     /// Allocates a router input (passthrough) buffer.

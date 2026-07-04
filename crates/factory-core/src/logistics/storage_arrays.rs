@@ -83,12 +83,26 @@ impl StorageArrays {
             StorageId::new(reuse_idx)
         } else {
             let idx = self.items.len();
+            debug_assert!(
+                idx < factory_types::SEGMENT_LOCAL_ID_CAP,
+                "StorageId space exhausted: append would mint the NONE sentinel"
+            );
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(StorageGeneration::ZERO);
             self.items.push(storage);
             StorageId::new(idx as u16)
         }
+    }
+
+    /// Returns `true` if another id can be minted without exceeding the
+    /// segment-local id-space cap (`SEGMENT_LOCAL_ID_CAP`): either a tombstoned
+    /// slot is free for reuse, or the high-water length is still below the cap.
+    /// The free-list reuse branch is never gated — a container at the cap with
+    /// freed slots still reports capacity.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        !self.free_list.is_empty() || self.generations.len() < factory_types::SEGMENT_LOCAL_ID_CAP
     }
 
     /// Removes a storage by ID, tombstoning the slot.

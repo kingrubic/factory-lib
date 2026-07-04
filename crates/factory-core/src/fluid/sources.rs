@@ -79,6 +79,10 @@ impl PassiveFluidSourceArrays {
             PassiveFluidSourceId::new(reuse_idx)
         } else {
             let idx = self.rate.len();
+            debug_assert!(
+                idx < factory_types::SEGMENT_LOCAL_ID_CAP,
+                "PassiveFluidSourceId space exhausted: append would mint the NONE sentinel"
+            );
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(PassiveFluidSourceGeneration::ZERO);
@@ -86,6 +90,16 @@ impl PassiveFluidSourceArrays {
             self.node.push(FluidNodeId::NONE);
             PassiveFluidSourceId::new(idx as u16)
         }
+    }
+
+    /// Returns `true` if another id can be minted without exceeding the
+    /// segment-local id-space cap (`SEGMENT_LOCAL_ID_CAP`): either a tombstoned
+    /// slot is free for reuse, or the high-water length is still below the cap.
+    /// The free-list reuse branch is never gated — a container at the cap with
+    /// freed slots still reports capacity.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        !self.free_list.is_empty() || self.generations.len() < factory_types::SEGMENT_LOCAL_ID_CAP
     }
 
     /// Removes a source by ID.
@@ -313,5 +327,49 @@ mod tests {
 
         let nodes: HashSet<FluidNodeId> = [node_a, node_b].into_iter().collect();
         assert_eq!(sources.total_rate_on_nodes(&nodes), 300);
+    }
+
+    /// #211 S1 — the `has_capacity` truth table against the real
+    /// `SEGMENT_LOCAL_ID_CAP` boundary, including the free-list-reuse-at-cap
+    /// invariant (pitfall #5: reuse must never be gated) and the guarantee that
+    /// no minted id ever equals the `NONE` sentinel. `PassiveFluidSourceArrays`
+    /// stands in for every tombstoned SoA container — the `has_capacity`
+    /// derivation is identical across all of them.
+    #[test]
+    fn has_capacity_truth_table_at_cap() {
+        let cap = factory_types::SEGMENT_LOCAL_ID_CAP;
+        let mut arr = PassiveFluidSourceArrays::new();
+
+        // Empty container: capacity available, nothing live.
+        assert!(arr.has_capacity());
+        assert_eq!(arr.alive_count(), 0);
+
+        // Fill to exactly the cap. The cap-th mint takes index cap-1 (65_534);
+        // the NONE sentinel (index 65_535) is never minted.
+        for i in 0..cap {
+            if i == cap - 1 {
+                // Room remains right up to the final legal append.
+                assert!(arr.has_capacity());
+            }
+            let id = arr.add((i % 1000 + 1) as u32);
+            assert_ne!(id, PassiveFluidSourceId::NONE);
+        }
+        assert_eq!(arr.alive_count(), cap);
+        // At the cap with an empty free list: no capacity.
+        assert!(!arr.has_capacity());
+
+        // Tombstone one slot → the free-list branch restores capacity even at
+        // the cap (reuse is never gated).
+        let freed = PassiveFluidSourceId::new(1234);
+        assert!(arr.remove(freed).is_some());
+        assert_eq!(arr.alive_count(), cap - 1);
+        assert!(arr.has_capacity());
+
+        // The next mint reuses the freed slot (not a fresh over-cap append, not
+        // the NONE sentinel), and the container is full again.
+        let reused = arr.add(1);
+        assert_eq!(reused, freed);
+        assert_eq!(arr.alive_count(), cap);
+        assert!(!arr.has_capacity());
     }
 }

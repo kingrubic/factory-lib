@@ -844,6 +844,10 @@ impl SlotBankArrays {
             local
         } else {
             let idx = self.generations.len();
+            debug_assert!(
+                idx < factory_types::SEGMENT_LOCAL_ID_CAP,
+                "SlotBankId space exhausted: append would mint the NONE sentinel"
+            );
             let local = SlotBankId::new(idx as u16);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
@@ -856,6 +860,16 @@ impl SlotBankArrays {
             self.global_ids.push(SlotBankRef { segment, local });
             local
         }
+    }
+
+    /// Returns `true` if another id can be minted without exceeding the
+    /// segment-local id-space cap (`SEGMENT_LOCAL_ID_CAP`): either a tombstoned
+    /// slot is free for reuse, or the high-water length is still below the cap.
+    /// The free-list reuse branch is never gated — a container at the cap with
+    /// freed slots still reports capacity.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        !self.free_list.is_empty() || self.generations.len() < factory_types::SEGMENT_LOCAL_ID_CAP
     }
 
     /// Tombstones a slot bank.
@@ -1689,5 +1703,32 @@ mod tests {
         assert_eq!(id0.0, 0);
         assert_eq!(id1.0, 1);
         assert_eq!(arrays.len(), 2);
+    }
+
+    /// #211 S1 — `SlotBankArrays` is a `u16`-id'd (`SlotBankId`) family, so it is
+    /// subject to the entity cap (the *bank* id is `u16`; only the per-bank
+    /// `SlotId` is the `u32`, cap-exempt id). Exercises
+    /// `has_capacity`/`alive_count` across add → remove → free-list reuse.
+    #[test]
+    fn has_capacity_and_reuse() {
+        let mut arrays = SlotBankArrays::new();
+        assert!(arrays.has_capacity());
+        assert_eq!(arrays.alive_count(), 0);
+
+        let id0 = arrays.add(test_segment_id(), simple_config(1));
+        let id1 = arrays.add(test_segment_id(), simple_config(1));
+        assert_eq!(arrays.alive_count(), 2);
+        assert!(arrays.has_capacity());
+
+        // Removing frees a slot; the container still reports capacity and the
+        // next add reuses the freed (min-first) id rather than appending.
+        assert!(arrays.remove_slot_bank(id0, None));
+        assert_eq!(arrays.alive_count(), 1);
+        assert!(arrays.has_capacity());
+
+        let reused = arrays.add(test_segment_id(), simple_config(1));
+        assert_eq!(reused, id0, "min-first free-list reuse");
+        assert_ne!(reused, id1);
+        assert_eq!(arrays.alive_count(), 2);
     }
 }

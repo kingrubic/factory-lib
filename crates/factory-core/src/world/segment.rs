@@ -23,7 +23,7 @@ use crate::utils::{CacheTracking, TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, DenseId, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId,
+    BeltId, DenseId, EntityKind, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId,
     SlotBankGeneration, SlotBankId, SlotBankRef, SlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
@@ -116,6 +116,75 @@ pub(super) struct BeltIoTopologyCacheEntry {
     pub wake_on_front_item: Option<GraphNode>,
     /// Wake target when space newly opens at back (upstream producer).
     pub wake_on_back_space: Option<GraphNode>,
+}
+
+/// Live (non-tombstoned) entity counts for one segment, one field per
+/// `EntityKind` family plus the shared `SEGMENT_LOCAL_ID_CAP`.
+///
+/// Returned by `Segment::entity_counts`. Every field is a *live* count
+/// (tombstoned slots excluded) — unlike the raw `*_count()` accessors that
+/// report the high-water length. Use `headroom` to turn a count into the
+/// remaining mint capacity for the entity-cap contract (#211).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentEntityCounts {
+    /// Live `FactoryArrays` rows.
+    pub factory: usize,
+    /// Live `BeltSleepArrays` rows.
+    pub belt: usize,
+    /// Live `RouterArrays` rows.
+    pub router: usize,
+    /// Live `StorageArrays` rows.
+    pub storage: usize,
+    /// Live `ConnectionBufferArrays` rows.
+    pub connection_buffer: usize,
+    /// Live `SlotBankArrays` rows.
+    pub slot_bank: usize,
+    /// Live `PowerBufferArrays` rows.
+    pub power_buffer: usize,
+    /// Live `FluidConsumerBufferArrays` rows.
+    pub fluid_consumer_buffer: usize,
+    /// Live `FluidProducerBufferArrays` rows.
+    pub fluid_producer_buffer: usize,
+    /// Live `FluidTankArrays` rows.
+    pub fluid_tank: usize,
+    /// Live `PassiveFluidSourceArrays` rows.
+    pub fluid_source: usize,
+    /// Live `FluidNodeGraph` nodes.
+    pub fluid_node: usize,
+    /// Live `fluid_networks` entries.
+    pub fluid_network: usize,
+    /// The shared per-family cap (`SEGMENT_LOCAL_ID_CAP`); identical for every
+    /// field above.
+    pub cap: usize,
+}
+
+impl SegmentEntityCounts {
+    /// Returns the live count for a given `EntityKind`.
+    pub fn get(&self, kind: EntityKind) -> usize {
+        match kind {
+            EntityKind::Factory => self.factory,
+            EntityKind::Belt => self.belt,
+            EntityKind::Router => self.router,
+            EntityKind::Storage => self.storage,
+            EntityKind::ConnectionBuffer => self.connection_buffer,
+            EntityKind::SlotBank => self.slot_bank,
+            EntityKind::PowerBuffer => self.power_buffer,
+            EntityKind::FluidConsumerBuffer => self.fluid_consumer_buffer,
+            EntityKind::FluidProducerBuffer => self.fluid_producer_buffer,
+            EntityKind::FluidTank => self.fluid_tank,
+            EntityKind::FluidSource => self.fluid_source,
+            EntityKind::FluidNode => self.fluid_node,
+            EntityKind::FluidNetwork => self.fluid_network,
+        }
+    }
+
+    /// Returns the remaining mint capacity for a given `EntityKind` — how many
+    /// more entities of that family this segment can hold before the
+    /// `SEGMENT_LOCAL_ID_CAP` contract (#211) rejects the next mint. Saturating,
+    /// so a (below-cap-unreachable) over-count yields `0` rather than wrapping.
+    pub fn headroom(&self, kind: EntityKind) -> usize {
+        self.cap.saturating_sub(self.get(kind))
+    }
 }
 
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
@@ -864,7 +933,10 @@ impl Segment {
         self.recompute_execution_order();
     }
 
-    /// Returns the number of factories in this segment.
+    /// Returns the factory-arena high-water length, **including tombstoned
+    /// (removed-but-not-compacted) slots**. For the live count — and the
+    /// remaining entity-cap headroom (#211) — use
+    /// `Segment::entity_counts().factory` (or `factory_arrays().alive_count()`).
     pub fn factory_count(&self) -> usize {
         self.factory_arrays.len()
     }
@@ -1017,6 +1089,34 @@ impl Segment {
         self.router_arrays.alive_count()
     }
 
+    /// Returns the live (non-tombstoned) entity counts for this segment — one
+    /// per `EntityKind` family — plus the shared per-family
+    /// `SEGMENT_LOCAL_ID_CAP`. Cold path (mutation/query only): reads each
+    /// container's live count, skipping tombstoned slots.
+    ///
+    /// Companion to the entity-cap contract (#211): `counts.headroom(kind)`
+    /// gives the remaining mint capacity for a family. The raw `*_count()`
+    /// accessors (e.g. `factory_count`) report the high-water length including
+    /// tombstones and are unsuitable for headroom.
+    pub fn entity_counts(&self) -> SegmentEntityCounts {
+        SegmentEntityCounts {
+            factory: self.factory_arrays.alive_count(),
+            belt: self.belt_sleep_arrays.alive_count(),
+            router: self.router_arrays.alive_count(),
+            storage: self.storages.alive_count(),
+            connection_buffer: self.connection_buffers.alive_count(),
+            slot_bank: self.port_state.slot_banks().alive_count(),
+            power_buffer: self.power_buffer_arrays.alive_count(),
+            fluid_consumer_buffer: self.fluid_buffers.consumers.alive_count(),
+            fluid_producer_buffer: self.fluid_buffers.producers.alive_count(),
+            fluid_tank: self.fluid_tanks.alive_count(),
+            fluid_source: self.fluid_sources.alive_count(),
+            fluid_node: self.fluid_node_graph.alive_node_count(),
+            fluid_network: self.fluid_networks.len(),
+            cap: factory_types::SEGMENT_LOCAL_ID_CAP,
+        }
+    }
+
     /// Returns connection topology info for a router.
     ///
     /// Returns `None` if the router ID is invalid.
@@ -1121,6 +1221,10 @@ impl Segment {
     /// Bumps `fluid_network_generations[idx]` on slot reuse and pushes a
     /// fresh `0` on new-slot allocation.
     pub(crate) fn allocate_fluid_network(&mut self, network: FluidNetwork) -> FluidNetworkId {
+        debug_assert!(
+            self.fluid_networks.len() < factory_types::SEGMENT_LOCAL_ID_CAP,
+            "FluidNetworkId space exhausted: allocate would mint the NONE sentinel"
+        );
         let id = self.fluid_networks.allocate(network);
         bump_generation_on_allocate(&mut self.fluid_network_generations, id);
         debug_assert_eq!(
@@ -3629,5 +3733,101 @@ mod dangling_wake_tests {
             0,
             "item should stall at front on disconnected belt"
         );
+    }
+}
+
+#[cfg(test)]
+mod entity_cap_tests {
+    use super::*;
+    use crate::fluid::FluidNetAlloc;
+    use crate::logistics::Storage;
+    use factory_types::{FluidNodeId, SlotLimitConfigId};
+
+    fn empty_segment() -> Segment {
+        Segment::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            ConnectionBufferArrays::new(),
+            vec![],
+        )
+    }
+
+    /// #211 S1 — `entity_counts` aggregates the per-container live counts, and
+    /// `SegmentEntityCounts::{get, headroom}` mirror the fields against the
+    /// shared `SEGMENT_LOCAL_ID_CAP`. Populates a diverse subset directly (a
+    /// pure count read), asserting untouched families stay zero so a mis-wired
+    /// field is caught, and covering the two non-`TombstonedArrays` sources
+    /// (`fluid_node` via the graph, `fluid_network` via the `DenseMap`).
+    #[test]
+    fn entity_counts_report_live_families_and_headroom() {
+        let cap = factory_types::SEGMENT_LOCAL_ID_CAP;
+        let mut seg = empty_segment();
+        let seg_id = seg.id();
+
+        // Empty segment: every family zero, cap reported, full headroom.
+        let counts = seg.entity_counts();
+        assert_eq!(counts.cap, cap);
+        for kind in [
+            EntityKind::Factory,
+            EntityKind::Belt,
+            EntityKind::Router,
+            EntityKind::Storage,
+            EntityKind::ConnectionBuffer,
+            EntityKind::SlotBank,
+            EntityKind::PowerBuffer,
+            EntityKind::FluidConsumerBuffer,
+            EntityKind::FluidProducerBuffer,
+            EntityKind::FluidTank,
+            EntityKind::FluidSource,
+            EntityKind::FluidNode,
+            EntityKind::FluidNetwork,
+        ] {
+            assert_eq!(counts.get(kind), 0, "{kind:?} should start empty");
+            assert_eq!(counts.headroom(kind), cap);
+        }
+
+        // Populate a diverse subset directly (crate-internal field access; a
+        // pure count read involves no cross-container sim invariants).
+        seg.fluid_sources.add(100);
+        seg.fluid_sources.add(200);
+        seg.fluid_tanks.add(1000, FluidNodeId::NONE);
+        seg.storages.add(Storage::new(5, SlotLimitConfigId(0)));
+        seg.power_buffer_arrays.add(1000, 10);
+        seg.connection_buffers.allocate_input_stack();
+        seg.port_state
+            .slot_banks_mut()
+            .add(seg_id, SlotBankConfig::default());
+
+        // A fluid-node add also mints its singleton network (node⇒network
+        // coupling) — this is the only path that populates both non-SoA counts.
+        let mut alloc = FluidNetAlloc::new(
+            &mut seg.fluid_networks,
+            &mut seg.fluid_network_generations,
+            seg_id,
+        );
+        seg.fluid_node_graph.add_node(&mut alloc);
+
+        let counts = seg.entity_counts();
+        assert_eq!(counts.fluid_source, 2);
+        assert_eq!(counts.fluid_tank, 1);
+        assert_eq!(counts.storage, 1);
+        assert_eq!(counts.power_buffer, 1);
+        assert_eq!(counts.connection_buffer, 1);
+        assert_eq!(counts.slot_bank, 1);
+        assert_eq!(counts.fluid_node, 1);
+        assert_eq!(counts.fluid_network, 1);
+        // Untouched families stay zero — a mis-wired field would trip here.
+        assert_eq!(counts.factory, 0);
+        assert_eq!(counts.belt, 0);
+        assert_eq!(counts.router, 0);
+        assert_eq!(counts.fluid_consumer_buffer, 0);
+        assert_eq!(counts.fluid_producer_buffer, 0);
+
+        // get() mirrors the fields; headroom() is cap - live.
+        assert_eq!(counts.get(EntityKind::FluidSource), 2);
+        assert_eq!(counts.headroom(EntityKind::FluidSource), cap - 2);
+        assert_eq!(counts.headroom(EntityKind::SlotBank), cap - 1);
     }
 }

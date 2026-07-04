@@ -53,6 +53,76 @@ pub trait DenseId: Copy {
 }
 
 // =============================================================================
+// Segment-local entity capacity (#211)
+// =============================================================================
+
+/// Number of **usable** segment-local slots per entity type per segment.
+///
+/// Segment-local id spaces are `u16` with `u16::MAX` reserved as the `NONE`
+/// sentinel across every `define_simple_id!`-generated type (see [`DenseId`]).
+/// That leaves indices `0..=65_534` — 65,535 concurrent entities of a given
+/// family in one segment — before the next append would mint the sentinel and
+/// then wrap. The entity-cap contract (#211) treats reaching this bound as a
+/// loud, typed error on every id-minting path rather than silent corruption.
+///
+/// Out of scope: `u32` id spaces (power/world ids, `SlotId`, drone-ghost
+/// sequences) whose exhaustion is not practically reachable.
+pub const SEGMENT_LOCAL_ID_CAP: usize = u16::MAX as usize;
+
+/// Segment-local entity families that mint a `u16` id and are therefore subject
+/// to the [`SEGMENT_LOCAL_ID_CAP`] contract (#211).
+///
+/// One variant per `u16`-id'd minting container in `factory-core`. Shared by the
+/// core capacity-exceeded error and its wire twin (a single leaf enum avoids a
+/// parallel wire type). Names use the post-#212 substrate vocabulary
+/// (`SlotBank`/`Slot`), not the drone-consumer *station* vocabulary.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
+pub enum EntityKind {
+    /// `FactoryArrays` (`FactoryId`).
+    Factory,
+    /// `BeltSleepArrays` (`BeltId`).
+    Belt,
+    /// `RouterArrays` (`RouterId`).
+    Router,
+    /// `StorageArrays` (`StorageId`).
+    Storage,
+    /// `ConnectionBufferArrays` (`ConnectionBufferId`).
+    ConnectionBuffer,
+    /// `SlotBankArrays` (`SlotBankId` — a `u16` bank row; its per-bank `SlotId`s
+    /// are `u32` and out of scope).
+    SlotBank,
+    /// `PowerBufferArrays` (`PowerBufferId`).
+    PowerBuffer,
+    /// `FluidConsumerBufferArrays` (`FluidConsumerId`).
+    FluidConsumerBuffer,
+    /// `FluidProducerBufferArrays` (`FluidProducerId`).
+    FluidProducerBuffer,
+    /// `FluidTankArrays` (`FluidTankId`).
+    FluidTank,
+    /// `PassiveFluidSourceArrays` (`PassiveFluidSourceId`).
+    FluidSource,
+    /// `FluidNodeGraph` nodes (`FluidNodeId`).
+    FluidNode,
+    /// `Segment::fluid_networks` (`FluidNetworkId`).
+    FluidNetwork,
+}
+
+// =============================================================================
 // ID Type Macros
 // =============================================================================
 

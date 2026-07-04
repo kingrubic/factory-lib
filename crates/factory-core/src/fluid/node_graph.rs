@@ -59,6 +59,10 @@ impl NetworkIdAllocator<FluidNetworkId> for FluidNetAlloc<'_> {
     fn allocate(&mut self) -> FluidNetworkId {
         let mut network = FluidNetwork::new();
         network.set_segment_id(self.segment_id);
+        debug_assert!(
+            self.networks.len() < factory_types::SEGMENT_LOCAL_ID_CAP,
+            "FluidNetworkId space exhausted: allocate would mint the NONE sentinel"
+        );
         let id = self.networks.allocate(network);
         crate::world::segment::bump_generation_on_allocate(self.generations, id);
         debug_assert_eq!(
@@ -274,6 +278,29 @@ impl FluidNodeGraph {
             self.node_generations.push(FluidNodeGeneration::ZERO);
             id
         }
+    }
+
+    /// Returns `true` if another fluid node can be minted without exceeding the
+    /// segment-local id-space cap (`SEGMENT_LOCAL_ID_CAP`): either a freed node
+    /// slot is available for reuse, or the high-water `next_node_id` is still
+    /// below the cap. The free-list reuse branch is never gated.
+    ///
+    /// Note: the append branch of the node mint carries its own loud
+    /// `.expect()` on `u16::try_from`; #211 S3 (D12) replaces that with a typed
+    /// error so this predicate drives a fallible mint.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        !self.node_free_list.is_empty() || self.next_node_id < factory_types::SEGMENT_LOCAL_ID_CAP
+    }
+
+    /// Returns the number of live (non-freed) fluid nodes.
+    ///
+    /// Companion to the `alive_count()` accessors on the tombstoned SoA
+    /// containers; here the backing `BTreeMap` tracks live nodes exactly
+    /// (freed slots are removed, not tombstoned in place).
+    #[inline]
+    pub fn alive_node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     /// Current generation stamp for a node-ID slot, or `None` if the slot was
