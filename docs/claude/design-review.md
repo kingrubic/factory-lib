@@ -1,8 +1,8 @@
 # Design-doc review (constrained-mandate adversarial review)
 
-For running an external adversarial reviewer (**Codex only**) over a **design document** — a `docs/plans/*` plan or an architecture proposal — **before** implementation. This is the design-lane companion to [`review-checklists.md`](review-checklists.md) + the `/factory-lib-review` skill, which review *code* (a diff). **Do not** use the commit-review skill for a design doc, and do not use this mandate for a code diff.
+For running two independent adversarial reviewers — an **external** OpenAI Codex pass and an **internal** Claude constrained pass — over a **design document** — a `docs/plans/*` plan or an architecture proposal — **before** implementation. Both run the *same* narrow mandate (below); running them independently buys a corroboration axis (two reviewers agreeing on a flaw is a strong signal) without either being licensed to fan out into completeness. This is the design-lane companion to [`review-checklists.md`](review-checklists.md) + the `/factory-lib-review` skill, which review *code* (a diff). **Do not** use the commit-review skill for a design doc, and do not use this mandate for a code diff.
 
-> **Gemini is deliberately excluded from design review** — it's too weak on design and just distracts (manufactures noise). Codex only here. Gemini stays in the *commit/diff* lane (the `/factory-lib-review` skill), where line-by-line breadth earns its keep.
+> **Codex is the sole *external* reviewer here.** Gemini is deliberately excluded from design review — it's too weak on design and just distracts (manufactures noise); it stays in the *commit/diff* lane (the `/factory-lib-review` skill), where line-by-line breadth earns its keep. The Claude constrained pass is *internal* and independent — and it is a **single** reviewer under the narrow mandate, **not** the `/factory-lib-review` domain fan-out (that eight-agent coverage sweep is the wrong instinct for a design; see [The Claude constrained pass](#the-claude-constrained-pass)).
 
 ## When to run it & who initiates
 
@@ -10,7 +10,7 @@ For running an external adversarial reviewer (**Codex only**) over a **design do
 
 **Initiation — middle path, not auto-launch and not wait-to-be-asked.** The agent grounds the implementation design, **presents it to the user to lock**, and **flags** that it warrants a review. It **checks back before launching** — the review is expensive (multi-round Codex) and the GO gate is the user's. On approval it runs the constrained review, returns findings triaged, and **the user decides GO** — reviewers inform, never gate.
 
-**Sequence:** design → user locks it → constrained design review (validates the *locked* design) → user decides GO → implement. The "decided framing" lever below depends on the design being user-blessed *before* the review.
+**Sequence:** design → user locks it → constrained design review (Codex + the independent Claude pass, both validating the *locked* design under the narrow mandate) → user decides GO → implement. The "decided framing" lever below depends on the design being user-blessed *before* the review.
 
 ## Why a different (narrower) mandate
 
@@ -30,7 +30,7 @@ Triage extends the standing *"verify a must-fix vs source before acting"* rule w
 
 ## Reusable prompt template
 
-Fill the `<…>` slots, save to `.tmp/design-review-prompt.txt`, and pipe to the reviewer (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec -m gpt-5.5 -c model_reasoning_effort="high" --sandbox read-only -`, with `dangerouslyDisableSandbox: true`). The `-m gpt-5.5` is the account's codex model — without an explicit `-m`, `codex exec` errors on this account (the default model 400s); use whatever model id the account accepts.
+Fill the `<…>` slots once — this filled template is the **shared mandate** handed to *both* reviewers (the Codex pass and the Claude pass). For Codex, save it to `.tmp/design-review-prompt.txt` and pipe to the CLI (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec -m gpt-5.5 -c model_reasoning_effort="high" --sandbox read-only -`, with `dangerouslyDisableSandbox: true`). The `-m gpt-5.5` is the account's codex model — without an explicit `-m`, `codex exec` errors on this account (the default model 400s); use whatever model id the account accepts.
 
 ```
 You are an adversarial reviewer of a DESIGN DOCUMENT (not code) for factory-lib, BEFORE
@@ -60,6 +60,24 @@ Default to GO unless there is a BLOCKING finding. For each BLOCKING, cite the ex
 section and why it is fatal-now rather than deferrable.
 ```
 
+## The Claude constrained pass
+
+In parallel with Codex, launch **one** Claude subagent (via the Agent tool) as an independent internal reviewer. Hand it the *same filled template* — same mandate, same deferral list, same tagged output format (`BLOCKING` / `SHOULD` / `NIT` / `FUTURE`). Launch it in the background first, then run the Codex session in the foreground (same ordering as `/factory-lib-review` Step 2b).
+
+Two things make it worth running alongside Codex rather than redundant with it:
+- **Architecture knowledge Codex lacks.** Tell the agent to read `<DESIGN_DOC_PATH>` plus `docs/claude/architecture.md` and the reference docs relevant to the touched subsystem. Its high-value zone is *fit against the real system* and *determinism holes* — judgements that need the surrounding architecture, not just the doc's own text.
+- **Independence from authorship.** The orchestrator (main thread) grounded and blessed this design, so it carries confirmation bias. A fresh subagent with no stake in the design is the genuinely adversarial internal read the orchestrator can't give.
+
+**It is one reviewer, not eight.** Do **not** replicate the `/factory-lib-review` domain fan-out here. That sweep optimizes *coverage*, which is exactly the thoroughness instinct this mandate exists to suppress — eight domain agents pointed at a design each feel obliged to surface an in-lane "you could also handle X," ratcheting complexity in. The domain checklists are code-level (borrow splitting, SoA layout, tombstones) and have nothing to bind to in a design doc. One constrained reviewer under the narrow mandate is the whole of it.
+
+> **Opt-in — the minimality critic.** If Codex keeps ratcheting despite the levers, add a *second* Claude subagent with the **inverted** job: find where the design is *over*-built for its stated phase, and where a Codex "you could also handle X" is wrong *because* the thing is a sanctioned deferral. A scope *defender*, not another attacker — the only fan-out aligned with this doc's thesis. Skip it by default; reach for it only when the ratchet actually shows up.
+
+## Codex adversarial rounds
+
 Rounds 2+: challenge each finding, demand specifics, drop undefendable ones — but **the orchestrator decides GO**, and out-of-scope-but-valid findings are filed, not folded. A real round-1 BLOCKING makes round 2 mandatory.
 
 **Round-2 mechanics — prefer a fresh pass over resume.** The cleanest round 2 is a *new* `codex exec` invocation (same command as round 1) with a **self-contained** prompt: restate the round-1 finding + the fix you applied, then ask "(1) is the BLOCKING now closed? (2) did the fix introduce a new fatal flaw?", carrying the same constrained mandate + deferral list. A fresh adversarial read is more rigorous than having Codex rubber-stamp its own prior reasoning, and it sidesteps a `codex exec resume` quirk: `resume --last` rejects `--sandbox` / `-c` placed *after* `--last` (`Usage: codex exec resume --last [SESSION_ID] [PROMPT]`) — if you do resume, global flags must come **before** `resume`.
+
+## Merge, corroborate, decide
+
+Combine both reviewers' surviving findings, deduped. When Codex and the Claude pass **independently flag the same issue, mark it corroborated** — a strong signal (same rule as `/factory-lib-review` Step 3). A single-source finding stays, but note which reviewer raised it. Then the orchestrator triages under the standing rule — `BLOCKING` → address; `SHOULD` → judgment; `NIT`/`FUTURE` → file (never fold) — and **the user decides GO**. Two reviewers inform; neither gates.
