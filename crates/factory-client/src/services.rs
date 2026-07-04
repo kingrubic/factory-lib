@@ -31,6 +31,7 @@ use crate::pending_constructions::PendingConstructions;
 use crate::pending_removals::PendingRemovals;
 use crate::power_buffer_cache::PowerBufferCacheEntry;
 use crate::router_cache::RouterCacheEntry;
+use crate::spatial_render::SpatialRenderState;
 use crate::station_cache::StationCacheEntry;
 use crate::storage_cache::StorageCacheEntry;
 
@@ -126,6 +127,13 @@ pub struct ClientServices {
     /// determinism). Lives in `ClientServices` (not the sim slot) so the
     /// concurrent wrapper's `RwLock<ClientServices>` already covers it.
     dimensional: DimensionalPoolMirror,
+    /// The **render half** of the spatial client-addon: a services-resident
+    /// copy of the sim-half flight registry, republished wholesale on change
+    /// during Phase 2. Read via [`RenderView`](crate::RenderView) so a
+    /// renderer iterates drone flights under the concurrent wrapper's
+    /// services-read guard — never the sim lock (the coupling the three-phase
+    /// split exists to prevent). See [`crate::spatial_render`].
+    spatial_render: SpatialRenderState,
 }
 
 /// The render-overlay value-prediction queue ([`OverlayService`]) plus the
@@ -206,6 +214,26 @@ impl ClientServices {
         payload: &[u8],
     ) -> Result<(), DimensionalWireError> {
         self.dimensional.apply_advisory(payload)
+    }
+
+    // === Spatial render projection ===
+
+    /// The render half of the spatial client-addon (drone flights). Read via
+    /// [`RenderView::active_flights`](crate::RenderView::active_flights).
+    pub fn spatial_render(&self) -> &SpatialRenderState {
+        &self.spatial_render
+    }
+
+    /// Generation-gated Phase-2 publish of the flight render projection from
+    /// the sim-half [`SpatialSim`](factory_drone::SpatialSim). No-op unless
+    /// the sim half's `flights_render_generation` moved since the last
+    /// publish, so idle ticks copy nothing. Called both at the
+    /// `post_tick_sync` tail (primary) and as the post-sync late-publish
+    /// (which catches sim-half mutations the post-sync phase makes — the S2
+    /// born-config ghost teardown); the gate makes the second call free when
+    /// the registry is unchanged. Both callers hold the services-write window.
+    pub fn publish_spatial_render(&mut self, spatial: &factory_drone::SpatialSim) {
+        self.spatial_render.publish_from(spatial);
     }
 
     /// Disjoint split: `(&mut OverlayRegistries, OverlayCacheView)` for

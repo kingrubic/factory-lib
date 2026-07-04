@@ -17,8 +17,13 @@ use std::thread;
 use std::time::Duration;
 
 use factory_client::concurrent::ConcurrentNetworkedClient;
-use factory_client::factory_types::WorldId;
+use factory_client::factory_spatial::GlobalPosition;
+use factory_client::factory_types::{
+    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
+    SlotBankId, SlotBankRef, SlotId, TransportMode, WorldId,
+};
 use factory_client::{ClientInput, ClientOutput, NetworkedClient};
+use factory_drone::{FlightDirection, FlightInfo};
 use factory_protocol::ScheduledMutationHandle;
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
@@ -377,6 +382,81 @@ fn process_receive_tick_can_run_concurrently_with_render_reads() {
     assert!(
         read_count > 0,
         "render thread never observed a free services-read window"
+    );
+}
+
+/// A far-future flight so no per-tick cleanup sweep removes it mid-test.
+fn far_future_flight() -> FlightInfo {
+    FlightInfo {
+        flight_id: FlightId(0),
+        request_id: RequestId::new(0, 0, 0),
+        network_id: DroneNetworkId(0),
+        src: SlotBankRef::new(SegmentId::new(0, 0), SlotBankId::new(0)),
+        dst: SlotBankRef::new(SegmentId::new(1, 0), SlotBankId::new(0)),
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
+        item_type: 0,
+        quantity: 1,
+        src_slot: SlotId(0),
+        dst_slot: SlotId(0),
+        src_pos: GlobalPosition::at_origin(0, 0),
+        dst_pos: GlobalPosition::at_origin(100, 0),
+        energy_cost: 0,
+        dispatch_tick: 1000,
+        dst_arrival_tick: 1010,
+        return_tick: 1020,
+        power_source: PowerBufferId::NONE,
+        power_source_generation: PowerBufferGeneration::ZERO,
+    }
+}
+
+#[test]
+fn render_thread_iterates_flights_while_sim_ticks() {
+    // A render thread iterating the flight projection via services-read must
+    // run concurrently with sim ticks — it never takes the sim lock (the
+    // coupling the three-phase split exists to prevent).
+    let mut client = build_running_client();
+    client
+        .spatial_mut()
+        .upsert_active_flight(far_future_flight());
+    let wrapped = Arc::new(ConcurrentNetworkedClient::from_inner(client));
+    // Publish the projection into the services half.
+    let _ = wrapped.process(ClientInput::ReceiveTick {
+        tick: 1,
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from(Vec::new()),
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let render_clone = Arc::clone(&wrapped);
+    let render = thread::spawn(move || {
+        let mut saw_flight = 0u32;
+        while !stop_clone.load(Ordering::Relaxed) {
+            let guard = render_clone.render_view();
+            let view = guard.view();
+            saw_flight += view.active_flights().count() as u32;
+        }
+        saw_flight
+    });
+
+    // The far-future flight persists across every tick, so a render read that
+    // races the sim phase still observes it.
+    for tick in 2..=30 {
+        let _ = wrapped.process(ClientInput::ReceiveTick {
+            tick,
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
+            world_checksums: Arc::from(Vec::new()),
+        });
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let saw = render.join().unwrap();
+    assert!(
+        saw > 0,
+        "render thread never observed the projected flight via services-read",
     );
 }
 

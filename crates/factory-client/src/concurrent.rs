@@ -258,6 +258,14 @@ impl ConcurrentNetworkedClient {
                         spatial,
                     ));
                 }
+                // Late-publish the spatial render half — INSIDE the outer
+                // services-write guard (held since the sim phase), so no
+                // render thread can observe the post-sync ghost teardown's
+                // real-entity-in-cache + ghost-still-projected double-draw
+                // through a reader window. Generation-gated (free unless the
+                // post-sync phase mutated an addon registry). Mirrors the
+                // bare `NetworkedClient::handle_tick` late-publish.
+                services.publish_spatial_render(spatial);
                 outputs
             }
             ClientInput::ReceiveAddonTick { tag, payload } => {
@@ -746,6 +754,12 @@ impl<'a> SimGuard<'a> {
     /// Returns the held paired spatial/drone driver (read-only).
     /// `SimSlot` field
     /// accessor parallel to [`Self::universe`].
+    ///
+    /// **This holds the sim mutex** — a renderer reading flights here blocks
+    /// `tick_sim`. To draw drone flights without the sim lock, use
+    /// [`ConcurrentNetworkedClient::render_view`] (the services-read
+    /// projection) instead; this accessor is for non-render uses (setup-time
+    /// state changes, tests, tooling).
     pub fn spatial(&self) -> &SpatialSim {
         &self.inner.spatial
     }

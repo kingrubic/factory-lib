@@ -450,6 +450,11 @@ impl ListenHost {
     /// Delegates to the owned
     /// `NetworkedClient` (the shared single-process universe is
     /// server-authoritative — `SpatialSim::new()` runs the scheduler).
+    ///
+    /// **Renderers should prefer [`Self::render_view`].** Drawing drone
+    /// flights through the render projection reads the services caches only;
+    /// this raw accessor is the escape hatch for non-render uses (tests,
+    /// tooling, mutation-side passthroughs).
     pub fn spatial(&self) -> &factory_drone::SpatialSim {
         self.client.spatial()
     }

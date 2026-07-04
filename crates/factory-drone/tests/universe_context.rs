@@ -108,7 +108,16 @@ fn universe_context_round_trip() {
     let mut client = Universe::new_client();
     let mut s_client = SpatialSim::new_client_mirror();
     client.apply_universe_context(rt);
+    // The universe-context REPLACE is one of the two resync sites that must
+    // bump the render-only flight publish cursor so a late-joining client's
+    // render projection rebuilds from the rehydrated registry (D3).
+    let render_gen_before = s_client.flights_render_generation();
     s_client.apply_spatial_universe_context(spatial_rt);
+    assert_ne!(
+        s_client.flights_render_generation(),
+        render_gen_before,
+        "universe-context REPLACE must bump the flight render generation",
+    );
 
     assert_eq!(client.current_tick(), server.current_tick());
     assert_eq!(

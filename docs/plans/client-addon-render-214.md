@@ -1,11 +1,57 @@
 # Client-addon render projections (#214) — implementation plan
 
-**Status: Design LOCKED (user, 2026-07-04) — READY FOR S1.** Codex constrained
-design-review GO (4 rounds) + internal Claude constrained pass GO (§8). **Kickoff
-contract:** run each session as *"Execute S\<n\> of
-docs/plans/client-addon-render-214.md"* (one session ≈ one commit, §4); at each
-session's close the executor updates this header (`S<n> landed @ <commit>`) and
-re-anchors §3 by function name if the tree moved under parallel work.
+**Status: S1 LANDED (2026-07-04). S2/S3 PENDING.** Design LOCKED (user,
+2026-07-04); codex constrained design-review GO (4 rounds) + internal Claude
+constrained pass GO (§8). **Kickoff contract:** run each session as *"Execute
+S\<n\> of docs/plans/client-addon-render-214.md"* (one session ≈ one commit,
+§4); at each session's close the executor updates this header (`S<n> landed`)
+and re-anchors §3 by function name if the tree moved under parallel work.
+
+## S1 landed (2026-07-04)
+
+The seam + logistics flights, end-to-end, byte-identical, on baseline PROTOCOL
+46 / SAVE 40 / SPATIAL 40 (all unchanged, D9 held). Delivered:
+- **factory-drone (`sim.rs`):** `SpatialSim.flights_render_generation: u64`
+  (render-only, plain-omitted from `spatial_snapshot` per pitfall 2) +
+  `bump_flights_render_generation()` at **all six** `active_flights` mutation
+  sites (upsert / status-flip / remove / margin-sweep / universe-context
+  REPLACE / world-bundle REPLACE), each conditional on an actual change; +
+  the `flights_render_generation()` accessor.
+- **factory-client (`spatial_render.rs`, new):** `SpatialRenderState` (the
+  render half) + generation-gated `publish_from` + `flight_position_at`
+  (`Option<GlobalPosition>` f64 lerp, rounded to the integer world grid, incl.
+  the `ConvertedReturning` turn-around). `ClientServices::spatial_render` field
+  + `publish_spatial_render`; primary publish at the `post_tick_sync` tail +
+  the generation-gated **late-publish** wired into bare `handle_tick` and the
+  concurrent `ReceiveTick` arm (inside the held services-write guard, r2);
+  `RenderView::{active_flights, active_flight}`. Rustdoc steering on the three
+  `spatial()` escape hatches (client / `SimGuard` / host).
+- **Decision — entry type is verbatim `Vec<ActiveFlight>`, no `FlightRenderEntry`
+  wrapper.** The §4 S1 sketch line still named `FlightRenderEntry`; that label
+  predates the **r3 fold** (D4), which replaced the derived-field wrapper with a
+  verbatim `ActiveFlight` clone to keep publish infallible and copy-fidelity.
+  D4 (locked) is authoritative; building the wrapper would reintroduce the r3
+  BLOCKING. No user divergence — this follows the locked design over stale prose.
+- **D4 VERIFY discharged:** `turn_tick = new_return_tick − (dst_arrival_tick −
+  dispatch_tick)` confirmed against `FlightArrays::cleanup_for_removed_station`
+  (flight.rs:571/586: `new_return_tick = convert_tick + travel_ticks`) +
+  leg-symmetry (network.rs:859–868). The unit test uses a non-midpoint convert
+  so the correct formula and the *wrong* construction-retrace formula diverge
+  — it fails on the wrong one.
+- **Tests:** 13 unit (`spatial_render.rs`: interpolation boundaries / mid-leg /
+  sub-tick / turn-around VERIFY / continuity / None-states; publish gating —
+  dispatch, status flips, cleanup, generation-gated idle no-op, synthetic
+  late-publish; lookup); 5 drone sweep-discipline (`flight_render_generation.rs`:
+  each registry method bumps-on-change / no-bump-on-noop + the world-bundle
+  REPLACE bump) + the universe-context REPLACE bump folded into
+  `universe_context_round_trip`; 3 client integration (`tests/spatial_render.rs`:
+  publish-on-tick + read-via-`RenderView`, idle stability, status-flip
+  republish) + a concurrent smoke (`concurrent_process.rs`: render thread
+  iterates `active_flights()` via services-read while the sim thread ticks).
+- **Gate:** `fmt`; `clippy --all-targets --all-features -D warnings`; full
+  `nextest --features sanity-check` (2684 pass); doctests; **parity binary 25/25
+  byte-identical** (no re-records — render state is out of the oracle); full
+  `cargo doc --all-features`.
 **Re-anchored post-#211 (2026-07-04) against HEAD `161be6b`**: #211 S1–S4 + the `7fc2266` post-landing fix touched factory-core /
 factory-protocol / factory-types only — zero commits touched `factory-client/src`,
 `factory-drone/src`, or `factory-host/src`, so every code anchor below is verified
@@ -269,10 +315,13 @@ is answered by this design — the mirror is sane, its render-read story is the 
 
 ## 4. Session breakdown (one Opus session ≈ one commit, each green through the full pre-commit gate)
 
-**S1 — the seam + logistics flights end-to-end.**
-`factory-client`: `spatial_render.rs` (`SpatialRenderState`, `FlightRenderEntry`,
-`position_at` + lerp internals), `ClientServices::spatial_render` field, publish step at
-the `post_tick_sync` tail, `RenderView::{active_flights, active_flight}`.
+**S1 — the seam + logistics flights end-to-end. ✅ LANDED 2026-07-04 (see the
+"S1 landed" block at the top for the as-built delta + decisions).**
+`factory-client`: `spatial_render.rs` (`SpatialRenderState` — entry type is
+verbatim `Vec<ActiveFlight>`, **not** the `FlightRenderEntry` this sketch named
+pre-r3; `flight_position_at` + lerp internals), `ClientServices::spatial_render`
+field, publish step at the `post_tick_sync` tail,
+`RenderView::{active_flights, active_flight}`.
 `factory-drone`: `flights_render_generation` + bumps at the six D3 sites (verify the
 sweep with `grep -n "active_flights" sim.rs` — every mutation site bumps or is
 read-only). The **late-publish hook** (D3, review r1): the generic generation-check +

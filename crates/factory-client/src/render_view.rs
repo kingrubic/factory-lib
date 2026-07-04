@@ -12,9 +12,10 @@ use std::borrow::Cow;
 
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
-use factory_drone::StationInfo;
+use factory_drone::{ActiveFlight, StationInfo};
 use factory_types::{
-    FactoryId, FluidTankRef, PowerBufferId, RouterId, SegmentId, SlotBankId, StorageId, WorldId,
+    DroneNetworkId, FactoryId, FlightId, FluidTankRef, PowerBufferId, RouterId, SegmentId,
+    SlotBankId, StorageId, WorldId,
 };
 
 use crate::belt_cache::LocalBeltCache;
@@ -103,6 +104,33 @@ impl<'a> RenderView<'a> {
         segment: SegmentId,
     ) -> Option<&EntityCache<SlotBankId, StationCacheEntry>> {
         self.services.station_cache(segment)
+    }
+
+    /// Iterates the render projection of currently active drone flights, in
+    /// the sim half's deterministic `(network_id, flight_id)` order.
+    ///
+    /// This is the **render half** of the spatial client-addon: a
+    /// services-resident copy republished from the sim half each Phase 2, so
+    /// the read here never touches the sim lock (under
+    /// `ConcurrentNetworkedClient` a render thread iterating flights does not
+    /// contend with `tick_sim`). Interpolate a flight's position with
+    /// [`flight_position_at`](crate::flight_position_at). Prefer this over the
+    /// raw `client.spatial()` escape hatch for rendering.
+    pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
+        self.services.spatial_render().active_flights()
+    }
+
+    /// Looks up one projected flight by `(network_id, flight_id)`. `None` if
+    /// the flight has been cleaned up (past `return_tick + margin`) or never
+    /// existed in this client's view. See [`Self::active_flights`].
+    pub fn active_flight(
+        &self,
+        network_id: DroneNetworkId,
+        flight_id: FlightId,
+    ) -> Option<&ActiveFlight> {
+        self.services
+            .spatial_render()
+            .active_flight(network_id, flight_id)
     }
 
     /// **Projected** station state for `(segment, station)` — the

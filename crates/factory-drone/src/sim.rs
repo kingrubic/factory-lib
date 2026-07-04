@@ -776,6 +776,18 @@ pub struct SpatialSim {
     /// Render-only registry of currently active flights.
     /// Keyed by `(network_id, flight_id)` (FlightId is network-local).
     active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>,
+    /// Monotonic render-only publish cursor for [`Self::active_flights`],
+    /// bumped on every registry mutation (upsert / status flip / remove /
+    /// margin-sweep / resync REPLACE). A client's Phase-2 render publish
+    /// compares this against its last-published value and rebuilds the
+    /// services-resident flight projection only on change — publish is
+    /// event-paced, not tick-paced (interpolation carries motion between
+    /// events). Render-only, exactly like `active_flights`: omitted from
+    /// `spatial_snapshot` (hence from `state_hash` / `world_state_hash` /
+    /// `to_save_bytes` / every wire projection), so it never perturbs the
+    /// determinism oracle. The render-projection contract lives in
+    /// `docs/claude/overlay.md`.
+    flights_render_generation: u64,
     /// `true` when this driver mirrors an authoritative server. When
     /// set, [`Self::tick`] skips the scheduler entirely (clients receive
     /// authoritative drone outputs on the wire).
@@ -1031,6 +1043,7 @@ impl SpatialSim {
             pending_drone_demand_expirations: Vec::new(),
             pending_demand_expired_applies: BTreeMap::new(),
             active_flights: BTreeMap::new(),
+            flights_render_generation: 0,
             is_client_mirror: false,
             last_outputs: NetworkOutputs::default(),
             pending_outputs: None,
@@ -1400,6 +1413,16 @@ impl SpatialSim {
     /// [`FlightStatus`] for lifecycle states.
     pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
         self.active_flights.values()
+    }
+
+    /// The current render-only publish cursor for [`Self::active_flights`].
+    /// Bumped on every registry mutation; a client's render projection
+    /// stores the value it last published from and rebuilds the projection
+    /// only when this differs (event-paced publish). Monotonic (wrapping)
+    /// — compare for inequality, never ordering. Render-only: never hashed,
+    /// saved, or shipped on the wire.
+    pub fn flights_render_generation(&self) -> u64 {
+        self.flights_render_generation
     }
 
     /// The cross-segment construction-request (ghost) subsystem state:
@@ -3078,13 +3101,27 @@ impl SpatialSim {
     /// the caller (this method is content-addressable, idempotent
     /// for the same `FlightInfo`).
     pub fn upsert_active_flight(&mut self, flight: FlightInfo) -> Option<ActiveFlight> {
-        self.active_flights.insert(
+        let prev = self.active_flights.insert(
             (flight.network_id, flight.flight_id),
             ActiveFlight {
                 flight,
                 status: FlightStatus::Active,
             },
-        )
+        );
+        self.bump_flights_render_generation();
+        prev
+    }
+
+    /// Bumps [`Self::flights_render_generation`]. Called at every
+    /// `active_flights` registry-mutation site so a client's Phase-2 render
+    /// publish (generation-gated) rebuilds the flight projection exactly
+    /// when the registry changed. A missed bump = a silently stale
+    /// projection (the render analog of a missed wake); over-bumping only
+    /// costs a redundant wholesale copy. Never touches the determinism
+    /// oracle.
+    #[inline]
+    fn bump_flights_render_generation(&mut self) {
+        self.flights_render_generation = self.flights_render_generation.wrapping_add(1);
     }
 
     /// Updates the lifecycle status of an existing entry. No-op (and
@@ -3096,12 +3133,16 @@ impl SpatialSim {
         flight_id: FlightId,
         status: FlightStatus,
     ) -> bool {
-        if let Some(entry) = self.active_flights.get_mut(&(network_id, flight_id)) {
+        let found = if let Some(entry) = self.active_flights.get_mut(&(network_id, flight_id)) {
             entry.status = status;
             true
         } else {
             false
+        };
+        if found {
+            self.bump_flights_render_generation();
         }
+        found
     }
 
     /// Removes the named flight from the registry. Used by the
@@ -3113,7 +3154,11 @@ impl SpatialSim {
         network_id: DroneNetworkId,
         flight_id: FlightId,
     ) -> Option<ActiveFlight> {
-        self.active_flights.remove(&(network_id, flight_id))
+        let removed = self.active_flights.remove(&(network_id, flight_id));
+        if removed.is_some() {
+            self.bump_flights_render_generation();
+        }
+        removed
     }
 
     /// Drops every flight whose effective end-tick is at or before
@@ -3123,6 +3168,7 @@ impl SpatialSim {
     /// renderer a few ticks of grace for the trail to fade.
     pub fn cleanup_completed_flights(&mut self, current_tick: Ticks, margin: Ticks) {
         let cutoff = current_tick.saturating_sub(margin);
+        let before = self.active_flights.len();
         self.active_flights.retain(|_, entry| {
             let end_tick = match entry.status {
                 FlightStatus::ConvertedReturning { new_return_tick } => new_return_tick,
@@ -3130,6 +3176,9 @@ impl SpatialSim {
             };
             end_tick > cutoff
         });
+        if self.active_flights.len() != before {
+            self.bump_flights_render_generation();
+        }
     }
 }
 
@@ -6856,6 +6905,8 @@ impl SpatialSim {
             self.active_flights
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
+        // Wholesale REPLACE — the client's render projection must rebuild.
+        self.bump_flights_render_generation();
 
         // REPLACE-apply the cross-segment construction state:
         // a resyncing / late-joining client rehydrates the full build
@@ -6958,6 +7009,8 @@ impl SpatialSim {
             self.active_flights
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
+        // Per-world evict-then-upsert REPLACE — rebuild the render projection.
+        self.bump_flights_render_generation();
 
         // Per-world REPLACE of this world's construction subsystem bucket,
         // in lockstep with the segment/flight installs above. (The bundle

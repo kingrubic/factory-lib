@@ -11,6 +11,7 @@ mod drone {
     mod deadline_and_clamp;
     mod drone_coordinates;
     mod flight_info_apply;
+    mod flight_render_generation;
     mod inter_segment;
     mod outgoing_reservation;
     mod owner_absent_enqueue;

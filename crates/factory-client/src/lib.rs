@@ -106,6 +106,7 @@ mod render_tick;
 mod render_view;
 mod router_cache;
 mod services;
+mod spatial_render;
 mod station_cache;
 mod storage_cache;
 pub mod world;
@@ -122,6 +123,7 @@ pub use render_tick::RenderTick;
 pub use render_view::{ProjectedFactory, RenderView};
 pub use router_cache::RouterCacheEntry;
 pub use services::{ClientServices, OverlayRegistries};
+pub use spatial_render::{SpatialRenderState, flight_position_at};
 pub use station_cache::StationCacheEntry;
 pub use storage_cache::StorageCacheEntry;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
@@ -1278,6 +1280,13 @@ impl NetworkedClient {
     /// Returns a reference to the paired spatial/drone driver.
     /// Parallel to [`Self::universe`]. Combined determinism hash is
     /// `self.spatial().state_hash(self.universe())`.
+    ///
+    /// **Renderers should prefer [`Self::render_view`].** Drawing drone
+    /// flights (and stations, etc.) through the render projection reads the
+    /// services caches only — under the concurrent wrapper that avoids
+    /// contending with `tick_sim` on the sim lock. This raw accessor is the
+    /// escape hatch for non-render uses (tests, tooling, mutation-side
+    /// passthroughs).
     pub fn spatial(&self) -> &SpatialSim {
         &self.spatial
     }
@@ -2122,6 +2131,17 @@ impl NetworkedClient {
             world_checksums,
             &mut self.spatial,
         ));
+        // Late-publish: the post-sync phase can mutate the sim half (the
+        // born-config `Add` handle-match ghost teardown, `remove_ghost`),
+        // whose same-tick coincidence with the real entity's cache
+        // appearance is a load-bearing no-flicker contract. Re-run the
+        // generation-gated publish so the projection reflects that teardown
+        // in the SAME `&mut self` window as the cache sync — no reader can
+        // interleave. Generation-gated ⇒ free on ticks where post-sync
+        // touched no addon registry (every tick, until ghost teardown lands
+        // in S2). Do NOT reorder post-sync before sync (the overlay's
+        // drop-after-cache-sync timing is load-bearing the other way).
+        self.services.publish_spatial_render(&self.spatial);
         outputs
     }
 }
@@ -3225,6 +3245,12 @@ pub(crate) fn post_tick_sync(
     for &world_id in &sim_state.world_sync_scratch {
         services.sync_fluid_network_pools(universe, world_id, tick);
     }
+    // Publish the addon render half (drone flights) from the sim half into
+    // the services-resident projection. Generation-gated: idle ticks copy
+    // nothing. This is the primary (Phase-2) publish; the networked path
+    // runs a second generation-gated publish after its post-sync phase (see
+    // `handle_tick`) to catch sim-half mutations that phase makes.
+    services.publish_spatial_render(spatial);
     sync_span.exit();
 }
 
