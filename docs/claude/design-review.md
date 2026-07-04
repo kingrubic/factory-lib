@@ -6,7 +6,7 @@ For running two independent adversarial reviewers — an **external** OpenAI Cod
 
 ## When to run it & who initiates
 
-**Trigger — the agent flags this; you shouldn't have to ask.** A phase that introduces a *new wire/protocol format, a new cross-crate seam, a genuinely new abstraction, or determinism-sensitive logic* warrants a design review (e.g. #182 **P2** wire generalization, the topology seam). Mechanical / already-settled phases (P0 save-delegation, P3 handshake) **skip it** — straight to the commit-review skill.
+**Trigger — the agent flags this; you shouldn't have to ask.** A phase that introduces a *new wire/protocol format, a new cross-crate seam, a genuinely new abstraction, or determinism-sensitive logic* warrants a design review (e.g. a **P2** wire generalization, the topology seam). Mechanical / already-settled phases (P0 save-delegation, P3 handshake) **skip it** — straight to the commit-review skill.
 
 **Initiation — middle path, not auto-launch and not wait-to-be-asked.** The agent grounds the implementation design, **presents it to the user to lock**, and **flags** that it warrants a review. It **checks back before launching** — the review is expensive (multi-round Codex) and the GO gate is the user's. On approval it runs the constrained review, returns findings triaged, and **the user decides GO** — reviewers inform, never gate.
 

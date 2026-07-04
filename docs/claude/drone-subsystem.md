@@ -151,7 +151,7 @@ So a `CargoDelivery` produced by the network at tick N **applies at tick N+1's**
 
 **Lockstep, not "later".** "Tick N" is a logical step. Both sides advance through it; the wire envelope from server's tick N is the input to client's tick N. Wall-clock latency is the embedder's transport concern — at the logical-tick level both sides converge at the same moment. There is no client-side delay buffer beyond the existing 1-tick double-buffer that *both sides already have*.
 
-**Latency floors apply elsewhere.** Mutation requests have a construction-only `min_apply_latency` floor (Phase 2O — default `drone_pipeline_delay + 2` = 3, the GH #172 lead-time floor, baked at `with_min_apply_latency`); drone outputs do not — they ride the existing double-buffer. The two latency mechanisms are independent and both load-bearing.
+**Latency floors apply elsewhere.** Mutation requests have a construction-only `min_apply_latency` floor (Phase 2O — default `drone_pipeline_delay + 2` = 3, the lead-time floor, baked at `with_min_apply_latency`); drone outputs do not — they ride the existing double-buffer. The two latency mechanisms are independent and both load-bearing.
 
 ## 6. Defense in depth at wire ingest
 
@@ -258,14 +258,56 @@ Enforced by demoting the relevant `pub` fields on `DroneNetwork` to `pub(crate)`
 - Drone-network state is **not** hashed into per-world checksums (it's universe-level; including it would couple per-world drift detection to cross-world events). Server drift detection for drone-network state, if needed, lands as a separate universe-level checksum.
 - Server's local sim and client's wire-applied sim must produce **byte-identical `SegmentDroneState`** at every checksum boundary. The `DroneSegmentOutputs` filter must be lossless: every `(SegmentId, msg)` the server pushes to `segment.drone_queues` via local `sync_drone_queues` must reach the corresponding client (where the segment is owned) via the wire envelope. Any predicate divergence between the local-push filter (server-side: always push everything to local segments) and the wire-emit filter (server-side: emit per-client) is a determinism bug.
 
-## 9. Lifecycle ops (deferred)
+## 9. Supplier-capacity cache and advertisement model
+
+The scheduler matches open demands against a cached, slightly-stale view of network capacity rather than live segment state — that deliberate staleness is what lets segments tick in parallel while the network schedules (§4). The cache does two jobs: it gives the scheduler a **normalized, freshness-stamped** view to match against, and it is **partitioned and replicated** so a client that holds only some worlds stays lockstep-correct. The whole model is **server-authoritative** — clients never run the scheduler; they only ingest the replicated carriers below.
+
+### Normalized cache shape
+
+`SupplierCache` (owned by each `DroneNetwork`, one per network — `crates/factory-drone/src/cache.rs`) is normalized to its real scopes rather than one flat row per supplier:
+
+- **`SlotCapacity` rows** — keyed `(ItemType, StationRef, SlotId)`: the *per-slot* cargo datum (`available`, `push_enabled`) plus one freshness stamp.
+- **`StationMeta` sidecar** — keyed `StationRef`: the *per-station* freshness data (local/global drone counts, linked-buffer energy), each field on its own stamp.
+- **Coordinates registry** — a per-network `StationRef → GlobalPosition` map; coordinates are construction-static, so they sit outside the freshness state entirely and are joined in at match time.
+
+The `find_*` lookups walk the (deterministically-ordered `BTreeMap`) rows, join each match with its station meta and coord entry, and return an owned, `Copy` `SupplierCandidate` — a borrow into the two maps can't survive the mutable decrement `fulfill_demand` performs right after matching, and a two-map join has no single referent.
+
+**Why the split.** Cargo availability is per-slot; drones and energy are per-station. A single per-row stamp of *any one* grouping is therefore wrong: a sibling slot's fresh snapshot would overwrite anticipated per-station state (e.g. a just-reserved drone count) with a stale-positive value. Denormalizing station data into every row and stamping the row was a scope mismatch masquerading as a stamp-granularity choice; two scopes with independent stamps is the fix.
+
+### Per-scope stamps + the merge rule
+
+Each scope's stamp is an *anticipation clock* — the earliest tick whose segment truth the value reflects (snapshot ingest) or anticipates (a scheduler decrement). `apply_updates` merges each broadcast update into the row scope and the meta scope **independently**, accepting a write to a scope iff the update is not older than that scope's stamp (`!tick_is_after(stamp, update.tick)` — **equal-tick accept, stale-ignore below, wrapping-aware** via `tick_is_after` / `tick_later`). Scheduler decrements raise the relevant stamp: cargo to the flight's enqueue tick, drones/energy to its dispatch/apply tick. A matched slot is decremented to zero but **kept as a stamped tombstone** — a removed row would lose its stamp and re-admit the very value it was suppressing; the find path skips zero rows, and a later fresh snapshot refreshes or removes the tombstone.
+
+**What the stamps are actually for.** They are **server-side scheduler hygiene**, not a throughput mechanism. The server broadcasts its own capacity one decision-batch behind the scheduler (a decision at tick N reserves at N+1 under the one-tick pipeline), so without a stamp a stale self-broadcast would *resurrect* pre-reservation availability and the scheduler would phantom-match against items it already committed. Correctness never depended on this: commit-time reservation (`reserve_flight_outgoing`) plus the availability gate already prevent over-dispatch, so the stamps only suppress wasted scheduler cycles. An early premise that they recover a throughput regression was **refuted by benchmark** — the real throughput lever turned out to be an unrelated PULL/PUSH routing-stranding fix. Within a single gathered batch every update shares a tick, so the merge degrades to positional last-write-wins per scope on the common path.
+
+### Three-surface invalidation rule
+
+Capacity lives in three replicated surfaces, and every event that can strand an advertisement must scrub **all three**, or the scheduler keeps matching a ghost supplier:
+
+| Surface | Slot-config change (`SetItemType` / `SetMode`-off-Supply) | Station removal | Segment / world removal |
+|---|---|---|---|
+| Per-network scheduler cache (`DroneNetwork::supplier_cache`) | `drop_supplier_slot` | `cleanup_for_removed_station` | `scrub_for_removed_segments` |
+| Per-segment demand-gen caches (the replicated `has_supplier` view) | `drop_supplier_slot_entries` | `drop_supplier_entries` | `scrub_for_removed_segments` |
+| Capacity-carrier buffers (parked broadcasts on `DroneQueues`) | `scrub_capacity_carriers_for_slot` | `scrub_capacity_carriers_for_station` | (die with the segment) |
+
+Two subtleties are load-bearing. A slot re-type must scrub by `(station, slot)` (the old *item*-keyed row can no longer be found once the item type changed). And the **config-change scrub rides an in-process commit-result channel** — `CommitResult.slot_config_changes`, read from the normalized `Ok | Err.partial_result` in `commit_segment_batch_paired`, **not** the structural log: bare slot-config commits are legal and emit no structural event, so the log would miss them (see [`reconfiguration-lockout.md`](reconfiguration-lockout.md), [`closed-core-boundary.md`](closed-core-boundary.md)). This matrix is a correctness contract: any new capacity surface, or any new event that retires a supplier, must extend it.
+
+### Per-world lockstep for partial-world clients
+
+The per-segment demand-gen caches are **partitioned by `DroneNetworkId`** (`BTreeMap<DroneNetworkId, SupplierCache>` on `DroneQueues`): a shared, network-blind cache gave no isolation, because rows carry no network and the demand-gen lookup passes none. The post-core `sync_capacity_and_swap` scatter recomputes each segment's live member networks, prunes memberless sub-caches, and routes each update into its network's sub-cache — an identical scatter on both peers, byte-exact with the end-of-tick per-world spatial hash.
+
+Because a demander can be in a different world than its supplier, a demander-world-only subscriber cannot regenerate the supplier's advertisement locally. The server ships the **complement** on `SpatialTick.capacity_updates`: capacity whose supplier world the client does *not* fully hold — unheld, or still materializing during a subscribe-driven resync (the `materializing_worlds` gate ships while `update.tick ≤ at_tick`, since a world is *assigned* before it is *materialized*) — and whose network reaches one of the client's held segments. The mirror appends this wire capacity to its own local gather (`local ⧺ wire`) before the scatter, so its sub-cache — hence its demand-gen and its per-world spatial hash — converges with the server's. A dual `evicted_suppliers` carrier handles removals a zero-capacity update *cannot* express (a fresh zero clears the slot row but leaves the per-station meta): the client runs the same `drop_supplier_entries(station)` the server's removal path does, so the eviction is byte-identical by construction. Both carriers are filtered per client like `drone_outputs` and gated by the same replay cursor. See [`drone-cargo-resilience.md`](drone-cargo-resilience.md) for the sibling bounce-and-react cargo path over the same wire.
+
+**Maintenance clause.** Keep this section current with `crates/factory-drone/src/cache.rs` (cache shape / merge / decrements), the `sync_capacity_and_swap` scatter and the `scrub_*` orchestration in `sim.rs`, and the `capacity_updates` / `evicted_suppliers` carriers in `factory-drone-protocol`. The three-surface × three-trigger matrix is the invariant: a new capacity surface or a new supplier-retiring event must scrub every column.
+
+## 10. Lifecycle ops (deferred)
 
 Network creation, destruction, membership changes (station joins/leaves a network) are mutation-style ops. Today they go through internal `Universe` API only (no wire coverage). After Phase 1.5 they become natural candidates for the `UniverseOp` family (per the §6.4 universe-mutation audit). Scoped post-Phase-1.5 because:
 
 - The universe-mutation audit ([`universe-mutation-audit.md`](universe-mutation-audit.md)) is the right place for the per-op design.
 - Phase 1.5's surface (the `DroneSegmentOutputs` envelope) is per-tick; lifecycle is per-mutation. Different wire family.
 
-## 10. Related docs
+## 11. Related docs
 
 - [`server-roadmap.md`](server-roadmap.md) §2, §6.5, §6.6 — drone subsystem references.
 - [`networking.md`](networking.md) — `ServerTick.drone_outputs` row in the protocol-message table.
@@ -353,7 +395,7 @@ and `DroneReturn` wire kinds are removed entirely. Their effects are
 derived per-segment per-tick from the unified `FlightInfo` via
 `Universe::enqueue_flight_events`.
 
-**Substrate-level energy reservation (#118):** at flight commit (both
+**Substrate-level energy reservation:** at flight commit (both
 the server batched `SpatialSim::enqueue_outputs` and the legacy
 per-flight `enqueue_flight_events`), the supplier's
 `StationPowerBuffers.reserved_energy[supplier]` is incremented in-place
@@ -364,7 +406,7 @@ seam. The corresponding `PortEnergyWithdraw` enqueue contract becomes
 `energy_buffers` and `reserved_energy` without an all-or-nothing fall-
 back. Cancel-time release iterates the swept entries (sweep_effects
 now returns `Vec<EnqueuedEffect>`) and decrements `reserved_energy`
-for each unfired `PortEnergyWithdraw`. **#119 (RESOLVED)**: the
+for each unfired `PortEnergyWithdraw`. The
 station-slot-reuse ABA hazard on cancel-release AND substrate apply
 is closed by stamping `station_generation: u16` on `PortDeposit` /
 `PortWithdraw` / `PortEnergyWithdraw` at enqueue time; apply and
@@ -389,7 +431,7 @@ axis and is distinct from `TransportMode` (Local / Global), which
 parameterises energy cost and range — both fields ride on
 `FlightInfo`.
 
-**Wire ↔ storage vocabulary (unified, #203).** The wire `FlightInfo` and
+**Wire ↔ storage vocabulary (unified).** The wire `FlightInfo` and
 the server-side SoA `FlightArrays` now share one owner-relative
 vocabulary: `src` / `owner_stations` = the owner (drone home) and `dst`
 / `far_stations` = the far endpoint, regardless of direction. Storage
@@ -445,7 +487,7 @@ each event to its effect (direction-aware slot selection):
 ### Apply-at-tick discipline
 
 `Universe::drone_pipeline_delay` is a separate knob (default 1,
-clamped `1..=MAX_DRONE_PIPELINE_DELAY` = 100 at every ingress — GH #156). The scheduler stamps
+clamped `1..=MAX_DRONE_PIPELINE_DELAY` = 100 at every ingress). The scheduler stamps
 `dispatch_tick = T_decide + drone_pipeline_delay` on every `FlightInfo`,
 and `expire_old_demands` / `cleanup_for_removed_station` stamp
 `apply_at_tick = current_tick + drone_pipeline_delay` on every
@@ -560,6 +602,5 @@ multi-world harness):
   flight's dispatch → deliver → return lifecycle.
 
 A demander-world-only subscriber — formerly a known divergence — converges
-via the #164 M1 capacity-carrier + M2 held-deposit fixes
-(`pipeline_wire_lockstep_demander_only_converges`). Remaining drone
-test-coverage follow-ups, if any, live under #146.
+via the M1 capacity-carrier + M2 held-deposit fixes
+(`pipeline_wire_lockstep_demander_only_converges`).

@@ -5,11 +5,11 @@ configure one → copy-paste that config onto the rest → **construction drones
 fly a material kit out from a placed, powered depot and build over time** —
 modelled as **server-authoritative** state layered on the closed core. The
 core never holds a ghost; an entity becomes real only at the born-configured
-`SegmentOp::Add*` the drone's arrival commits. Landed as GH #189 (G0–G5, the
-ghost subsystem) + GH #192 P1 (P1a depots / distance travel / power,
+`SegmentOp::Add*` the drone's arrival commits. Landed as the ghost subsystem
+(G0–G5) plus the depot subsystem (P1a depots / distance travel / power,
 P1b consume-at-pickup materials).
 
-> **Status: landed + distilled (2026-07-02; #189 G0–G5, #192 P1a `9c1e325`
+> **Status: landed + distilled (2026-07-02; ghosts G0–G5, depots P1a `9c1e325`
 > + P1b `0069a11`).** Clients are **pure mirrors** — every authoritative
 > decision is server-side and broadcast; every core-state side effect lands
 > at the same wave-relative position on every peer (the wave-position rule
@@ -17,9 +17,8 @@ P1b consume-at-pickup materials).
 > (cheap range extenders), **#206** personal roboport (mobile per-dispatch
 > origin), **#207** dimensional material backing (multi-entry source list),
 > **#208** the drone-in-motion render mirror, **#197** server-process
-> restart re-drive (the one deferred #189 item), **#191** power-buffer
-> convergence, **#204** the segment-lifecycle contract, **#188** the
-> in-band addon promotion.
+> restart re-drive (the one deferred item), **#204** the segment-lifecycle
+> contract, **#188** the in-band addon promotion.
 
 ## The lifecycle in one pass
 
@@ -71,7 +70,7 @@ again.
   links to embedder-created core entities** (the closed core never names
   "depot"): the private **segment power-buffer** power foot in the depot's
   anchor segment (`(PowerBufferId, PowerBufferGeneration)` — co-segment,
-  the station `power_source` posture; GH #191 P2a retargeted it off the
+  the station `power_source` posture; retargeted off the
   world-tier `ActivePowerBuffer`), and the **material
   station** whose typed demand slots hold the build kits
   (`NO_MATERIAL_STATION` sentinel ⇒ an unbacked depot — bill-less ghosts
@@ -165,7 +164,7 @@ never drained — the drain fires only at a true arrival).
 ## Materials — consume-at-pickup with bounce-react
 
 The kit is consumed **at pickup** (`dispatch + 1`), not at arrival — the
-one-tick reserve→pickup window is exactly what the #200 bounce-and-react
+one-tick reserve→pickup window is exactly what the bounce-and-react
 machinery covers, and it is what makes the arrival commit unconditional
 (the kit is aboard; the commit path never touches the depot station).
 
@@ -197,7 +196,7 @@ machinery covers, and it is what makes the arrival commit unconditional
   kit).
 - **Pickup bounce → `DispatchAborted`.** A slot re-typed inside the window
   bounces that line at the wave head (core releases its reservation, debits
-  nothing — the #200 cross-item guard). The `post_core` withdraw-bounce log
+  nothing — the cross-item guard). The `post_core` withdraw-bounce log
   is **partitioned by construction ownership before the logistics
   `active_flights` lookup** (a live-flight `material_lines` scan; misses
   fall through unchanged, so the logistics unknown-withdraw assert now means
@@ -227,7 +226,7 @@ machinery covers, and it is what makes the arrival commit unconditional
     effect — no bill read).
   * **All-debited** (kit aboard): enqueue the full bill back at the exact
     slots the pickup debited, keyed `tick_later(return_tick, now+1)`.
-    Owner-identity gate (the #202 discipline): station alive per the
+    Owner-identity gate (owner alive vs. owner gone): station alive per the
     depot's place-time claim → deposit-backs (a since-re-typed home slot
     re-bounces them into the **one-hop observational `CargoDropped`**, via
     the logistics unknown-flight drop arm — a deposit-back's lines are
@@ -245,7 +244,7 @@ machinery covers, and it is what makes the arrival commit unconditional
   bridge broadcasts `outputs.aborts` **after** the dispatches for the same
   reason.
 
-## The two-layer bridge + cancel-of-committed-`Add` (#189)
+## The two-layer bridge + cancel-of-committed-`Add`
 
 `SpatialSim`'s `Addon` hooks only get `&Universe`, so it cannot schedule
 server mutations: it **emits** commit-requests on
@@ -296,21 +295,21 @@ function of replicated state at a fixed wave-relative position); anything
 purely visual (drone position between ticks, path shape) is client state.**
 Versions as of the workstream close: `SAVE_VERSION = 35`,
 `SPATIAL_PROTOCOL_VERSION = 37`, `factory_protocol::PROTOCOL_VERSION = 41`
-(untouched by #192 — the only core touches were the pub widening of
+(untouched — the only core touches were the pub widening of
 `validate_active_power_buffer_ref` and the `remove_unreserved_items`
-comment family). GH #191 P2a later retargeted the depot's power foot onto
+comment family). The depot's power foot was later retargeted onto
 the segment power buffer (`SAVE 37→38` / `SPATIAL_PROTOCOL 38→39`: the
 `ConstructionDepot` row + `GhostOp::PlaceConstructionDepot`, which now
 carries a `PowerSourceWireRef` validated co-segment with the depot's
-anchor at apply); #191 P2b then deleted the world-tier
-`ActivePowerBuffer` family outright (`validate_active_power_buffer_ref`
+anchor at apply); the world-tier `ActivePowerBuffer` family was then
+deleted outright (`validate_active_power_buffer_ref`
 went with it — the depot link validates via
 `Universe::validate_power_buffer_ref`).
 
 ## Maintenance clause
 
-This doc is the enduring architecture for the construction subsystem
-(#189 + #192 P1). Keep it current with:
+This doc is the enduring architecture for the construction subsystem. Keep
+it current with:
 `SpatialSim::{run_construction_decider, advance_construction_flights,
 reconcile_construction_orphans, teardown_depot, recall_ghost_flight,
 apply_dispatch_material_effects, run_dispatch_material_effects,
@@ -330,7 +329,7 @@ scheduled-mutation cancel/lockout discipline.
 
 ## Cross-references
 
-- `docs/claude/drone-cargo-resilience.md` — the #200 bounce-and-react
+- `docs/claude/drone-cargo-resilience.md` — the bounce-and-react
   machinery the material pickups ride (partitioned withdraw-bounce log,
   cross-item guards, `CargoDropped` timing).
 - `docs/claude/closed-core-boundary.md` — the substrate↔consumer partition
@@ -339,6 +338,5 @@ scheduled-mutation cancel/lockout discipline.
   apply-latency tiers.
 - `docs/claude/overlay.md` — the handle-match teardown pattern the
   ghost-drop reuses.
-- GH #189 / #192 (closed) — the design history; #205 / #206 / #207 / #208 —
-  the filed forward work (relays, personal roboport, dimensional backing,
-  the drone-in-motion render mirror).
+- #205 / #206 / #207 / #208 — the filed forward work (relays, personal
+  roboport, dimensional backing, the drone-in-motion render mirror).

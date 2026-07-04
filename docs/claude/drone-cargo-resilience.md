@@ -1,9 +1,8 @@
 # Drone Cargo Resilience (bounce-and-react)
 
 How the drone subsystem keeps in-flight cargo conserved when a flight's endpoint
-slot is **reconfigured (re-typed) mid-flight**. Landed as GH #200 (P1 + P2 +
-review follow-up). The #172 reconfiguration-lock that previously papered over the
-supplier case is gone; its placement is in
+slot is **reconfigured (re-typed) mid-flight**. The reconfiguration-lock that
+previously papered over the supplier case is gone; its placement is in
 [reconfiguration-lockout.md](reconfiguration-lockout.md).
 
 ## The model: the drone owns its cargo in transit
@@ -26,7 +25,7 @@ substrate `correlation`.
 **Invariant.** Every unit of cargo is owned by exactly one of `{supplier slot,
 in-flight, demander slot, origin slot, an explicit drop-event}` — never
 duplicated, never silently vanished. Mid-flight **re-type** (below) and
-mid-flight station **removal** ([Station removal](#station-removal-gh-202)) both
+mid-flight station **removal** ([Station removal](#station-removal)) both
 uphold this.
 
 ## PUSH / PULL geometry
@@ -81,7 +80,7 @@ hashed `effect_apply_queue` or emitting ordered ops — the determinism contract
   one-hop recursion (the `bounce_port == owner_port` discriminator).
 
 ### Withdraw bounce — supplier re-typed (P2)
-The supplier withdraw bounces at pickup (reachable once the #172 lock is gone).
+The supplier withdraw bounces at pickup (reachable once the lock is gone).
 The server sweeps the paired **still-pending, future-keyed** `PortDeposit` on
 **both peers immediately at the bounce tick** via a new `WithdrawBounceSweep
 { correlation, demander_seg, demander_station, deliver_tick }` op — **not** a
@@ -104,13 +103,13 @@ energy is **not** refunded (the trip flew).
 > records a wake-trace and clears `wake_at_tick`, perturbing every golden.
 
 ### Lock demotion (P2b)
-The #172 P2-b drone-scheduler suppression gate is **removed** — under
+The P2-b drone-scheduler suppression gate is **removed** — under
 distance-based pickup its `[A−D, A]` horizon under-blocks, and the backstop is now
 the correctness path. Only the **layer-2 reader** went; the `reconfig_locks` store
-+ install/prune + the **#174 player accept-gate** + the **core `ApplyContext`
++ install/prune + the **player accept-gate** + the **core `ApplyContext`
 op-gate** stay. See [reconfiguration-lockout.md](reconfiguration-lockout.md).
 
-### A second consumer: construction pickups (GH #192 P1b)
+### A second consumer: construction pickups (P1b)
 Construction material pickups ride the same effect seam and bounce machinery
 (the seam's correlation-namespace contract at work — correlations come from
 the same per-segment `RequestId` counter, so they never collide). The
@@ -144,14 +143,14 @@ or the re-issued redirect — never a torn in-between.
   (bucketed by `origin_seg`'s world) and `withdraw_sweeps: Vec<WithdrawBounceSweep>`
   (bucketed by `demander_seg`'s world) — each op targets one segment, so one
   bucket, no dedup. `SpatialTick` carries the observational `cargo_dropped`.
-- `SPATIAL_PROTOCOL_VERSION` = 35 + core `SAVE_VERSION` = 32 (GH #202: the
+- `SPATIAL_PROTOCOL_VERSION` = 35 + core `SAVE_VERSION` = 32 (the
   `direction: FlightDirection` field on `CancelFlightRef`, which is both
   broadcast on `CancelOp` and saved in `SpatialSnapshot.pending_demand_expired_applies`
   under the single core `SAVE_VERSION`). Core `factory_protocol::PROTOCOL_VERSION`
   unchanged (no core wire change; the carry-home reuses `BouncedRedeposit`, the
   drop reuses `SpatialTick.cargo_dropped`).
 
-## Station removal (GH #202)
+## Station removal
 Mid-flight station **removal** (not re-type) is resolved by the same
 "drone owns its cargo in transit" rule, split by the matrix invariant —
 **pickup + owner-alive → recover; pickup + owner-gone → notify; no pickup →
@@ -159,7 +158,7 @@ no-op**:
 
 - **Recover** — a `Converted` PUSH flight (the far demander removed, the
   owner/supplier alive) **carries the cargo home** and re-deposits it at the
-  supplier slot, reusing the #200 `BouncedRedeposit`. The "will be aboard"
+  supplier slot, reusing the `BouncedRedeposit`. The "will be aboard"
   decision is a **prediction at the cleanup**: the withdraw fires at its
   enqueued `dispatch_tick`; the `Converted` cancel sweeps `[Withdraw]` at
   `apply_at_tick = now + drone_pipeline_delay`. Aboard iff the withdraw has
@@ -169,7 +168,7 @@ no-op**:
   owner-generation ABA stamp read live state there) but **enqueued + broadcast
   in `react_to_deposit_bounces` (post_core)**, in the final correlation-sorted
   order shared with the wire — so its local enqueue matches the wire and it
-  sits in the exact post-flights lockstep position of a #200 retype redirect
+  sits in the exact post-flights lockstep position of a retype redirect
   (staged meanwhile in `pending_carry_home`).
 - **Notify** — an `OwnerKilled*` flight (the home itself removed) cannot carry
   home, so the deterministic drop (the deposit ABA-skips at the removed owner,
@@ -260,7 +259,7 @@ while the flight's full live state is still readable at the removal.
 
 ## Maintenance clause
 This doc is the enduring architecture for the drone bounce-and-react cargo model
-(re-type, #200) and station-removal recover/notify (#202). Keep it current with
+(re-type) and station-removal recover/notify. Keep it current with
 `Segment::apply_due_port_effects` (the two cross-item guards),
 `SpatialSim::{react_to_deposit_bounces, react_to_withdraw_bounces,
 apply_bounced_redeposit, apply_withdraw_bounce_sweep, compose_carry_home,

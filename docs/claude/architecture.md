@@ -84,7 +84,7 @@ Two families of bitmaps live on `Segment`:
 ## Power System
 
 - **Power networks** generate energy and distribute it to segments via satisfaction ratios.
-- **`PowerBufferArrays`** (in `power/power_buffer.rs`): Segment-local SoA for **consumer-agnostic power buffers** (GH #191) — the one battery primitive backing drone-station trip energy, the construction depot's power foot, and combat batteries. Node-attached membership (a cached `network_ids` column rewritten at merge/split, the factory model), charge-from-satisfaction fill at the segment wave head, generational slot reuse + apply-time `drain_checked` gate for ABA protection. Reservations are consumer-side (server-only ledgers + flight stamps); core carries zero reservation state.
+- **`PowerBufferArrays`** (in `power/power_buffer.rs`): Segment-local SoA for **consumer-agnostic power buffers** — the one battery primitive backing drone-station trip energy, the construction depot's power foot, and combat batteries. Node-attached membership (a cached `network_ids` column rewritten at merge/split, the factory model), charge-from-satisfaction fill at the segment wave head, generational slot reuse + apply-time `drain_checked` gate for ABA protection. Reservations are consumer-side (server-only ledgers + flight stamps); core carries zero reservation state.
 - **Factory power**: Factories use network satisfaction ratios directly (no per-factory buffers). Production speed scales with satisfaction.
 - **Passive generators**: Constant-rate power sources (e.g., baseline generators). Created via `add_passive_generator(output_per_tick)` then attached to a power node via `attach_passive_generator(id, node)`. Removal via `remove_passive_generator(id)` auto-detaches.
 - **Cyclic generators**: Variable-output power sources (solar panels, wind turbines, tides) that modulate output based on a `PowerCycle` — a repeating piecewise-linear curve. Created via `add_power_cycle()` and `add_cyclic_generator(node, cycle_id, peak_power)`. Stored in `CyclicGeneratorArrays`.
@@ -160,7 +160,7 @@ Drone/logistics consumer state lives in the `factory-drone` crate (see [`spatial
 - **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `Port(PortId)` (a slot-bank slot; `PortId { bank, slot }`), or `Router(RouterId)`
 - **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
 
-### Segment-local entity cap (#211)
+### Segment-local entity cap
 
 Every segment-local id is a `u16` newtype with `u16::MAX` reserved as the `NONE`
 sentinel, so each entity family holds **65,535 usable slots per segment**
@@ -174,7 +174,7 @@ machinery: no id widening, no auto-spillover, no cap raise; a loud typed error
 *is* the contract. Free-list reuse is never gated — available headroom is exactly
 `cap − alive_count`, so an entity added after a same-batch remove of another
 still fits (and the batch runs adds before removes, so a same-batch remove frees
-nothing for that batch — load-bearing for the #119 ABA tests). Headroom is
+nothing for that batch — load-bearing for the station-slot ABA tests). Headroom is
 queryable via `Segment::entity_counts() -> SegmentEntityCounts` (live counts +
 `cap` + `get(EntityKind)` / `headroom(EntityKind)`; the raw `*_count()` accessors
 include tombstones) and mirrored to clients through `segment_entity_counts`. The

@@ -2,8 +2,7 @@
 
 A player-facing, **universe-wide shared item repository**: a cross-world pool
 that players and in-sim machines deposit into and withdraw from, augmenting
-normal logistics with a global stash. Built (GH [#198](https://github.com/richkcho/factory-lib/issues/198))
-as the **first lib-resident out-of-band addon** — it runs *beside* the core tick
+normal logistics with a global stash. Built as the **first lib-resident out-of-band addon** — it runs *beside* the core tick
 and writes through the public mutation API, **not** as an in-band
 `composition::Addon`. Lives in the `factory-dimensional-storage` crate, layered
 strictly on top of the closed core.
@@ -110,8 +109,8 @@ registration — it **drops the stale registration and skips** rather than
 operating on the reused slot's new occupant. The embedder still owns identity and
 should unregister on removal, but this closes the ABA window for an embedder that
 doesn't (and bounds the registry against stale-entry accumulation), consistent
-with the codebase's generation-gate culture (#119, the storage-op gates, #189's
-retain). A wrong stamp simply makes the endpoint inert — fail-safe.
+with the codebase's generation-gate culture. A wrong stamp simply makes the
+endpoint inert — fail-safe.
 
 ## 4. Mechanism — the per-tick reconcile (server only)
 
@@ -180,8 +179,8 @@ library never models player inventory). Only the advisory broadcast (§5.1) foll
 ### 4.4 The in-tick server bridge
 
 `run_dimensional_bridge(universe, server, spatial, &applied)` runs inside
-`factory-server::execute_tick_impl`, after the construction bridge, mirroring the
-#189 construction bridge's shape:
+`factory-server::execute_tick_impl`, after the construction bridge, mirroring its
+shape:
 
 1. **Settle** every reconcile op that applied this tick — by handle, against the
    authoritative `applied: &[AppliedSegmentMutation]` built in `execute_tick_impl`
@@ -304,7 +303,7 @@ never diverges from the storages the deltas mutate.
 **independent** of the core `SAVE_VERSION` / `factory_protocol::PROTOCOL_VERSION`
 (separate artifacts; the advisory messages are opaque crate-encoded payloads, not
 `factory-protocol` types). The out-of-band subsystem is not an in-band `AddonTag`
-participant, so the #185 `BuildCompat` handshake does not apply — the embedder owns
+participant, so the `BuildCompat` handshake does not apply — the embedder owns
 the dimensional version check.
 
 ## Maintenance

@@ -107,8 +107,8 @@ active — enforced by:
   mutates** them — it folds into stack-local temps that never escape into sim or caches.
 - submit-time captures are the only authoritative source. Resync clears entries for the
   resynced scope (per-segment `drop_for_segments` / wholesale on full resync) and does not
-  rehydrate; rehydration from `WorldSnapshotBundle.pending_segment_mutations` (filtered on
-  `origin == Client(my_client_id)`) is tracked in [#163](https://github.com/richkcho/factory-lib/issues/163).
+  rehydrate — rehydration would read `WorldSnapshotBundle.pending_segment_mutations`
+  (filtered on `origin == Client(my_client_id)`).
 
 Tests in [`crates/factory-drone/tests/execution/determinism.rs`](../../crates/factory-drone/tests/execution/determinism.rs)
 enforce the lockstep contract independent of these subsystems; per-domain determinism
@@ -175,7 +175,7 @@ prior entries on a given entity without walking the full queue; lookups align wi
 to compare at apply), `None` for **config-class** ops (storage/station/factory structure
 + contents changes, which produce no `OpResult`). The fold still projects config ops onto
 the entity; reconcile handles the no-`OpResult` class: a clean apply → silent drop (the
-local sim now shows it); an `operation_failures[i]` (e.g. the #174 `reconfig_rejected`
+local sim now shows it); an `operation_failures[i]` (e.g. a `reconfig_rejected`
 skip) → `PendingOpFailedAtApply`, snapping the projection back. `op_inputs`
 (`PendingOpInputs`) carries the captured config payload (`SetStorageMode { mode }`,
 `SetFactoryRecipe { recipe, .. }`, …) the fold replays.
@@ -285,7 +285,7 @@ Submit → Schedule → Apply / Reject / Cancel → entry gone
   └── push (handle: None until broadcast)
 
 Resync → drop_for_segments (per-world REPLACE) / wholesale clear (full resync);
-         not rehydrated from the bundle — tracked in #163
+         not rehydrated from the bundle
 ```
 
 | Wire event | Hook | Registry call |
@@ -319,8 +319,8 @@ fully-configured ghost from the captured spec for the entire pre-apply window wi
 machinery. This registry covers only the brief in-flight (apply-latency) window of a
 **submitted core `Add`**; long-lived ghosts that construction drones build out over time —
 surviving the placing client's disconnect, visible to all clients — are a separate
-server-authoritative subsystem ([#189](https://github.com/richkcho/factory-lib/issues/189),
-landed — see [construction-subsystem.md](construction-subsystem.md)), not this layer. That
+server-authoritative subsystem (landed — see
+[construction-subsystem.md](construction-subsystem.md)), not this layer. That
 subsystem **reuses this layer's handle-match teardown** for its ghost-drop (the ghost and the
 born entity coincide at the `Add`'s apply tick → no flicker).
 
@@ -335,7 +335,7 @@ the **batch grain** matching the registry lifecycle:
 | `SegmentMutationApplied(applied)` | drop entries whose bound `handle == applied.handle` | release the placeholder; cache iteration picks up the real entity |
 | `SegmentMutationRejected { request_id, .. }` | drop entries with that `request_id` | tear down the placeholder; surface error |
 | `Cancelled { handle, .. }` | drop entries whose `handle` matches | tear down the placeholder |
-| `Ready` after `RequestResync` | wholesale clear (not repopulated — #163) | wipe the placeholder cache |
+| `Ready` after `RequestResync` | wholesale clear (not repopulated) | wipe the placeholder cache |
 
 A registry-side `drain_events()` is intentionally **not** provided — it would duplicate the
 `ClientOutput` stream. Reconsider only if a concrete consumer reports the bookkeeping is
@@ -426,7 +426,7 @@ Considered during design and explicitly deferred or declined:
 
 | Item | Reason |
 |---|---|
-| **Pending-entity interaction ("retool the ghost")** — render-side projection of a *second* op composed against a not-yet-applied `Add*` | **Cancelled** ([#176](https://github.com/richkcho/factory-lib/issues/176) Phase 2). The place → configure → copy-paste loop **is supported**: for **applied** entities the fold above composes config + value ops instantly (configure one, paste to the rest — the Phase 1 happy path); for not-yet-built **construction ghosts** (drones build over time, surviving the placer's disconnect, visible to all clients) that is a **server-authoritative construction-request subsystem** ([#189](https://github.com/richkcho/factory-lib/issues/189)), which *reuses this fold pattern* on its replicated ghost entities. What is declined is specifically projecting onto a not-yet-applied **core** `Add`: a cross-batch ref to an unapplied entity fails `UnresolvedHandle` until the `Add` applies (`factory-protocol::resolver`), so the projection would paint state the sim refuses. |
+| **Pending-entity interaction ("retool the ghost")** — render-side projection of a *second* op composed against a not-yet-applied `Add*` | **Cancelled** (Phase 2). The place → configure → copy-paste loop **is supported**: for **applied** entities the fold above composes config + value ops instantly (configure one, paste to the rest — the Phase 1 happy path); for not-yet-built **construction ghosts** (drones build over time, surviving the placer's disconnect, visible to all clients) that is a **server-authoritative construction-request subsystem**, which *reuses this fold pattern* on its replicated ghost entities. What is declined is specifically projecting onto a not-yet-applied **core** `Add`: a cross-batch ref to an unapplied entity fails `UnresolvedHandle` until the `Add` applies (`factory-protocol::resolver`), so the projection would paint state the sim refuses. |
 | Dedicated eager `item_loss` prediction channel | The embedder derives the displaced delta from `old − new` (both states exposed); authoritative `item_loss` lands at apply. |
 | Connectivity projection (belt/router, fluid/port connect-disconnect, source attach/detach) | Derived state (network merge/split, pool redistribution) re-implements sim apply render-side. |
 | Factory sim-state prediction (recipe `progress`/`status`/`satisfaction`) | Recipe *config* is in scope (filters, counts, `ticks_per_cycle`); *progress* is sim-driven — reading it through the projection would conflate config-change UX with sim-state display. |
@@ -435,7 +435,7 @@ Considered during design and explicitly deferred or declined:
 | Force-observe an unobserved entity at submit time | Callers pre-observe or accept that the op gets no overlay entry (`predictions[i] = None`). |
 | Registry-side event log | The `ClientOutput` stream covers edge-triggered notifications at batch grain. |
 | Real-id resolution on registry entries | Opaque handles + cache iteration cover both wire cross-batch refs and render-side post-apply transitions. |
-| Resync rehydration of projection state | [#163](https://github.com/richkcho/factory-lib/issues/163) — entries cleared, not repopulated, across a resync. |
+| Resync rehydration of projection state | Entries cleared, not repopulated, across a resync. |
 
 # Maintenance
 

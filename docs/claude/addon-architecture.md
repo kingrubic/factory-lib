@@ -7,7 +7,7 @@ skeleton (§2–§3), the shared `factory-addon-types` leaf — `AddonTag` /
 `BuildCompat` / `AddonError` / wire framing (§4), the `AddonSave` composite
 save+hash surface (§5), the `ScheduledApplyHook` inbound-apply seam (§6), the
 generic addon wire envelope (§7), and the **deferred #188** multi-addon
-machinery (§8). Landed as the #182 decoupling deliverable (P0–P3) under the
+machinery (§8). Landed as the decoupling deliverable (P0–P3) under the
 #150 umbrella.
 
 This doc owns the **framework**; the concrete addons have their own homes:
@@ -96,7 +96,7 @@ pub trait Addon {
   decision/scheduler step, enqueueing this tick's scheduled effects onto core;
   then apply this tick's **due** addon-domain work (cancel sweeps + the addon's
   own queue drains). The substrate `effect_apply_queue` is **not** drained here
-  — core applies it at the wave head (GH #157, the "in-wave apply contract"),
+  — core applies it at the wave head (the "in-wave apply contract"),
   so no `pre_core` observes same-tick applied substrate effects.
 - **`post_core`** — react to the just-completed wave: drain observation
   channels (`Segment::take_port_observables` /
@@ -111,11 +111,11 @@ production drains it per-commit. `core.current_tick()` is **constant `N`**
 across both hooks of one tick (only the trailing `advance_tick` advances it),
 so addons may re-read it freely within a tick.
 
-**History — the #128 4→2 collapse.** Pre-#128 the trait had *four* hooks
+**History — the 4→2 hook collapse.** The trait previously had *four* hooks
 (`reconcile / plan / apply_due_effects / observe`), one per core-seam boundary.
 The dedicated middle hook existed only because the drone energy debit was once
-cache-based + silently fallible and had to run *after* the power phase; #118's
-infallible substrate reservation removed that pin, and #128 folded the drain
+cache-based + silently fallible and had to run *after* the power phase; an
+infallible substrate reservation removed that pin, and the drain was folded
 into the tail of `pre_core` (byte-identical — `run_closed_tick_core_pre` is
 inert w.r.t. everything the drain touches). Docs that name the four old hooks
 are labelled historical; the current trait is the two above. (The drone-side
@@ -186,7 +186,7 @@ paths need. Depends on `rkyv` only.
     embedder passes `vec![factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY]`
     (`= (SPATIAL_ADDON_TAG, SPATIAL_PROTOCOL_VERSION)`) — the `-protocol` crate
     is the one place that can name both halves, so neither is re-derived.
-    (#185 P3 replaced the dead `ClientHello.protocol_version` with this.)
+    (This replaced the dead `ClientHello.protocol_version`.)
 - **`AddonError::Load(String)`** — an addon-side failure surfaced through the
   typed save facet (`AddonSave::load`); the composition layer maps it into a
   `SaveError` when assembling the composite blob.
@@ -247,8 +247,7 @@ must reach the paired addon at three points without `factory-protocol`
 depending on a concrete addon crate. `factory_composition::ScheduledApplyHook`
 is that object-safe seam, **named in `factory-core` types only**, so
 `factory-protocol` depends on `factory-composition` (core-only) instead of
-`factory-drone` — dropping the `factory-protocol → factory-drone` edge (#177 /
-#184):
+`factory-drone` — dropping the `factory-protocol → factory-drone` edge:
 
 ```rust
 pub trait ScheduledApplyHook {
@@ -287,7 +286,7 @@ inside a generic, addon-agnostic envelope:
   produced it.
 
 This envelope is what lets a second addon add its own wire **without editing
-`factory-server` / `factory-client` / the protocol enums** (#184 P2).
+`factory-server` / `factory-client` / the protocol enums**.
 
 ## 8. The deferred #188 multi-addon framework
 

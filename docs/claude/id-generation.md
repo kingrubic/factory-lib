@@ -120,7 +120,7 @@ require a sidecar on every crate that holds a `SegmentId`, and the cache-pressur
 argument does not apply at segment cardinality (hundreds, not hundreds of
 thousands).
 
-## Segment-local entity cap (#211)
+## Segment-local entity cap
 
 The `NONE` sentinel is *why* the cap is 65,535. Every `define_simple_id!` type is
 a `u16` with `u16::MAX` reserved as `NONE` (the Option-free SoA storage detail

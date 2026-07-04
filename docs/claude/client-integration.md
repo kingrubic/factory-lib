@@ -398,7 +398,7 @@ The engine wires `fixed_step` into its fixed-rate slot and `render_frame` into i
 
 ### Default apply latency
 
-`ListenHost::new()` sets a minimum apply latency of **3 ticks** — `DEFAULT_MIN_APPLY_LATENCY` = `drone_pipeline_delay + 2`, the GH #172 mutation lead-time floor — so a mutation submitted in frame N takes effect at frame N+3. (Pre-#172 this was 1 tick for a synchronous feel; that responsiveness is now restored at the render layer by the deferred eager-visual-apply overlay (#176), not by a sub-floor latency — the authoritative sim keeps the safe lead time so scheduled reconfigurations can drain in-flight drones.) Use `ListenHost::with_min_apply_latency(n)` for a deeper (floor-satisfying) scheduling queue. The floor is construction-only — `n: Ticks` (asserted `>= drone_pipeline_delay + 2` at every server/spatial pairing, including every `ServerView::new`, the tick/apply choke point); there are no runtime setters.
+`ListenHost::new()` sets a minimum apply latency of **3 ticks** — `DEFAULT_MIN_APPLY_LATENCY` = `drone_pipeline_delay + 2`, the mutation lead-time floor — so a mutation submitted in frame N takes effect at frame N+3. (This was previously 1 tick for a synchronous feel; that responsiveness is now restored at the render layer by the eager-apply render overlay, not by a sub-floor latency — the authoritative sim keeps the safe lead time so scheduled reconfigurations can drain in-flight drones.) Use `ListenHost::with_min_apply_latency(n)` for a deeper (floor-satisfying) scheduling queue. The floor is construction-only — `n: Ticks` (asserted `>= drone_pipeline_delay + 2` at every server/spatial pairing, including every `ServerView::new`, the tick/apply choke point); there are no runtime setters.
 
 ## Rendering (both modes)
 
@@ -496,7 +496,7 @@ loop {
 }
 ```
 
-**Lock structure** (see [`client-facades.md`](client-facades.md#concurrent-wrappers-concurrent-feature) for the full table):
+**Lock structure** (see [`client-facades.md`](client-facades.md#concurrent-wrappers) for the full table):
 - Sim thread holds `Mutex<SimSlot>` during `tick_sim` (long phase). Render is **not** blocked.
 - Both locks are taken briefly during `sync_render_caches` (services-write window). Render is **briefly** blocked.
 - Render threads hold `RwLock<ClientServices>` reads concurrently.

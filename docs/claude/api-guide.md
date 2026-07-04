@@ -35,7 +35,7 @@ SimState (factory-client)  ← Game engine integration, rendering caches
 | Research accumulation | `NetworkedClient` | `client.drain_research()`, `client.research_points(rt)` (session-scoped, flat) |
 | Research caps | `NetworkedClient` | `client.set_research_cap(rt, n)`, `client.remove_research_cap(rt)`, `client.is_research_capped(rt)` (session-scoped, flat) |
 | Query entity counts | `NetworkedClient` | `client.world(w)?.factory_count(seg)`, `client.world(w)?.belt_count(seg)`, `client.world(w)?.storage_count(seg)` |
-| Query segment headroom (entity cap) | `NetworkedClient` | `client.world(w)?.segment_entity_counts(seg)` → `SegmentEntityCounts` (live counts + `cap` + `get`/`headroom` by `EntityKind`; #211) |
+| Query segment headroom (entity cap) | `NetworkedClient` | `client.world(w)?.segment_entity_counts(seg)` → `SegmentEntityCounts` (live counts + `cap` + `get`/`headroom` by `EntityKind`) |
 | Query via universe (read-only) | `client.universe()` | `segment_count()`, raw `Universe` accessors not on the facade |
 | Observation (renderer culling targets) | `NetworkedClient` | `client.observation_mut(w)?.set_observed_factories(seg, &ids)` |
 | Drive sim+render concurrently across threads | `factory-host` | `Arc::new(ConcurrentListenHost::from_inner(host))`, `host.tick(inputs)` from sim thread, `host.render_view().view().*` from render thread |
@@ -210,7 +210,7 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
 
 **Note on fluid fill rate pulsing:** In surplus networks (production > consumption), consumer fill rates oscillate with producer activity. When a producer factory is actively cycling, satisfaction exceeds 100% and consumers fill faster than their nominal rate. When the producer goes idle (between cycles or output-blocked), satisfaction drops to ~100% and consumers fill at their nominal rate. This "pulsing" is expected — consumers are never starved, but the surplus delivery concentrates during active periods. If rendering fluid gauges, consider smoothing the displayed fill rate to avoid visible jitter.
 
-**Power Buffer Cache** - For animating charge bars on turrets, station power feet, and similar entities (the segment-resident consumer-agnostic buffer, GH #191). Observation is segment-scoped:
+**Power Buffer Cache** - For animating charge bars on turrets, station power feet, and similar entities (the segment-resident consumer-agnostic buffer). Observation is segment-scoped:
 ```rust
 // Register which power buffers to observe (after frustum culling)
 client.observation_mut(world).unwrap()
@@ -410,7 +410,7 @@ if result.item_loss.has_losses() {
 
 `?` propagates `CommitFailures` directly; `.unwrap()` panics with a `Display`-formatted summary of every direct failure. Tests that want the root cause can use `cf.expect_direct() -> &MutationError`, which panics if the batch had only dependency cascades (shouldn't happen in well-formed test fixtures).
 
-**Entity-cap failures (#211).** A segment-local id space holds 65,535 entities per family (`factory_types::SEGMENT_LOCAL_ID_CAP`; `u16::MAX` is the `NONE` sentinel). An add that would exceed it fails *per-op* with `MutationError::EntityCapExceeded { kind: EntityKind }` (`FailureKind::Direct`) — the batch continues, the segment stays valid, nothing partial is minted. On the wire this rides `AppliedSegmentMutation::operation_failures` with a structured `OperationFailureInfo.detail: Some(SegmentMutationErrorKind::EntityCapExceeded { kind })` (assert on `detail`, not the `reason` string). Gate placement client-side by reading `segment_entity_counts(seg)` before submitting — see [Segment-local entity cap](architecture.md#segment-local-entity-cap-211) for the full contract.
+**Entity-cap failures.** A segment-local id space holds 65,535 entities per family (`factory_types::SEGMENT_LOCAL_ID_CAP`; `u16::MAX` is the `NONE` sentinel). An add that would exceed it fails *per-op* with `MutationError::EntityCapExceeded { kind: EntityKind }` (`FailureKind::Direct`) — the batch continues, the segment stays valid, nothing partial is minted. On the wire this rides `AppliedSegmentMutation::operation_failures` with a structured `OperationFailureInfo.detail: Some(SegmentMutationErrorKind::EntityCapExceeded { kind })` (assert on `detail`, not the `reason` string). Gate placement client-side by reading `segment_entity_counts(seg)` before submitting — see [Segment-local entity cap](architecture.md#segment-local-entity-cap) for the full contract.
 
 The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedSegmentMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (see [Speculative / pre-submit validation](#speculative--pre-submit-validation) below) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
 
