@@ -89,7 +89,7 @@ By contrast, the **network** IDs that pair with these graphs are already fully h
 
 Non-deterministic but never serialized; built once per mutation; consulted on the dispatch setup path. Determinism doesn't matter because nothing downstream depends on iteration order.
 
-- **Examples** (all on `Segment`): `station_slot_to_order_index`, `station_slot_input_belts`, `station_slot_output_belts`. All marked `#[rkyv(with = Skip)]` and rebuilt from authoritative state.
+- **Examples** (all on `Segment`): `slot_to_order_index`, `slot_input_belts`, `slot_output_belts`. All marked `#[rkyv(with = Skip)]` and rebuilt from authoritative state.
 
 ### Plain `Vec<T>`
 
