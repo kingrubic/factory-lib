@@ -17,10 +17,10 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 #[cfg(test)]
 use factory_types::FluidType;
 use factory_types::{
-    FactoryFluidPort, FactoryId, FactoryRef, FluidConsumerId, FluidConsumerRef, FluidEntityId,
-    FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidProducerId, FluidProducerRef,
-    FluidRate, FluidTankId, FluidTankRef, FluidVolume, PassiveFluidSourceId, PassiveFluidSourceRef,
-    SegmentId,
+    DenseId, EntityKind, FactoryFluidPort, FactoryId, FactoryRef, FluidConsumerId,
+    FluidConsumerRef, FluidEntityId, FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
+    FluidProducerId, FluidProducerRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume,
+    PassiveFluidSourceId, PassiveFluidSourceRef, SegmentId,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -55,6 +55,14 @@ fn expect_fluid_node_error(e: super::mutation::CommitFailures, op: &'static str)
         .unwrap_or_else(|| panic!("expected a Direct failure from {op}, got {e:?}"));
     match &failure.error {
         super::mutation::MutationError::FluidNodeOperationFailed { source } => source.clone(),
+        // Entity-cap failures (#211) ride the wire/batch path as the top-level
+        // `EntityCapExceeded`, not wrapped in `FluidNodeOperationFailed`; the
+        // direct fluid APIs that funnel through `commit_inner` re-surface it as
+        // the fluid-local cap error so their `Result<_, FluidNodeError>` callers
+        // see a structured cap failure.
+        super::mutation::MutationError::EntityCapExceeded { kind } => {
+            FluidNodeError::EntityCapExceeded { kind: *kind }
+        }
         other => panic!("unexpected mutation error from {op}: {other:?}"),
     }
 }
@@ -1319,7 +1327,12 @@ pub(super) fn connect_fluid_input_to_segment(
         return Err(FluidNodeError::NodeNotFound(junction));
     }
 
-    let (implicit_node, implicit_network) = segment.fluid_graph_add_node();
+    // Entity-cap gate (#211): the implicit node this connect mints
+    // (node + singleton network). `fluid_graph_add_node` checks both caps and
+    // mints nothing on failure — no partial implicit node leaks.
+    let (implicit_node, implicit_network) = segment
+        .fluid_graph_add_node()
+        .map_err(|kind| FluidNodeError::EntityCapExceeded { kind })?;
 
     if let Err(e) = attach_fluid_input_to_network_in_segment(
         segment,
@@ -1399,7 +1412,11 @@ pub(super) fn connect_fluid_output_to_segment(
         return Err(FluidNodeError::NodeNotFound(junction));
     }
 
-    let (implicit_node, implicit_network) = segment.fluid_graph_add_node();
+    // Entity-cap gate (#211): the implicit node this connect mints
+    // (node + singleton network); mints nothing on cap failure.
+    let (implicit_node, implicit_network) = segment
+        .fluid_graph_add_node()
+        .map_err(|kind| FluidNodeError::EntityCapExceeded { kind })?;
 
     if let Err(e) = attach_fluid_output_to_network_in_segment(
         segment,
@@ -1587,6 +1604,14 @@ impl Universe {
             .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        // Entity-cap gate (#211): a standalone network mint that
+        // bypasses `commit_inner`. Pre-check headroom so `allocate_fluid_network`
+        // never mints the `NONE` sentinel.
+        if !segment.fluid_networks_have_headroom(1) {
+            return Err(FluidNodeError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork,
+            });
+        }
         let mut network = FluidNetwork::new();
         network.set_segment_id(Some(segment_id));
         let id = segment.allocate_fluid_network(network);
@@ -1600,6 +1625,14 @@ impl Universe {
         network: FluidNetwork,
         segment_id: SegmentId,
     ) -> Result<(), InsertError<FluidNetworkId>> {
+        // Entity-cap gate (#211): reject an id
+        // at or past the cap — index `u16::MAX` is the reserved `NONE` sentinel
+        // and must never be installed as a live network (mirrors
+        // `insert_segment`'s sentinel check). Explicit ids arrive via client sync /
+        // deserialization.
+        if id.to_index() >= factory_types::SEGMENT_LOCAL_ID_CAP {
+            return Err(InsertError { id });
+        }
         let Some(segment_arc) = self.segment_arc(segment_id) else {
             return Err(InsertError { id });
         };
@@ -2440,13 +2473,35 @@ impl Universe {
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
-        let (node_a, _net_a) = segment.fluid_graph_add_node();
+        // Entity-cap gate (#211): this convenience wrapper bypasses
+        // `commit_inner` and mints TWO implicit nodes + TWO singleton networks
+        // before merging. Pre-check the FULL mint set up front so a cap failure
+        // returns cleanly with ZERO partial materialization (rather than
+        // minting the first node/network and unwinding it). The two
+        // `fluid_graph_add_node` calls below then can't hit the cap; their
+        // `map_err` is a defensive backstop.
+        if !segment.fluid_node_graph().has_capacity_for(2) {
+            return Err(FluidNodeError::EntityCapExceeded {
+                kind: EntityKind::FluidNode,
+            });
+        }
+        if !segment.fluid_networks_have_headroom(2) {
+            return Err(FluidNodeError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork,
+            });
+        }
+
+        let (node_a, _net_a) = segment
+            .fluid_graph_add_node()
+            .map_err(|kind| FluidNodeError::EntityCapExceeded { kind })?;
         if let Err(e) = attach_port_to_node_in_segment(&mut segment, port_a, node_a) {
             let _ = remove_fluid_node_from_segment(&mut segment, node_a);
             return Err(e);
         }
 
-        let (node_b, _net_b) = segment.fluid_graph_add_node();
+        let (node_b, _net_b) = segment
+            .fluid_graph_add_node()
+            .map_err(|kind| FluidNodeError::EntityCapExceeded { kind })?;
         if let Err(e) = attach_port_to_node_in_segment(&mut segment, port_b, node_b) {
             let _ = remove_fluid_node_from_segment(&mut segment, node_b);
             let _ = detach_port_from_node_in_segment(&mut segment, port_a);
@@ -2976,6 +3031,83 @@ mod sidecar_tests {
             universe.fluid_network_generation(new_net),
             Some(1),
             "absorbed slot's deferred bump must land on next allocate"
+        );
+    }
+
+    // =========================================================================
+    // Entity-cap contract (#211): direct fluid-API (bypass-commit) gates.
+    // =========================================================================
+
+    /// Fills `seg_id`'s fluid networks to exactly `n` rows via the pub(crate)
+    /// `allocate_fluid_network` (fast; assumes the segment starts network-empty).
+    fn fill_fluid_networks_to(universe: &Universe, seg_id: SegmentId, n: usize) {
+        let arc = universe.segment_arc(seg_id).unwrap();
+        let mut segment = arc.lock().unwrap();
+        for _ in 0..n {
+            segment.allocate_fluid_network(FluidNetwork::new());
+        }
+        assert_eq!(segment.entity_counts().fluid_network, n);
+    }
+
+    #[test]
+    fn add_fluid_network_rejects_at_cap() {
+        let (mut universe, seg_id) = make_world_with_segment();
+        fill_fluid_networks_to(&universe, seg_id, factory_types::SEGMENT_LOCAL_ID_CAP);
+        let err = universe.add_fluid_network(seg_id).unwrap_err();
+        assert!(matches!(
+            err,
+            FluidNodeError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+    }
+
+    #[test]
+    fn insert_fluid_network_rejects_none_sentinel_id() {
+        // Index `u16::MAX` is the reserved `NONE` sentinel — an explicit-id
+        // install must reject it (#211).
+        let (mut universe, seg_id) = make_world_with_segment();
+        let none_id = FluidNetworkId(u16::MAX);
+        let err = universe
+            .insert_fluid_network(none_id, FluidNetwork::new(), seg_id)
+            .unwrap_err();
+        assert_eq!(err.id, none_id);
+        // A within-cap explicit id still installs fine.
+        let ok_id = FluidNetworkId(7);
+        assert!(
+            universe
+                .insert_fluid_network(ok_id, FluidNetwork::new(), seg_id)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn connect_factory_fluid_ports_zero_partial_at_network_cap() {
+        // `connect_factory_fluid_ports` bypasses `commit_inner` and mints TWO
+        // implicit nodes + TWO singleton networks. With only one network of
+        // headroom, the up-front pre-check rejects before minting anything
+        // (the cap check fires ahead of any port resolution, so bogus factory
+        // refs are fine here).
+        let (mut universe, seg_id) = make_world_with_segment();
+        fill_fluid_networks_to(&universe, seg_id, factory_types::SEGMENT_LOCAL_ID_CAP - 1);
+        let port_a = FactoryFluidPort::Output(FactoryRef::new(seg_id, FactoryId::new(0)), 0);
+        let port_b = FactoryFluidPort::Input(FactoryRef::new(seg_id, FactoryId::new(1)), 0);
+        let err = universe
+            .connect_factory_fluid_ports(port_a, port_b)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FluidNodeError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+        // Zero partial materialization: no implicit node minted, network count
+        // still exactly one short of the cap.
+        let segment = universe.segment_arc(seg_id).unwrap().lock().unwrap();
+        assert_eq!(segment.entity_counts().fluid_node, 0);
+        assert_eq!(
+            segment.entity_counts().fluid_network,
+            factory_types::SEGMENT_LOCAL_ID_CAP - 1,
         );
     }
 }

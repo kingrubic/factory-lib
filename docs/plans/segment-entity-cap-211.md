@@ -1,7 +1,18 @@
 # Entity-cap contract (#211) — implementation plan
 
-**Status: S2 DONE — READY FOR S3.** Design LOCKED (D1–D17); codex constrained
-design-review **GO** (6 rounds, §8). **S1 landed** (2026-07-04) the capacity substrate:
+**Status: S3 DONE — READY FOR S4.** Design LOCKED (D1–D17); codex constrained
+design-review **GO** (6 rounds, §8). **S3 landed** (2026-07-04) the fringe lanes:
+the fluid node mint is fallible (`FluidNodeGraph::add_node -> Option`, the `.expect()`
+gone), the standalone fluid `commit_inner` arms (node/tank/source/connect/remove/
+disconnect) + the direct-`Universe` fluid APIs (`add_fluid_network`, `insert_fluid_network`
+explicit-id guard, `connect_factory_fluid_ports` up-front 2-node/2-network pre-check) are
+guarded, the universe segment-id lane (`AddSegmentError::IdSpaceExhausted` +
+`insert_segment` NONE-reject), the detached-`Segment` lane (constructor `assert!`s +
+`insert_segment_internal` attach check via `Segment::first_over_cap_container`), and the
+D17 demotions (`fluid_tanks_mut`/`fluid_sources_mut` → `pub(crate)`, `fluid_node_graph_mut`
+**removed** — zero callers). **No version bump** (PROTOCOL 46 / SAVE 40 / SPATIAL 40
+unchanged); 25 parity goldens byte-identical, full gate green. See the S3 note in §8.
+**S1 landed** (2026-07-04) the capacity substrate:
 `SEGMENT_LOCAL_ID_CAP` + `EntityKind` in `factory-types`; per-container `has_capacity()`;
 `debug_assert!` backstops in every u16 append branch + both fluid-network allocate paths;
 `Segment::entity_counts() -> SegmentEntityCounts`. Zero behaviour change; goldens unmoved.
@@ -243,7 +254,7 @@ round-trip of the new variant, failure reaches `operation_failures`. Acceptance:
 below-cap behavior bit-identical (parity binary run explicitly, no re-record). Commit:
 `feat(#211): S2 — entity-cap guard at the mutation ingress (PROTOCOL 46)`.
 
-**S3 — fringe lanes: fluid nodes/networks (both ingresses), segment ids, construction round-trip.**
+**S3 — fringe lanes: fluid nodes/networks (both ingresses), segment ids, construction round-trip. ✅ LANDED 2026-07-04** (see the §8 S3 note for the as-built findings + the construction-test resolution).
 D12 fluid-node fallible mint (replace the `should_panic` test); D13 arm-level bounded
 network pre-checks (corrected bounds, pitfall 14); **D15 direct fluid-API family audit +
 entry guards** (zero-partial-materialization tests, e.g. `connect_factory_fluid_ports` at
@@ -329,10 +340,12 @@ measured ≈ 2.3s; keep boundary tests at the arrays level for speed).
 `PROTOCOL_VERSION` **45→46 ✅ (S2 landed)** — the `SegmentMutationErrorKind::EntityCapExceeded`
 variant + the `OperationFailureInfo.detail` field reshape the `AppliedSegmentMutation` /
 `SegmentMutationRejected` rkyv archives. **No core `SAVE` bump** (no state-shape change; SAVE
-is 40 post-#212). `SPATIAL_PROTOCOL` unchanged at 40 (S2 touched no spatial payload; S3
-re-verifies). Parity: **S2 confirmed byte-identical** (25 goldens unmoved, parity binary run
-explicitly under `--all-features` per pitfall 7); byte-identical expected at every remaining
-session, no golden re-records. Perf: one branch per add op on the mutation path (cold path).
+is 40 post-#212). `SPATIAL_PROTOCOL` unchanged at 40. **S3 added no wire/save change** — the
+new `FluidNodeError::EntityCapExceeded` / `AddSegmentError::{IdSpaceExhausted, EntityCapExceeded}`
+variants are in-process only (neither type is rkyv-serialized) — so PROTOCOL stays 46 / SAVE 40 /
+SPATIAL 40. Parity: **S2 and S3 both confirmed byte-identical** (25 goldens unmoved, parity binary
+run explicitly under `--all-features` per pitfall 7). Perf: one branch per add op on the mutation
+path (cold path).
 
 ## 8. Coordination / review
 
@@ -443,6 +456,57 @@ session, no golden re-records. Perf: one branch per add op on the mutation path 
     The `reason` string is a diagnostic line, **not** a wire contract — tests assert on
     `detail`, never on string text. Both shape changes ride the single `PROTOCOL_VERSION`
     45→46 bump; `SAVE`/`SPATIAL` untouched (40/40).
+- **S3 execution (2026-07-04):** landed the fringe lanes; full pre-commit gate green + 25
+  parity goldens byte-identical (no re-record), **no version bump** (PROTOCOL 46 / SAVE 40 /
+  SPATIAL 40 all unchanged — S3 added only guards + in-process error variants, no wire/save
+  shape change). As-built notes for S4:
+  - **D12 (node fallible mint) — as chosen:** `FluidNodeGraph::reuse_or_mint_node` and
+    `add_node` return `Option` (the `.expect()` panic is **gone**); `Segment::fluid_graph_add_node`
+    is the single node-mint chokepoint returning `Result<_, EntityKind>` (network headroom
+    checked first → `FluidNetwork`, then the node `Option` → `FluidNode`), so a node-add mints
+    node+network atomically or nothing. The `should_panic` graph test became a `.is_none()`
+    typed test.
+  - **D15 line-refs were stale — most direct fluid APIs already funnel through `commit_inner`.**
+    The plan listed a broad "bypass" family, but the current tree routes `add_fluid_node`,
+    `add_tank`, `add_passive_fluid_source`, `connect_fluid_input/output`, `remove_fluid_node`,
+    `connect/disconnect_fluid_nodes` through `commit_segment_batch` → `commit_inner` (the
+    "Delegates through `SegmentMutation::X`" shims), so guarding the arm covers them. The
+    genuine direct-to-segment bypasses were only **three**: `add_fluid_network`,
+    `insert_fluid_network` (explicit-id), and `connect_factory_fluid_ports` (2 nodes + 2
+    networks) — those got entry guards. `attach_fluid_input_to_network` was **confirmed
+    mint-free** (attaches an existing buffer to an existing network) → no guard.
+  - **Wire-visibility rule for the fluid arms:** cap failures must surface as the top-level
+    `MutationError::EntityCapExceeded` (so `operation_failure_detail` populates the wire
+    `detail`), NOT wrapped in `FluidNodeOperationFailed`. Arms whose mint helper returns
+    `FluidNodeError` (the implicit-node connects) promote via a new
+    `fluid_node_error_to_mutation` (`EntityCapExceeded` → top-level, else wrap); `expect_fluid_node_error`
+    (the direct-API shim) maps the reverse (`MutationError::EntityCapExceeded` →
+    `FluidNodeError::EntityCapExceeded`). A new `FluidNodeError::EntityCapExceeded { kind }`
+    variant carries it for the direct APIs (in-process only — `FluidNodeError` is not rkyv,
+    so no version bump).
+  - **Disconnect network bound is exactly 1, not the plan's conservative "≤ 2".** `disconnect_nodes`
+    keeps `network_a` and mints `network_b` only on a real split — so the arm pre-checks
+    `fluid_networks_have_headroom(1)`. Remove uses `node_degree(node)` (one fresh network per
+    surviving component, old network not credited — conservative).
+  - **D17: `fluid_node_graph_mut` was REMOVED** (not just demoted) — the S1 sweep found zero
+    callers anywhere; core takes a disjoint field borrow of `self.fluid_node_graph` directly.
+    `fluid_tanks_mut`/`fluid_sources_mut` → `pub(crate)` (core-internal, confirmed).
+  - **Construction round-trip — resolved WITHOUT a new heavy integration test.** The plan's
+    "born-config Add vs full segment → `GhostBuildFailed`" is covered by **transitivity**, not
+    a dedicated 65k-fill client-server test (which would be redundant + multi-second):
+    (1) a new core test `entity_cap_guard_fires_under_scheduled_apply_context` proves an
+    `EntityCapExceeded` lands in `operation_failures` under the **Scheduled** apply context
+    (the exact born-config commit context — the bridge's
+    `commit_segment_batch_paired_internal_scheduled` funnels through the same guarded
+    `commit_inner`, ApplyContext-agnostic since the cap guard runs ahead of the retype gate);
+    (2) the **pre-existing** `construction_ghost_failed_add_tears_down_symmetrically_two_clients`
+    (factory-server integration) already proves *any* born-config `Add` with non-empty
+    `operation_failures` → `ConstructionEvent::GhostBuildFailed { AddFailed }` (emitted at the
+    handle-match teardown, `factory-server/src/lib.rs`, generic over `operation_failures`) +
+    symmetric teardown. So a cap-failed born-config `Add` flows through the identical wired
+    path. **`GhostBuildFailed` IS wired** (both `AddFailed` at teardown and `ScheduleFailed`
+    at schedule) — the plan's premise held. **No new spatial wire variant needed**
+    (`SPATIAL_PROTOCOL` stays 40, as the plan anticipated).
 - Effort: S1 + S2 ≈ one session each; S3 + S4 ≈ one session each (S3/S4 may merge if S3
   runs short — merging is the executor's call at the S3 gate).
 

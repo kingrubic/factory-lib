@@ -733,6 +733,40 @@ impl Segment {
         connection_buffers: ConnectionBufferArrays,
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
+        // Entity-cap gate (#211): every caller-supplied collection must be
+        // within the per-family cap. The `belt_sleep_arrays`/`storage_arrays`
+        // append loops below (and the pre-built factory/router/buffer arrays)
+        // would wrap past the `u16::MAX` `NONE` sentinel on an over-cap input,
+        // silently corrupting the id space. A release-mode `assert!` (not
+        // `debug_assert!`) makes that loud at the corruption point on this cold
+        // construction path. `insert_segment_internal` re-validates at attach.
+        const CAP: usize = factory_types::SEGMENT_LOCAL_ID_CAP;
+        assert!(
+            belts.len() <= CAP,
+            "Segment::with_id: {} belts exceeds SEGMENT_LOCAL_ID_CAP ({CAP})",
+            belts.len(),
+        );
+        assert!(
+            storages.len() <= CAP,
+            "Segment::with_id: {} storages exceeds SEGMENT_LOCAL_ID_CAP ({CAP})",
+            storages.len(),
+        );
+        assert!(
+            factory_arrays.len() <= CAP,
+            "Segment::with_id: {} factories exceeds SEGMENT_LOCAL_ID_CAP ({CAP})",
+            factory_arrays.len(),
+        );
+        assert!(
+            router_arrays.len() <= CAP,
+            "Segment::with_id: {} routers exceeds SEGMENT_LOCAL_ID_CAP ({CAP})",
+            router_arrays.len(),
+        );
+        assert!(
+            connection_buffers.len() <= CAP,
+            "Segment::with_id: {} connection buffers exceeds SEGMENT_LOCAL_ID_CAP ({CAP})",
+            connection_buffers.len(),
+        );
+
         // Build belt-to-graph-edge index (dense Vec indexed by BeltId.idx())
         let mut belt_to_graph_edge: Vec<usize> = vec![NO_EDGE; belts.len()];
         for (idx, edge) in graph_edges.iter().enumerate() {
@@ -1117,6 +1151,36 @@ impl Segment {
         }
     }
 
+    /// Returns the first entity family whose live row count exceeds
+    /// [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP), or `None`
+    /// if every family is within the cap.
+    ///
+    /// A count above the cap means the container minted an id `>=` the
+    /// `NONE` sentinel (u16::MAX) — corruption. Used at the detached-segment
+    /// attach boundary (`Universe::insert_segment_internal`, #211) to reject
+    /// an over-cap `Segment` before it enters a `Universe`. Cold path;
+    /// O(#families) live-count reads.
+    pub(crate) fn first_over_cap_container(&self) -> Option<EntityKind> {
+        let counts = self.entity_counts();
+        [
+            EntityKind::Factory,
+            EntityKind::Belt,
+            EntityKind::Router,
+            EntityKind::Storage,
+            EntityKind::ConnectionBuffer,
+            EntityKind::SlotBank,
+            EntityKind::PowerBuffer,
+            EntityKind::FluidConsumerBuffer,
+            EntityKind::FluidProducerBuffer,
+            EntityKind::FluidTank,
+            EntityKind::FluidSource,
+            EntityKind::FluidNode,
+            EntityKind::FluidNetwork,
+        ]
+        .into_iter()
+        .find(|&kind| counts.get(kind) > counts.cap)
+    }
+
     /// Returns connection topology info for a router.
     ///
     /// Returns `None` if the router ID is invalid.
@@ -1257,7 +1321,12 @@ impl Segment {
     }
 
     /// Returns a mutable reference to the segment's fluid tank arrays.
-    pub fn fluid_tanks_mut(&mut self) -> &mut FluidTankArrays {
+    ///
+    /// Core-internal (`pub(crate)`): the only callers are the fluid segment
+    /// helpers in `world::fluid_api`, which mint `FluidTankId`s under the
+    /// entity-cap gate (#211). Kept off the public surface so no external
+    /// crate can reach `FluidTankArrays::add` outside a guarded ingress.
+    pub(crate) fn fluid_tanks_mut(&mut self) -> &mut FluidTankArrays {
         &mut self.fluid_tanks
     }
 
@@ -1267,7 +1336,11 @@ impl Segment {
     }
 
     /// Returns a mutable reference to the segment's passive fluid source arrays.
-    pub fn fluid_sources_mut(&mut self) -> &mut PassiveFluidSourceArrays {
+    ///
+    /// Core-internal (`pub(crate)`): see [`Self::fluid_tanks_mut`] — the only
+    /// callers are the `world::fluid_api` segment helpers minting
+    /// `PassiveFluidSourceId`s under the entity-cap gate (#211).
+    pub(crate) fn fluid_sources_mut(&mut self) -> &mut PassiveFluidSourceArrays {
         &mut self.fluid_sources
     }
 
@@ -1281,17 +1354,34 @@ impl Segment {
         &self.fluid_node_graph
     }
 
-    /// Returns a mutable reference to the segment's fluid node graph.
-    pub fn fluid_node_graph_mut(&mut self) -> &mut FluidNodeGraph {
-        &mut self.fluid_node_graph
-    }
+    // No public `fluid_node_graph_mut`: it reached `FluidNodeGraph::add_node`
+    // (a `u16` node/network mint) outside every guarded ingress and had zero
+    // callers anywhere (#211). Core code takes a disjoint field
+    // borrow of `self.fluid_node_graph` directly; the sanctioned node-mint
+    // ingress is `Segment::fluid_graph_add_node` (entity-cap gated).
 
     /// Adds a fluid node to the segment's graph. The new singleton network is
     /// materialized in `fluid_networks` by the allocator at the same instant.
     ///
     /// Uses a disjoint field borrow so `FluidNetAlloc` can hold a mutable
     /// reference to `fluid_networks` while the graph mutates.
-    pub(super) fn fluid_graph_add_node(&mut self) -> (factory_types::FluidNodeId, FluidNetworkId) {
+    ///
+    /// Entity-cap gated (#211): a node-add mints exactly one fluid node **and**
+    /// one singleton fluid network, so both caps are checked up front. The
+    /// network side is pre-checked here (`Err(EntityKind::FluidNetwork)`) so the
+    /// infallible allocator seam is never reached at the cap; the node side is
+    /// the fallible [`FluidNodeGraph::add_node`] (`Err(EntityKind::FluidNode)`
+    /// on `None`). On either error
+    /// nothing is minted — zero partial materialization. This is the single
+    /// sanctioned node-mint chokepoint; every ingress (the `AddFluidNode` arm,
+    /// the implicit-node connect helpers, `connect_factory_fluid_ports`) funnels
+    /// through it and maps the `EntityKind` onto its own error surface.
+    pub(super) fn fluid_graph_add_node(
+        &mut self,
+    ) -> Result<(factory_types::FluidNodeId, FluidNetworkId), EntityKind> {
+        if !self.fluid_networks_have_headroom(1) {
+            return Err(EntityKind::FluidNetwork);
+        }
         let segment_id = self.id;
         let Self {
             fluid_node_graph,
@@ -1301,7 +1391,21 @@ impl Segment {
         } = self;
         let mut alloc =
             crate::fluid::FluidNetAlloc::new(fluid_networks, fluid_network_generations, segment_id);
-        fluid_node_graph.add_node(&mut alloc)
+        fluid_node_graph
+            .add_node(&mut alloc)
+            .ok_or(EntityKind::FluidNode)
+    }
+
+    /// Returns `true` if `fluid_networks` can materialize `n` more fluid
+    /// networks without minting the `u16::MAX` `NONE` sentinel (#211).
+    ///
+    /// `DenseMap::len` is the live-entry count; free-list reuse means the exact
+    /// available mint capacity is `SEGMENT_LOCAL_ID_CAP - len`, so
+    /// `len + n <= cap` is the exact multi-mint gate. Used by every op/API that
+    /// materializes fluid networks (node-add singleton, remove/disconnect
+    /// component recompute, the direct `add_fluid_network`).
+    pub(crate) fn fluid_networks_have_headroom(&self, n: usize) -> bool {
+        self.fluid_networks.len() + n <= factory_types::SEGMENT_LOCAL_ID_CAP
     }
 
     /// Removes a fluid node from the segment's graph, minting fresh networks
@@ -3829,5 +3933,34 @@ mod entity_cap_tests {
         assert_eq!(counts.get(EntityKind::FluidSource), 2);
         assert_eq!(counts.headroom(EntityKind::FluidSource), cap - 2);
         assert_eq!(counts.headroom(EntityKind::SlotBank), cap - 1);
+    }
+
+    /// #211 — the detached-segment constructor rejects an
+    /// over-cap caller-supplied collection with a loud release-mode `assert!`
+    /// (not `debug_assert!`), firing at the corruption point before the append
+    /// loop can wrap past the `NONE` sentinel.
+    #[test]
+    #[should_panic(expected = "exceeds SEGMENT_LOCAL_ID_CAP")]
+    fn constructor_asserts_over_cap_storages() {
+        let cfg = SlotLimitConfigId(0);
+        let storages = vec![Storage::new(1, cfg); factory_types::SEGMENT_LOCAL_ID_CAP + 1];
+        let _ = Segment::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            storages,
+            ConnectionBufferArrays::new(),
+            vec![],
+        );
+    }
+
+    /// #211 — a within-cap segment reports no over-cap family,
+    /// so the attach-time check (`insert_segment_internal`) passes it through.
+    /// (The rejection path is a release-mode backstop — the append-branch
+    /// `debug_assert!`s make an over-cap container unconstructable in a debug
+    /// test — so only the pass-through is exercised here.)
+    #[test]
+    fn first_over_cap_container_is_none_for_within_cap_segment() {
+        assert_eq!(empty_segment().first_over_cap_container(), None);
     }
 }

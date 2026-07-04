@@ -22,11 +22,11 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_spatial::{WorldCoords, WorldGeometry};
 use factory_types::{
-    BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, FactoryId, FactoryRef,
-    FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerBufferRef,
-    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotBankRef, SlotLimitConfigId, StorageRef, Ticks,
-    WorldId,
+    BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, EntityKind, FactoryId,
+    FactoryRef, FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId,
+    PowerBufferRef, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole,
+    PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotBankRef, SlotLimitConfigId,
+    StorageRef, Ticks, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -101,6 +101,15 @@ pub enum AddSegmentError {
         factory_id: FactoryId,
         power_node_id: PowerNodeId,
     },
+    /// The segment-id space is exhausted (#211). `add_segment` would mint
+    /// index `>= u16::MAX` (the `SegmentId::NONE` sentinel), or `insert_segment`
+    /// supplied index `== u16::MAX`. The top `u16` slot is reserved as the
+    /// `NONE` sentinel and can never name a live segment.
+    IdSpaceExhausted,
+    /// A detached `Segment` carried a container already over
+    /// [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP) rows and
+    /// was rejected at attach (#211). Names the first over-cap family.
+    EntityCapExceeded { kind: EntityKind },
 }
 
 impl std::fmt::Display for AddSegmentError {
@@ -117,6 +126,21 @@ impl std::fmt::Display for AddSegmentError {
                     f,
                     "factory {:?} references non-existent power node {:?}",
                     factory_id, power_node_id
+                )
+            }
+            AddSegmentError::IdSpaceExhausted => {
+                write!(
+                    f,
+                    "segment-id space exhausted: index would collide with the \
+                     SegmentId::NONE sentinel (u16::MAX)"
+                )
+            }
+            AddSegmentError::EntityCapExceeded { kind } => {
+                write!(
+                    f,
+                    "detached segment carries an over-cap {:?} container (> {} rows)",
+                    kind,
+                    factory_types::SEGMENT_LOCAL_ID_CAP
                 )
             }
         }
@@ -777,6 +801,14 @@ impl Universe {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
+        // Entity-cap gate (#211): the next auto-minted index must stay
+        // below `u16::MAX`, which is reserved as the `SegmentId::NONE`
+        // sentinel. At `next_segment == u16::MAX` the `as u16` cast would mint
+        // the sentinel (and the following add would wrap to index 0), so error
+        // before minting rather than corrupting the segment id space.
+        if self.next_segment >= u16::MAX as usize {
+            return Err(AddSegmentError::IdSpaceExhausted);
+        }
         let id = SegmentId::new(self.next_segment as u16, 0);
         self.next_segment += 1;
         self.insert_segment_internal(world_id, id, segment)?;
@@ -809,6 +841,23 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
+        // Entity-cap gate (#211): reject the reserved `SegmentId::NONE`
+        // index (u16::MAX). Explicit ids arrive via restore / client resync;
+        // installing a segment at the sentinel slot must be unrepresentable.
+        // (`add_segment` already guards its auto-mint; this covers the explicit
+        // `insert_segment` route.)
+        if id.idx() == u16::MAX as usize {
+            return Err(AddSegmentError::IdSpaceExhausted);
+        }
+        // Entity-cap gate (#211): reject a detached `Segment` whose
+        // containers are already over the per-family cap — a `with_id`/`new`
+        // caller supplied an over-cap `Vec`, or a corrupt restore. O(#families)
+        // live-count reads; covers every route into a `Universe`, present and
+        // future. Fresh / under-cap segments (the only in-tree inputs, incl.
+        // restore) pass for free.
+        if let Some(kind) = segment.first_over_cap_container() {
+            return Err(AddSegmentError::EntityCapExceeded { kind });
+        }
         // A segment must be inserted
         // bank-empty. Slot banks carry spatial-owned state
         // (`coordinates` / `network_id` in the spatial-owned
@@ -5032,5 +5081,50 @@ mod world_power_sidecar_tests {
         assert_eq!(core::mem::size_of::<PassiveConsumerId>(), 4);
         assert_eq!(core::mem::size_of::<PassiveGeneratorId>(), 4);
         assert_eq!(core::mem::size_of::<CyclicGeneratorId>(), 4);
+    }
+}
+
+#[cfg(test)]
+mod segment_id_cap_tests {
+    //! Entity-cap contract (#211): the universe segment-id lane.
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+
+    fn universe_with_world() -> (Universe, WorldId) {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
+        (universe, world)
+    }
+
+    #[test]
+    fn add_segment_rejects_at_id_space_cap() {
+        let (mut universe, world) = universe_with_world();
+        // Drive the auto-mint counter to the sentinel boundary. The next
+        // `add_segment` would mint index `u16::MAX` (`SegmentId::NONE`).
+        universe.next_segment = u16::MAX as usize;
+        let seg = SegmentBuilder::new().build_for_world(&universe, world);
+        let err = universe.add_segment(world, seg).unwrap_err();
+        assert!(matches!(err, AddSegmentError::IdSpaceExhausted));
+    }
+
+    #[test]
+    fn add_segment_succeeds_one_below_the_cap() {
+        // The 65,535th index (u16::MAX - 1) is the last valid segment id.
+        let (mut universe, world) = universe_with_world();
+        universe.next_segment = u16::MAX as usize - 1;
+        let seg = SegmentBuilder::new().build_for_world(&universe, world);
+        let id = universe.add_segment(world, seg).unwrap();
+        assert_eq!(id.idx(), u16::MAX as usize - 1);
+    }
+
+    #[test]
+    fn insert_segment_rejects_none_sentinel_index() {
+        // Index `u16::MAX` is the reserved `SegmentId::NONE` sentinel; an
+        // explicit insert must reject it (#211).
+        let (mut universe, world) = universe_with_world();
+        let seg = SegmentBuilder::new().build_for_world(&universe, world);
+        let none_id = SegmentId::new(u16::MAX, 0);
+        let err = universe.insert_segment(world, none_id, seg).unwrap_err();
+        assert!(matches!(err, AddSegmentError::IdSpaceExhausted));
     }
 }

@@ -12,8 +12,8 @@
 //! types is an error.
 
 use factory_types::{
-    FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeGeneration, FluidNodeId, FluidType,
-    SegmentId,
+    EntityKind, FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeGeneration, FluidNodeId,
+    FluidType, SegmentId,
 };
 
 use crate::fluid::FluidNetwork;
@@ -121,6 +121,14 @@ pub enum FluidNodeError {
     AlreadyAttached(FluidNetworkId),
     /// Buffer is not attached to any network.
     AlreadyDetached,
+    /// A fluid mint (node, singleton/split network, tank, or source) would
+    /// exceed [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP) for
+    /// the named family — the segment-local id space is full (#211). Surfaced
+    /// by the direct fluid APIs; the wire/batch path carries the equivalent
+    /// `MutationError::EntityCapExceeded` instead.
+    EntityCapExceeded {
+        kind: EntityKind,
+    },
     /// A shim's post-commit invariant held a concrete ref and expected the
     /// apply helper to push a single result into the corresponding
     /// `CommitResult` vec / map, but the extraction was empty. Unreachable
@@ -183,6 +191,14 @@ impl std::fmt::Display for FluidNodeError {
                 write!(f, "buffer already attached to network {:?}", id)
             }
             Self::AlreadyDetached => write!(f, "buffer is not attached to any network"),
+            Self::EntityCapExceeded { kind } => {
+                write!(
+                    f,
+                    "fluid {:?} id space exhausted (> {} per segment)",
+                    kind,
+                    factory_types::SEGMENT_LOCAL_ID_CAP
+                )
+            }
             Self::ShimInvariantBroken => write!(f, "shim post-commit invariant broken"),
         }
     }
@@ -233,11 +249,20 @@ impl FluidNodeGraph {
     ///
     /// `alloc` mints the new network's ID (and materializes the backing
     /// `FluidNetwork` storage, in the `FluidNetAlloc` case).
+    ///
+    /// Returns `None` when the node id space is exhausted
+    /// ([`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP) live
+    /// nodes, empty free list) — the node mint is checked **before** `alloc`
+    /// runs, so a cap-hit mints neither a node nor a network (#211, zero
+    /// partial materialization). Sanctioned ingresses pre-check
+    /// [`Self::has_capacity`] and map `None` to a typed entity-cap error; the
+    /// network side is pre-checked separately by the caller (the allocator seam
+    /// stays infallible).
     pub fn add_node<A: NetworkIdAllocator<FluidNetworkId>>(
         &mut self,
         alloc: &mut A,
-    ) -> (FluidNodeId, FluidNetworkId) {
-        let node_id = self.reuse_or_mint_node();
+    ) -> Option<(FluidNodeId, FluidNetworkId)> {
+        let node_id = self.reuse_or_mint_node()?;
 
         let network_id = alloc.allocate();
 
@@ -254,29 +279,30 @@ impl FluidNodeGraph {
             .or_default()
             .insert(node_id);
 
-        (node_id, network_id)
+        Some((node_id, network_id))
     }
 
     /// Picks the node ID for a new node: the lowest freed slot (bumping its
     /// generation), else a fresh slot at the high-water mark (generation
     /// `ZERO`). Keeps `node_generations.len() == next_node_id`.
-    fn reuse_or_mint_node(&mut self) -> FluidNodeId {
+    ///
+    /// Returns `None` at the id-space cap (`next_node_id == SEGMENT_LOCAL_ID_CAP`
+    /// with an empty free list): the next fresh mint's index would be the
+    /// `u16::MAX` `NONE` sentinel and then wrap. The typed fallibility (#211)
+    /// replaces the former `.expect()` panic — the mint is now propagated as
+    /// `None` up through [`Self::add_node`] to the guarded ingresses.
+    fn reuse_or_mint_node(&mut self) -> Option<FluidNodeId> {
         if let Some(id) = self.node_free_list.pop_first() {
             let idx = id.0 as usize;
             self.node_generations[idx] = self.node_generations[idx].bumped();
-            id
-        } else {
-            // Guard the u16 cast: at `next_node_id == 65_536` the cast would
-            // wrap to 0 and clobber the live node 0 — a silent determinism
-            // break. `AddFluidNode` is infallible, so this degenerate
-            // "65 536 concurrent fluid nodes in one segment" state fails loud.
-            let raw = u16::try_from(self.next_node_id).expect(
-                "FluidNodeId space exhausted: >65536 concurrent fluid nodes in one segment",
-            );
-            let id = FluidNodeId(raw);
+            Some(id)
+        } else if self.next_node_id < factory_types::SEGMENT_LOCAL_ID_CAP {
+            let id = FluidNodeId(self.next_node_id as u16);
             self.next_node_id += 1;
             self.node_generations.push(FluidNodeGeneration::ZERO);
-            id
+            Some(id)
+        } else {
+            None
         }
     }
 
@@ -285,12 +311,36 @@ impl FluidNodeGraph {
     /// slot is available for reuse, or the high-water `next_node_id` is still
     /// below the cap. The free-list reuse branch is never gated.
     ///
-    /// Note: the append branch of the node mint carries its own loud
-    /// `.expect()` on `u16::try_from`; #211 S3 (D12) replaces that with a typed
-    /// error so this predicate drives a fallible mint.
+    /// This is the single-mint predicate the sanctioned node-add ingresses
+    /// pre-check; [`Self::add_node`] itself now returns `None` at the cap
+    /// (#211), so this predicate and the mint agree by construction.
     #[inline]
     pub fn has_capacity(&self) -> bool {
         !self.node_free_list.is_empty() || self.next_node_id < factory_types::SEGMENT_LOCAL_ID_CAP
+    }
+
+    /// Returns `true` if `n` more fluid nodes can be minted without any mint
+    /// landing on the `u16::MAX` `NONE` sentinel. Free-list reuse means the
+    /// exact available capacity is `SEGMENT_LOCAL_ID_CAP - alive_node_count`, so
+    /// `alive + n <= cap` is the exact multi-mint gate (mirrors
+    /// `has_capacity` at `n == 1`). Used by `connect_factory_fluid_ports`,
+    /// which mints two implicit nodes up front (#211).
+    #[inline]
+    pub fn has_capacity_for(&self, n: usize) -> bool {
+        self.alive_node_count() + n <= factory_types::SEGMENT_LOCAL_ID_CAP
+    }
+
+    /// Number of nodes directly connected to `node_id` (0 if the node is
+    /// absent or a singleton). This is the upper bound on the fresh networks a
+    /// [`Self::remove_node`] of `node_id` can materialize — one per surviving
+    /// connected component — used by the entity-cap pre-check on the remove arm
+    /// (#211).
+    #[inline]
+    pub fn node_degree(&self, node_id: FluidNodeId) -> usize {
+        self.nodes
+            .get(&node_id)
+            .map(|n| n.connections.len())
+            .unwrap_or(0)
     }
 
     /// Returns the number of live (non-freed) fluid nodes.
@@ -426,8 +476,8 @@ mod tests {
     fn test_add_node_creates_singleton_network() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node_a, net_a) = graph.add_node(&mut nid);
-        let (node_b, net_b) = graph.add_node(&mut nid);
+        let (node_a, net_a) = graph.add_node(&mut nid).unwrap();
+        let (node_b, net_b) = graph.add_node(&mut nid).unwrap();
 
         assert_eq!(graph.network_for_node(node_a), Some(net_a));
         assert_eq!(graph.network_for_node(node_b), Some(net_b));
@@ -440,8 +490,8 @@ mod tests {
     fn test_connect_nodes_merges_networks() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node_a, net_a) = graph.add_node(&mut nid);
-        let (node_b, net_b) = graph.add_node(&mut nid);
+        let (node_a, net_a) = graph.add_node(&mut nid).unwrap();
+        let (node_b, net_b) = graph.add_node(&mut nid).unwrap();
         assert_ne!(net_a, net_b);
 
         let result = graph.connect_nodes(node_a, node_b).unwrap();
@@ -460,9 +510,9 @@ mod tests {
     fn test_disconnect_without_split() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node_a, _) = graph.add_node(&mut nid);
-        let (node_b, _) = graph.add_node(&mut nid);
-        let (node_c, _) = graph.add_node(&mut nid);
+        let (node_a, _) = graph.add_node(&mut nid).unwrap();
+        let (node_b, _) = graph.add_node(&mut nid).unwrap();
+        let (node_c, _) = graph.add_node(&mut nid).unwrap();
 
         // Connect in a triangle: A-B, B-C, C-A
         graph.connect_nodes(node_a, node_b).unwrap();
@@ -483,8 +533,8 @@ mod tests {
     fn test_disconnect_with_split() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node_a, _) = graph.add_node(&mut nid);
-        let (node_b, _) = graph.add_node(&mut nid);
+        let (node_a, _) = graph.add_node(&mut nid).unwrap();
+        let (node_b, _) = graph.add_node(&mut nid).unwrap();
 
         graph.connect_nodes(node_a, node_b).unwrap();
 
@@ -498,7 +548,7 @@ mod tests {
     fn test_attach_tank_entity() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node, _) = graph.add_node(&mut nid);
+        let (node, _) = graph.add_node(&mut nid).unwrap();
         let tank = FluidEntityId::Tank(FluidTankId::new(0));
 
         graph.attach_entity(tank, node).unwrap();
@@ -516,7 +566,7 @@ mod tests {
     fn test_attach_factory_port_entity() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node, _) = graph.add_node(&mut nid);
+        let (node, _) = graph.add_node(&mut nid).unwrap();
         let factory_id = FactoryId::new(0);
         let entity = FluidEntityId::FactoryInput(factory_id, 0);
 
@@ -530,7 +580,7 @@ mod tests {
     fn test_detach_entity() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node, _) = graph.add_node(&mut nid);
+        let (node, _) = graph.add_node(&mut nid).unwrap();
         let tank = FluidEntityId::Tank(FluidTankId::new(0));
 
         graph.attach_entity(tank, node).unwrap();
@@ -545,7 +595,7 @@ mod tests {
     fn test_remove_node_requires_detach() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node, _) = graph.add_node(&mut nid);
+        let (node, _) = graph.add_node(&mut nid).unwrap();
         let tank = FluidEntityId::Tank(FluidTankId::new(0));
 
         graph.attach_entity(tank, node).unwrap();
@@ -564,8 +614,8 @@ mod tests {
     fn test_entities_in_network() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (node_a, _) = graph.add_node(&mut nid);
-        let (node_b, _) = graph.add_node(&mut nid);
+        let (node_a, _) = graph.add_node(&mut nid).unwrap();
+        let (node_b, _) = graph.add_node(&mut nid).unwrap();
 
         let tank_a = FluidEntityId::Tank(FluidTankId::new(0));
         let tank_b = FluidEntityId::Tank(FluidTankId::new(1));
@@ -590,15 +640,15 @@ mod tests {
         let mut nid = CounterAlloc(0);
 
         // Build a 3-node network
-        let (a1, _) = graph.add_node(&mut nid);
-        let (a2, _) = graph.add_node(&mut nid);
-        let (a3, _) = graph.add_node(&mut nid);
+        let (a1, _) = graph.add_node(&mut nid).unwrap();
+        let (a2, _) = graph.add_node(&mut nid).unwrap();
+        let (a3, _) = graph.add_node(&mut nid).unwrap();
         graph.connect_nodes(a1, a2).unwrap();
         graph.connect_nodes(a2, a3).unwrap();
         let net_large = graph.network_for_node(a1).unwrap();
 
         // Build a 1-node network
-        let (b1, net_small) = graph.add_node(&mut nid);
+        let (b1, net_small) = graph.add_node(&mut nid).unwrap();
         assert_ne!(net_large, net_small);
 
         // Connect small into large — larger network should survive
@@ -617,9 +667,9 @@ mod tests {
         let mut nid = CounterAlloc(0);
 
         // A - B - C  (B is a bridge)
-        let (a, _) = graph.add_node(&mut nid);
-        let (b, _) = graph.add_node(&mut nid);
-        let (c, _) = graph.add_node(&mut nid);
+        let (a, _) = graph.add_node(&mut nid).unwrap();
+        let (b, _) = graph.add_node(&mut nid).unwrap();
+        let (c, _) = graph.add_node(&mut nid).unwrap();
         graph.connect_nodes(a, b).unwrap();
         graph.connect_nodes(b, c).unwrap();
 
@@ -642,8 +692,8 @@ mod tests {
     fn fresh_slots_start_at_generation_zero() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (a, _) = graph.add_node(&mut nid);
-        let (b, _) = graph.add_node(&mut nid);
+        let (a, _) = graph.add_node(&mut nid).unwrap();
+        let (b, _) = graph.add_node(&mut nid).unwrap();
         assert_eq!(a, FluidNodeId(0));
         assert_eq!(b, FluidNodeId(1));
         assert_eq!(graph.node_generation(a).unwrap().raw(), 0);
@@ -656,16 +706,16 @@ mod tests {
     fn remove_then_add_reuses_slot_and_bumps_generation() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (_a, _) = graph.add_node(&mut nid); // id 0
-        let (b, _) = graph.add_node(&mut nid); // id 1
-        let (_c, _) = graph.add_node(&mut nid); // id 2
+        let (_a, _) = graph.add_node(&mut nid).unwrap(); // id 0
+        let (b, _) = graph.add_node(&mut nid).unwrap(); // id 1
+        let (_c, _) = graph.add_node(&mut nid).unwrap(); // id 2
 
         graph.remove_node(b, &mut nid).unwrap();
         // Freed-without-reuse: id still has its generation, but is not live.
         assert_eq!(graph.node_generation(b).unwrap().raw(), 0);
         assert!(!graph.contains_node(b));
 
-        let (d, _) = graph.add_node(&mut nid);
+        let (d, _) = graph.add_node(&mut nid).unwrap();
         assert_eq!(d, b, "lowest freed slot is reused");
         assert_eq!(
             graph.node_generation(d).unwrap().raw(),
@@ -678,18 +728,18 @@ mod tests {
     fn reuse_is_lowest_first() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (a, _) = graph.add_node(&mut nid); // id 0
-        let (_b, _) = graph.add_node(&mut nid); // id 1
-        let (c, _) = graph.add_node(&mut nid); // id 2
+        let (a, _) = graph.add_node(&mut nid).unwrap(); // id 0
+        let (_b, _) = graph.add_node(&mut nid).unwrap(); // id 1
+        let (c, _) = graph.add_node(&mut nid).unwrap(); // id 2
 
         // Free 2 then 0 — reuse must pick the lowest (0) first regardless of
         // free order.
         graph.remove_node(c, &mut nid).unwrap();
         graph.remove_node(a, &mut nid).unwrap();
 
-        let (first, _) = graph.add_node(&mut nid);
+        let (first, _) = graph.add_node(&mut nid).unwrap();
         assert_eq!(first, a, "lowest freed id reused first");
-        let (second, _) = graph.add_node(&mut nid);
+        let (second, _) = graph.add_node(&mut nid).unwrap();
         assert_eq!(second, c, "next-lowest freed id reused next");
     }
 
@@ -700,30 +750,38 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         for expected in 0..5u16 {
-            let (id, _) = graph.add_node(&mut nid);
+            let (id, _) = graph.add_node(&mut nid).unwrap();
             assert_eq!(id, FluidNodeId(expected));
             assert_eq!(graph.node_generation(id).unwrap().raw(), 0);
         }
     }
 
     #[test]
-    #[should_panic(expected = "FluidNodeId space exhausted")]
-    fn mint_panics_when_id_space_exhausted() {
-        // Drive the high-water mark to the u16 ceiling with an empty free list,
-        // so the next fresh mint's `u16::try_from` fails loud instead of
-        // wrapping to slot 0 and clobbering a live node.
+    fn mint_returns_none_when_id_space_exhausted() {
+        // Typed fallibility (#211): at the id-space cap a fresh node mint
+        // returns `None` instead of the former `.expect()` panic — the next
+        // index would be the `u16::MAX` NONE sentinel and then wrap.
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        graph.next_node_id = u16::MAX as usize + 1; // 65_536 — all slots used
-        graph.add_node(&mut nid);
+        // One below the cap: the 65_535th node (index 65_534) still mints.
+        graph.next_node_id = factory_types::SEGMENT_LOCAL_ID_CAP - 1;
+        let (last, _) = graph
+            .add_node(&mut nid)
+            .expect("index 65_534 is the last valid node slot");
+        assert_eq!(last.0, (factory_types::SEGMENT_LOCAL_ID_CAP - 1) as u16);
+        // High-water now at the sentinel: the 65_536th fresh mint fails typed.
+        assert!(
+            graph.add_node(&mut nid).is_none(),
+            "a fresh mint at the cap returns None rather than minting NONE",
+        );
     }
 
     #[test]
     fn freed_slot_and_generation_survive_rkyv_round_trip() {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
-        let (a, _) = graph.add_node(&mut nid); // id 0
-        let (_b, _) = graph.add_node(&mut nid); // id 1
+        let (a, _) = graph.add_node(&mut nid).unwrap(); // id 0
+        let (_b, _) = graph.add_node(&mut nid).unwrap(); // id 1
         graph.remove_node(a, &mut nid).unwrap(); // free slot 0 (generation 0)
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&graph).unwrap();
@@ -733,7 +791,7 @@ mod tests {
         // live) with generation 0, and the next add reuses it at generation 1.
         assert!(!restored.contains_node(a));
         assert_eq!(restored.node_generation(a).unwrap().raw(), 0);
-        let (reused, _) = restored.add_node(&mut nid);
+        let (reused, _) = restored.add_node(&mut nid).unwrap();
         assert_eq!(
             reused, a,
             "freed slot survived the round trip and is reused"

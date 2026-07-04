@@ -1365,6 +1365,22 @@ fn require_capacity_for(
     }
 }
 
+/// Maps a `FluidNodeError` surfaced by a fluid segment helper onto a
+/// `MutationError`, **promoting** the entity-cap variant to the top-level
+/// [`MutationError::EntityCapExceeded`] (#211) so it rides the wire as a
+/// structured cap failure (populating `OperationFailureInfo::detail`) rather
+/// than being buried inside `FluidNodeOperationFailed`. Every other fluid error
+/// stays wrapped. Used by the fluid arms whose mint lives inside a helper that
+/// returns `FluidNodeError` (the implicit-node connects).
+fn fluid_node_error_to_mutation(source: crate::fluid::FluidNodeError) -> MutationError {
+    match source {
+        crate::fluid::FluidNodeError::EntityCapExceeded { kind } => {
+            MutationError::EntityCapExceeded { kind }
+        }
+        other => MutationError::FluidNodeOperationFailed { source: other },
+    }
+}
+
 // =============================================================================
 // Apply Context (the 0-lead op-gate)
 // =============================================================================
@@ -3125,8 +3141,14 @@ impl SegmentMutationBatch {
                 .expect("freshly added power buffer has a live generation");
             result.added_power_buffers[pending_id.0 as usize] = Some((id, generation));
         }
-        for (_, pending_id) in ops.fluid_node_adds {
-            add_fluid_node_to_segment(segment, pending_id, &mut result);
+        for (op_index, pending_id) in ops.fluid_node_adds {
+            // A cap-failed node-add leaves the pending id unresolved, so a
+            // same-batch tank / connect / attach referencing it silently skips
+            // (its ref resolves to `None`) — identical to the existing
+            // failed-node cascade semantics.
+            if let Err(e) = add_fluid_node_to_segment(segment, pending_id, &mut result) {
+                push_direct_failure(&mut failures, op_index, e);
+            }
         }
         for (op_index, pending_id, node, capacity) in ops.tank_adds {
             // `apply_tank_add` returns `Err` only on a Direct failure
@@ -5635,8 +5657,15 @@ fn add_fluid_node_to_segment(
     segment: &mut Segment,
     pending_id: PendingFluidNodeId,
     result: &mut CommitResult,
-) {
-    let (node_id, _network_id) = segment.fluid_graph_add_node();
+) -> Result<(), MutationError> {
+    // Entity-cap gate (#211): a node-add mints exactly one fluid node
+    // plus its singleton fluid network. `fluid_graph_add_node` pre-checks both
+    // caps and mints nothing on failure, naming the family that ran out (the
+    // network side is an arm-level headroom bound; the node side is the fallible
+    // graph mint). The typed error rides the wire as `EntityCapExceeded`.
+    let (node_id, _network_id) = segment
+        .fluid_graph_add_node()
+        .map_err(|kind| MutationError::EntityCapExceeded { kind })?;
     // Stamp the slot's real generation onto the wire ref. Fresh slots are
     // `ZERO`; a reused (freed-then-readded) slot carries its bumped value, so a
     // client's later `FluidNodeIdRef::External { id, generation }` claim is
@@ -5652,6 +5681,7 @@ fn add_fluid_node_to_segment(
         pending_id.0,
         (node_id, generation),
     );
+    Ok(())
 }
 
 /// Applies a queued `RemoveFluidNode`. Resolves the ref, then delegates to
@@ -5670,6 +5700,16 @@ fn apply_fluid_node_removal(
         // semantics for unresolvable pending refs.
         return Ok(());
     };
+    // Entity-cap gate (#211): removing a node that bridges its neighbours
+    // re-mints one fresh network per surviving connected component — at most
+    // `degree(node)` of them (component recompute). The freed old network is not
+    // credited (conservative pre-mutation bound), and the infallible
+    // `FluidNetAlloc` seam is never reached at the cap.
+    let degree = segment.fluid_node_graph().node_degree(node_id);
+    require_capacity(
+        segment.fluid_networks_have_headroom(degree),
+        EntityKind::FluidNetwork,
+    )?;
     let removal = super::fluid_api::remove_fluid_node_from_segment(segment, node_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.removed_fluid_nodes.push((node_id, removal));
@@ -5714,6 +5754,15 @@ fn apply_fluid_node_disconnect(
     ) else {
         return Ok(());
     };
+    // Entity-cap gate (#211): a disconnect that splits the network re-mints
+    // exactly ONE fresh network for the split-off component (the other keeps the
+    // original id); a no-op disconnect mints nothing. `disconnect_nodes`
+    // confirms the exact bound of 1, tighter than a conservative
+    // "<= 2". The infallible allocator seam is never reached at the cap.
+    require_capacity(
+        segment.fluid_networks_have_headroom(1),
+        EntityKind::FluidNetwork,
+    )?;
     let disconnection = super::fluid_api::disconnect_fluid_nodes_in_segment(segment, a_id, b_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.fluid_disconnections.push(disconnection);
@@ -5735,6 +5784,8 @@ fn apply_tank_add(
     let Some(node_id) = node.resolve(&result.added_fluid_nodes) else {
         return Ok(());
     };
+    // Entity-cap gate (#211): AddTank mints one `FluidTankId`.
+    require_capacity(segment.fluid_tanks().has_capacity(), EntityKind::FluidTank)?;
     let (tank_id, generation) =
         super::fluid_api::add_tank_to_segment(segment, node_id, capacity)
             .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
@@ -5773,6 +5824,12 @@ fn apply_passive_fluid_source_add(
     rate: FluidRate,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
+    // Entity-cap gate (#211): AddPassiveFluidSource mints one
+    // `PassiveFluidSourceId`.
+    require_capacity(
+        segment.fluid_sources().has_capacity(),
+        EntityKind::FluidSource,
+    )?;
     let (source_id, generation) =
         super::fluid_api::add_passive_fluid_source_to_segment(segment, rate);
     set_slot(
@@ -5855,9 +5912,13 @@ fn apply_fluid_port_input_connect(
     ) else {
         return Ok(());
     };
+    // The implicit-node mint inside the helper is entity-cap gated (#211);
+    // promote a cap failure to the top-level `EntityCapExceeded` so it rides the
+    // wire structured (zero partial materialization is guaranteed by
+    // `fluid_graph_add_node` checking before it mints).
     let connection =
         super::fluid_api::connect_fluid_input_to_segment(segment, factory_id, port, node_id)
-            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+            .map_err(fluid_node_error_to_mutation)?;
     result.fluid_port_connections.push(connection);
     Ok(())
 }
@@ -5893,9 +5954,11 @@ fn apply_fluid_port_output_connect(
     ) else {
         return Ok(());
     };
+    // See `apply_fluid_port_input_connect`: promote the implicit-node cap
+    // failure (#211) so it surfaces structured on the wire.
     let connection =
         super::fluid_api::connect_fluid_output_to_segment(segment, factory_id, port, node_id)
-            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+            .map_err(fluid_node_error_to_mutation)?;
     result.fluid_port_connections.push(connection);
     Ok(())
 }
@@ -11254,5 +11317,149 @@ mod tests {
         let result = mutation2.commit_default().unwrap();
         assert!(result.storage(reused).is_some());
         assert_eq!(segment.storages.alive_count(), cap);
+    }
+
+    // =========================================================================
+    // Entity-cap contract (#211): standalone fluid arm gates.
+    // =========================================================================
+
+    /// Fills `segment.fluid_networks` to exactly `SEGMENT_LOCAL_ID_CAP` live
+    /// rows via direct `allocate_fluid_network` (fast; no per-op overhead).
+    fn fill_fluid_networks_to_cap(segment: &mut Segment) {
+        while segment.fluid_networks_have_headroom(1) {
+            segment.allocate_fluid_network(crate::fluid::FluidNetwork::new());
+        }
+        assert_eq!(segment.entity_counts().fluid_network, SEGMENT_LOCAL_ID_CAP);
+    }
+
+    #[test]
+    fn entity_cap_fluid_node_add_rejects_when_networks_full() {
+        // A node-add mints a node AND its singleton network; the network side is
+        // the network-headroom pre-check (checked first), so at network-cap the arm
+        // rejects with `FluidNetwork` before minting the node — zero partial.
+        let mut segment = empty_segment();
+        fill_fluid_networks_to_cap(&mut segment);
+
+        let mut m = segment.begin_mutation();
+        m.add_fluid_node();
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+        assert_eq!(segment.entity_counts().fluid_node, 0, "no node minted");
+        assert_eq!(
+            segment.entity_counts().fluid_network,
+            SEGMENT_LOCAL_ID_CAP,
+            "no network minted",
+        );
+    }
+
+    #[test]
+    fn entity_cap_fluid_tank_rejects_at_cap() {
+        let mut segment = empty_segment();
+        // A real node for the tank to attach to.
+        let mut m = segment.begin_mutation();
+        let pending = m.add_fluid_node();
+        let node = m.commit_default().unwrap().fluid_node(pending).unwrap();
+        // Fill the tank array to cap directly.
+        for _ in 0..SEGMENT_LOCAL_ID_CAP {
+            segment.fluid_tanks_mut().add(1_000, node);
+        }
+        assert!(!segment.fluid_tanks().has_capacity());
+
+        let mut m = segment.begin_mutation();
+        m.add_tank(BuilderFluidNodeRef::Existing(node), 1_000);
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidTank
+            }
+        ));
+        assert_eq!(segment.fluid_tanks().alive_count(), SEGMENT_LOCAL_ID_CAP);
+    }
+
+    #[test]
+    fn entity_cap_fluid_source_rejects_at_cap() {
+        let mut segment = empty_segment();
+        for _ in 0..SEGMENT_LOCAL_ID_CAP {
+            segment.fluid_sources_mut().add(10);
+        }
+        assert!(!segment.fluid_sources().has_capacity());
+
+        let mut m = segment.begin_mutation();
+        m.add_passive_fluid_source(10);
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidSource
+            }
+        ));
+        assert_eq!(segment.fluid_sources().alive_count(), SEGMENT_LOCAL_ID_CAP);
+    }
+
+    #[test]
+    fn entity_cap_fluid_disconnect_rejects_at_network_cap() {
+        // Op-shaped network bound: a bridge disconnect re-mints one fresh
+        // network for the split-off component. At network-cap that mint has no
+        // headroom, so the arm rejects typed and the split does not apply.
+        let mut segment = empty_segment();
+        let mut m = segment.begin_mutation();
+        let pa = m.add_fluid_node();
+        let pb = m.add_fluid_node();
+        m.connect_fluid_nodes(pa, pb);
+        let r = m.commit_default().unwrap();
+        let (a, b) = (r.fluid_node(pa).unwrap(), r.fluid_node(pb).unwrap());
+        // One live network after the merge; fill the rest to cap.
+        fill_fluid_networks_to_cap(&mut segment);
+
+        let mut m = segment.begin_mutation();
+        m.disconnect_fluid_nodes(
+            BuilderFluidNodeRef::Existing(a),
+            BuilderFluidNodeRef::Existing(b),
+        );
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+        // Split did not apply — the pair stays on one network, count unchanged.
+        assert_eq!(segment.entity_counts().fluid_network, SEGMENT_LOCAL_ID_CAP);
+    }
+
+    #[test]
+    fn entity_cap_guard_fires_under_scheduled_apply_context() {
+        // The construction subsystem commits a ghost's born-config `Add` through
+        // the scheduled paired path
+        // (`commit_segment_batch_paired_internal_scheduled` →
+        // `commit_no_assert_with_context(Scheduled)`), which funnels through the
+        // same guarded `commit_inner` arms as the Direct path. The entity-cap
+        // guard runs ahead of the ApplyContext-sensitive retype gate, so it is
+        // context-agnostic: a born-config `Add` arriving at a full segment fails
+        // typed at apply rather than wrapping the id space (the failed `Add`
+        // then tears the ghost down via the handle-match teardown, surfacing an
+        // observational `GhostBuildFailed`). This is the core guard the
+        // construction bridge relies on (#211).
+        let cap = SEGMENT_LOCAL_ID_CAP;
+        let mut segment = empty_segment();
+        fill_storages_to_cap(&mut segment);
+
+        let mut mutation = segment.begin_mutation();
+        let blocked = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
+        let err = mutation.commit_default_scheduled().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::Storage
+            }
+        ));
+        assert!(err.partial_result.storage(blocked).is_none());
+        assert_eq!(segment.storages.alive_count(), cap, "nothing minted");
     }
 }
