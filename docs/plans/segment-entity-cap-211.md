@@ -129,8 +129,9 @@ facades have no count accessors at all.
   infallible.** `NetworkIdAllocator::allocate` is infallible by design and stays so —
   instead, every op/API that can **materialize** fluid networks pre-checks a bounded,
   pre-mutation-computable worst case against `fluid_networks` headroom: node-add
-  materializes exactly 1 (the singleton network); remove ≤ degree(node); disconnect ≤ 2;
-  connect materializes 0 (merge). Two mint paths, both covered: the graph path via
+  materializes exactly 1 (the singleton network); remove ≤ degree(node); disconnect ≤ 2
+  (**S3 confirmed the exact bound is 1** — `disconnect_nodes` keeps `network_a` and mints
+  only the split-off `network_b`); connect materializes 0 (merge). Two mint paths, both covered: the graph path via
   `FluidNetAlloc` (`node_graph.rs:38`) and the direct public path
   `Universe::add_fluid_network` (`fluid_api.rs:1582`) → `Segment::allocate_fluid_network`
   (`segment.rs:1123`), which gets the same typed check. `debug_assert!` backstops inside
@@ -140,7 +141,15 @@ facades have no count accessors at all.
 - **D14 — universe lane.** `AddSegmentError::IdSpaceExhausted` (enum at
   `orchestrator.rs:96`): `add_segment` errors when `next_segment` would mint index
   ≥ `u16::MAX`; `insert_segment` rejects the `NONE` index per D9.
-- **D15 — the direct fluid-API ingress family (review r2).** D3's funnel claim does NOT
+- **D15 — the direct fluid-API ingress family (review r2).** ***(Corrected, S3
+  2026-07-04 — see the §8 S3 note.** The tree has since consolidated **most** of the
+  APIs below onto `commit_segment_batch`→`commit_inner` via the "Delegates through
+  `SegmentMutation::X`" shims, so the S2/S3 arm guard already covers them. The **only**
+  genuine direct-to-segment bypasses that needed their own entry guard are
+  `add_fluid_network`, `insert_fluid_network` (explicit-id), and
+  `connect_factory_fluid_ports`. `attach_fluid_input_to_network` is **mint-free** (attaches
+  an existing buffer to an existing network) → no guard. The r2 list below is the
+  pre-consolidation snapshot.)*** D3's funnel claim does NOT
   hold for fluid: the public `Universe` fluid APIs route directly to the segment,
   bypassing `commit_inner` (`world/fluid_api.rs`): `add_fluid_network` (`:1582`),
   `add_fluid_node`, `connect_fluid_nodes`, `add_tank`, `add_passive_fluid_source`,
@@ -169,8 +178,8 @@ facades have no count accessors at all.
   (demote if internal-only, else addon-seam). **S1 sweep result (2026-07-04):**
   `fluid_tanks_mut`/`fluid_sources_mut` — core-internal → demote (confirmed).
   **`fluid_node_graph_mut`** (reaches `FluidNodeGraph::add_node`, a u16 mint) — **no callers
-  found anywhere → S3 demote to `pub(crate)` or remove** (new to this list; the sweep
-  surfaced it). `port_state_mut` — addon substrate seam (external `factory-drone` users) →
+  found anywhere → S3 REMOVED it** (not just demoted — zero callers; core takes a disjoint
+  field borrow of `self.fluid_node_graph` directly). `port_state_mut` — addon substrate seam (external `factory-drone` users) →
   keep + D6 backstop, narrowing is #159. `belts_mut` (→`&mut Vec<Belt>`) — **out of cap
   scope**: the AoS `belts` Vec mints no `BeltId` (the id authority is `belt_sleep_arrays`);
   `port_power_parts_mut` / `fluid_network_mut(id)` are not container-`add` reaches. (2) `port_state_mut` (`segment.rs:1059`) →
@@ -212,12 +221,12 @@ Every id-minting `commit_inner` arm and what it mints. This table IS the S2 work
 | `AddSlotBank` (`:2219`; **was `AddStation` pre-#212**) | `SlotBankId` (**u16 bank row** — S1 correction; cap-subject, `EntityKind::SlotBank`) ×1 — slot connection buffers are minted by edge/reconnect endpoint resolution, not here (**corrected in review r1**) | `add_slot_bank_to_segment`, `:5447`; `SlotBankArrays::add`, `port/slot_bank.rs:820`, unchecked `u16` append at `:847`. **S2 guards the arm**: pre-check `slot_banks().has_capacity()` before the add; also verify the `factory_spatial::TransportSeed` consumer seed stays mint-free |
 | `AddFluidNode` (`:2226`) | `FluidNodeId` ×1 **+ singleton `FluidNetworkId` ×1** (node⇒network coupling, **corrected in review r2**) | `add_node`, `node_graph.rs:232`; `reuse_or_mint_node` `:259` |
 | `ConnectFluidNodes` (`:2237`) | **no mints** — connect = merge (may release a network) (**corrected in review r2**) | shared macro `utils/node_graph.rs` |
-| `RemoveFluidNode` / `DisconnectFluidNodes` (**added in review r2**) | fresh `FluidNetworkId`s via component recompute: remove ≤ degree(node), disconnect ≤ 2 — conservative pre-mutation bounds; S3 confirms exact re-mint-vs-reuse | `remove_node` → `recompute_networks_for_components_returning_ids`, `node_graph.rs:301`; `disconnect_nodes`, `utils/node_graph.rs:218` |
+| `RemoveFluidNode` / `DisconnectFluidNodes` (**added in review r2**) | fresh `FluidNetworkId`s via component recompute: remove ≤ degree(node), disconnect = **1** (S3 confirmed: `disconnect_nodes` keeps `network_a`, mints only the split-off; the r2 "≤ 2" was conservative) | `remove_node` → `recompute_networks_for_components_returning_ids`, `node_graph.rs:301`; `disconnect_nodes`, `utils/node_graph.rs:218` |
 | `AddTank` (`:2251`) | `FluidTankId` ×1 | `tanks.rs` add (free-list) |
 | `AddPassiveFluidSource` (`:2262`) | `PassiveFluidSourceId` ×1 | `sources.rs` add (free-list) |
 | `ConnectFluidInput` (`:2292`) / `ConnectFluidOutput` (`:2306`) | `FluidConsumerId`/`FluidProducerId` + **implicit `FluidNodeId` + singleton `FluidNetworkId`** on the implicit-node path | `fluid/buffers.rs` add_consumer/add_producer; implicit mints `fluid_api.rs:1322,1402` |
 | **Recipe ops `Resize`/`ResizeFluid`** | grow mints `ConnectionBufferId`s / fluid buffer ids (easy to miss — not an `Add*` op) | allocate cluster at `mutation.rs:8434-8512` |
-| **Direct fluid APIs (bypass `commit_inner` — D15, added in review r2)** | per-API worst-case sets; `connect_factory_fluid_ports` = 2 nodes + 2 networks | `fluid_api.rs` family, see D15 |
+| **Direct fluid APIs (D15, added in review r2)** | per-API worst-case sets; `connect_factory_fluid_ports` = 2 nodes + 2 networks. **S3: only `add_fluid_network` / `insert_fluid_network` / `connect_factory_fluid_ports` genuinely bypass `commit_inner`** — the rest funnel through the batch shims (arm guard covers them) | `fluid_api.rs` family, see D15 |
 | **Detached-Segment constructors (D16, added in review r3)** | caller-supplied collections appended via `BeltSleepArrays::add`/`StorageArrays::add` loops | `Segment::with_id`/`new`, `segment.rs:658,821`; guarded by constructor `assert!` + typed attach-time check in `insert_segment_internal` |
 
 Out of the map by D11: ghost ops (u32 sequence), power/world u32 ids, and the per-bank
@@ -302,8 +311,13 @@ the D17 contract-boundary statement); update the #210 umbrella "Decided so far";
 11. **`debug_assert!` plain, not `sanity-check`-gated** (backstops must fire in every
     debug/test build).
 12. **Ghost lane is exempt by design** (u32 sequence, D11) — do not add a ghost guard or
-    accessor; the construction test in S3 exercises the *core* AddFactory guard through
-    the bridge, not a ghost-side check. NB (S1 correction): `SlotBankId` (the **bank row**)
+    accessor; the construction test exercises the *core* AddFactory guard through
+    the bridge, not a ghost-side check. **(S3: covered by transitivity — a core test proves
+    cap→`operation_failures` under the Scheduled/born-config commit context, and the
+    pre-existing `construction_ghost_failed_add_tears_down_symmetrically_two_clients` proves
+    any per-op-failed born-config Add→`GhostBuildFailed{AddFailed}`+symmetric teardown.
+    `GhostBuildFailed` IS wired (factory-server); no new spatial wire variant.)** NB (S1
+    correction): `SlotBankId` (the **bank row**)
     is **u16 and cap-guarded** (`EntityKind::SlotBank`); only the per-bank **`SlotId`** is
     the u32 exempt id. The bank's slot *connection buffers* are separately u16-guarded.
 13. **Router buffer preallocation vs edge claims:** `AddRouter` mints Σ(spec port counts)
@@ -311,12 +325,15 @@ the D17 contract-boundary statement); update the #210 umbrella "Decided so far";
     allocate only on exhaustion. The edge-family pre-check must count worst-case *new*
     allocations from the router's current preallocation state (readable pre-mutation).
 14. **Fluid-network materialization is op-shaped** (D13): node-add = +1 (singleton),
-    remove ≤ degree, disconnect ≤ 2, connect = 0 — compute the bound per arm before
-    mutating; do NOT make the allocator seam fallible.
-15. **Fluid direct APIs bypass `commit_inner`** (D15) — the funnel claim does not hold
-    for fluid; guards go at the `fluid_api.rs` entry points, pre-checking the FULL mint
-    set (e.g. `connect_factory_fluid_ports` = 2 nodes + 2 networks) so a cap failure
-    leaves zero partial materialization.
+    remove ≤ degree, disconnect = **1** (S3-confirmed; r2's "≤ 2" was conservative),
+    connect = 0 — compute the bound per arm before mutating; do NOT make the allocator
+    seam fallible.
+15. **SOME fluid direct APIs bypass `commit_inner`** (D15) — **S3: only three do**
+    (`add_fluid_network` / `insert_fluid_network` / `connect_factory_fluid_ports`); the rest
+    funnel through the batch shims, so the arm guard covers them. For the three, guards go at
+    the `fluid_api.rs` entry points, pre-checking the FULL mint set (e.g.
+    `connect_factory_fluid_ports` = 2 nodes + 2 networks) so a cap failure leaves zero
+    partial materialization.
 
 ## 6. Test matrix
 
