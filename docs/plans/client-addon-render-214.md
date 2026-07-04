@@ -1,10 +1,14 @@
 # Client-addon render projections (#214) — implementation plan
 
-**Status: codex constrained design-review GO (4 rounds, §8) — AWAITING USER LOCK.** The
-user's simplify pass + final GO gate implementation; do not start S1 without it. Anchors
-are against HEAD `782dfd6` (post-#212 closeout); cite anchors are function names first,
-line numbers second — if lines drift under parallel work, re-anchor by the named
-functions. Ruling (user, 2026-07-03): design the **client-addon architecture** — the
+**Status: codex constrained design-review GO (4 rounds) + internal Claude constrained
+pass GO (§8) — AWAITING USER LOCK.** The user's simplify pass + final GO gate
+implementation; do not start S1 without it. **Re-anchored post-#211 (2026-07-04) against
+HEAD `161be6b`**: #211 S1–S4 + the `7fc2266` post-landing fix touched factory-core /
+factory-protocol / factory-types only — zero commits touched `factory-client/src`,
+`factory-drone/src`, or `factory-host/src`, so every code anchor below is verified
+unshifted; the version baseline moved to PROTOCOL 46 (§7). Cite anchors are function
+names first, line numbers second — if lines drift under parallel work, re-anchor by the
+named functions. Ruling (user, 2026-07-03): design the **client-addon architecture** — the
 client layer exists so renderers interpolate/read data **without acquiring locks or
 `&mut` on the sim**; the library provides the render data, the embedder draws it. This
 plan adds the missing **render half** of a client addon; the sim half (mirror + tick +
@@ -119,10 +123,18 @@ is answered by this design — the mirror is sane, its render-read story is the 
   Option<GlobalPosition>` — `Active`: `None` before `dispatch_tick`; lerp
   `src_pos → dst_pos` over `[dispatch_tick, dst_arrival_tick]`; lerp back over
   `[dst_arrival_tick, return_tick]`; `None` past `return_tick`. `ConvertedReturning
-  { new_return_tick }`: drone retraces from the turn-around point; candidate derivation
-  `turn_tick = (dispatch_tick + new_return_tick) / 2` (outbound time = homebound time)
-  — **executor VERIFIES against the convert-apply math** (`sim.rs:4014/:4191/:4299`
-  region) before trusting. `Cancelled` / `DeliveryComplete`: `None` — the honest-`Option`
+  { new_return_tick }`: the drone flies home from the turn-around point, and the
+  as-built logistics convert stamps `new_return_tick = convert_tick + travel_ticks` —
+  **one full one-way leg home from wherever the drone was**
+  (`FlightArrays::cleanup_for_removed_station`, flight.rs:571/:586; legs are
+  distance-symmetric, network.rs:859–868) — so `turn_tick = new_return_tick −
+  (dst_arrival_tick − dispatch_tick)` and the home leg lerps turn-point → src over a
+  full leg duration (slower ground speed than a mirror-image retrace; the *construction*
+  Option-C `now + (now − dispatch_tick)` retrace is the different, symmetric shape — do
+  not conflate them). **Executor VERIFIES against
+  `FlightArrays::cleanup_for_removed_station`** — NOT the sim.rs:4014/:4191/:4299
+  region, which is ActiveFlight *read* sites where a wrong formula would falsely
+  confirm (internal pass). `Cancelled` / `DeliveryComplete`: `None` — the honest-`Option`
   contract; fade/collapse visuals are embedder presentation from their own last-drawn
   state (`FlightStatus` docs, sim.rs:622–652, already specify the render semantics).
   Position math is render-only f32/Fixed lerp — never sim state.
@@ -130,11 +142,16 @@ is answered by this design — the mirror is sane, its render-read story is the 
   on `SpatialSim`: `active_construction_flights: HashMap<(WorldId, FlightId),
   ConstructionFlightRenderEntry>` with `ConstructionFlightRenderEntry { ghost_id, origin:
   GlobalPosition, dest: GlobalPosition, dispatch_tick, arrival_tick, return_tick, status:
-  ConstructionFlightRenderStatus { Outbound, Returning, Terminated } }`. Populated inside
-  the **shared apply paths both peers already run** (the `ConstructionEvent` applies +
-  the wire-event-free recall hook), so server, mirror, and listen-host populate
+  ConstructionFlightRenderStatus { Outbound, Returning, Terminated } }`. Populated at
+  **each rendering peer's own event-application seam** — the recall/teardown seams are
+  literally shared functions, while `GhostDispatched` population splits across the
+  server decider (`dispatch_ghost`, construction/mod.rs:1524), the mirror apply
+  (`mirror_apply_ghost_dispatched`, sim.rs:2161), and the listen-host (whose shared
+  authoritative `SpatialSim` runs the server side; its translate layer already decodes
+  the `SpatialTick` frame carrying `construction_events`) — so every peer populates
   identically with **zero new wire data** (`GhostDispatched` already carries `origin` +
-  the three absolute ticks + `flight`; `construction/mod.rs:502`): `GhostDispatched`
+  the three absolute ticks + `flight`; `construction/mod.rs:502`; the §3 site list is
+  the complete worklist and the S2 both-peer identity test pins equivalence): `GhostDispatched`
   opens the entry (dest = the ghost row's coords at apply time); `DispatchAborted`
   re-stamps `return_tick` + flips `Returning`; the shared recall apply (Option C
   turn-around — cancel is wire-event-free) flips `Returning` with the adjusted return;
@@ -151,15 +168,27 @@ is answered by this design — the mirror is sane, its render-read story is the 
   wired; at world-bundle apply, rebuild **best-effort** from the resynced
   `construction_flights` rows + ghost rows (dest from the ghost row, origin from the
   bundle's depot coords); a return-leg flight whose ghost row is already torn down has no
-  dest → **skip the entry** (the #208-documented degrade; do not invent dests).
+  dest → **skip the entry** (the #208-documented degrade; do not invent dests). The same
+  organic-repopulation shape covers an authoritative **save-restore**: the registry is
+  excluded from `SpatialSnapshot` by design, `ConstructionFlightArrays` rows restore
+  without re-firing events, and entries reappear as new trips land — the logistics
+  `active_flights` restore contract (sim.rs:602–603); the bundle-rebuild helper above is
+  reusable at restore if fidelity is ever wanted (internal pass, recorded not folded).
 - **D6 — ghost render projection (S2), observation-gated.** Per-segment blanket
   observation (`ObservationMut::observe_segment_ghosts(seg)` + unobserve/`set_*`
   variants — per-id gating is wrong here: the ghost set mutates server-side without any
   local submit). Projection entry `GhostRenderEntry { ghost_id, state: GhostState,
   coords: GlobalPosition, target_segment: SegmentId, spec: GhostSpec }` built from the
   replicated `GhostArrays` rows (`construction/mod.rs:290`+). **Republish granularity is
-  per-segment**: `GhostArrays` mutations bump a per-segment ghost render generation (on
-  `SegmentSpatialState`, next to the arrays), so a blueprint-paste segment republishes
+  per-segment**: `GhostArrays` mutations bump a per-segment ghost render generation on
+  `SegmentSpatialState` — **behind `#[rkyv(with = Skip)]` + the manual-`PartialEq`
+  exclusion** (the `scheduler_events_drain_count` pattern in the same struct,
+  `segment_spatial_state.rs:234/:246–256`), because `SegmentSpatialState` is archived
+  wholesale into `SpatialSnapshot.segment_spatial` / `SpatialWorldBundle.
+  segment_spatial_touching_world` and hashed by `world_state_hash` — a plain field would
+  be a wire-layout change plus a guaranteed per-world spatial-checksum desync (internal
+  pass; the D3 counters on `SpatialSim` itself use plain omission instead, since the
+  spatial snapshot is hand-written). So a blueprint-paste segment republishes
   alone and a 1000-ghost segment doesn't re-clone on unrelated segments' changes. Spec is
   cloned into the entry at publish (v1; event-paced per segment — do not add
   `Arc`-sharing until a test proves need).
@@ -193,7 +222,7 @@ is answered by this design — the mirror is sane, its render-read story is the 
   passthroughs); their rustdoc gains "renderers should prefer `render_view()`" (the same
   note `services()` carries, `client-integration.md:124`).
 - **D9 — determinism/versions.** Zero wire-type changes; zero save changes; **no
-  PROTOCOL/SAVE/SPATIAL bumps** (currently 45/40/40). The new SpatialSim-side registries
+  PROTOCOL/SAVE/SPATIAL bumps** (currently 46/40/40). The new SpatialSim-side registries
   + generation counters are **excluded from `SpatialSnapshot` / `state_hash` /
   `world_state_hash`** exactly like `active_flights` already is (sim.rs:600–603 documents
   the precedent). Sim behavior is byte-identical: wake_traj/state_traj goldens
@@ -206,7 +235,10 @@ is answered by this design — the mirror is sane, its render-read story is the 
   event-log registries (poll-only stands, overlay.md rationale), drone-network topology
   render reads (no named consumer), client apply-pump `ScheduledApplyHook` adoption
   (recorded observation, #188 family).
-- **D11 — docs distill (S3).** `addon-architecture.md` gains the client-composition
+- **D11 — docs distill (S3).** Distilled text follows the post-`161be6b` convention:
+  architecture docs are **self-contained** — describe how the code works, no
+  closed-issue provenance markers (open-issue forward-pointers like #188 are fine).
+  `addon-architecture.md` gains the client-composition
   section (D1's laws + the N=1 concreteness note + the #188 rider);
   `client-facades.md` concurrent table gains the "drone/ghost render reads =
   services-read" row; `client-integration.md` render table gains flight/construction/
@@ -281,9 +313,13 @@ Commit: `feat(#214): S3 — lifecycle matrix + client-composition distill; prune
    only. The compile-fail doctest (lib.rs:1050–1056) pins the disjointness; extend it,
    don't weaken it.
 2. **The new registries/counters are render-only state**: excluded from
-   `SpatialSnapshot`, `state_hash`, `world_state_hash`, and every save/wire path —
-   follow the `active_flights` exclusion precedent (sim.rs:600–603). A parity/golden
-   movement means you leaked them into hashed state.
+   `SpatialSnapshot`, `state_hash`, `world_state_hash`, and every save/wire path. The
+   exclusion mechanism differs by surface (internal pass): state on `SpatialSim` itself
+   = plain omission from the hand-written snapshot (the `active_flights` precedent,
+   sim.rs:600–603); state on an **archived struct** (the D6 per-segment ghost
+   generation on `SegmentSpatialState`) = `#[rkyv(with = Skip)]` + manual-`PartialEq`
+   exclusion (the `scheduler_events_drain_count` pattern). A parity/golden/spatial-
+   checksum movement means you leaked one into hashed state.
 3. **Bump the generation at every mutation site.** A missed bump = a silently stale
    projection (the render analog of a missed wake). Sweep `active_flights` /
    construction-registry / `GhostArrays` mutation sites exhaustively; test each
@@ -312,8 +348,9 @@ Commit: `feat(#214): S3 — lifecycle matrix + client-composition distill; prune
 9. **The pre-commit gate skips the parity binary** — run
    `cargo nextest run --all-features -E 'binary(parity)'` every session; byte-identical,
    NO re-records expected.
-10. **The tree may carry parallel work (#211 S1+ is queued)** — rebase first, re-anchor
-    by function name, never trust the plan's line numbers.
+10. **The tree may carry parallel work** (#211 landed mid-design and was re-anchored
+    around; the next workstream may do the same) — rebase first, re-anchor by function
+    name, never trust the plan's line numbers.
 11. **No `#214` stamps in new code comments** — comments describe structure or open
     issues, not this workstream (house rule); point rustdoc at the architecture doc.
 12. **f32 stays render-side.** `RenderTick`/lerp math never crosses into sim state; the
@@ -335,9 +372,9 @@ Commit: `feat(#214): S3 — lifecycle matrix + client-composition distill; prune
 
 ## 7. Versions / parity / gates
 
-`PROTOCOL_VERSION` **45 unchanged**, core `SAVE_VERSION` **40 unchanged**,
-`SPATIAL_PROTOCOL_VERSION` **40 unchanged** — zero wire/save-type changes anywhere in
-scope (S2 verifies `GhostDispatched`'s carried fields suffice; if a wire change ever
+`PROTOCOL_VERSION` **46 unchanged** (46 = post-#211 S2), core `SAVE_VERSION` **40
+unchanged**, `SPATIAL_PROTOCOL_VERSION` **40 unchanged** — zero wire/save-type changes
+anywhere in scope (S2 verifies `GhostDispatched`'s carried fields suffice; if a wire change ever
 proves necessary it is SPATIAL-tier, defensive, and gets noted here). Parity:
 byte-identical every session, no golden re-records, parity binary run explicitly
 (pitfall 9). Perf: publish is event-paced and bounded; Phase-2's services-write window
@@ -350,8 +387,11 @@ grows by a bounded copy only on change ticks; the sim hot loop is untouched.
   slots, publish facet, decode-site routing — all deferred with the multi-addon
   machinery), #147 (adjacent client worklist, untouched), #215 (addon ordering — sim-side
   rider, independent of this plan).
-- **Sequencing:** independent of #211 (entity-cap, PROTOCOL 46) — no shared files beyond
-  incidental; whichever lands second rebases + re-anchors (pitfall 10).
+- **Sequencing: RESOLVED.** #211 (entity-cap) landed S1–S4 + the `7fc2266` post-landing
+  fix and its plan was pruned (2026-07-04, PROTOCOL 45→46). Independence confirmed at
+  re-anchor: it touched factory-core / factory-protocol / factory-types only — none of
+  this plan's anchor files — so the review verdicts stand; no re-review needed for the
+  re-anchor itself.
 - **Review history:** codex constrained design-review (per `docs/claude/design-review.md`),
   gpt-5.5 high effort, fresh pass per round. **Round 1 (2026-07-03): NO-GO, 1 BLOCKING**
   — verified real vs HEAD and folded: the Phase-2 publish (tail of `post_tick_sync`)
@@ -378,5 +418,27 @@ grows by a bounded copy only on change ticks; the sim hot loop is untouched.
   soundness gap in D1–D11. Total: 3 BLOCKINGs found and folded across rounds 1–3; the
   D3 late-publish, the same-critical-section invariant, and D4's verbatim-copy rule are
   review-derived and verified against HEAD.
+  **Internal Claude constrained pass (2026-07-04, per the paired-review process added in
+  `6c0c7c4`; run post-re-anchor at `161be6b`): VERDICT GO, 0 BLOCKING.** Corroborated
+  the r1–r3 folds against source (the single held services-write guard; the D3 flight
+  mutation-site sweep confirmed **exhaustive** at HEAD; the margin sweep + cancel flips
+  run in `pre_core` → Phase-2-covered; listen-host runs all spatial mutations before
+  sync → needs no late-publish; the late-join construction rebuild is fully derivable).
+  2 SHOULDs folded: (i) the per-segment ghost render generation must use
+  `#[rkyv(with = Skip)]` + manual-`PartialEq` (the `scheduler_events_drain_count`
+  pattern) — `SegmentSpatialState` is archived wholesale, so a plain field = wire-layout
+  change + per-world spatial-checksum desync (D6 + pitfall 2 corrected: the
+  `active_flights` omission precedent applies only to `SpatialSim`-resident state); (ii)
+  D4's turn-tick candidate `(dispatch+new_return)/2` matched the *construction* retrace,
+  not the as-built *logistics* convert (`new_return_tick = convert_tick + travel_ticks`
+  — one full leg home, `FlightArrays::cleanup_for_removed_station`) — derivation
+  corrected to `turn_tick = new_return_tick − (dst_arrival_tick − dispatch_tick)` and
+  the VERIFY re-aimed (the previous target lines were read sites that would falsely
+  confirm). 2 NITs fixed (stale `45/40/40` residue in D9; D5's "shared apply paths"
+  prose overstated dispatch shared-ness). 2 FUTUREs recorded, not folded: the
+  construction projection restores empty and repopulates organically (D5 note — the
+  logistics restore shape, no regression); a pre-existing one-message
+  originator-placeholder→replicated-ghost reader gap under the concurrent wrapper (not
+  introduced by this design; no contract claimed today).
 
 *Prune on completion: distill per D11/S3, then delete this file (README convention).*
