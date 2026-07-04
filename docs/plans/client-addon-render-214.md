@@ -1,9 +1,12 @@
 # Client-addon render projections (#214) — implementation plan
 
-**Status: codex constrained design-review GO (4 rounds) + internal Claude constrained
-pass GO (§8) — AWAITING USER LOCK.** The user's simplify pass + final GO gate
-implementation; do not start S1 without it. **Re-anchored post-#211 (2026-07-04) against
-HEAD `161be6b`**: #211 S1–S4 + the `7fc2266` post-landing fix touched factory-core /
+**Status: Design LOCKED (user, 2026-07-04) — READY FOR S1.** Codex constrained
+design-review GO (4 rounds) + internal Claude constrained pass GO (§8). **Kickoff
+contract:** run each session as *"Execute S\<n\> of
+docs/plans/client-addon-render-214.md"* (one session ≈ one commit, §4); at each
+session's close the executor updates this header (`S<n> landed @ <commit>`) and
+re-anchors §3 by function name if the tree moved under parallel work.
+**Re-anchored post-#211 (2026-07-04) against HEAD `161be6b`**: #211 S1–S4 + the `7fc2266` post-landing fix touched factory-core /
 factory-protocol / factory-types only — zero commits touched `factory-client/src`,
 `factory-drone/src`, or `factory-host/src`, so every code anchor below is verified
 unshifted; the version baseline moved to PROTOCOL 46 (§7). Cite anchors are function
@@ -234,7 +237,10 @@ is answered by this design — the mirror is sane, its render-read story is the 
   Also explicitly not built: overlay/value-prediction for addon state (no consumer),
   event-log registries (poll-only stands, overlay.md rationale), drone-network topology
   render reads (no named consumer), client apply-pump `ScheduledApplyHook` adoption
-  (recorded observation, #188 family).
+  (recorded observation, #188 family), and a constructor-time master switch gating the
+  flight publish (declined at lock 2026-07-04 — the saving is trivial next to the sim
+  half's unconditional registry maintenance, and the switch is additive at any later
+  point without touching a reviewed invariant).
 - **D11 — docs distill (S3).** Distilled text follows the post-`161be6b` convention:
   architecture docs are **self-contained** — describe how the code works, no
   closed-issue provenance markers (open-issue forward-pointers like #188 are fine).
