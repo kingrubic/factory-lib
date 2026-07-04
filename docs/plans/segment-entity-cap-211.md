@@ -69,11 +69,23 @@ facades have no count accessors at all.
   append branch (NOT `sanity-check`-gated — must fire in all debug/test builds). Catches
   any future non-ingress caller.
 - **D7 — wire error: structured variant.** `SegmentMutationErrorKind::EntityCapExceeded
-  { kind: EntityKind }` (`factory-protocol/src/mutation.rs:901` enum) + the core→wire
-  conversion (same module; see its `StaleReference` conversions for the pattern) →
+  { kind: EntityKind }` (`factory-protocol/src/mutation.rs:901` enum) →
   **`PROTOCOL_VERSION` 45→46** (45 = post-#212 P4). The no-bump alternative (fold into
   `InvalidOperation { reason: String }`) is REJECTED: remote embedders need a structured
-  kind for "entity limit" UI.
+  kind for "entity limit" UI. **Landed (S2, user ruling 2026-07-04 — a hybrid, not the
+  original single-variant plan):** the reject enum is only the *whole-request* surface, but
+  a cap failure is a *per-op* apply failure — it lands in
+  `AppliedSegmentMutation::operation_failures`, which carried a bare
+  `OperationFailureInfo { reason: String, is_dependency_failure }`. So the reject-enum
+  variant alone would be **dead on the actual failure path**. Resolution: keep the variant
+  (the reject / client-side-pre-submit surface) AND add a per-op carrier
+  `OperationFailureInfo.detail: Option<SegmentMutationErrorKind>`, populated **only** for the
+  cap failure by the core→wire `operation_failure_detail` mapping (every other producer, and
+  every dependency-cascade victim, stays `None`). The `reason` string is a diagnostic line,
+  **not** a wire contract — assert on `detail`. Both shape changes ride the one 45→46 bump.
+  (The originally-planned free-standing `MutationError → SegmentMutationErrorKind` conversion
+  is subsumed by `operation_failure_detail`; there is no whole-request path that maps a core
+  `MutationError` to the reject enum today.)
 - **D8 — batch ordering stands.** The batch runs ADDS before REMOVES; same-batch removes
   free nothing for that batch's adds. Documented + tested as expected semantics — this
   ordering is load-bearing (#119 ABA tests). Do NOT "fix" it.
@@ -305,7 +317,7 @@ the D17 contract-boundary statement); update the #210 umbrella "Decided so far";
 | Batch ordering | remove+add at cap in one batch → add fails (documented D8 semantics) |
 | Fluid | node mint at cap → typed error (replaces `should_panic`); network materialization at cap per op shape (add/remove/disconnect); direct-API zero-partial-materialization (`connect_factory_fluid_ports` at networks-cap−1 → error, nothing leaked); implicit-node path errors typed; `insert_fluid_network(NONE)` and over-cap explicit ids rejected typed (r4) |
 | Universe lane | `add_segment` at 65,535 mints → `IdSpaceExhausted`; `insert_segment(index==u16::MAX)` rejected; over-cap detached segment → typed `EntityCapExceeded` at attach (D16); constructor `assert!` fires on over-cap collections |
-| Wire | round-trip `EntityCapExceeded { kind }`; failure lands in `operation_failures` |
+| Wire | round-trip the `EntityCapExceeded { kind }` reject variant **and** `OperationFailureInfo.detail`; `operation_failure_detail` maps only the cap error (all else `None`); failure lands in `operation_failures` with structured `detail` (assert on `detail`, not the reason string) |
 | Construction | born-config Add vs full segment → `GhostBuildFailed`, conservation intact |
 
 Boundary construction is crate-internal (`src/tests/<domain>/`, per
