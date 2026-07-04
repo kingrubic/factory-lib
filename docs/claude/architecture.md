@@ -160,6 +160,32 @@ Drone/logistics consumer state lives in the `factory-drone` crate (see [`spatial
 - **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `Port(PortId)` (a slot-bank slot; `PortId { bank, slot }`), or `Router(RouterId)`
 - **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
 
+### Segment-local entity cap (#211)
+
+Every segment-local id is a `u16` newtype with `u16::MAX` reserved as the `NONE`
+sentinel, so each entity family holds **65,535 usable slots per segment**
+(`factory_types::SEGMENT_LOCAL_ID_CAP`; indices `0..=65_534`). Minting the
+65,536th concurrent entity of a family would collide with `NONE` and wrap in
+release, so every **sanctioned mutation ingress** pre-checks headroom and fails
+with a typed `MutationError::EntityCapExceeded { kind: EntityKind }` — *per-op*
+(the batch continues; the segment stays valid) — rather than corrupting the id
+space. This is a **gameplay-visible typed-error contract**, not avoidance
+machinery: no id widening, no auto-spillover, no cap raise; a loud typed error
+*is* the contract. Free-list reuse is never gated — available headroom is exactly
+`cap − alive_count`, so an entity added after a same-batch remove of another
+still fits (and the batch runs adds before removes, so a same-batch remove frees
+nothing for that batch — load-bearing for the #119 ABA tests). Headroom is
+queryable via `Segment::entity_counts() -> SegmentEntityCounts` (live counts +
+`cap` + `get(EntityKind)` / `headroom(EntityKind)`; the raw `*_count()` accessors
+include tombstones) and mirrored to clients through `segment_entity_counts`. The
+contract covers the sanctioned ingresses — the `commit_inner` op arms, the direct
+fluid APIs, the insert/attach lanes, and the detached-`Segment` constructors
+(release `assert!` + a typed attach-time check); the one raw addon seam
+(`Segment::port_state_mut`, used by `factory-drone`) stays behind a debug-only
+`debug_assert!` backstop until #159 narrows it. See
+[`id-generation.md`](id-generation.md) (§ *Segment-local entity cap*) for why the
+sentinel sets the cap.
+
 ## Threading and Parallelism
 
 The simulation runs segments in parallel with **sticky segment→thread affinity**: segment X is dispatched to the same OS thread every tick so its cache-hot SoA state stays warm. Because the hot loop is memory-bandwidth-bound (load SoA, trivial math, store SoA, repeated across thousands of entities), affinity is a correctness-of-performance concern, not just a nice-to-have.

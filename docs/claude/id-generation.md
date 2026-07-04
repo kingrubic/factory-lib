@@ -120,6 +120,47 @@ require a sidecar on every crate that holds a `SegmentId`, and the cache-pressur
 argument does not apply at segment cardinality (hundreds, not hundreds of
 thousands).
 
+## Segment-local entity cap (#211)
+
+The `NONE` sentinel is *why* the cap is 65,535. Every `define_simple_id!` type is
+a `u16` with `u16::MAX` reserved as `NONE` (the Option-free SoA storage detail
+above), so a segment-local family has exactly **65,535 usable slots** — indices
+`0..=65_534`. The 65,536th append would mint index `u16::MAX`, i.e. the `NONE`
+sentinel, and silently alias "no entity" (or wrap to index 0 in release).
+`factory_types::SEGMENT_LOCAL_ID_CAP` (`= u16::MAX as usize`) names this bound,
+and `EntityKind` (also in `factory-types`, rkyv-derived) tags the family in both
+the core error and the wire variant.
+
+Every **sanctioned mutation ingress** pre-checks headroom before minting and
+fails typed — `MutationError::EntityCapExceeded { kind: EntityKind }` per-op at
+`commit_inner`; `AddSegmentError::{IdSpaceExhausted, EntityCapExceeded}` on the
+universe auto-mint / detached-segment attach lane; `FluidNodeError::EntityCapExceeded`
+on the direct fluid APIs — instead of wrapping the id space. The container
+surface is uniform: `has_capacity() ⇔ !free_list.is_empty() || alive_count <
+SEGMENT_LOCAL_ID_CAP`, so **free-list reuse at cap always succeeds** (reuse is
+never gated). Multi-mint arms (e.g. `AddFactory` → factory + N connection buffers
++ fluid buffers) pre-check their **full** worst-case mint set atomically — no
+partial materialization. A `debug_assert!(idx < SEGMENT_LOCAL_ID_CAP)` backstop
+sits in every append branch (fires in all debug/test builds, not just
+`sanity-check`) to catch any future non-ingress caller. Headroom is read via
+`Segment::entity_counts() -> SegmentEntityCounts` (live counts + `cap` +
+`get`/`headroom` by `EntityKind`); the raw `*_count()` accessors count tombstones.
+
+**Contract boundary.** The typed-error contract covers the *sanctioned* mutation
+ingresses only — the `commit_inner` arms, the direct fluid APIs, the insert/attach
+lanes, and the detached-`Segment` constructors (a release `assert!` at the
+constructor plus a typed attach-time check in `insert_segment_internal`). The raw
+`&mut Segment` container accessors are internal surface: `fluid_tanks_mut` /
+`fluid_sources_mut` are `pub(crate)`, `fluid_node_graph_mut` was **removed** (zero
+callers — core takes a disjoint field borrow), and the one addon substrate seam
+that still reaches a u16 mint — `Segment::port_state_mut` (the slot-bank surface
+used by `factory-drone`, part of the spatial boundary) — is **loud in debug via
+the `debug_assert!` backstop but outside the release-typed contract** until
+#159 narrows it. `u32` id spaces are exempt — power/world
+ids, the per-bank `SlotId`, and `GhostId.sequence` are practically inexhaustible
+and carry no guard or headroom accessor. There is deliberately **no** cap-raise or
+spillover machinery: a loud typed error *is* the contract.
+
 ## Applying the pattern
 
 - **Do not** widen an ID type to embed a generation. If a new ID needs ABA

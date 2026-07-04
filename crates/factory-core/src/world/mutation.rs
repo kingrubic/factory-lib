@@ -11434,6 +11434,60 @@ mod tests {
     }
 
     #[test]
+    fn entity_cap_implicit_connect_promotes_node_error_to_top_level() {
+        // The implicit-node connect arms (`ConnectFluidInput`/`ConnectFluidOutput`)
+        // mint an implicit node + its singleton network via `fluid_graph_add_node`,
+        // whose failure surfaces as `FluidNodeError::EntityCapExceeded`. The S3
+        // wire-visibility rule requires that arm-level error to be PROMOTED to a
+        // top-level `MutationError::EntityCapExceeded` (via
+        // `fluid_node_error_to_mutation`), NOT wrapped in
+        // `FluidNodeOperationFailed` — otherwise `operation_failure_detail` never
+        // populates the wire `detail` and a remote embedder sees no structured
+        // kind. This exercises the connect arm's promotion, which the direct
+        // `AddFluidNode` arm does not.
+        use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let water: FluidType = 1;
+        let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+        spec.fluid_inputs = vec![FluidRequirement {
+            fluid_type: water,
+            volume_per_cycle: 100 as CompactFluidVolume,
+            buffer_capacity: 1000 as CompactFluidVolume,
+        }];
+
+        let mut segment = empty_segment();
+        // A factory with a fluid input port + a junction node (mints one network).
+        let mut m = segment.begin_mutation();
+        let factory = m.add_factory(spec);
+        let node = m.add_fluid_node();
+        let commit = m.commit_default().expect("setup commit succeeds");
+        let real_factory = commit.factory(factory).unwrap();
+        let junction = commit.fluid_node(node).unwrap();
+        // Saturate the remaining network id space.
+        fill_fluid_networks_to_cap(&mut segment);
+
+        // Connecting the input mints the implicit node's singleton network, which
+        // has no headroom → the arm rejects typed at the TOP level.
+        let mut m = segment.begin_mutation();
+        m.connect_fluid_input(real_factory, 0, BuilderFluidNodeRef::Existing(junction));
+        let err = m.commit_default().unwrap_err();
+        assert!(matches!(
+            err.expect_direct(),
+            MutationError::EntityCapExceeded {
+                kind: EntityKind::FluidNetwork
+            }
+        ));
+        // Zero partial materialization: only the junction node exists, and the
+        // network count is unchanged at the cap.
+        assert_eq!(
+            segment.entity_counts().fluid_node,
+            1,
+            "only the junction node — the implicit node was never minted",
+        );
+        assert_eq!(segment.entity_counts().fluid_network, SEGMENT_LOCAL_ID_CAP);
+    }
+
+    #[test]
     fn entity_cap_guard_fires_under_scheduled_apply_context() {
         // The construction subsystem commits a ghost's born-config `Add` through
         // the scheduled paired path
