@@ -2235,6 +2235,22 @@ fn reconcile_turns_orphaned_flights_around_and_drops_queue_entries() {
             Some(removal_tick + removal_tick),
             "the drone retraces the distance it covered"
         );
+        // The render entry mirrors the turn-around: the orphan-reconcile loop
+        // flips it Returning so the renderer draws the retrace home. Without
+        // that flip it would stay Outbound and keep drawing the full
+        // there-and-back to the now dead-segment ghost until the margin sweep.
+        let render: Vec<_> = spatial.active_construction_flights().collect();
+        assert_eq!(render.len(), 1, "one in-motion construction render entry");
+        assert_eq!(
+            render[0].status,
+            ConstructionFlightRenderStatus::Returning,
+            "render entry flipped to Returning at the orphan turn-around"
+        );
+        assert_eq!(
+            render[0].return_tick,
+            removal_tick + removal_tick,
+            "render entry carries the re-stamped symmetric return"
+        );
         assert_eq!(
             spatial
                 .construction()

@@ -15,9 +15,11 @@
 //!   `ClientServices`; render reads never touch the sim half.
 //! - **publish** — [`SpatialRenderState::publish_from`] copies from the sim
 //!   half during Phase 2, gated on the sim half's monotonic
-//!   [`SpatialSim::flights_render_generation`] so an idle tick republishes
-//!   nothing. Publish is event-paced, not tick-paced; interpolation
-//!   ([`flight_position_at`]) carries motion between events.
+//!   [`SpatialSim::flights_render_generation`] so an idle tick copies
+//!   nothing (the ghost half additionally runs a bounded, observed-segment
+//!   liveness prune each publish — a segment can vanish without bumping any
+//!   per-segment cursor). Publish is event-paced, not tick-paced;
+//!   interpolation ([`flight_position_at`]) carries motion between events.
 //! - **read** — typed [`RenderView`](crate::RenderView) accessors only.
 //! - **lifecycle parity** — the projection is a *verbatim copy* of the sim
 //!   registry, so it converges with the sim half within one publish; it has
@@ -71,7 +73,7 @@ struct GhostSegmentRender {
 
 /// The render half of the spatial addon: a services-resident copy of the
 /// sim-half [`SpatialSim::active_flights`] registry, republished wholesale
-/// on change (D3/D4). Read via [`RenderView`](crate::RenderView).
+/// on change. Read via [`RenderView`](crate::RenderView).
 ///
 /// Entries are **verbatim [`ActiveFlight`] clones** — no derived fields.
 /// Registry entries deliberately outlive their endpoints/worlds (a mirror's
@@ -117,7 +119,7 @@ impl SpatialRenderState {
     }
 
     /// Generation-gated wholesale republish of the logistics flight
-    /// projection (S1).
+    /// projection.
     fn publish_flights_from(&mut self, spatial: &SpatialSim) {
         let generation = spatial.flights_render_generation();
         if generation == self.published_flights_generation {
@@ -149,9 +151,17 @@ impl SpatialRenderState {
     /// under one segment lock via `with_segment_spatial`). Between events
     /// nothing republishes.
     fn publish_ghosts_from(&mut self, spatial: &SpatialSim) {
+        if self.ghosts.is_empty() {
+            // No segment is observed for ghosts — nothing to prune or rebuild,
+            // so a client that never observes ghosts pays nothing here. (The
+            // prune below is unconditional per publish precisely because a
+            // segment can vanish without bumping any per-segment cursor.)
+            return;
+        }
         // Prune dead-segment buckets (a segment that vanished without a
         // generation bump is still pruned here — the removal drops the gen
-        // entry, but liveness is authoritative).
+        // entry, but liveness is authoritative). Bounded by the observed-
+        // segment set; the per-segment rebuild below stays generation-gated.
         self.ghosts
             .retain(|&seg, _| spatial.has_segment_spatial(seg));
         // Generation-gated per-segment rebuild.
@@ -330,7 +340,10 @@ fn converted_position(
     if t < dispatch as f64 || t > new_return_tick as f64 {
         return None;
     }
-    let leg = (arrival - dispatch) as f64;
+    // Leg via wrapping sub — matches the scheduler's wrapping tick convention
+    // (`arrival = dispatch + travel`), so it recovers `travel` even across a
+    // u32 tick rollover and never underflow-panics on a malformed entry.
+    let leg = arrival.wrapping_sub(dispatch) as f64;
     // turn_tick = new_return_tick − leg (a full one-way leg home). The convert
     // path guarantees new_return_tick ∈ [arrival, return], so turn_tick ∈
     // [dispatch, arrival] and the turn-point sits on the original outbound leg.
@@ -413,7 +426,7 @@ fn symmetric_retrace_position(
         return None;
     }
     let turn_tick = (dispatch as f64 + return_tick as f64) / 2.0;
-    let out_len = (arrival - dispatch) as f64; // the original outbound leg duration
+    let out_len = arrival.wrapping_sub(dispatch) as f64; // original leg (wrapping-safe, see above)
     if t <= turn_tick {
         // Outbound along the original leg at the original speed.
         let f = leg_fraction(t, dispatch as f64, out_len);
@@ -553,7 +566,7 @@ mod tests {
         assert_eq!(pos_at(&af, 115), None);
     }
 
-    // === Interpolation: ConvertedReturning (the D4 VERIFY item) ===
+    // === Interpolation: ConvertedReturning ===
 
     #[test]
     fn converted_returning_turn_tick_derivation() {
@@ -679,8 +692,8 @@ mod tests {
 
     #[test]
     fn late_publish_catches_post_primary_mutation() {
-        // Models the S1 late-publish mechanism: a primary publish, then a
-        // sim-half mutation (the S2 ghost-teardown analog), then a second
+        // Models the late-publish mechanism: a primary publish, then a
+        // sim-half mutation (the ghost-teardown analog), then a second
         // generation-gated publish that must catch it.
         let mut sim = SpatialSim::new();
         let mut state = SpatialRenderState::default();
@@ -718,13 +731,13 @@ mod tests {
         );
     }
 
-    // === Resync REPLACE: wholesale rebuild (§6 Resync / Lifecycle) ===
+    // === Resync REPLACE: wholesale rebuild ===
 
     /// A universe-context resync REPLACEs the sim-half `active_flights`
     /// registry and bumps `flights_render_generation`; the next publish
     /// rebuilds the projection wholesale from the rehydrated registry, so a
-    /// late-joining client's render half rides the sim half's existing resync
-    /// (D3/D7). A second resync carrying a different flight set proves the
+    /// late-joining client's render half rides the sim half's existing resync.
+    /// A second resync carrying a different flight set proves the
     /// rebuild is *wholesale* — the prior session's entry is gone, not merged.
     #[test]
     fn resync_universe_context_replace_wholesale_rebuilds() {

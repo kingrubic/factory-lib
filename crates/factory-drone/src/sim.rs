@@ -2130,6 +2130,16 @@ impl SpatialSim {
             .reconcile_orphans(now, |seg| core.world_for_segment(seg).is_some());
         for t in turned {
             self.release_construction_power(t.world, t.energy);
+            // Mirror the turn-around into the render entry: `reconcile_orphans`
+            // re-stamped the sim row `Outbound → Returning` at the symmetric
+            // turn. Without the same flip the render entry keeps drawing the
+            // full there-and-back to the (now dead-segment) ghost until the
+            // margin sweep at the ORIGINAL return — the staleness the recall
+            // and material-step-abort flips both avoid. Best-effort: a no-op
+            // if the entry is absent (e.g. a peer that never opened it).
+            if let Some(new_return) = self.construction.flight_return_tick(t.world, t.flight) {
+                self.set_construction_flight_render_returning(t.world, t.flight, new_return);
+            }
             let lines = self.construction.flight_material_lines(t.world, t.flight);
             if lines.is_empty() {
                 continue;

@@ -2159,9 +2159,9 @@ impl NetworkedClient {
         // appearance is a load-bearing no-flicker contract. Re-run the
         // generation-gated publish so the projection reflects that teardown
         // in the SAME `&mut self` window as the cache sync — no reader can
-        // interleave. Generation-gated ⇒ free on ticks where post-sync
-        // touched no addon registry (every tick, until ghost teardown lands
-        // in S2). Do NOT reorder post-sync before sync (the overlay's
+        // interleave. Generation-gated ⇒ free on the ticks where post-sync
+        // touched no addon registry (i.e. every tick without a born-config
+        // ghost teardown). Do NOT reorder post-sync before sync (the overlay's
         // drop-after-cache-sync timing is load-bearing the other way).
         self.services.publish_spatial_render(&self.spatial);
         outputs
