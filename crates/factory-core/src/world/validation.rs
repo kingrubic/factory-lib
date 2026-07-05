@@ -10,7 +10,7 @@ use factory_types::{BeltId, FactoryId, ItemType, PowerNetworkId, RouterId, Stora
 
 use crate::utils::TombstonedArrays;
 
-use super::graph::GraphNode;
+use super::graph::{GraphConnectionKind, GraphNode};
 use super::segment::NodeId;
 use crate::logistics::config::SlotLimitConfigRegistry;
 
@@ -229,16 +229,34 @@ pub enum ValidationError {
         /// Belt's actual capacity.
         capacity: ThroughputRate,
     },
-    /// Upstream production is insufficient to feed downstream consumption.
+    /// Internal-flow consumption exceeds internal-flow production for an item
+    /// type within a connected component. Compiled mode has no back-pressure,
+    /// so an unbalanced component drifts. (Storage-fed / storage-drained slots
+    /// are excluded from the internal-flow equation — those flows are owned by
+    /// the external drain/push machinery and the depletion horizon.)
     ProductionDeficit {
         /// The consuming node.
         consumer: NodeId,
         /// Item type that is short.
         item_type: ItemType,
-        /// Required rate.
+        /// Required (internal consumption) rate.
         required: ThroughputRate,
-        /// Available upstream production rate.
+        /// Available (internal production) rate.
         available: ThroughputRate,
+    },
+    /// Internal-flow production exceeds internal-flow consumption for an item
+    /// type within a connected component. The mirror of `ProductionDeficit`:
+    /// compiled mode freezes intermediates, so a surplus that the interpreted
+    /// path would back-pressure instead accumulates unmodeled and diverges.
+    ProductionSurplus {
+        /// A producing node in the imbalanced component.
+        producer: NodeId,
+        /// Item type that is in surplus.
+        item_type: ItemType,
+        /// Internal production rate.
+        produced: ThroughputRate,
+        /// Internal consumption rate.
+        consumed: ThroughputRate,
     },
     /// Router is a throughput bottleneck.
     RouterBottleneck {
@@ -271,14 +289,52 @@ pub enum ValidationError {
         /// Factories that have fluid inputs or outputs.
         factories: Vec<FactoryId>,
     },
-    /// Exit factory is not ready for compilation.
-    /// Exit factories must either be mid-cycle OR have sufficient input items buffered.
-    /// This prevents compiled mode from "creating items from nothing".
-    ExitFactoryNotReady {
+    /// A factory (executed or intermediate) is not ready for compilation: it
+    /// is at cycle end (`remaining == 0`) yet cannot cleanly start a new cycle.
+    /// A frozen intermediate in this state has an ambiguous steady-state rate,
+    /// and an executed factory here would misbehave at the first compiled tick.
+    FactoryNotReady {
         /// The factory that isn't ready.
         factory: FactoryId,
         /// Input requirements that aren't satisfied (item_type, needed, available).
         missing_inputs: Vec<(ItemType, u16, u16)>,
+    },
+    /// An *executed* factory (one that runs during compiled mode) is not in a
+    /// clean mid-cycle steady state at compile time — it sits at `remaining ==
+    /// 0` (idle/just-completed) or carries a pending emission. Compiled mode's
+    /// completer predicate would phantom-emit on the first tick, and the frozen
+    /// power demand (D4) would be wrong. Executed factories must be strictly
+    /// mid-cycle with no pending emission.
+    ExecutedFactoryNotSteadyState {
+        /// The executed factory that isn't in a clean steady state.
+        factory: FactoryId,
+        /// `true` if the factory has a pending (blocked) emission; `false` if
+        /// it is merely idle at `remaining == 0`.
+        emission_pending: bool,
+    },
+    /// An *intermediate* (frozen) factory carries research contributions.
+    /// Frozen factories never complete cycles during compiled execution, so
+    /// their research would silently stop accruing (executed factories accrue
+    /// correctly). Reject rather than silently drop research progress.
+    ResearchIntermediateInCompiledSegment {
+        /// The intermediate factories with non-empty research contributions.
+        factories: Vec<FactoryId>,
+    },
+    /// The segment has a belt that dangles (exactly one endpoint connected).
+    /// A half-connected belt is either a cross-segment seam or a dead-end that
+    /// compiled mode cannot model: an outbound dangling edge would let a
+    /// producer compile-and-freeze while its real downstream starves, and an
+    /// inbound one has no modeled supply. Both directions reject.
+    CrossSegmentFlowInCompiledSegment {
+        /// The dangling belts.
+        belts: Vec<BeltId>,
+    },
+    /// The segment routes through a router port that is not round-robin.
+    /// v1 compiled-mode fan-out validation reasons about demand-adaptive
+    /// round-robin splits only; priority routers are a parked follow-up.
+    UnsupportedRouterMode {
+        /// The routers with at least one priority port.
+        routers: Vec<RouterId>,
     },
     /// Executed factory has both external (storage) and internal
     /// (belt/factory/router) edges on the same side.
@@ -434,15 +490,67 @@ impl std::fmt::Display for ValidationError {
                     factories.len()
                 )
             }
-            Self::ExitFactoryNotReady {
+            Self::FactoryNotReady {
                 factory,
                 missing_inputs,
             } => {
                 write!(
                     f,
-                    "exit factory {:?} not ready: {} input type(s) missing",
+                    "factory {:?} not ready to compile (idle at cycle end, cannot start): \
+                     {} input type(s) missing",
                     factory,
                     missing_inputs.len()
+                )
+            }
+            Self::ExecutedFactoryNotSteadyState {
+                factory,
+                emission_pending,
+            } => {
+                write!(
+                    f,
+                    "executed factory {:?} not in clean mid-cycle steady state ({})",
+                    factory,
+                    if *emission_pending {
+                        "pending emission"
+                    } else {
+                        "idle at cycle end"
+                    }
+                )
+            }
+            Self::ResearchIntermediateInCompiledSegment { factories } => {
+                write!(
+                    f,
+                    "compiled segment has {} intermediate factory(ies) with research \
+                     contributions that would stop accruing while frozen",
+                    factories.len()
+                )
+            }
+            Self::CrossSegmentFlowInCompiledSegment { belts } => {
+                write!(
+                    f,
+                    "compiled segment has {} dangling/cross-segment belt(s) whose flow \
+                     cannot be modeled",
+                    belts.len()
+                )
+            }
+            Self::UnsupportedRouterMode { routers } => {
+                write!(
+                    f,
+                    "compiled segment routes through {} non-round-robin (priority) router(s); \
+                     only round-robin routers are supported in v1",
+                    routers.len()
+                )
+            }
+            Self::ProductionSurplus {
+                producer,
+                item_type,
+                produced,
+                consumed,
+            } => {
+                write!(
+                    f,
+                    "production surplus at {:?}: item {} produces {}, consumes {}",
+                    producer, item_type, produced, consumed
                 )
             }
             Self::MixedExternalInternalIO {
@@ -1068,12 +1176,215 @@ impl FlowGraph {
 /// - Belt capacity vs. required throughput
 /// - Router bottleneck detection
 /// - Production/consumption balance
+///
+/// These are the raw-flow-graph analysis primitives. The compiled-mode
+/// eligibility path does **not** call this directly — it composes the belt and
+/// router capacity checks with the stricter `validate_internal_flow_balance`
+/// (which needs the segment's external-I/O attribution and is exact, both
+/// directions) in place of the surplus-tolerant `FlowGraph::validate_production_balance`.
 pub fn validate_throughput(graph: &FlowGraph) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     errors.extend(graph.validate_belt_throughput());
     errors.extend(graph.validate_router_throughput());
     errors.extend(graph.validate_production_balance());
     errors
+}
+
+/// Exact per-connected-component internal-flow balance (the compiled-mode
+/// conservation gate — fixes F1 surplus-passes and F2 fan-out over-count).
+///
+/// The **balance domain is the intra-segment internal flow only**: a factory's
+/// externally-attributed I/O (a declared `ExternalInput` drain / `ExternalOutput`
+/// push, listed in the maps) is excluded — an external drain is not internal
+/// consumption and an external push is not internal production (those flows are
+/// owned by the drain/push machinery, the depletion horizon, and the runtime
+/// pre-checks). A `storage → factory → storage` pure converter therefore has
+/// empty internal flow for its item and is trivially balanced.
+///
+/// For every item type, the internal flow graph is partitioned into connected
+/// components (storage-touching edges cut the graph — storages are external
+/// boundaries), and within each component internal production must exactly
+/// equal internal consumption. **Per-component, not segment-wide:** two
+/// disjoint sub-flows of the same item can hide a surplus in one against a
+/// deficit in the other. Rational equality via cross-multiplication. Both
+/// directions reject — compiled mode has no back-pressure, so imbalance either
+/// way drifts.
+fn validate_internal_flow_balance(
+    graph: &FlowGraph,
+    external_inputs: &BTreeMap<FactoryId, Vec<ExternalInput>>,
+    external_outputs: &BTreeMap<FactoryId, Vec<ExternalOutput>>,
+) -> Vec<ValidationError> {
+    let nodes = graph.nodes();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+
+    // Index nodes for union-find.
+    let mut node_index: HashMap<GraphNode, usize> = HashMap::with_capacity(nodes.len());
+    for (idx, &node) in nodes.iter().enumerate() {
+        node_index.insert(node, idx);
+    }
+    let mut uf = UnionFind::new(nodes.len());
+
+    // Union over INTERNAL edges only. A factory↔storage edge is an external
+    // boundary (attributed to the drain/push machinery), so it does not join
+    // components — this keeps two sub-flows separated by a storage in distinct
+    // components, and isolates each storage as its own external boundary.
+    for edge in graph.edges() {
+        if matches!(edge.from, GraphNode::Storage(_)) || matches!(edge.to, GraphNode::Storage(_)) {
+            continue;
+        }
+        if let (Some(&a), Some(&b)) = (node_index.get(&edge.from), node_index.get(&edge.to)) {
+            uf.union(a, b);
+        }
+    }
+
+    // Accumulate internal production / consumption per (component, item type),
+    // and remember a representative producer / consumer node for diagnostics.
+    let mut comp_prod: HashMap<(usize, ItemType), ThroughputRate> = HashMap::new();
+    let mut comp_cons: HashMap<(usize, ItemType), ThroughputRate> = HashMap::new();
+    let mut producer_rep: HashMap<(usize, ItemType), NodeId> = HashMap::new();
+    let mut consumer_rep: HashMap<(usize, ItemType), NodeId> = HashMap::new();
+
+    for &node in nodes {
+        let GraphNode::Factory(fid) = node else {
+            continue;
+        };
+        let Some(&idx) = node_index.get(&node) else {
+            continue;
+        };
+        let root = uf.find(idx);
+
+        // Output side is internal unless the factory has a declared external
+        // output (mixed-I/O is rejected upstream, so external => whole side).
+        if !external_outputs.contains_key(&fid)
+            && let Some(production) = graph.production(node)
+        {
+            for (&item_type, &rate) in production {
+                let entry = comp_prod
+                    .entry((root, item_type))
+                    .or_insert_with(ThroughputRate::zero);
+                *entry = entry.add(&rate);
+                producer_rep
+                    .entry((root, item_type))
+                    .or_insert(NodeId::Factory(fid));
+            }
+        }
+
+        // Input side is internal unless the factory has a declared external input.
+        if !external_inputs.contains_key(&fid)
+            && let Some(consumption) = graph.consumption(node)
+        {
+            for (&item_type, &rate) in consumption {
+                let entry = comp_cons
+                    .entry((root, item_type))
+                    .or_insert_with(ThroughputRate::zero);
+                *entry = entry.add(&rate);
+                consumer_rep
+                    .entry((root, item_type))
+                    .or_insert(NodeId::Factory(fid));
+            }
+        }
+    }
+
+    // Compare production vs consumption per (component, item). Iterate a
+    // deterministic key set (BTreeSet) so error order is stable across runs.
+    let mut keys: std::collections::BTreeSet<(usize, ItemType)> = std::collections::BTreeSet::new();
+    keys.extend(comp_prod.keys().copied());
+    keys.extend(comp_cons.keys().copied());
+
+    let mut errors = Vec::new();
+    for key in keys {
+        let (_, item_type) = key;
+        let produced = comp_prod
+            .get(&key)
+            .copied()
+            .unwrap_or_else(ThroughputRate::zero);
+        let consumed = comp_cons
+            .get(&key)
+            .copied()
+            .unwrap_or_else(ThroughputRate::zero);
+
+        let prod_covers_cons = produced.can_satisfy(&consumed);
+        let cons_covers_prod = consumed.can_satisfy(&produced);
+        if prod_covers_cons && cons_covers_prod {
+            continue; // exact balance
+        }
+        if !prod_covers_cons {
+            // production < consumption
+            let consumer = consumer_rep
+                .get(&key)
+                .copied()
+                .unwrap_or(NodeId::Factory(FactoryId::new(0)));
+            errors.push(ValidationError::ProductionDeficit {
+                consumer,
+                item_type,
+                required: consumed,
+                available: produced,
+            });
+        } else {
+            // consumption < production
+            let producer = producer_rep
+                .get(&key)
+                .copied()
+                .unwrap_or(NodeId::Factory(FactoryId::new(0)));
+            errors.push(ValidationError::ProductionSurplus {
+                producer,
+                item_type,
+                produced,
+                consumed,
+            });
+        }
+    }
+    errors
+}
+
+/// Minimal union-find (disjoint-set) with path compression + union by size,
+/// over dense `0..n` indices. Used to partition the internal flow graph into
+/// connected components for the per-component balance check.
+struct UnionFind {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+        }
+    }
+
+    fn find(&mut self, x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        // Path compression.
+        let mut cur = x;
+        while self.parent[cur] != root {
+            let next = self.parent[cur];
+            self.parent[cur] = root;
+            cur = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        // Union by size.
+        let (big, small) = if self.size[ra] >= self.size[rb] {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        self.parent[small] = big;
+        self.size[big] += self.size[small];
+    }
 }
 
 // =============================================================================
@@ -1188,10 +1499,18 @@ pub fn validate_compilation_eligibility(
         }
     }
 
-    // 2. Check throughput balance
-    errors.extend(validate_throughput(&flow_graph));
-
-    // 3. Identify factory classifications
+    // 2. Identify factory classifications.
+    //
+    //    executed = graph-sources ∪ graph-dests ∪ power generators ∪
+    //    storage-touching factories. A factory that touches a storage is
+    //    executed because a factory↔storage edge is an *external I/O boundary*
+    //    that compiled mode must perform every cycle (drain the source
+    //    storage, fill the exit storage). Leaving such a factory frozen would
+    //    silently stop that I/O and break conservation — so any storage-fed or
+    //    storage-pushing factory (even one with internal I/O on its other
+    //    side, e.g. the terminal factory of a `source → proc → proc → storage`
+    //    chain) runs in compiled mode. The mixed-I/O / ambiguous-I/O rules
+    //    (`validate_and_build_external_io`) keep the enlarged set safe.
     let source_nodes = flow_graph.source_nodes();
     let dest_nodes = flow_graph.dest_nodes();
 
@@ -1212,7 +1531,6 @@ pub fn validate_compilation_eligibility(
         })
         .collect();
 
-    // Executed factories = sources + exits + power generators
     let mut executed_set: HashSet<FactoryId> = HashSet::new();
     executed_set.extend(source_factories.iter().copied());
     executed_set.extend(exit_factories.iter().copied());
@@ -1225,6 +1543,12 @@ pub fn validate_compilation_eligibility(
         {
             executed_set.insert(fid);
         }
+    }
+
+    // Add storage-touching factories: any factory with a graph edge to/from a
+    // storage does external I/O and therefore runs in compiled mode.
+    for &fid in &storage_touching_factories(segment) {
+        executed_set.insert(fid);
     }
 
     // `executed_factories` is iterated every tick by `run_compiled` and
@@ -1242,14 +1566,7 @@ pub fn validate_compilation_eligibility(
         .filter(|fid| !executed_set.contains(fid))
         .collect();
 
-    // 4. Check factory readiness (executed factories must be able to run)
-    errors.extend(validate_factory_readiness(
-        segment,
-        &executed_factories,
-        slot_limit_registry,
-    ));
-
-    // 5. Validate external/internal I/O classification + build the I/O maps
+    // 3. Validate external/internal I/O classification + build the I/O maps
     //    in one pass. Detects two structural problems before they can violate
     //    conservation in `run_compiled`:
     //      - mixed external+internal edges on the same side of an executed
@@ -1259,9 +1576,38 @@ pub fn validate_compilation_eligibility(
     //    `Port` edges are treated as internal here: compiled mode does
     //    not yet drain/fill slots, so a slot-fed executed
     //    factory must be all-internal on that side or the segment is rejected.
+    //    Built before the balance check because the balance domain excludes
+    //    the external-attributed I/O these maps identify.
     let (io_errors, external_outputs, external_inputs) =
         validate_and_build_external_io(segment, &executed_set);
     errors.extend(io_errors);
+
+    // 4. Throughput. Physical belt/router capacity (production-based
+    //    primitives, conservative) + the exact per-component internal-flow
+    //    balance (the conservation gate — surplus and deficit both reject) +
+    //    the router-mode and cross-segment structural guards.
+    errors.extend(flow_graph.validate_belt_throughput());
+    errors.extend(flow_graph.validate_router_throughput());
+    errors.extend(validate_internal_flow_balance(
+        &flow_graph,
+        &external_inputs,
+        &external_outputs,
+    ));
+    errors.extend(validate_router_modes(segment));
+    errors.extend(validate_no_cross_segment_flow(segment));
+
+    // 5. Factory readiness: executed factories must be strictly mid-cycle with
+    //    no pending emission; every factory (executed or intermediate) must be
+    //    mid-cycle or cleanly startable.
+    errors.extend(validate_factory_readiness(
+        segment,
+        &executed_set,
+        slot_limit_registry,
+    ));
+
+    // 6. Research guard: an intermediate (frozen) factory with research
+    //    contributions would silently stop accruing.
+    errors.extend(validate_no_research_intermediates(segment, &executed_set));
 
     if !errors.is_empty() {
         return CompilationEligibility::ineligible(errors);
@@ -1456,6 +1802,7 @@ fn validate_and_build_external_io(
                     storage: storages[0],
                     item_type: product.item_type,
                     quantity: product.quantity,
+                    output_index: slot_index,
                 });
         }
     }
@@ -1489,38 +1836,62 @@ fn validate_single_power_network(
     }
 }
 
-/// Validates that executed factories are ready for compiled execution.
+/// Validates that every factory is ready for compiled execution.
 ///
-/// Each executed factory must either:
-/// - Be mid-cycle (remaining_ticks > 0), OR
-/// - Be able to start a new cycle (using can_start_cycle check)
+/// Two tiers (`#211`-style eligibility rejection, not a runtime gate):
 ///
-/// **Compile-time-only check.** This is asked once at compile and the answer
-/// is then thrown away — exit factories explicitly skip the input check at
-/// runtime (the user's rule: their inputs are intra-segment intermediate
-/// flow, trusted by the throughput validator). Source factories' external
-/// input availability is rechecked dynamically inside `run_compiled` and
-/// surfaces as `DecompileReason::SourceInputDepleted`. Don't refactor this
-/// helper into a runtime check expecting it to gate per-cycle execution; the
-/// runtime path is intentionally different.
+/// - **Executed factories** (they *run* in compiled mode) must be strictly
+///   mid-cycle (`remaining > 0`) with no pending emission. An executed factory
+///   at `remaining == 0` is idle/just-completed; compiled mode's completer
+///   predicate (`remaining <= 1`) would treat it as completing and phantom-emit
+///   on the first tick, and the frozen power demand (D4) would be wrong. A
+///   pending emission means a completed cycle's output is still undelivered —
+///   compiling over it would double-count.
+/// - **Intermediate factories** (frozen) may be mid-cycle *or* cleanly
+///   startable. A frozen factory stuck at `remaining == 0` that cannot start
+///   has an ambiguous steady-state rate, so the nominal-rate balance analysis
+///   would not reflect reality; reject it.
+///
+/// **Compile-time-only check.** Asked once at compile; the answer is then
+/// thrown away. Exit factories explicitly skip the input check at *runtime*
+/// (their inputs are intra-segment intermediate flow trusted by the balance
+/// validator); source factories' external-input availability is rechecked
+/// dynamically inside `run_compiled` (`SourceInputDepleted`). Don't refactor
+/// this into a runtime gate.
 fn validate_factory_readiness(
     segment: &Segment,
-    executed_factories: &[FactoryId],
+    executed_set: &HashSet<FactoryId>,
     slot_limit_registry: &SlotLimitConfigRegistry,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
-    for &fid in executed_factories {
+    for fid_idx in 0..segment.factory_arrays().len() {
+        let fid = FactoryId::new(fid_idx as u16);
         let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
 
-        // If mid-cycle, factory is ready
+        if executed_set.contains(&fid) {
+            // Strict tier: mid-cycle, no pending emission.
+            if segment.has_emission_pending(fid) {
+                errors.push(ValidationError::ExecutedFactoryNotSteadyState {
+                    factory: fid,
+                    emission_pending: true,
+                });
+            } else if remaining == 0 {
+                errors.push(ValidationError::ExecutedFactoryNotSteadyState {
+                    factory: fid,
+                    emission_pending: false,
+                });
+            }
+            continue;
+        }
+
+        // Intermediate tier: mid-cycle is fine.
         if remaining > 0 {
             continue;
         }
 
-        // Otherwise, check if factory can start a cycle
+        // Idle intermediate: must be cleanly startable.
         if let Some(config) = segment.factory_arrays().config(fid) {
-            // can_start_cycle returns true if all inputs are satisfied
             let slot_limit_config =
                 slot_limit_registry.get(segment.factory_arrays().slot_limit_config_id(fid));
             let can_start = segment.factory_arrays().can_start_cycle(
@@ -1532,7 +1903,6 @@ fn validate_factory_readiness(
             );
 
             if !can_start {
-                // Factory cannot start - report requirements as missing
                 let missing_inputs: Vec<(ItemType, u16, u16)> = config
                     .input_requirements()
                     .iter()
@@ -1540,7 +1910,7 @@ fn validate_factory_readiness(
                     .collect();
 
                 if !missing_inputs.is_empty() {
-                    errors.push(ValidationError::ExitFactoryNotReady {
+                    errors.push(ValidationError::FactoryNotReady {
                         factory: fid,
                         missing_inputs,
                     });
@@ -1550,4 +1920,98 @@ fn validate_factory_readiness(
     }
 
     errors
+}
+
+/// Returns the factories that have at least one graph edge to or from a
+/// storage. These do external I/O and therefore run during compiled execution
+/// (see the classification comment in `validate_compilation_eligibility`).
+fn storage_touching_factories(segment: &Segment) -> Vec<FactoryId> {
+    let mut set: HashSet<FactoryId> = HashSet::new();
+    for edge in segment.graph_edges() {
+        let from = edge.from.as_ref().map(|e| e.node());
+        let to = edge.to.as_ref().map(|e| e.node());
+        // Factory → Storage (external output) or Storage → Factory (external input).
+        if let (Some(GraphNode::Factory(fid)), Some(GraphNode::Storage(_))) = (from, to) {
+            set.insert(fid);
+        }
+        if let (Some(GraphNode::Storage(_)), Some(GraphNode::Factory(fid))) = (from, to) {
+            set.insert(fid);
+        }
+    }
+    let mut out: Vec<FactoryId> = set.into_iter().collect();
+    out.sort_by_key(|f| f.idx());
+    out
+}
+
+/// Rejects a segment that routes through any non-round-robin (priority) router
+/// port. v1 fan-out validation reasons about demand-adaptive round-robin
+/// splits only; priority routers are a parked follow-up (`#220`).
+fn validate_router_modes(segment: &Segment) -> Vec<ValidationError> {
+    let mut priority_routers: HashSet<RouterId> = HashSet::new();
+    for edge in segment.graph_edges() {
+        for endpoint in [edge.from.as_ref(), edge.to.as_ref()].into_iter().flatten() {
+            if let GraphNode::Router(rid) = endpoint.node() {
+                let kind = endpoint.kind();
+                if matches!(
+                    kind,
+                    GraphConnectionKind::RouterPriorityInput
+                        | GraphConnectionKind::RouterPriorityOutput
+                ) {
+                    priority_routers.insert(rid);
+                }
+            }
+        }
+    }
+    if priority_routers.is_empty() {
+        return Vec::new();
+    }
+    let mut routers: Vec<RouterId> = priority_routers.into_iter().collect();
+    routers.sort_by_key(|r| r.idx());
+    vec![ValidationError::UnsupportedRouterMode { routers }]
+}
+
+/// Rejects a segment that has any dangling belt (exactly one endpoint
+/// connected). A half-connected belt is a cross-segment seam or a dead-end
+/// whose flow compiled mode cannot model: an outbound dangling edge would let a
+/// producer compile-and-freeze while its real downstream starves; an inbound
+/// one has no modeled supply. Fully-disconnected belts (both ends `None`)
+/// carry no flow and are ignored.
+fn validate_no_cross_segment_flow(segment: &Segment) -> Vec<ValidationError> {
+    let mut belts: Vec<BeltId> = segment
+        .graph_edges()
+        .iter()
+        .filter(|e| e.from.is_some() != e.to.is_some())
+        .map(|e| e.belt)
+        .collect();
+    if belts.is_empty() {
+        return Vec::new();
+    }
+    belts.sort_by_key(|b| b.idx());
+    vec![ValidationError::CrossSegmentFlowInCompiledSegment { belts }]
+}
+
+/// Rejects a segment where any *intermediate* (frozen) factory carries research
+/// contributions. A frozen factory never completes a cycle during compiled
+/// execution, so its research would silently stop accruing. Executed factories
+/// accrue correctly in `run_compiled`, so they are exempt.
+fn validate_no_research_intermediates(
+    segment: &Segment,
+    executed_set: &HashSet<FactoryId>,
+) -> Vec<ValidationError> {
+    let mut factories = Vec::new();
+    for fid_idx in 0..segment.factory_arrays().len() {
+        let fid = FactoryId::new(fid_idx as u16);
+        if executed_set.contains(&fid) {
+            continue;
+        }
+        if let Some(config) = segment.factory_arrays().config(fid)
+            && !config.research_contributions().is_empty()
+        {
+            factories.push(fid);
+        }
+    }
+    if factories.is_empty() {
+        return Vec::new();
+    }
+    vec![ValidationError::ResearchIntermediateInCompiledSegment { factories }]
 }

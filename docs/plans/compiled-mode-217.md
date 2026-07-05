@@ -1,7 +1,8 @@
 # Compiled mode v1: PoC → production (#217) — implementation design
 
 **Status: design LOCKED (user, 2026-07-05); constrained design review DONE
-2026-07-05 — GO from both reviewers. READY FOR P1.** Tracking issue:
+2026-07-05 — GO from both reviewers. P1 LANDED 2026-07-05 (see §11 for the
+as-built notes + decisions). READY FOR P2.** Tracking issue:
 [#217](https://github.com/richkcho/factory-lib/issues/217). **Review history
 (per `docs/claude/design-review.md`): Codex 2 rounds** (r1 NO-GO: 2 BLOCKING —
 the §5.2 balance-domain/D3 contradiction + the attach/detach power-topology
@@ -411,7 +412,7 @@ Kickoff: *"Execute P\<n\> of docs/plans/compiled-mode-217.md"*.
 - **P1 — Core conservation hardening** (factory-core only, no bumps):
   §5.2 in full (balance, fan-out, readiness-extension, research +
   cross-segment + storage-fed-legal, StorageOverflow, power-topology hook) +
-  T1–T5.
+  T1–T5. **LANDED 2026-07-05 — see §11 for as-built notes + decisions.**
 - **P2 — Lifecycle plumbing** (factory-core + client read-side, no bumps):
   §5.4 hook narrowing, §5.3 horizon (+ poke colocation), decompile
   observability surface (§5.1 last bullet) + T6.
@@ -456,3 +457,106 @@ P4 (persisting a mode nothing can trigger is dead weight; T9 needs the op).
    consumers for now; the §5.5 resync verify is sweep completeness only.
 4. **R4 — Depletion horizon is a non-serialized sidecar** — easily derivable,
    so recompute at compile/restore instead of serializing (§5.3).
+
+## 11. P1 as-built (landed 2026-07-05, factory-core only, no bumps)
+
+All of §5.2 landed + T1–T5. Full gate green (fmt / clippy no-features + all-
+features `-D warnings` / `cargo doc` / `nextest --features sanity-check`
+2718/2718 / `--all-features` 2743/2743 incl. wake-trace parity goldens
+byte-identical / doctests). Compiled mode stays **test-only** (no facade/wire
+yet — that is P3), so blast radius is tests + the compiled path.
+
+**Decisions & divergences (raised + confirmed during implementation):**
+
+- **D-A — Executed classification extended to storage-touching factories
+  (user-confirmed, Option A).** `executed = graph-sources ∪ graph-dests ∪
+  power-generators ∪ {factories with ≥1 storage edge}` (was: no storage-touch
+  term). *Why:* the §5.2 balance domain excludes declared external I/O, and its
+  own "storage→factory→storage pure converter … externally owned" example only
+  holds if a storage-touching factory actually *runs* in compiled mode to
+  perform that I/O. Without this, the terminal factory of a
+  `source → proc → proc → storage` deep chain is misclassified as a frozen
+  intermediate — the exact-balance then sees its storage output as an
+  unconsumed surplus AND compiled mode never performs the push (silent
+  divergence). Required for T1's non-vacuous conservation oracle. Blast radius
+  is test-only (`compile()` is test-only). Site: `validate_compilation_eligibility`
+  + new `storage_touching_factories` helper (`validation.rs`).
+
+- **D-B — F8 is *dangling belts*, not "remote connection buffers."** Ground
+  truth: `factory-core` has **no** cross-segment connection-buffer concept —
+  connection buffers/graph edges are strictly segment-local; cross-segment flow
+  rides the port / slot-bank seam (`CorePort`), not belts. The concrete,
+  checkable guard is therefore "reject any **dangling** graph edge (exactly one
+  endpoint connected)" — a half-connected belt is a cross-segment seam or dead
+  end compiled mode cannot model. Error: `CrossSegmentFlowInCompiledSegment
+  { belts }` (`validate_no_cross_segment_flow`).
+
+- **D-C — §5.2(b) fan-out scope.** The exact **per-component internal-flow
+  balance** (part a, `validate_internal_flow_balance`) is what actually fixes
+  both F1 (surplus passes) and F2 (fan-out minting): it compares total
+  component consumption vs production, so `produce-3 → consume-1+consume-2`
+  accepts (3==3) and `produce-2 → consume-2+consume-2` rejects (2≠4) — all of
+  T2. The existing **production-based** belt/router capacity checks
+  (`validate_belt_throughput`/`validate_router_throughput`) are **kept** for the
+  compile path (they pass every P1 topology conservatively; fan-out via a router
+  makes router-output belts pass trivially). The demand-based *per-edge* fan-out
+  refinement — which would additionally catch an individually-slow
+  router-output belt while its siblings are fast — is **deferred** (not
+  conservation-critical given part a; noted as a follow-up rather than folded,
+  to keep P1 low-risk). The **round-robin-only guard** *did* land:
+  `validate_router_modes` rejects any priority router port
+  (`UnsupportedRouterMode { routers }`, → #220).
+
+- **D-D — Readiness strictness (F4/F6).** Executed factories must be **strictly
+  mid-cycle** (`remaining > 0`) with no pending emission; intermediates may be
+  mid-cycle **or** cleanly startable. Errors: `ExecutedFactoryNotSteadyState
+  { factory, emission_pending }` (executed at `remaining == 0` or with a
+  latched emission) + `FactoryNotReady` (renamed from `ExitFactoryNotReady`;
+  idle intermediate that cannot start). Consequence: a freshly-built
+  (un-primed) segment is **not** eligible — 6 existing compile tests that
+  compiled un-primed were updated to prime first, and
+  `test_multi_stage_processing_chain` now asserts *only readiness* blocks the
+  (otherwise valid) chain, which doubles as the reclassification/balance
+  acceptance proof for the canonical deep chain.
+
+- **D-E — StorageOverflow (F3).** New private `CompiledOutcome`
+  enum { `Ok`, `AbortBeforeApply(reason)`, `DecompileAfterApply(reason)` }
+  replaces `run_compiled`'s `Result`. Pre-apply pre-checks (NoPower /
+  ResearchCapped / ExitOutputBlocked / SourceInputDepleted) →
+  `AbortBeforeApply` (atomic, interpreted runs this tick). A mid-apply push
+  overflow (distinct item types contending for shared storage slots that each
+  passed the per-item `can_accept` pre-check) pushes what fits, lands the
+  remainder in the completing factory's own output buffer (via the new
+  `ExternalOutput.output_index` → `output_buffer_ids(fid)[idx]`), completes the
+  tick, then → `DecompileAfterApply` (no interpreted re-run). The old
+  `debug_assert_eq!(overflow, 0)` is repurposed to assert the output buffer
+  accepts the remainder (zero loss).
+
+- **D-F — Power-topology hook (F12).** `DecompileReason::PowerTopologyChanged`.
+  Decompile fires in `sync_factory_network` (attach / detach / disconnect-split
+  / remove-split-off — the `old != new` branch) and at the two
+  `remap_power_network` call sites that bypass it (`sync_network_merge` +
+  `reconcile_node_removal_split` heir re-key), the latter two gated on
+  `compiled_state.power_network_id == old_network`.
+
+- **D-G — Old raw-graph throughput methods kept.** `validate_throughput` /
+  `validate_belt_throughput` / `validate_router_throughput` /
+  `validate_production_balance` remain as `FlowGraph` primitives (still
+  directly unit-tested in `validation_coverage.rs` / `full_factory_manifold.rs`);
+  the compile path composes belt + router + the new segment-aware
+  `validate_internal_flow_balance` instead of calling `validate_throughput`.
+
+**New `ValidationError` variants:** `ProductionSurplus`,
+`ExecutedFactoryNotSteadyState`, `ResearchIntermediateInCompiledSegment`,
+`CrossSegmentFlowInCompiledSegment`, `UnsupportedRouterMode`; `ExitFactoryNotReady`
+→ `FactoryNotReady`.
+
+**Tests (`tests/execution/compiled_mode.rs`):** T1 `deep_chain_conservation_with_frozen_intermediates`
+(exact net-storage-inventory match through compile→tick→decompile→tick + a
+frozen-intermediate-does-not-advance assertion, closing F13); T2
+`balance_rejects_surplus` / `balance_rejects_disjoint_same_item_components` /
+`balance_accepts_demand_adaptive_split` (bidirectional); T3
+`storage_overflow_lands_in_output_buffer_and_decompiles`; T4
+`compile_rejects_{unprimed_executed_factory,emission_pending_executed_factory,
+research_intermediate,dangling_cross_segment_belt}`; T5
+`power_topology_split_decompiles`.

@@ -187,6 +187,26 @@ impl SegmentEntityCounts {
     }
 }
 
+/// Outcome of a single compiled-mode tick ([`Segment::run_compiled`]).
+///
+/// The three variants correspond to the two decompile timings compiled mode
+/// distinguishes: a **pre-apply** abort leaves the segment byte-identical to
+/// its pre-tick state (the interpreted fallback then runs this tick), while a
+/// **post-apply** decompile lets the compiled tick complete first (the tick has
+/// advanced and side effects applied, so interpreted resumes *next* tick).
+enum CompiledOutcome {
+    /// Clean compiled tick; stay compiled.
+    Ok,
+    /// A pre-apply pre-check failed with no side effects (not even a tick
+    /// advance). Decompile and run interpreted this same tick.
+    AbortBeforeApply(super::compiled_state::DecompileReason),
+    /// The compiled tick completed (tick advanced, side effects applied, any
+    /// storage-push remainder landed in the frozen factory output buffer) but a
+    /// runtime invariant requires decompile. Decompile without re-running
+    /// interpreted; interpreted resumes next tick.
+    DecompileAfterApply(super::compiled_state::DecompileReason),
+}
+
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Segment {
@@ -995,6 +1015,14 @@ impl Segment {
         Self::is_research_blocked_disjoint(&self.research_blocked, &self.factory_arrays, fid)
     }
 
+    /// Returns true if the factory completed a cycle whose output could not be
+    /// emitted (output-blocked) and is therefore awaiting delivery. Persistent
+    /// cross-tick state (serialized); read by compile-eligibility validation to
+    /// reject compiling over an executed factory with an undelivered emission.
+    pub(super) fn has_emission_pending(&self, fid: FactoryId) -> bool {
+        self.emission_pending.get(fid.idx())
+    }
+
     /// Disjoint-borrow form of [`is_research_blocked`] for callers that already
     /// hold borrows on other `Segment` fields and cannot reborrow `&self`.
     pub(super) fn is_research_blocked_disjoint(
@@ -1631,14 +1659,24 @@ impl Segment {
         let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
         if self.compiled_state.is_some() {
-            // Run in compiled mode. On Err, the call returned with no side
-            // effects (atomic abort) — including no tick advance — so the
-            // interpreted fallback runs this tick from a clean state.
+            // Run in compiled mode. Three outcomes:
+            //   - Ok: clean compiled tick, stay compiled.
+            //   - AbortBeforeApply: a pre-apply pre-check failed with no side
+            //     effects (atomic abort) — not even the tick counter advanced —
+            //     so decompile and run interpreted this tick from a clean state.
+            //   - DecompileAfterApply: the compiled tick *completed* (tick
+            //     advanced, side effects applied, any push remainder landed in
+            //     the frozen factory output buffer) but a runtime invariant
+            //     wants decompile. Decompile WITHOUT re-running interpreted;
+            //     interpreted resumes next tick and drains the unfrozen buffers.
             match self.run_compiled(slot_limit_registry) {
-                Ok(()) => {}
-                Err(reason) => {
+                CompiledOutcome::Ok => {}
+                CompiledOutcome::AbortBeforeApply(reason) => {
                     self.decompile(reason);
                     self.run_interpreted(networks, stack_size_config, slot_limit_registry);
+                }
+                CompiledOutcome::DecompileAfterApply(reason) => {
+                    self.decompile(reason);
                 }
             }
         } else {
@@ -1657,16 +1695,15 @@ impl Segment {
     /// External I/O is processed directly with storage (bypassing belts).
     ///
     /// Sets bits on `sync_executed_factories` for executed factories.
-    /// Returns `Ok(())` on success, `Err(reason)` if decompilation is needed.
-    fn run_compiled(
-        &mut self,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> Result<(), super::compiled_state::DecompileReason> {
+    /// Returns a [`CompiledOutcome`] describing whether to stay compiled, abort
+    /// before applying (atomic, no tick advance), or decompile after a
+    /// completed tick.
+    fn run_compiled(&mut self, slot_limit_registry: &SlotLimitConfigRegistry) -> CompiledOutcome {
         let _phase = tracing::info_span!("run_compiled").entered();
 
         let compiled = match self.compiled_state.as_ref() {
             Some(c) => c,
-            None => return Ok(()),
+            None => return CompiledOutcome::Ok,
         };
 
         // ---------------------------------------------------------------
@@ -1703,7 +1740,9 @@ impl Segment {
                 .copied()
                 .unwrap_or(0);
             if sat < 1024 {
-                return Err(super::compiled_state::DecompileReason::NoPower);
+                return CompiledOutcome::AbortBeforeApply(
+                    super::compiled_state::DecompileReason::NoPower,
+                );
             }
             self.network_power_delivered
                 .get(network_id.0 as usize)
@@ -1747,9 +1786,9 @@ impl Segment {
             }
             if Self::is_research_blocked_disjoint(&self.research_blocked, &self.factory_arrays, fid)
             {
-                return Err(super::compiled_state::DecompileReason::ResearchCapped {
-                    factory: fid,
-                });
+                return CompiledOutcome::AbortBeforeApply(
+                    super::compiled_state::DecompileReason::ResearchCapped { factory: fid },
+                );
             }
             // executed_factories is sorted by FactoryId.idx() at compile, so
             // pushing in iteration order keeps `compiled_completers` sorted.
@@ -1800,10 +1839,12 @@ impl Segment {
                         })
                     })
                     .expect("push_demand key implies a completer pushed it");
-                return Err(super::compiled_state::DecompileReason::ExitOutputBlocked {
-                    factory,
-                    item_type,
-                });
+                return CompiledOutcome::AbortBeforeApply(
+                    super::compiled_state::DecompileReason::ExitOutputBlocked {
+                        factory,
+                        item_type,
+                    },
+                );
             }
         }
 
@@ -1823,7 +1864,7 @@ impl Segment {
                         })
                     })
                     .expect("drain_demand key implies a completer drained it");
-                return Err(
+                return CompiledOutcome::AbortBeforeApply(
                     super::compiled_state::DecompileReason::SourceInputDepleted {
                         factory,
                         item_type,
@@ -1856,6 +1897,13 @@ impl Segment {
         self.research_counters.clear();
         let current_tick = self.current_tick;
 
+        // Post-apply decompile signal. A `StorageOverflow` fires mid-apply
+        // (after the tick has advanced and earlier completers applied), so it
+        // must NOT reuse the pre-apply abort path — that would re-run
+        // interpreted and double-advance the tick. Instead we complete the
+        // compiled tick and decompile at the end via `DecompileAfterApply`.
+        let mut post_apply_decompile: Option<super::compiled_state::DecompileReason> = None;
+
         // 4a. Per executed factory: phase + accounting + sync bit.
         for &fid in executed_factories {
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
@@ -1878,15 +1926,49 @@ impl Segment {
             if let Some(outputs) = external_outputs.get(&fid) {
                 for output in outputs {
                     let sid = output.storage;
-                    let storage = &mut self.storages.items_mut()[sid.idx()];
-                    let config = slot_limit_registry.get(storage.slot_limit_config_id());
-                    let overflow = storage.push(output.item_type, output.quantity, config);
-                    debug_assert_eq!(overflow, 0, "cumulative pre-check guarantees the push fits");
+                    let overflow = {
+                        let storage = &mut self.storages.items_mut()[sid.idx()];
+                        let config = slot_limit_registry.get(storage.slot_limit_config_id());
+                        storage.push(output.item_type, output.quantity, config)
+                    };
                     Self::mark_storage_dirty_disjoint(
                         &mut self.cache_tracking,
                         self.storages.len(),
                         sid,
                     );
+                    if overflow > 0 {
+                        // The cumulative pre-check (3a) proves each (storage,
+                        // item_type) fits, but distinct item types competing
+                        // for the same shared storage slots can still overflow
+                        // a push that individually passed `can_accept`. Rather
+                        // than destroy items, land the remainder in the
+                        // completing factory's own (frozen) output buffer for
+                        // this recipe slot — interpreted mode drains it next
+                        // tick — and decompile once the tick completes.
+                        let buffer_id = self
+                            .factory_arrays
+                            .output_buffer_ids(fid)
+                            .get(output.output_index)
+                            .copied();
+                        let factory_cfg =
+                            slot_limit_registry.get(self.factory_arrays.slot_limit_config_id(fid));
+                        let leftover = buffer_id
+                            .and_then(|bid| self.connection_buffers.get_mut(bid))
+                            .and_then(|buf| buf.as_output_item_mut())
+                            .map(|out| out.inc_item_count(output.item_type, overflow, factory_cfg))
+                            .unwrap_or(overflow);
+                        debug_assert_eq!(
+                            leftover, 0,
+                            "compiled push overflow must fit the frozen factory output buffer"
+                        );
+                        post_apply_decompile.get_or_insert(
+                            super::compiled_state::DecompileReason::StorageOverflow {
+                                factory: fid,
+                                storage: sid,
+                                item_type: output.item_type,
+                            },
+                        );
+                    }
                 }
             }
             if let Some(inputs) = external_inputs.get(&fid) {
@@ -1920,7 +2002,10 @@ impl Segment {
 
         // In compiled mode, only factories are executed (no belts/routers).
         // satisfaction_changed is populated by CompositionDriver::run after segment execution.
-        Ok(())
+        match post_apply_decompile {
+            Some(reason) => CompiledOutcome::DecompileAfterApply(reason),
+            None => CompiledOutcome::Ok,
+        }
     }
 
     /// Inserts (or sums into existing) a `(key, qty)` entry in a sorted

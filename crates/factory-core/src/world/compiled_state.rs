@@ -17,6 +17,11 @@ pub struct ExternalOutput {
     pub item_type: ItemType,
     /// Quantity produced per cycle.
     pub quantity: u16,
+    /// Recipe output-product slot index this push maps to. Recorded so the
+    /// `StorageOverflow` decompile path can land any push remainder into the
+    /// factory's own output buffer for that exact slot (an O(1),
+    /// same-item-type-ambiguity-free lookup, unlike matching by item type).
+    pub output_index: usize,
 }
 
 /// External connection from storage to a factory input.
@@ -134,6 +139,13 @@ pub enum DecompileReason {
     /// Segment topology changed (factory/belt/router added or removed).
     TopologyChanged,
 
+    /// A power-topology op (attach/detach/split/merge/re-key) changed the
+    /// power-network membership of an entity inside the compiled segment.
+    /// Distinct from `TopologyChanged` so the UI can surface the cause; the
+    /// coarse segment-mutation hook never fires for world-tier power ops
+    /// (they mutate factory configs directly, bypassing `commit_inner`).
+    PowerTopologyChanged,
+
     /// User or API explicitly requested decompilation.
     UserRequested,
 
@@ -173,6 +185,12 @@ impl std::fmt::Display for DecompileReason {
             }
             DecompileReason::NoPower => write!(f, "Power network satisfaction dropped to zero"),
             DecompileReason::TopologyChanged => write!(f, "Segment topology changed"),
+            DecompileReason::PowerTopologyChanged => {
+                write!(
+                    f,
+                    "Power-network membership changed for the compiled segment"
+                )
+            }
             DecompileReason::UserRequested => write!(f, "Decompilation requested by user"),
             DecompileReason::StorageOverflow {
                 factory,

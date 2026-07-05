@@ -356,13 +356,25 @@ fn test_multi_stage_processing_chain() {
         panic!("Multi-stage chain validation failed");
     }
 
-    // Check compilation eligibility
+    // Check compilation eligibility. The chain's topology, throughput, and
+    // per-component internal-flow balance are all valid — the terminal `proc2`
+    // (which pushes to storage) is an executed exit, `FINAL` is external output
+    // excluded from the internal balance, and `RAW`/`INTERMEDIATE` balance
+    // exactly. The only thing blocking compilation of this freshly-built
+    // (un-primed) chain is the P1 readiness contract: its factories sit at
+    // cycle start (`remaining == 0`). Assert exactly that — no throughput,
+    // balance, or structural rejection sneaks in.
     let registry = test_registry();
     let eligibility = validate_compilation_eligibility(&segment, &registry);
 
+    assert!(!eligibility.is_eligible);
     assert!(
-        eligibility.is_eligible,
-        "Multi-stage processing chain should be compilation-eligible, got: {:?}",
-        eligibility
+        eligibility.errors.iter().all(|e| matches!(
+            e,
+            factory_core::world::validation::ValidationError::ExecutedFactoryNotSteadyState { .. }
+                | factory_core::world::validation::ValidationError::FactoryNotReady { .. }
+        )),
+        "only readiness (un-primed remaining==0) should block this valid chain, got: {:?}",
+        eligibility.errors
     );
 }

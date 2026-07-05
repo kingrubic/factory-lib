@@ -811,6 +811,16 @@ impl World {
             // retargeted heir → new in the per-component walk below.
             seg.power_buffer_arrays
                 .remap_network(old_network, heir_network);
+            // A compiled segment on the removed network was just re-keyed to
+            // the heir (or is about to be split across heir + new networks);
+            // either way its `compiled_state.power_network_id` now names a
+            // dead network. Decompile before the stale pin desyncs. This heir
+            // re-key bypasses `sync_factory_network`; split-off factories moved
+            // below do route through it (a redundant backstop).
+            let compiled_net = seg.compiled_state().and_then(|c| c.power_network_id);
+            if compiled_net == Some(old_network) {
+                seg.decompile(super::compiled_state::DecompileReason::PowerTopologyChanged);
+            }
         }
 
         // Handle each split-off component
@@ -1623,6 +1633,15 @@ impl World {
             // network's counters wholesale above, so flags stay put.
             seg.power_buffer_arrays
                 .remap_network(old_network, new_network);
+            // A compiled segment on the absorbed network just had its factories
+            // rekeyed to `new_network`, but its `compiled_state.power_network_id`
+            // still names `old_network` — decompile before that stale pin can
+            // desync the sanity invariant. This path re-keys via
+            // `remap_power_network` directly, bypassing `sync_factory_network`.
+            let compiled_net = seg.compiled_state().and_then(|c| c.power_network_id);
+            if compiled_net == Some(old_network) {
+                seg.decompile(super::compiled_state::DecompileReason::PowerTopologyChanged);
+            }
         }
 
         // Release the absorbed network slot so it reenters the DenseMap
@@ -1657,6 +1676,14 @@ impl World {
                 .set_factory_network(factory_ref.local, network);
             if old_network != network {
                 seg.mark_factory_dirty(factory_ref.local);
+                // A compiled segment pins its factory power demand at the
+                // compile-instant network; changing a member factory's network
+                // membership invalidates that pin. This world-tier power op
+                // never routes through `commit_inner`, so the coarse mutation
+                // decompile hook does not fire for it — decompile here.
+                if seg.is_compiled() {
+                    seg.decompile(super::compiled_state::DecompileReason::PowerTopologyChanged);
+                }
             }
         }
     }

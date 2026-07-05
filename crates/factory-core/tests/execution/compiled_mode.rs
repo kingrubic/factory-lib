@@ -6,7 +6,8 @@
 
 use super::super::common::BeltOrderChecker;
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
-use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
 use factory_core::world::{DecompileReason, Universe};
 use factory_types::{FactoryId, ItemType, SegmentId};
 
@@ -19,6 +20,30 @@ const FACTORY_ENERGY_PER_TICK: u64 = 50;
 
 // Timing
 const PROCESSOR_CYCLE_TICKS: u16 = 5;
+
+/// Tick a segment `n` times at full power so its executed factories reach a
+/// mid-cycle steady state before compiling. The compiled-mode readiness
+/// contract (P1 / #217) rejects compiling over an executed factory sitting at
+/// `remaining == 0` (cycle start) — a freshly-built factory starts there — so
+/// every compile test must prime first.
+fn prime_for_compile(
+    segment: &mut factory_core::world::Segment,
+    universe: &Universe,
+    network_id: factory_types::PowerNetworkRef,
+    registry: &SlotLimitConfigRegistry,
+    n: usize,
+) {
+    let config = StackSizeConfig::default();
+    for _ in 0..n {
+        segment.set_network_satisfactions(&[1024]);
+        let net = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
+        segment.prepare_sync_bitmaps();
+        segment.run(&[net], &config, registry);
+    }
+}
 
 /// Tests that an empty segment can be compiled (no factories to execute).
 #[test]
@@ -43,7 +68,7 @@ fn single_source_factory_can_compile() {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
-    let _network_id = universe
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -58,6 +83,9 @@ fn single_source_factory_can_compile() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
+
+    // Prime to mid-cycle so the executed source is not at remaining==0.
+    prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
 
     let result = segment.compile(&registry);
     assert!(
@@ -574,7 +602,7 @@ fn compile_idempotent() {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
-    let _network_id = universe
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -587,6 +615,9 @@ fn compile_idempotent() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
+
+    // Prime to mid-cycle so the executed source is not at remaining==0.
+    prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
 
     // First compile
     assert!(segment.compile(&registry).is_ok());
@@ -607,7 +638,7 @@ fn decompile_reason_topology_changed() {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
-    let _network_id = universe
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -620,6 +651,9 @@ fn decompile_reason_topology_changed() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
+
+    // Prime to mid-cycle so the executed source is not at remaining==0.
+    prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
 
     assert!(segment.compile(&registry).is_ok());
     assert!(segment.is_compiled());
@@ -1121,6 +1155,12 @@ fn decompile_on_exit_output_blocked() {
 
     prime_network(&mut s.universe, s.network);
 
+    // Prime a couple ticks so the source is mid-cycle (not at remaining==0),
+    // but fewer than a full cycle so it hasn't yet completed into (and stalled
+    // on) the blocked storage. The block is a runtime concern surfaced by
+    // `run_compiled`, not a compile-time rejection.
+    tick_n(&mut segment, &s, 2);
+
     let result = segment.compile(&s.registry);
     assert!(
         result.is_ok(),
@@ -1274,10 +1314,17 @@ fn mutation_decompiles_compiled_segment() {
 #[test]
 fn empty_mutation_does_not_decompile() {
     let s = make_test_setup();
+    // A lone source with no consumer would now reject (internal-flow surplus);
+    // give it an external output storage so the segment is balanced, and prime
+    // it to mid-cycle so the executed source is not at remaining==0.
     let mut segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
         .factory(FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS))
+        .storage(1000, s.cfg)
+        .connect_factory_to_storage(0, 0)
         .build();
+
+    tick_n(&mut segment, &s, 8);
 
     assert!(segment.compile(&s.registry).is_ok());
     assert!(segment.is_compiled());
@@ -1441,5 +1488,540 @@ fn conservation_through_compile_decompile_cycle() {
         total_inventory(&interpreted),
         total_inventory(&compiled),
         "net inventory must match across compile/decompile boundary"
+    );
+}
+
+// =============================================================================
+// P1 (#217) core-conservation-hardening tests: T1–T5.
+//
+// These exercise the hardened validator + runtime introduced by P1: real
+// frozen intermediates (closes F13), exact per-component balance (F1/F2),
+// resurrected StorageOverflow (F3), the readiness/research/cross-segment
+// rejects (F4/F5/F8), and the power-topology decompile hook (F12).
+// =============================================================================
+
+const RAW: ItemType = 20;
+const MID: ItemType = 21;
+const GOO: ItemType = 22;
+const FIN: ItemType = 23;
+
+/// Tick an *unpowered* segment `n` times. With no powered factories the
+/// compiled power-network id is `None`, so `run_compiled` skips the brownout
+/// gate — letting these tests drive deep chains without a power grid.
+fn tick_unpowered(
+    segment: &mut factory_core::world::Segment,
+    config: &StackSizeConfig,
+    registry: &SlotLimitConfigRegistry,
+    n: usize,
+) {
+    for _ in 0..n {
+        segment.prepare_sync_bitmaps();
+        segment.run(&[], config, registry);
+    }
+}
+
+/// T1 — Deep-chain conservation with real frozen intermediates (closes F13).
+///
+/// `source(RAW) → procA(RAW→MID) → procB(MID→GOO) → procC(GOO→FIN) → storage`,
+/// balanced 1:1 at cycle 5. `procC` touches the storage so it is an executed
+/// exit; `source` is an executed graph-source; `procA`/`procB` are genuine
+/// frozen intermediates. Twin segments (one compiled, one interpreted) must
+/// agree on net storage inventory through compile → tick* → decompile → tick*,
+/// and the frozen intermediates must not advance while compiled.
+#[test]
+fn deep_chain_conservation_with_frozen_intermediates() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let config = StackSizeConfig::default();
+
+    let build = |id: SegmentId| {
+        SegmentBuilder::new()
+            .with_id(id)
+            .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+            .factory(FactoryBuilder::processor(
+                vec![(RAW, 1)],
+                vec![(MID, 1)],
+                PROCESSOR_CYCLE_TICKS,
+            ))
+            .factory(FactoryBuilder::processor(
+                vec![(MID, 1)],
+                vec![(GOO, 1)],
+                PROCESSOR_CYCLE_TICKS,
+            ))
+            .factory(FactoryBuilder::processor(
+                vec![(GOO, 1)],
+                vec![(FIN, 1)],
+                PROCESSOR_CYCLE_TICKS,
+            ))
+            .storage(1000, cfg)
+            .connect_factories(0, 0, 1, 0)
+            .connect_factories(1, 0, 2, 0)
+            .connect_factories(2, 0, 3, 0)
+            .connect_factory_to_storage(3, 0)
+            .build()
+    };
+
+    let mut interpreted = build(SegmentId::new(0, 0));
+    let mut compiled = build(SegmentId::new(1, 0));
+
+    // Prime both to steady state (chain fully filled and cycling).
+    tick_unpowered(&mut interpreted, &config, &registry, 40);
+    tick_unpowered(&mut compiled, &config, &registry, 40);
+
+    let proc_a = FactoryId::new(1);
+    let proc_b = FactoryId::new(2);
+
+    assert!(
+        compiled.compile(&registry).is_ok(),
+        "balanced deep chain should compile: {:?}",
+        compiled.can_compile(&registry)
+    );
+    let state = compiled.compiled_state().expect("compiled");
+    assert!(
+        state.is_intermediate(proc_a) && state.is_intermediate(proc_b),
+        "procA/procB must be frozen intermediates (closes F13)"
+    );
+    assert!(
+        state.is_executed(FactoryId::new(0)) && state.is_executed(FactoryId::new(3)),
+        "source and the storage-touching exit must be executed"
+    );
+
+    let frozen_a = compiled.factory_arrays().remaining_ticks_in_cycle(proc_a);
+
+    // Run both for K compiled ticks (a multiple of the cycle).
+    tick_unpowered(&mut interpreted, &config, &registry, 30);
+    tick_unpowered(&mut compiled, &config, &registry, 30);
+
+    assert!(compiled.is_compiled(), "should remain compiled");
+    assert_eq!(
+        compiled.factory_arrays().remaining_ticks_in_cycle(proc_a),
+        frozen_a,
+        "frozen intermediate must not advance during compiled execution"
+    );
+
+    // Decompile and run both for M more interpreted ticks.
+    compiled.decompile(DecompileReason::UserRequested);
+    tick_unpowered(&mut interpreted, &config, &registry, 20);
+    tick_unpowered(&mut compiled, &config, &registry, 20);
+
+    let inv = |s: &factory_core::world::Segment| -> u32 {
+        s.storages().iter().map(|st| st.total_item_count()).sum()
+    };
+    assert!(inv(&interpreted) > 0, "chain should have produced FIN");
+    assert_eq!(
+        inv(&interpreted),
+        inv(&compiled),
+        "net storage inventory must match across the compile/decompile boundary"
+    );
+}
+
+/// T2 — Exact per-component balance, both directions.
+///
+/// Uses `validate_compilation_eligibility` directly so the balance verdict is
+/// isolated from the (un-primed) readiness rejection. Surplus rejects, a
+/// segment-wide-balanced pair of disjoint same-item sub-flows rejects
+/// per-component, and a demand-adaptive round-robin split accepts.
+#[test]
+fn balance_rejects_surplus() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+    // source produces 3 X / cycle, sink consumes 2 X / cycle → surplus.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 3, PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::sink(vec![(RAW, 2)], PROCESSOR_CYCLE_TICKS))
+        .connect_factories(0, 0, 1, 0)
+        .build();
+    let errors = validate_compilation_eligibility(&segment, &registry).errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::ProductionSurplus { item_type: RAW, .. })),
+        "surplus (produce 3, consume 2) must reject with ProductionSurplus, got: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn balance_rejects_disjoint_same_item_components() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+    // Two disjoint sub-flows of the SAME item, segment-wide balanced (3 == 3):
+    //   comp1: srcA(2 X) → sinkB(1 X)   → surplus +1
+    //   comp2: srcC(1 X) → sinkD(2 X)   → deficit -1
+    // A segment-wide sum would (wrongly) pass; per-component must reject both.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 2, PROCESSOR_CYCLE_TICKS)) // 0 srcA
+        .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS)) // 1 sinkB
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS)) // 2 srcC
+        .factory(FactoryBuilder::sink(vec![(RAW, 2)], PROCESSOR_CYCLE_TICKS)) // 3 sinkD
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(2, 0, 3, 0)
+        .build();
+    let errors = validate_compilation_eligibility(&segment, &registry).errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::ProductionSurplus { .. })),
+        "the surplus component must reject, got: {:?}",
+        errors
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::ProductionDeficit { .. })),
+        "the deficit component must reject (per-component, not segment-wide), got: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn balance_accepts_demand_adaptive_split() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+    // produce 3 → round-robin router → consume 1 + consume 2 (total 3).
+    // An even-split rule would falsely reject; demand-sum accepts.
+    let balanced = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 3, PROCESSOR_CYCLE_TICKS)) // 0
+        .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS)) // 1
+        .factory(FactoryBuilder::sink(vec![(RAW, 2)], PROCESSOR_CYCLE_TICKS)) // 2
+        .balancer(
+            [Endpoint::factory(0)],
+            0,
+            [Endpoint::factory(1), Endpoint::factory(2)],
+        )
+        .build();
+    let errors = validate_compilation_eligibility(&balanced, &registry).errors;
+    assert!(
+        !errors.iter().any(|e| matches!(
+            e,
+            ValidationError::ProductionSurplus { .. }
+                | ValidationError::ProductionDeficit { .. }
+                | ValidationError::UnsupportedRouterMode { .. }
+        )),
+        "demand-adaptive round-robin split (3 → 1+2) must pass balance + router-mode, got: {:?}",
+        errors
+    );
+
+    // Bidirectional check: the SAME topology with consume 1 + consume 1 (total
+    // 2 < 3) must reject — proving the balance check actually bites.
+    let unbalanced = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 3, PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS))
+        .balancer(
+            [Endpoint::factory(0)],
+            0,
+            [Endpoint::factory(1), Endpoint::factory(2)],
+        )
+        .build();
+    let errors = validate_compilation_eligibility(&unbalanced, &registry).errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::ProductionSurplus { .. })),
+        "under-consumed split (3 → 1+1) must reject with ProductionSurplus, got: {:?}",
+        errors
+    );
+}
+
+/// T3 — StorageOverflow resurrection (F3): a push that passes the per-item
+/// pre-check but overflows shared slots lands its remainder in the factory's
+/// own output buffer and decompiles the tick *after* it completes. Two sources
+/// push different item types into a shared 1-slot storage.
+#[test]
+fn storage_overflow_lands_in_output_buffer_and_decompiles() {
+    let mut s = make_test_setup();
+    const ITEM_A: ItemType = 30;
+    const ITEM_B: ItemType = 31;
+
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        // Factory 0 → storage (ITEM_A); Factory 1 → same storage (ITEM_B).
+        .factory(FactoryBuilder::source(ITEM_A, 1, PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::source(ITEM_B, 1, PROCESSOR_CYCLE_TICKS))
+        .storage(1, s.cfg) // single-slot storage: the two item types contend
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build();
+
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+
+    prime_network(&mut s.universe, s.network);
+    // Prime a couple ticks (both sources mid-cycle, storage still empty).
+    tick_n(&mut segment, &s, 2);
+
+    assert!(
+        segment.compile(&s.registry).is_ok(),
+        "two sources to distinct item types in one storage should compile: {:?}",
+        segment.can_compile(&s.registry)
+    );
+
+    // Run compiled until the shared-slot overflow forces a post-apply decompile.
+    for _ in 0..(PROCESSOR_CYCLE_TICKS as usize + 3) {
+        if !segment.is_compiled() {
+            break;
+        }
+        tick_with_sat(&mut segment, &s, 1024);
+    }
+    assert!(
+        !segment.is_compiled(),
+        "shared-slot push overflow must decompile (StorageOverflow)"
+    );
+
+    // Factory 0 (lower id) pushed first and filled the slot; factory 1's push
+    // overflowed and its remainder landed in factory 1's own output buffer —
+    // nothing was destroyed.
+    let stored_a = segment.storages()[0].item_count(ITEM_A);
+    let stored_b = segment.storages()[0].item_count(ITEM_B);
+    let buffer_id = segment
+        .factory_arrays()
+        .output_buffer_ids(FactoryId::new(1))[0];
+    let buffered_b = segment.connection_buffers().buffered_item_count(buffer_id);
+    assert_eq!(stored_a, 1, "factory 0's ITEM_A took the slot");
+    assert_eq!(stored_b, 0, "no ITEM_B fit the shared slot");
+    assert_eq!(
+        buffered_b, 1,
+        "factory 1's overflowed ITEM_B must be preserved in its output buffer (zero loss)"
+    );
+}
+
+/// T4 — Readiness / research / cross-segment rejects (F4/F5/F8).
+#[test]
+fn compile_rejects_unprimed_executed_factory() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    // Fresh (un-primed) source at remaining==0 → executed-not-steady-state.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build();
+    let errors = validate_compilation_eligibility(&segment, &registry).errors;
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::ExecutedFactoryNotSteadyState {
+                emission_pending: false,
+                ..
+            }
+        )),
+        "un-primed executed factory (remaining==0) must reject, got: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn compile_rejects_emission_pending_executed_factory() {
+    // A *limited* slot config (stack limit 1) so the factory output buffer +
+    // belt + storage actually saturate — an unlimited config would absorb the
+    // output forever and the source would never stall. An unpowered source
+    // (whose cycle is gated by output space) pushes to a 1-slot storage
+    // prefilled with a different item: after a couple cycles it completes but
+    // cannot emit, latching emission_pending.
+    use factory_core::logistics::{SlotLimitConfig, Stack};
+    use factory_core::world::mutation::{
+        BuilderBeltEndpointRef, BuilderPendingEdgeSpec, StorageSpec,
+    };
+
+    let mut registry = SlotLimitConfigRegistry::new();
+    let cfg = registry.add(SlotLimitConfig::new(1));
+    let config = StackSizeConfig::default();
+
+    let mut segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS).with_slot_limit_config(cfg),
+        )
+        .build();
+    {
+        let mut mutation = segment.begin_mutation();
+        let storage_id =
+            mutation.add_storage(StorageSpec::with_contents(1, cfg, vec![Stack::new(BAR, 1)]));
+        let _belt = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::factory(FactoryId::new(0), 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage_id),
+            belt_length: 128,
+            belt_speed: 128,
+        });
+        mutation.commit(&registry).expect("commit failed");
+    }
+    // Run well past a full cycle so the blocked emission latches emission_pending.
+    tick_unpowered(
+        &mut segment,
+        &config,
+        &registry,
+        (PROCESSOR_CYCLE_TICKS as usize) * 6,
+    );
+
+    let errors = segment
+        .can_compile(&registry)
+        .expect_err("blocked-emission source must not compile");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::ExecutedFactoryNotSteadyState {
+                emission_pending: true,
+                ..
+            }
+        )),
+        "a source with a latched pending emission must reject, got: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn compile_rejects_research_intermediate() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let research = factory_types::ResearchTypeId(0);
+    // source → procMid(RAW→MID, research) → exit(MID→FIN)→storage.
+    // procMid is a frozen intermediate carrying research → reject.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+        .factory(
+            FactoryBuilder::processor(vec![(RAW, 1)], vec![(MID, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_research(research, 5),
+        )
+        .factory(FactoryBuilder::processor(
+            vec![(MID, 1)],
+            vec![(FIN, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage(1000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .connect_factory_to_storage(2, 0)
+        .build();
+    let errors = validate_compilation_eligibility(&segment, &registry).errors;
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::ResearchIntermediateInCompiledSegment { .. }
+        )),
+        "a frozen intermediate with research contributions must reject, got: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn compile_rejects_dangling_cross_segment_belt() {
+    let mut s = make_test_setup();
+    use factory_core::world::mutation::{BuilderBeltEndpointRef, BuilderPendingEdgeSpec};
+
+    // Source whose output belt dangles (no local sink) — a cross-segment seam
+    // or dead end compiled mode cannot model.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+        .build();
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+    {
+        let mut mutation = segment.begin_mutation();
+        let _belt = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::factory(FactoryId::new(0), 0),
+            to: BuilderBeltEndpointRef::Dangling,
+            belt_length: 128,
+            belt_speed: 128,
+        });
+        mutation.commit(&s.registry).expect("commit failed");
+    }
+    let errors = segment
+        .can_compile(&s.registry)
+        .expect_err("dangling belt must not compile");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::CrossSegmentFlowInCompiledSegment { .. })),
+        "a dangling (half-connected) belt must reject, got: {:?}",
+        errors
+    );
+}
+
+/// T5 — Power-topology decompile (F12): splitting the compiled segment's power
+/// network decompiles it, via the power-wire apply hook (which bypasses the
+/// coarse `commit_inner` mutation hook).
+#[test]
+fn power_topology_split_decompiles() {
+    use super::super::common::run_checked;
+    use factory_core::logistics::SlotLimitConfig;
+
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two nodes joined into one network; a generator on node_a powers both.
+    let node_a = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
+    let node_b = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    let generator = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(400);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(generator, node_a)
+        .unwrap();
+
+    // Two consumer-sources (one per node) pushing to their own storages.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS).with_power_consumer(node_a, 100),
+        )
+        .factory(
+            FactoryBuilder::source(MID, 1, PROCESSOR_CYCLE_TICKS).with_power_consumer(node_b, 100),
+        )
+        .storage(1000, cfg)
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    // Prime to steady state, then compile (both factories mid-cycle, one network).
+    run_checked(&mut universe, segment_id, 30);
+    {
+        let arc = universe.segment(segment_id).unwrap();
+        let mut seg = arc.lock().unwrap();
+        assert!(
+            seg.compile(universe.slot_limit_registry()).is_ok(),
+            "single-network balanced segment should compile: {:?}",
+            seg.can_compile(universe.slot_limit_registry())
+        );
+        assert!(seg.is_compiled());
+    }
+
+    // Split the power network. The world-tier power op re-keys the compiled
+    // segment's factories without touching `commit_inner`, so only the F12 hook
+    // can decompile it.
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
+
+    let arc = universe.segment(segment_id).unwrap();
+    let seg = arc.lock().unwrap();
+    assert!(
+        !seg.is_compiled(),
+        "a power-network split must decompile the compiled segment (F12)"
     );
 }
