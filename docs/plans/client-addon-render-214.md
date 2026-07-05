@@ -134,7 +134,7 @@ determinism oracle; full gate green, 2704 nextest pass). Delivered:
   `RenderView::{construction_flights, ghost_render(seg)}` (borrow unchanged).
 - **Tests:** 8 construction-interpolation + ghost-publish unit
   (`spatial_render.rs`: Outbound/Returning-symmetric/normal-arrival-equiv/Terminated;
-  observe/unobserve/gen-gate/per-segment-isolation); 10 drone render
+  observe/unobserve/gen-gate/per-segment-isolation); 9 drone render
   (`construction.rs`: both-peer identity, dispatch→Outbound, recall/abort→Returning,
   teardown→Terminated+margin-sweep, world-removal drop, world-bundle rebuild
   skips torn-down ghost, ghost-gen sweep on each mutation kind, dispatch bumps
@@ -190,6 +190,51 @@ nextest pass, +3 over S2). Delivered:
   (`-D warnings`); full `nextest --features sanity-check` (2707 pass); doctests
   (both `render_view` compile-fail guards verified); **parity binary 25/25
   byte-identical** (no re-records); full `cargo doc --no-deps --all-features`.
+
+## Post-landing design review (2026-07-05)
+
+High-level design pass over S1–S3 (the full `/factory-lib-review` line-level pass
+is separate) + an independent invariant-sweep agent over the 8 contract families
+(firewall / bump exhaustiveness / publish discipline / read isolation /
+observation gating / S2-ruling conformance / scope / lifecycle). Verdict:
+**conformant** — all sweeps CONFIRMED with one gap. Findings, all addressed:
+
+- **F1 (doc, fixed `80e0357`):** the S3 services-write correction overshot —
+  facades/integration claimed the guard is acquired at the sync and "the long
+  sim tick does not hold services-write"; the code acquires it **before the sim
+  phase** (`ConcurrentNetworkedClient::tick_sim` + the `ReceiveTick` arm — the
+  `RemoveWorld` scrub) and holds it through sync → post-sync → late-publish.
+  Both docs corrected; the wrapper table rows split by mode (listen-host tick =
+  sim-only; networked = blocked for the phase). *Lesson: verify a staleness fix
+  against the code, not against the plan's prose.*
+- **F2 (doc + forward-coupling, fixed `80e0357` + noted on #206):**
+  `GhostDispatched.origin` rides the wire unconsumed since S2 (every peer
+  populates the render entry from replicated depot coords); comment corrected —
+  the field's remaining purpose is the #206 mobile origin, which must switch
+  the populate to consume it.
+- **F3 (code, render-only, found by the sweep agent):** the **in-place
+  material-step abort** (`abort_dispatch_at_material_step` — the belt-race
+  degrade, wire-event-free) turned the sim flight around and bumped the ghost
+  generation but did **not** flip the construction render entry — a phantom
+  `Outbound` drone flew the full there-and-back until the margin sweep at the
+  ORIGINAL return. Peer-consistent, never hashed, but a real visual bug and an
+  asymmetry vs the pickup-bounce `DispatchAborted` flip. Fixed by mirroring the
+  zero-elapsed flip (`Returning`, `return == dispatch`) inside the shared
+  helper; regression test `material_step_abort_flips_construction_render_returning`
+  (depot_materials.rs, mirror-seat drive) validated bidirectionally (fails
+  without the fix). Also corrected here: the S2 header's test count (9 drone
+  render tests, not 10 — the margin sweep is folded into the teardown test).
+
+Sweep corroborations worth recording: the D3/S2 generation-bump site sets are
+**exhaustive at HEAD** (6 flight sites; 11 `ghosts_mut()` sites + bundle install
++ world-removal drop; all construction-registry mutations *except* the F3 gap);
+`SegmentSpatialState` untouched (the S2 ruling held); `apply_spatial_snapshot`
+correctly restores no render state (organic repopulation); the new public
+surface beyond the D-list is the cross-crate publish plumbing
+(`SpatialSim::{flights_render_generation, construction_render_generation,
+ghost_render_generation, active_construction_flights, has_segment_spatial}` +
+`ClientServices`/`SpatialRenderState` accessors) — load-bearing, absorbed by
+#216's render facet if that activates.
 
 ## 1. Problem
 

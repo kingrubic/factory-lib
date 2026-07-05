@@ -24,12 +24,13 @@ use factory_core::world::mutation::{SegmentMutationBatch, SlotBankSpec};
 use factory_core::world::{ConstructionSpec, Universe};
 use factory_drone::mutation::{GhostIdRef, GhostOp, PowerSourceWireRef, apply_wire_ghost_batch};
 use factory_drone::{
-    ConstructionDepot, ConstructionDronePool, ConstructionEvent, GhostId, GhostSpec, GhostState,
-    MAX_GHOST_MATERIAL_LINES, SpatialSim, TransportCostConfig,
+    ConstructionDepot, ConstructionDronePool, ConstructionEvent, ConstructionFlightRenderStatus,
+    DispatchMaterialOutcome, GhostId, GhostSpec, GhostState, MAX_GHOST_MATERIAL_LINES, SpatialSim,
+    TransportCostConfig,
 };
 use factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
-    ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId,
+    FlightId, ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef, RequestId, SegmentId,
     SlotBankId, SlotBankRef, SlotId, Ticks, WorldId,
 };
 
@@ -1441,5 +1442,77 @@ fn material_lifecycle_server_mirror_two_position_lockstep() {
         slot_items(&server_universe, station, 0),
         20,
         "everything the drone took flew back (bounce + cancel recovery)"
+    );
+}
+
+// =========================================================================
+// Material-step abort (in-place, wire-event-free)
+// =========================================================================
+
+/// A checked reserve that fails AT the post-wave material step (the
+/// belt-race degrade: the gate passed pre-wave, the wave drained the
+/// slot) turns the flight around in place — and must flip the
+/// construction RENDER entry with it: `Returning` with the zero-elapsed
+/// `return_tick == dispatch_tick`, not a phantom `Outbound`
+/// there-and-back that only the margin sweep collects. Driven from the
+/// mirror seat (the wire said dispatched; the local step re-derives the
+/// failure) — the same shared abort helper runs on every peer.
+#[test]
+fn material_step_abort_flips_construction_render_returning() {
+    let mut spatial = SpatialSim::new();
+    // Stock 2 < the 4-item bill: the material-step reserve must fail.
+    let (mut universe, world, segment, _station) = setup(&mut spatial, 5, 200, 2);
+
+    place_bill_ghost(&mut spatial, world, segment, vec![(IRON, 4)]);
+    spatial.tick(&mut universe);
+    let outs = spatial.take_construction_outputs();
+    assert_eq!(outs.placements.len(), 1, "ghost row placed");
+    assert!(
+        outs.dispatches.is_empty(),
+        "the material gate holds an unaffordable bill"
+    );
+    let ghost = GhostId::from_segment(segment, 0);
+
+    // The wire says dispatched (the server's gate passed against ITS
+    // pre-wave state); this peer opens the flight row + render entry.
+    let flight = FlightId(0);
+    let dispatch = universe.current_tick();
+    let (arrival, ret) = (dispatch + 5, dispatch + 10);
+    spatial.mirror_apply_ghost_dispatched(ghost, world, flight, 0, dispatch, arrival, ret);
+    let entries: Vec<_> = spatial.active_construction_flights().copied().collect();
+    assert_eq!(entries.len(), 1, "render entry opened at dispatch");
+    assert_eq!(entries[0].status, ConstructionFlightRenderStatus::Outbound);
+    assert_eq!(entries[0].return_tick, ret);
+    let gen_before = spatial.construction_render_generation();
+
+    // The material step re-derives the reserve and loses (2 < 4): the
+    // in-place abort — flight turned around, ghost back to Intent.
+    let outcome =
+        spatial.apply_dispatch_material_effects(&universe, world, ghost, flight, dispatch, None);
+    assert!(
+        matches!(outcome, DispatchMaterialOutcome::Aborted),
+        "short stock at the step aborts in place, got {outcome:?}"
+    );
+
+    // The regression: the render entry flipped with the sim row —
+    // zero-elapsed turn-around, collapsed immediately, not a phantom
+    // full round trip surviving to the original-return margin sweep.
+    let entries: Vec<_> = spatial.active_construction_flights().copied().collect();
+    assert_eq!(entries.len(), 1, "entry survives until the margin sweep");
+    assert_eq!(entries[0].status, ConstructionFlightRenderStatus::Returning);
+    assert_eq!(entries[0].return_tick, dispatch, "zero-elapsed turn-around");
+    assert!(
+        spatial.construction_render_generation() > gen_before,
+        "the flip is publish-visible (generation bumped)"
+    );
+    assert_eq!(
+        ghost_state(&spatial, segment, ghost.sequence),
+        Some(GhostState::Intent),
+        "the ghost fell back to Intent"
+    );
+    assert_eq!(
+        spatial.construction().world_build_queue(world),
+        &[ghost],
+        "requeued for a later pass"
     );
 }

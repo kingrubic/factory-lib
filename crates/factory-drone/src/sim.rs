@@ -2670,6 +2670,14 @@ impl SpatialSim {
     ) {
         if let Some(energy) = self.construction.turn_around(world, flight, dispatch_tick) {
             self.release_construction_power(world, energy);
+            // Mirror the flip into the render entry: `turn_around`
+            // re-stamped the sim row's return to `dispatch_tick` (zero
+            // elapsed), and without the same flip the entry would keep
+            // rendering the full there-and-back until the margin sweep at
+            // the ORIGINAL return. Same shape as the pickup-bounce
+            // `DispatchAborted` flip; wire-event-free like the abort
+            // itself (every peer runs this helper at the shared position).
+            self.set_construction_flight_render_returning(world, flight, dispatch_tick);
         } else {
             debug_assert!(
                 false,
