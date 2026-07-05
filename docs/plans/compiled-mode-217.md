@@ -140,15 +140,23 @@ identically with zero extra messages.
   core→client transport stays the per-tick output path (segments drain their
   decompile log post-run, same pattern as `satisfaction_changed`); the
   client-facing edge is a pushed `ClientOutput::SegmentDecompiled { segment,
-  reason }` returned from `tick_sim`, mirroring the `CargoDropped`
-  observational-event precedent (plus the matching factory-host
-  `LocalClientEvent` variant + translation for listen-host symmetry — the
-  same plumbing `CargoDropped` already exercises). Rationale over a polled
-  `ClientServices` getter: a decompile is an edge-triggered occurrence with a
-  reason payload, not state — the state ("compiled?") is already readable
-  from the segment, and event-for-transition / getter-for-state is the clean
-  split; a polled event-vec is neither, with drain-ownership ambiguity for
-  usually-empty reads. Fed from **every decompile site** (review r1 fix — a
+  reason }` returned from `tick_sim` — the `CargoDropped` precedent covers
+  the **networked arm only**. **Listen-host arm: YES, both arms
+  (user-ratified 2026-07-05)** — a NEW `LocalClientEvent::SegmentDecompiled`
+  variant, drained from the shared universe's segment decompile logs in
+  `tick_sim_inner`. This deliberately diverges from the (networked-only)
+  ambient observational family: `SegmentDecompiled` is not ambient telemetry
+  but the **delayed lifecycle completion of a user-initiated op** — the D2
+  one-shot feedback loop (compile → learn it reverted → re-compile) must
+  reach the player in single-player mode too, where compile
+  acceptance/rejection is already visible via op results. The pre-existing
+  family-wide listen-host gap (CargoDropped etc.) is filed as #223, not
+  folded here. Rationale over a polled `ClientServices` getter: a decompile
+  is an edge-triggered occurrence with a reason payload, not state — the
+  state ("compiled?") is already readable from the segment, and
+  event-for-transition / getter-for-state is the clean split; a polled
+  event-vec is neither, with drain-ownership ambiguity for usually-empty
+  reads. Fed from **every decompile site** (review r1 fix — a
   post-run compiled-status diff would lose the reason): the `commit_inner`
   coarse hook (mutation-triggered, the most common), `run_compiled`'s runtime
   triggers, and the §5.2 power-topology hook. Accepted cosmetic quirk: a
