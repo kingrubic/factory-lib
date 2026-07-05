@@ -169,6 +169,23 @@ needed.
   internal flow for its item — trivially balanced, externally owned; without
   the internal-flow scoping, exact balance would reject every storage-fed
   component as 0-production and contradict D3.)
+- **Executed-set completion (P1 clarification, user-ratified 2026-07-05).**
+  `executed = sources ∪ dests ∪ generators ∪ {factories with ≥1 storage
+  edge}` — a superset of the existing classification, not a redefinition.
+  Required by the internal-flow balance model above: external attribution
+  and the rule-1/rule-2 drain/push machinery exist only for executed
+  factories, so a storage-touching factory left frozen would make a deep
+  chain ending in factory→storage compile into a no-op (its push never
+  happens — a conservation break). The pure-converter example above and the
+  T1 deep-chain topology both presuppose this. Safety: the rule-9 per-side
+  homogeneity check (`MixedExternalInternalIO`) applies to the enlarged set
+  unchanged and rejects the ambiguous shapes (e.g. one output slot feeding
+  both a storage and a downstream factory); the clean shapes classify as
+  source-shaped (storage-in/internal-out), exit-shaped
+  (internal-in/storage-out), or pure converter (storage both sides). The
+  readiness guard covers the enlarged set; the research guard keeps applying
+  to frozen intermediates only (a storage-touching research contributor is
+  executed and accrues correctly).
 - **Fan-out attribution is demand-driven (fixes F2; ruling R1, §10).**
   Round-robin routers skip blocked outputs, so under sustained flow a split
   self-balances to downstream demand — produce 3 feeding consume 1 + consume 2
