@@ -1061,6 +1061,23 @@ impl NetworkedClient {
     /// let _ = client.tick_sim(); // borrow-checker error: client borrowed immutably by `view`
     /// drop(view);
     /// ```
+    ///
+    /// A [`RenderView`] also cannot reach the **sim half**: it borrows only
+    /// `&ClientServices` (the services-resident render projections), never the
+    /// [`SpatialSim`]. Renderers read flights / construction / ghosts off the
+    /// projection — never the sim registries, and never the sim lock (the
+    /// *placement* law of the client-addon render half, see
+    /// [`SpatialRenderState`]). There is no `spatial()` accessor on a view;
+    /// this second compile-fail pins that the render surface stays sim-free, so
+    /// widening the view to hand out `SpatialSim` breaks the build:
+    ///
+    /// ```compile_fail
+    /// use factory_client::NetworkedClient;
+    /// let client = NetworkedClient::new_standalone();
+    /// let view = client.render_view();
+    /// // No such method — a `RenderView` cannot name or reach `SpatialSim`.
+    /// let _sim = view.spatial();
+    /// ```
     pub fn render_view(&self) -> RenderView<'_> {
         RenderView::new(&self.services)
     }

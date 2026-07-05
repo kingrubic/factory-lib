@@ -13,8 +13,8 @@ use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuild
 use factory_client::factory_core::world::ConstructionSpec;
 use factory_client::factory_spatial::GlobalPosition;
 use factory_client::factory_types::{
-    DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotBankId, SlotBankRef, SlotId, TransportMode, WorldId,
+    ClientRequestId, DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId,
+    SegmentId, SlotBankId, SlotBankRef, SlotId, TransportMode, WorldId,
 };
 use factory_client::{
     ClientInput, NetworkedClient, RenderTick, construction_flight_position_at, flight_position_at,
@@ -22,6 +22,7 @@ use factory_client::{
 use factory_drone::{
     ConstructionDepot, ConstructionDronePool, FlightDirection, FlightInfo, GhostSpec, GhostState,
 };
+use factory_protocol::{UnsubscribeReason, WorldUnsubscribed};
 
 /// A flight with far-future leg ticks so no per-tick cleanup sweep removes it
 /// during the test; `src` at local `(0,0)`, `dst` at `(100,0)`.
@@ -253,5 +254,125 @@ fn construction_flight_projection_publishes_and_reads_via_render_view() {
     assert_eq!(
         construction_flight_position_at(entries[0], RenderTick::at_tick(105)),
         Some(GlobalPosition::at_origin(2, 0)), // halfway from (0,0) to (4,0)
+    );
+}
+
+// =============================================================================
+// Lifecycle matrix (S3): world-removal self-heal + disconnect. The wholesale
+// full-resync REPLACE is a `spatial_render.rs` unit test
+// (`resync_universe_context_replace_wholesale_rebuilds`); here we drive the
+// wired client seams end-to-end.
+// =============================================================================
+
+/// The D7 verbatim-copy invariant: the services-resident flight projection
+/// mirrors the sim-half `active_flights` registry entry-for-entry at each
+/// publish (a `RenderView` read equals a `spatial()` read).
+fn assert_flight_projection_matches_sim(client: &NetworkedClient) {
+    let projected: Vec<_> = client
+        .render_view()
+        .active_flights()
+        .map(|f| (f.flight, f.status))
+        .collect();
+    let sim: Vec<_> = client
+        .spatial()
+        .active_flights()
+        .map(|f| (f.flight, f.status))
+        .collect();
+    assert_eq!(
+        projected, sim,
+        "flight projection must be a verbatim copy of the sim-half registry (D7)",
+    );
+}
+
+#[test]
+fn world_unsubscribe_self_heals_render_projection() {
+    // World removal drops the construction-flight projection at the scrub site
+    // (no cancel-wire convergence path, D5), prunes the observed ghost buckets
+    // for the removed segments (the unconditional-per-publish liveness probe,
+    // D7), and leaves the logistics flight projection a verbatim copy of
+    // whatever the sim-half registry converges to.
+    let (mut client, world, seg) = client_with_segment();
+    // A replicated depot (the mirror dispatch reads its coords for `origin`) +
+    // a ghost to build.
+    assert!(client.spatial_mut().place_construction_depot(
+        world,
+        ConstructionDepot {
+            segment: seg,
+            coords: GlobalPosition::at_origin(0, 0),
+            pool: ConstructionDronePool {
+                total: 1,
+                in_flight: 0,
+            },
+            power_buffer: PowerBufferId::NONE,
+            power_buffer_generation: PowerBufferGeneration::ZERO,
+            material_station: ConstructionDepot::NO_MATERIAL_STATION,
+            material_station_generation: 0,
+        },
+    ));
+    let (gid, _) = client.spatial_mut().place_ghost(
+        world,
+        seg,
+        GhostSpec::new(ConstructionSpec::FluidNode),
+        GlobalPosition::at_origin(4, 0),
+    );
+    // A dispatched construction drone (render entry) + an observed ghost bucket
+    // + a logistics flight — the three render-projection families in one world.
+    client
+        .spatial_mut()
+        .mirror_apply_ghost_dispatched(gid, world, FlightId(0), 0, 100, 110, 120);
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_segment_ghosts(seg);
+    client.spatial_mut().upsert_active_flight(flight());
+
+    // Tick → publish: all three families projected.
+    let _ = client.process(receive_tick(1));
+    assert_eq!(client.render_view().construction_flights().count(), 1);
+    assert_eq!(client.render_view().ghost_render(seg).unwrap().len(), 1);
+    assert_flight_projection_matches_sim(&client);
+
+    // Unsubscribe the world: `remove_world_cache` + `on_world_removed_inner`
+    // run out-of-tick, but the generation bumps + liveness change persist to
+    // the next publish (D7's ≤1-tick out-of-tick lag).
+    let _ = client.process(ClientInput::ReceiveWorldUnsubscribed(WorldUnsubscribed {
+        request_id: ClientRequestId(1),
+        world_id: world,
+        reason: UnsubscribeReason::UserRequested,
+    }));
+
+    // Next tick's Phase-2 publish converges the projection.
+    let _ = client.process(receive_tick(2));
+    assert_eq!(
+        client.render_view().construction_flights().count(),
+        0,
+        "construction entries dropped at the world scrub site",
+    );
+    assert!(
+        client.render_view().ghost_render(seg).is_none(),
+        "the observed ghost bucket is pruned for the removed segment",
+    );
+    assert_flight_projection_matches_sim(&client);
+}
+
+#[test]
+fn disconnect_preserves_render_projection() {
+    // A disconnect is sim_state-only (`handle_disconnected_inner`) — it does
+    // NOT scrub the services-resident render projection. The projection
+    // self-heals on the resync republish (the monotonic generation bump the
+    // universe-context REPLACE carries — see the unit test
+    // `resync_universe_context_replace_wholesale_rebuilds`), not on disconnect,
+    // so a render thread keeps its last-drawn flights until the resync rebuilds
+    // them wholesale.
+    let mut client = NetworkedClient::new_standalone();
+    client.spatial_mut().upsert_active_flight(flight());
+    let _ = client.process(receive_tick(1));
+    assert_eq!(client.render_view().active_flights().count(), 1);
+
+    let _ = client.process(ClientInput::Disconnected);
+    assert_eq!(
+        client.render_view().active_flights().count(),
+        1,
+        "disconnect leaves the render projection intact (heals on resync, not on disconnect)",
     );
 }

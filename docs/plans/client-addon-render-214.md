@@ -1,11 +1,14 @@
 # Client-addon render projections (#214) — implementation plan
 
-**Status: S1 + S2 LANDED (S2 2026-07-05). S3 PENDING.** Design LOCKED (user,
-2026-07-04); codex constrained design-review GO (4 rounds) + internal Claude
-constrained pass GO (§8). **Kickoff contract:** run each session as *"Execute
-S\<n\> of docs/plans/client-addon-render-214.md"* (one session ≈ one commit,
-§4); at each session's close the executor updates this header (`S<n> landed`)
-and re-anchors §3 by function name if the tree moved under parallel work.
+**Status: S1 + S2 + S3 LANDED (S3 2026-07-05) — WORKSTREAM COMPLETE.** Design
+LOCKED (user, 2026-07-04); codex constrained design-review GO (4 rounds) +
+internal Claude constrained pass GO (§8). All three sessions landed
+byte-identical on the unchanged PROTOCOL 46 / SAVE 40 / SPATIAL 40 baseline. The
+enduring architecture is distilled into `docs/claude/` (per D11 / the README
+prune convention): `addon-architecture.md` §9 (the client-addon render half),
+`client-facades.md` + `client-integration.md` (render tables + walkthrough + the
+as-built services-write cadence), `drone-subsystem.md` + `spatial-boundary.md`
+(the `active_flights` render-read re-point). **This plan file is ready to prune.**
 
 ## S1 landed (2026-07-04)
 
@@ -137,6 +140,53 @@ determinism oracle; full gate green, 2704 nextest pass). Delivered:
 - **Gate:** `fmt`; `clippy --all-targets --all-features` + `--no-default-features`
   (`-D warnings`); full `nextest --features sanity-check` (2704 pass); doctests;
   **parity binary 25/25 byte-identical** (no re-records); full `cargo doc --all-features`.
+
+## S3 landed (2026-07-05)
+
+Lifecycle matrix + compile-fail guard extension + client-composition distill,
+end-to-end on the unchanged PROTOCOL 46 / SAVE 40 / SPATIAL 40 baseline (parity
+binary **25/25 byte-identical** — no re-records; full gate green, **2707**
+nextest pass, +3 over S2). Delivered:
+- **factory-client — lifecycle matrix (3 tests):** `resync_universe_context_replace_wholesale_rebuilds`
+  (`spatial_render.rs` unit: two `apply_spatial_universe_context` REPLACEs +
+  `publish_from` → the projection wholesale-rebuilds `{A}`→`{B}`, prior-session
+  entry gone not merged — the D3/D7 "late-join projection rides the sim-half
+  resync" contract); `world_unsubscribe_self_heals_render_projection`
+  (`tests/spatial_render.rs`: `ReceiveWorldUnsubscribed` → next tick's publish
+  drops the construction projection at the scrub site, prunes the observed ghost
+  bucket for the removed segment, and keeps the flight projection a verbatim copy
+  of the sim-half registry via `assert_flight_projection_matches_sim`);
+  `disconnect_preserves_render_projection` (`tests/spatial_render.rs`:
+  `ClientInput::Disconnected` is sim_state-only — the projection is intact, it
+  self-heals on resync not on disconnect).
+- **factory-client — compile-fail guard extension (D8/pitfall 1):** a second
+  `compile_fail` doctest on `render_view()` pinning that a `RenderView` **cannot
+  name or reach `SpatialSim`** (`view.spatial()` does not exist) — the *placement*
+  law made mechanically enforceable; widening the view to hand out the sim half
+  breaks the build.
+- **Decision — no new no-flicker test (follows the plan).** §4's S3 line scopes
+  the remaining §6 rows to "world removal self-heal, full-resync wholesale,
+  disconnect"; the no-flicker *mechanism* is covered by S1's synthetic
+  `late_publish_catches_post_primary_mutation` + exercised by every wired
+  integration tick, and the *entity* no-flicker contract by
+  `construction_ghost_places_builds_and_converges_two_clients` (factory-server).
+  No new test added — consistent with the plan omitting no-flicker from S3's
+  remaining rows.
+- **Docs distill (D11):** `addon-architecture.md` §9 "The client-addon render
+  half" (D1's five laws + the load-bearing publish-placement rule + the N=1
+  concreteness note + the #188 rider; intro + maintenance clause updated);
+  `client-facades.md` concurrent table gains the addon-render-reads row + the
+  services-write window corrected to the as-built sync+post-sync span (the D3
+  doc-staleness note discharged); `client-integration.md` render table gains
+  flight/construction/ghost rows + a "Rendering drones, construction, and ghosts"
+  walkthrough + 4 troubleshooting entries + the same services-write correction;
+  `drone-subsystem.md` re-points its "renderer iterates `active_flights`" claim
+  at the `RenderView` projection; `spatial-boundary.md` adds a render-half pointer
+  on the `spatial()` accessors.
+- **Gate:** `fmt`; `clippy --all-targets --all-features` + `--no-default-features`
+  (`-D warnings`); full `nextest --features sanity-check` (2707 pass); doctests
+  (both `render_view` compile-fail guards verified); **parity binary 25/25
+  byte-identical** (no re-records); full `cargo doc --no-deps --all-features`.
 
 ## 1. Problem
 

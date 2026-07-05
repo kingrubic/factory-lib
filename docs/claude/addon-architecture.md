@@ -6,9 +6,9 @@ compose on top of the closed `factory-core` sim: the in-band / out-of-band
 skeleton (§2–§3), the shared `factory-addon-types` leaf — `AddonTag` /
 `BuildCompat` / `AddonError` / wire framing (§4), the `AddonSave` composite
 save+hash surface (§5), the `ScheduledApplyHook` inbound-apply seam (§6), the
-generic addon wire envelope (§7), and the **deferred #188** multi-addon
-machinery (§8). Landed as the decoupling deliverable (P0–P3) under the
-#150 umbrella.
+generic addon wire envelope (§7), the **deferred #188** multi-addon
+machinery (§8), and the **client-addon render half** (§9). Landed as the
+decoupling deliverable (P0–P3) under the #150 umbrella.
 
 This doc owns the **framework**; the concrete addons have their own homes:
 - [spatial-boundary.md](spatial-boundary.md) — `SpatialSim`, the sole
@@ -310,6 +310,64 @@ The out-of-band side has its own deferred abstraction: a shared out-of-band
 trait/harness stays deferred until a *second lib-resident* out-of-band addon
 exists (the category + naming in §1 are the durable part now).
 
+## 9. The client-addon render half
+
+The framework so far describes an addon's **sim half** — the mirror state that
+participates in `CompositionDriver::run` and ingests tag-routed wire frames on
+the client's sim slot. A client addon has a second half: a **render half** that
+lets a rendering thread read the addon's drawable state **without touching the
+sim** — the same three-phase (advance → sync → read) split the core caches use,
+so `render_view()` reads never take the sim lock and never race `tick_sim`.
+
+A client addon is therefore a **sim half** ⊕ a **render half**: a
+services-resident *render projection* (a copy of the render-relevant state on
+`ClientServices`, under the concurrent wrapper's services `RwLock`), published
+in Phase 2 and read through `RenderView`. Five laws govern it:
+
+- **placement** — everything a renderer reads lives on `ClientServices`; render
+  reads never reach into the sim half. A `RenderView` borrows only
+  `&ClientServices` and has no path to the addon's sim state (a compile-fail
+  doctest pins that it cannot name the sim).
+- **publish** — a dirty-gated copy/join from the sim half during Phase 2, under
+  the existing services-write window; no new lock structure. Publish is
+  **event-paced** (gated on a monotonic per-source generation counter), not
+  tick-paced — an idle tick republishes nothing, and interpolation carries
+  motion between events.
+- **read** — typed `RenderView` accessors; poll-only registries (edges stay on
+  the `ClientOutput` stream). Sub-tick interpolation helpers live client-side
+  (the render clock is a client type; the addon stays render-agnostic).
+- **lifecycle parity** — projections republish from source on a generation
+  change; source scrubs stay the sim half's job. The projection has no
+  lifecycle logic of its own, so it cannot diverge from the sim half beyond one
+  publish (a verbatim copy converges within a single publish).
+- **determinism firewall** — projections are never hashed, saved, or fed back
+  to the sim; any registry-id fold uses `try_get` (the overlay's second-ingress
+  discipline, [overlay.md](overlay.md)).
+
+**Publish placement is load-bearing.** The networked tick syncs the render
+caches *before* a post-sync phase that can still mutate the sim half (a
+born-config `Add` tears down the ghost it replaces, and that same-tick
+coincidence with the real entity's cache appearance is a no-flicker contract).
+So the publish runs **twice**: once at the Phase-2 sync tail, then a
+generation-gated late-publish after the post-sync phase — **inside the same
+services-write critical section** as the cache sync (the concurrent `ReceiveTick`
+arm holds one guard across sim → sync → post-sync). The gate makes the second
+call free on ticks that touched no addon registry; a release-and-reacquire shape
+would open a reader window for a double-draw, so the late-publish must stay in
+that one critical section. The publish is **mode-agnostic** — a listen-host's
+authoritative addon publishes through the identical seam (never gate on
+`is_client_mirror`).
+
+**N=1 concreteness.** At one client addon (`SpatialSim`) this is a concrete
+field (`ClientServices::spatial_render`) with named `RenderView` accessors, not
+a generic registry — exactly as `ClientServices::dimensional` is a concrete
+field. The generic shape (a per-tag render-slot registry, a `publish_render`
+facet on the addon trait family, decode-site routing) is the **#188 rider**:
+recorded, not built, until a second in-band addon forces it (§8). The concrete
+render half is documented per-addon — [spatial-boundary.md](spatial-boundary.md)
+for the drone / ghost / construction projection, and the client walkthrough in
+[client-integration.md](client-integration.md).
+
 ## Maintenance clause
 
 This doc is the design-of-record for the **generic addon framework**. Keep it
@@ -322,6 +380,8 @@ current when:
   bump), or the single-addon fold generalizes (the #188 multi-addon landing —
   distill it here and prune the plan);
 - `ScheduledApplyHook` or the addon wire envelope grows/shrinks a method/variant;
+- the **client-addon render half** (§9) grows a law, the publish cadence
+  changes, or the N=1 concrete projection generalizes toward the #188 rider;
 - a **second in-band addon** lands (forces #188) or a **second lib-resident
   out-of-band addon** lands (forces the out-of-band harness).
 

@@ -532,9 +532,19 @@ the original broadcast plus a lifecycle status —
 `FlightStatus::{Active, ConvertedReturning { new_return_tick },
 Cancelled, DeliveryComplete}`. Auto-cleanup past `return_tick + 4`
 ticks (margin gives renderers grace for the trail to fade).
-Renderer iterates and draws drones along the
-`src_pos → dst_pos → src_pos` round trip, interpolated by
-`current_tick` against the three tick fields.
+
+This accessor is the sim-half **source** of truth (server-side, and the
+client's escape hatch for non-render uses — tests, tooling, mutation-side
+passthroughs). A **client renderer** does **not** read it directly under the
+sim lock: it reads the services-resident **render projection**
+(`factory-client`'s `RenderView::active_flights()` / `active_flight()`, a
+verbatim copy published in Phase 2 and read under a services-read guard) and
+interpolates with the client-side `flight_position_at(&ActiveFlight, RenderTick)`
+helper along the `src_pos → dst_pos → src_pos` round trip (incl. the
+`ConvertedReturning` one-full-leg-home turn-around). The `return_tick + 4`
+margin exists for exactly this — the projection keeps a completed flight a few
+ticks so a fade has state to draw. See [addon-architecture.md § 9](addon-architecture.md)
+(the client-addon render half) and [client-integration.md](client-integration.md).
 
 ### Cancellation
 

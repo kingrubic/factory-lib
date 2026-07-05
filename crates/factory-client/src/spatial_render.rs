@@ -718,6 +718,58 @@ mod tests {
         );
     }
 
+    // === Resync REPLACE: wholesale rebuild (§6 Resync / Lifecycle) ===
+
+    /// A universe-context resync REPLACEs the sim-half `active_flights`
+    /// registry and bumps `flights_render_generation`; the next publish
+    /// rebuilds the projection wholesale from the rehydrated registry, so a
+    /// late-joining client's render half rides the sim half's existing resync
+    /// (D3/D7). A second resync carrying a different flight set proves the
+    /// rebuild is *wholesale* — the prior session's entry is gone, not merged.
+    #[test]
+    fn resync_universe_context_replace_wholesale_rebuilds() {
+        use factory_core::world::Universe;
+
+        let server_universe = Universe::new();
+        let mut state = SpatialRenderState::default();
+        let mut mirror = SpatialSim::new_client_mirror();
+
+        // Session 1 resync: a context carrying flight 0.
+        let mut server1 = SpatialSim::new();
+        server1.upsert_active_flight(base_flight()); // flight_id 0
+        mirror.apply_spatial_universe_context(server1.spatial_universe_context(&server_universe));
+        state.publish_from(&mirror);
+        assert!(
+            state
+                .active_flight(DroneNetworkId(0), FlightId(0))
+                .is_some(),
+            "the first resync's flight rebuilds the projection",
+        );
+        assert_eq!(state.active_flights().count(), 1);
+
+        // Session 2 resync: a context carrying flight 1 instead — a wholesale
+        // REPLACE of the sim-half registry.
+        let mut server2 = SpatialSim::new();
+        let mut f1 = base_flight();
+        f1.flight_id = FlightId(1);
+        server2.upsert_active_flight(f1);
+        mirror.apply_spatial_universe_context(server2.spatial_universe_context(&server_universe));
+        state.publish_from(&mirror);
+        assert!(
+            state
+                .active_flight(DroneNetworkId(0), FlightId(0))
+                .is_none(),
+            "prior-session flight gone after the wholesale REPLACE",
+        );
+        assert!(
+            state
+                .active_flight(DroneNetworkId(0), FlightId(1))
+                .is_some(),
+            "the resynced flight is present",
+        );
+        assert_eq!(state.active_flights().count(), 1);
+    }
+
     // === Construction-flight interpolation (#208) ===
 
     use factory_core::world::ConstructionSpec;

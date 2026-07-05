@@ -199,6 +199,16 @@ The embedders compose `core ⊕ SpatialSim` paired (`spatial()`/
 `Universe::run` is gone; the ex-`Universe::run` client-mirror run-gate
 is `SpatialSim`'s scheduler gate (mirrors never schedule).
 
+`spatial()` / `spatial_mut()` are the **sim-half** handle. A **client
+renderer** does not read flights through them (that would take the sim lock and
+contend with `tick_sim`): `factory-client` publishes a services-resident
+**render projection** of `active_flights` (plus construction flights and ghosts)
+into `ClientServices::spatial_render`, read through `RenderView` under a
+services-read guard — the client-addon render half (see
+[addon-architecture.md § 9](addon-architecture.md) and
+[drone-subsystem.md](drone-subsystem.md)). The `spatial()` accessors stay as the
+escape hatch for non-render uses.
+
 ## The pipelined scheduler
 
 The drone scheduler is **pipelined one tick deep** on a persistent

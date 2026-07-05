@@ -414,6 +414,15 @@ Render cache synchronisation is gated on **observation**. Unobserved entities do
 | Station cache | `observation_mut(w).observe_station(seg, id)` or `set_observed_stations(seg, &ids)` | `render_view().station_cache(seg)?.get(id).config()` / `.slots()` |
 | Router cache | `observation_mut(w).observe_router(seg, id)` or `set_observed_routers(seg, &ids)` | `render_view().router_cache(seg)?.get(id).num_priority_inputs()` / `.num_rr_outputs()` etc. |
 | Storage cache | `observation_mut(w).observe_storage(seg, id)` or `set_observed_storages(seg, &ids)` | `render_view().storage_cache(seg)?.get(id).slots()` / `.capacity()` / `.occupied_count()` |
+| Drone flights (addon render half) | **always** — no observation gate; published for every assigned world | `render_view().active_flights()` / `active_flight(net, id)`; interpolate with `flight_position_at(flight, rt)` |
+| Construction flights (#208) | **always** — no observation gate; per-world | `render_view().construction_flights()`; interpolate with `construction_flight_position_at(entry, rt)` |
+| Ghosts (#208) | `observation_mut(w).observe_segment_ghosts(seg)` (per-segment blanket) | `render_view().ghost_render(seg)` → `&[GhostRenderEntry]` (coords / spec / state) |
+
+The last three rows are the spatial **addon render half** — a services-resident
+projection, not entity caches. Flights and construction flights are **not**
+observation-gated (the set is bounded by in-flight drones + a render margin);
+only ghosts gate per-segment. See "Rendering drones, construction, and ghosts"
+below.
 
 For declarative per-frame observation, build an `ObservationSet` and call `set_observation(&set)` — see [`api-guide.md` § Rendering Caches](api-guide.md#rendering-caches) for the worked pattern.
 
@@ -426,6 +435,57 @@ let rt = RenderTick::new(client.current_tick(), frame_fraction /* 0.0..=1.0 */);
 `frame_fraction` is the elapsed wall-clock fraction since the last tick; the game engine computes it from its fixed-timestep accumulator. All interpolated queries (`distances`, `progress`, `fill_ratio`, `tank_fill`, `consumer_level`, …) accept this `RenderTick` so item positions and progress bars move smoothly between simulation steps.
 
 Cache sync is automatic during `process(ReceiveTick)` / `tick()`. Queries never mutate the universe; you can call them from a render thread as long as the `&mut NetworkedClient` isn't being held elsewhere.
+
+### Rendering drones, construction, and ghosts (the addon render half)
+
+Drone flights, construction flights, and construction ghosts are the **spatial
+addon's render projection** — a services-resident copy published in Phase 2 and
+read through `RenderView`, exactly like the entity caches, so a render thread
+reads them under a services-read guard and **never takes the sim lock** (see
+[addon-architecture.md § 9](addon-architecture.md) and
+[spatial-boundary.md](spatial-boundary.md)). Do **not** reach for
+`client.spatial()` / `SimGuard::spatial()` to draw flights — those escape
+hatches hold the sim lock and contend with `tick_sim`; they exist for tests,
+tooling, and mutation-side passthroughs.
+
+```rust
+let rt = RenderTick::new(client.current_tick(), frame_fraction);
+let view = client.render_view();
+
+// Logistics drones (always available — no observation gate):
+for flight in view.active_flights() {
+    if let Some(pos) = flight_position_at(flight, rt) {
+        draw_drone(pos);
+    }
+    // `None` = not visibly in motion (pre-dispatch, past return, Cancelled,
+    // DeliveryComplete). The embedder fades/collapses from its own last-drawn
+    // state — the library never invents a position.
+}
+
+// Construction drones (always available, #208):
+for entry in view.construction_flights() {
+    if let Some(pos) = construction_flight_position_at(entry, rt) {
+        draw_construction_drone(pos);
+    }
+}
+
+// Ghosts (observation-gated — observe the segment first):
+// client.observation_mut(world)?.observe_segment_ghosts(seg);
+if let Some(ghosts) = view.ghost_render(seg) {
+    for g in ghosts {
+        draw_ghost(g.coords, &g.spec, g.state);
+    }
+}
+```
+
+The projection is **event-paced**: it republishes only when the underlying
+registry changes, and the two `*_position_at` helpers interpolate motion between
+those events (`f64` lerp, render-only — the sim's spatial math stays `Fixed`).
+Flights linger a few ticks past completion (a render margin) so a fade has state
+to read; a ghost disappears the tick its born-config entity appears in the
+caches (the no-flicker contract). The projection self-heals on resync (a
+wholesale rebuild from the rehydrated sim half) and prunes a world's entries
+when it is removed — you do not manage its lifecycle.
 
 ## Handling events (both modes)
 
@@ -447,8 +507,9 @@ There is **no client-side prediction layer**. Ghost placement, rollback on rejec
 
 Both `factory-client` and `factory-host` expose wrapper types that let
 a sim thread run ticks concurrently with one or more render threads.
-The render thread blocks only briefly during `sync_render_caches`
-(services-write window), not for the duration of `tick_sim`. No
+The render thread blocks only during the services-write window — the
+render-cache sync plus, on the networked `ReceiveTick` path, the post-sync
+phase held under the same guard — never for the duration of `tick_sim`. No
 feature flag — the wrappers are always available.
 
 Setup happens on the bare `ListenHost`; wrap when ready to share.
@@ -498,7 +559,7 @@ loop {
 
 **Lock structure** (see [`client-facades.md`](client-facades.md#concurrent-wrappers) for the full table):
 - Sim thread holds `Mutex<SimSlot>` during `tick_sim` (long phase). Render is **not** blocked.
-- Both locks are taken briefly during `sync_render_caches` (services-write window). Render is **briefly** blocked.
+- Both locks are taken during the render-cache sync (services-write window), extended across the post-sync phase on the networked `ReceiveTick` path (see below). Render is blocked only for that bounded window.
 - Render threads hold `RwLock<ClientServices>` reads concurrently.
 - Lock order: **sim before services**, always.
 
@@ -511,12 +572,16 @@ via `into_inner` + `from_inner` — the friction is intentional.
 
 **Wire input dispatch** for `ConcurrentNetworkedClient` is exposed via
 `process(ClientInput)`. The wrapper runs each variant under its own lock
-cadence — `ReceiveTick` holds sim continuously across the sim phase,
-the brief services-write window for sync, and the post-sync wire
-bookkeeping (id-mapping drift, applied-mutation emission, checksum
-desync, `SendTickAck`); services-write is **not** held across the long
-sim tick or the post-sync work, so render reads are unblocked
-except for the brief sync window. The resync-stream variants
+cadence — `ReceiveTick` holds sim continuously across the sim phase, the
+render-cache sync, and the post-sync wire bookkeeping (id-mapping drift,
+applied-mutation emission, checksum desync, `SendTickAck`). The services-write
+guard is acquired **once** at the sync and held **across the post-sync phase and
+the addon render late-publish** — the born-config ghost teardown's no-flicker
+republish and the `RemoveWorld` services scrub mutate services *after* the sync,
+so the guard is **not** released and reacquired between sync and post-sync (that
+would open a reader window for a ghost+entity double-draw). Services-write is
+**not** held across the long sim tick, so render reads block only for the
+bounded sync + post-sync window. The resync-stream variants
 (`ReceiveUniverseContext` / `ReceiveWorldSnapshot` / `ReceiveResyncComplete`)
 hold both locks for their duration (allocation + REPLACE, brief by
 nature). All other variants are sim-only. See `client-facades.md` for
@@ -543,4 +608,8 @@ These are intentional gaps. See [`scope-boundaries.md`](scope-boundaries.md) for
 | `CancelError::NotYetScheduled` | The `SegmentMutationScheduled` broadcast hasn't arrived yet; retry after one transport RTT. |
 | `SegmentMutationApplied` never arrives | Check the ack — was it `SegmentMutationRejected` instead? Or is the client not yet `Running` (still `AwaitingWelcome`)? |
 | Checksum mismatch every tick | A server-side mutation isn't being applied on the client mirror — usually a missed `ReceiveCancelled` or a snapshot that's missing `handle_id_mappings` for pre-snapshot cross-batch refs. |
+| Drones / construction drones not drawn | Reading them off `client.spatial()` instead of `render_view()`. Flights are always-on: iterate `render_view().active_flights()` / `.construction_flights()` and interpolate with `flight_position_at` / `construction_flight_position_at`. |
+| Ghosts (`ghost_render(seg)`) return `None` | The segment isn't observed for ghosts — call `observation_mut(w).observe_segment_ghosts(seg)` (per-segment blanket, distinct from the per-entity caches). |
+| Drone snaps between ticks instead of gliding | `flight_position_at` was passed `RenderTick::at_tick(t)` (fraction 0). Build the tick with the per-frame `RenderTick::new(tick, frame_fraction)`. |
+| Still drawing drones after a `Disconnected` output | Expected — the render projection heals on resync (a wholesale rebuild), not on disconnect. Stop drawing when the client reports `Disconnected`. |
 | `UnresolvedHandle` on apply | Batch 2 referenced a handle from batch 1 via `PendingInScheduled`, but batch 1 hasn't applied locally yet. Either wait for `SegmentMutationApplied` on batch 1, or let the server's resolver do the work (it will — the local `UnresolvedHandle` surface is cosmetic). |
