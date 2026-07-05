@@ -1,6 +1,6 @@
 # Render-side state projection + intent registries
 
-Three client-side subsystems, grouped under `OverlayRegistries` on `ClientServices`
+Four client-side subsystems, grouped under `OverlayRegistries` on `ClientServices`
 ([`crates/factory-client/src/services.rs`](../../crates/factory-client/src/services.rs)),
 sharing a lifecycle but with separate concerns:
 
@@ -26,7 +26,13 @@ sharing a lifecycle but with separate concerns:
   `RemovalSpec` = the submitted wire ref), so the embedder can render a "being torn
   down" affordance.
 
-All three sit entirely render-side and **never feed the deterministic sim**; the
+- **`pending_ghost_constructions`** (a second `PendingConstructions` instance) —
+  captures client-originated **ghost placements** (`GhostOp::PlaceGhost`) at submit
+  time, a distinct render category from the real-`Add` placeholders above. Same
+  render-only lifecycle: pushed at submit, rebound on the `GhostMutationScheduled`
+  broadcast, dropped at apply (`SpatialTick.ghost_mutations_applied`) / reject / resync.
+
+All four sit entirely render-side and **never feed the deterministic sim**; the
 lockstep `state_hash` cross-check holds with all active.
 
 ## Core insight — one replay, two outputs

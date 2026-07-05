@@ -39,15 +39,18 @@ NetworkedClient                    (top-level; the one type GDExtension binds)
 │   ├── pending_segments
 │   ├── awaiting_resync
 │   └── world_sync_scratch        (reusable cache-sync scratch)
-└── services:  ClientServices     (render caches: factory/belt/buffer/fluid/APB)
+├── services:  ClientServices     (render caches: factory/belt/buffer/fluid/APB,
+│                                   + the spatial_render addon render half)
+└── spatial:   SpatialSim         (factory-drone; the client-addon SIM half —
+                                    paired mirror driver, scheduler off)
 ```
 
-The three top-level fields are deliberately disjoint so the three tick
+The four top-level fields are deliberately disjoint so the tick
 phases can hold the borrows they need without aliasing:
 
 | Phase                    | Borrows                                              |
 |--------------------------|------------------------------------------------------|
-| 1. `tick_sim`            | `&mut Universe + &mut SimState`                      |
+| 1. `tick_sim`            | `&mut Universe + &mut SimState + &mut ClientServices + &mut SpatialSim` |
 | 2. `sync_render_caches`       | `&Universe + &mut SimState + &mut ClientServices`    |
 | 3. `render_view` (read)  | `&ClientServices`                                    |
 
@@ -205,11 +208,12 @@ per-variant lock cadence:
   double-draw at the born-config teardown. Render reads therefore block for
   the full `ReceiveTick` processing (one write acquisition per tick; the
   pre-sync span mutates services only on a `RemoveWorld` apply).
-- Resync-stream variants (`ReceiveUniverseContext`,
-  `ReceiveWorldSnapshot`, `ReceiveResyncComplete`): both locks held for
-  the duration. The first two are allocation + REPLACE; the third
-  drains buffered inputs (and may recursively `process` each one under
-  the same lock acquisition). All brief by nature.
+- Resync-stream variants: `ReceiveUniverseContext` / `ReceiveWorldSnapshot`
+  hold both locks for their brief allocation + REPLACE. `ReceiveResyncComplete`
+  is NOT one held acquisition — it drains the buffered inputs under the **sim
+  lock only**, then recursively `process`es each buffered input **re-acquiring
+  locks per entry** (fine on the cold post-resync path), and takes both locks
+  only briefly at the tail for the deferred-bundle apply.
 - All other variants (`ReceiveWelcome`, `LoadSegment`,
   `ReceiveSegmentMutationScheduled` / `Rejected` / `Cancelled`,
   `ReceiveWorldMutationScheduled` / `Rejected`,

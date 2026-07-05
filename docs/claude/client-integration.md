@@ -28,7 +28,7 @@ If you want to host remote clients alongside a local player, you wrap `ListenHos
 
 ## How the pieces fit
 
-Both modes are compositions of three pieces from three crates, with `factory-core::SimHost` as the sole `Universe` owner:
+Both modes are compositions of pieces from four crates, with `factory-core::SimHost` as the sole `Universe` owner and a paired `factory-drone::SpatialSim` addon:
 
 ```
 factory-core:    Universe  ─  SimHost          (single owner of Universe, hands out &mut via views)
@@ -38,13 +38,17 @@ factory-client:  SimState                       (sim-only state; no render cache
                  RenderView<'a>  { &ClientServices }                (Phase 3 read facade)
                  ClientView<'a>  { &mut Universe, &mut ClientServices } (single-segment sync paths)
 
+factory-drone:   SpatialSim                     (paired spatial/drone addon; sim half on both peers.
+                                                 Client = mirror mode: scheduler off, wire-fed. The
+                                                 render half is ClientServices::spatial_render)
+
 factory-server:  ServerSubsystem               (bare: client registry, pending mutations, handle index)
                  ServerView<'a>  { &mut Universe, &mut ServerSubsystem }
 
 Deployments:
-  NetworkedClient = SimHost + SimState + ClientServices       (remote-client; three disjoint top-level fields)
-  DedicatedServer = SimHost + ServerSubsystem                 (headless server)
-  ListenHost      = NetworkedClient + ServerSubsystem (bare)  (single-process, shared SimHost)
+  NetworkedClient = SimHost + SimState + ClientServices + SpatialSim  (remote-client; four disjoint top-level fields)
+  DedicatedServer = SimHost + ServerSubsystem + SpatialSim            (headless server)
+  ListenHost      = NetworkedClient + ServerSubsystem (bare)          (single-process, shared SimHost)
 ```
 
 Only one subsystem holds `&mut Universe` at any instant; the view types enforce this at compile time (no locks). `ListenHost::tick` alternates ownership — forward requests through a `ServerView`, run the authoritative tick (which records segment dirty/removed bits as a side effect), then `sync_render_caches()` walks those bitmaps to update the caches. No tick logic is duplicated; listen-host is pure composition.
