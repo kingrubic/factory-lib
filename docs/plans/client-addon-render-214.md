@@ -8,7 +8,10 @@ enduring architecture is distilled into `docs/claude/` (per D11 / the README
 prune convention): `addon-architecture.md` §9 (the client-addon render half),
 `client-facades.md` + `client-integration.md` (render tables + walkthrough + the
 as-built services-write cadence), `drone-subsystem.md` + `spatial-boundary.md`
-(the `active_flights` render-read re-point). **This plan file is ready to prune.**
+(the `active_flights` render-read re-point). **Retained at the user's request
+(2026-07-05) as the workstream record** — the architecture is fully distilled
+into `docs/claude/`, so this file may be pruned at any time without losing
+anything.
 
 ## S1 landed (2026-07-04)
 
