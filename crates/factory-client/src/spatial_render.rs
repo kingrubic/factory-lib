@@ -28,11 +28,46 @@
 //! world grid, exactly as the belt cache returns integer distances); the
 //! deterministic sim's spatial math stays `Fixed` and never sees any of it.
 
-use factory_drone::{ActiveFlight, FlightStatus, SpatialSim};
+use std::collections::BTreeMap;
+
+use factory_drone::{
+    ActiveFlight, ConstructionFlightRenderEntry, ConstructionFlightRenderStatus, FlightStatus,
+    GhostId, GhostSpec, GhostState, SpatialSim,
+};
 use factory_spatial::{GlobalPosition, LocalCoords, WorldCoords};
-use factory_types::{DroneNetworkId, FlightId, Ticks};
+use factory_types::{DroneNetworkId, FlightId, SegmentId, Ticks};
 
 use crate::RenderTick;
+
+/// One replicated construction ghost, projected for rendering (GH #208).
+/// Built from the sim-half [`GhostArrays`](factory_drone::GhostArrays) row of
+/// an **observed** segment (per-segment blanket observation via
+/// [`ObservationMut::observe_segment_ghosts`](crate::ObservationMut::observe_segment_ghosts)).
+/// Poll it through [`RenderView::ghost_render`](crate::RenderView::ghost_render).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhostRenderEntry {
+    /// Globally-unique ghost id (embeds the originating segment).
+    pub ghost_id: GhostId,
+    /// Lifecycle state (`Intent` / `Construction` / `Building`).
+    pub state: GhostState,
+    /// Where the ghost will be built (the construction drone's target).
+    pub coords: GlobalPosition,
+    /// The segment the born-config `Add` commits to.
+    pub target_segment: SegmentId,
+    /// The full born-config spec (target + material bill) — cloned into the
+    /// entry at publish (v1; event-paced per segment).
+    pub spec: GhostSpec,
+}
+
+/// One observed segment's ghost projection bucket: the rendered entries plus
+/// the sim-half [`SpatialSim::ghost_render_generation`] cursor they were last
+/// rebuilt from (per-segment granularity — a blueprint-paste segment
+/// republishes alone).
+#[derive(Debug, Default)]
+struct GhostSegmentRender {
+    entries: Vec<GhostRenderEntry>,
+    published_generation: u64,
+}
 
 /// The render half of the spatial addon: a services-resident copy of the
 /// sim-half [`SpatialSim::active_flights`] registry, republished wholesale
@@ -54,6 +89,18 @@ pub struct SpatialRenderState {
     /// was last rebuilt from. Equal to the live counter ⇒ nothing changed ⇒
     /// [`Self::publish_from`] is a no-op.
     published_flights_generation: u64,
+    /// Verbatim clones of the sim-half construction-flight registry (GH
+    /// #208), in `(WorldId, FlightId)` order.
+    construction_flights: Vec<ConstructionFlightRenderEntry>,
+    /// The [`SpatialSim::construction_render_generation`] cursor
+    /// [`Self::construction_flights`] was last rebuilt from.
+    published_construction_generation: u64,
+    /// Per-**observed**-segment ghost projection buckets (GH #208). A segment
+    /// is present as a key iff it is observed for ghosts
+    /// ([`Self::observe_segment_ghosts`]); each bucket rebuilds only when its
+    /// per-segment [`SpatialSim::ghost_render_generation`] moves. Pruned
+    /// unconditionally per publish for segments no longer live.
+    ghosts: BTreeMap<SegmentId, GhostSegmentRender>,
 }
 
 impl SpatialRenderState {
@@ -64,6 +111,14 @@ impl SpatialRenderState {
     /// again as the post-sync late-publish (both under the services-write
     /// window); the gate makes the second call free when nothing changed.
     pub(crate) fn publish_from(&mut self, spatial: &SpatialSim) {
+        self.publish_flights_from(spatial);
+        self.publish_construction_flights_from(spatial);
+        self.publish_ghosts_from(spatial);
+    }
+
+    /// Generation-gated wholesale republish of the logistics flight
+    /// projection (S1).
+    fn publish_flights_from(&mut self, spatial: &SpatialSim) {
         let generation = spatial.flights_render_generation();
         if generation == self.published_flights_generation {
             return;
@@ -72,6 +127,61 @@ impl SpatialRenderState {
         self.active_flights
             .extend(spatial.active_flights().cloned());
         self.published_flights_generation = generation;
+    }
+
+    /// Generation-gated wholesale republish of the construction-flight
+    /// projection (#208) — the exact shape of [`Self::publish_flights_from`].
+    fn publish_construction_flights_from(&mut self, spatial: &SpatialSim) {
+        let generation = spatial.construction_render_generation();
+        if generation == self.published_construction_generation {
+            return;
+        }
+        self.construction_flights.clear();
+        self.construction_flights
+            .extend(spatial.active_construction_flights().copied());
+        self.published_construction_generation = generation;
+    }
+
+    /// Publishes the observed segments' ghost projection buckets (#208):
+    /// **prune** buckets whose segment is no longer live (unconditional per
+    /// pass, a lock-free map probe), then **rebuild** each survivor whose
+    /// per-segment [`SpatialSim::ghost_render_generation`] moved (event-paced,
+    /// under one segment lock via `with_segment_spatial`). Between events
+    /// nothing republishes.
+    fn publish_ghosts_from(&mut self, spatial: &SpatialSim) {
+        // Prune dead-segment buckets (a segment that vanished without a
+        // generation bump is still pruned here — the removal drops the gen
+        // entry, but liveness is authoritative).
+        self.ghosts
+            .retain(|&seg, _| spatial.has_segment_spatial(seg));
+        // Generation-gated per-segment rebuild.
+        for (&seg, bucket) in self.ghosts.iter_mut() {
+            let generation = spatial.ghost_render_generation(seg);
+            if generation == bucket.published_generation {
+                continue;
+            }
+            spatial.with_segment_spatial(seg, |sp| {
+                rebuild_ghost_entries(seg, sp.ghosts(), &mut bucket.entries);
+            });
+            bucket.published_generation = generation;
+        }
+    }
+
+    /// Marks `segment` observed for ghosts (blanket, per-segment) and eagerly
+    /// rebuilds its bucket from the sim half, so a freshly-observed segment's
+    /// ghosts are drawable before the next tick's publish. Idempotent.
+    pub(crate) fn observe_segment_ghosts(&mut self, spatial: &SpatialSim, segment: SegmentId) {
+        let bucket = self.ghosts.entry(segment).or_default();
+        if let Some(()) = spatial.with_segment_spatial(segment, |sp| {
+            rebuild_ghost_entries(segment, sp.ghosts(), &mut bucket.entries);
+        }) {
+            bucket.published_generation = spatial.ghost_render_generation(segment);
+        }
+    }
+
+    /// Stops observing `segment`'s ghosts (drops its projection bucket).
+    pub(crate) fn unobserve_segment_ghosts(&mut self, segment: SegmentId) {
+        self.ghosts.remove(&segment);
     }
 
     /// Iterates every projected flight in the sim half's deterministic
@@ -91,6 +201,49 @@ impl SpatialRenderState {
         self.active_flights
             .iter()
             .find(|af| af.flight.network_id == network_id && af.flight.flight_id == flight_id)
+    }
+
+    /// Iterates every projected in-motion construction flight (#208), in
+    /// `(WorldId, FlightId)` order.
+    pub fn construction_flights(
+        &self,
+    ) -> impl Iterator<Item = &ConstructionFlightRenderEntry> + '_ {
+        self.construction_flights.iter()
+    }
+
+    /// The ghost projection entries for an **observed** `segment`, or `None`
+    /// if the segment is not observed for ghosts. Observe via
+    /// [`ObservationMut::observe_segment_ghosts`](crate::ObservationMut::observe_segment_ghosts).
+    pub fn ghost_render(&self, segment: SegmentId) -> Option<&[GhostRenderEntry]> {
+        self.ghosts.get(&segment).map(|b| b.entries.as_slice())
+    }
+}
+
+/// Rebuilds `out` from an observed segment's live ghost rows (`out` is
+/// cleared first). A free fn so both the eager observe path and the
+/// generation-gated publish path share the exact collection logic.
+fn rebuild_ghost_entries(
+    segment: SegmentId,
+    ghosts: &factory_drone::GhostArrays,
+    out: &mut Vec<GhostRenderEntry>,
+) {
+    out.clear();
+    for sequence in ghosts.active_sequences() {
+        let (Some(state), Some(coords), Some(target_segment), Some(spec)) = (
+            ghosts.state(sequence),
+            ghosts.coords(sequence),
+            ghosts.target_segment(sequence),
+            ghosts.spec(sequence),
+        ) else {
+            continue;
+        };
+        out.push(GhostRenderEntry {
+            ghost_id: GhostId::from_segment(segment, sequence),
+            state,
+            coords,
+            target_segment,
+            spec: spec.clone(),
+        });
     }
 }
 
@@ -191,6 +344,85 @@ fn converted_position(
         let turn_f = leg_fraction(turn_tick, dispatch as f64, leg);
         let turn_point = lerp_pos(src, dst, turn_f);
         let f = leg_fraction(t, turn_tick, leg);
+        Some(lerp_pos(turn_point, src, f))
+    }
+}
+
+/// Render-only interpolated position of a **construction** drone (GH #208) at
+/// `rt`, or `None` when it is not visibly in motion.
+///
+/// - [`ConstructionFlightRenderStatus::Outbound`]: the dispatched
+///   there-and-back — lerp `origin → dest` over `[dispatch, arrival]`, then
+///   `dest → origin` over `[arrival, return]`; `None` outside
+///   `[dispatch, return]`. (The arrival flip is schedule-derived, so a drone
+///   returning after a *normal* arrival is still `Outbound`.)
+/// - [`ConstructionFlightRenderStatus::Returning`]: an early turn-around (a
+///   pickup-bounce abort or a cancel recall) — the drone retraces
+///   **symmetrically** from the turn point `turn = (dispatch + return) / 2`
+///   (the construction Option-C shape `return = now + (now − dispatch)`,
+///   **distinct** from the logistics one-full-leg-home convert in
+///   [`flight_position_at`]). The turn point sits `(turn − dispatch) /
+///   (arrival − dispatch)` of the way along `origin → dest` (the original
+///   speed); lerp there up to `turn`, then back to `origin` over
+///   `[turn, return]`. For a resync-rebuilt *normally*-arrived flight the
+///   unchanged `return` makes `turn == arrival`, so this degenerates to the
+///   same there-and-back the live `Outbound` entry would draw.
+/// - [`ConstructionFlightRenderStatus::Terminated`]: `None` — the depot was
+///   torn down; the embedder collapses the trail from its own last-drawn
+///   state (the honest-`Option` contract, as for a cancelled logistics
+///   flight).
+pub fn construction_flight_position_at(
+    flight: &ConstructionFlightRenderEntry,
+    rt: RenderTick,
+) -> Option<GlobalPosition> {
+    let t = rt.as_f64();
+    match flight.status {
+        ConstructionFlightRenderStatus::Outbound => two_leg_position(
+            flight.origin,
+            flight.dest,
+            flight.dispatch_tick,
+            flight.arrival_tick,
+            flight.return_tick,
+            t,
+        ),
+        ConstructionFlightRenderStatus::Returning => symmetric_retrace_position(
+            flight.origin,
+            flight.dest,
+            flight.dispatch_tick,
+            flight.arrival_tick,
+            flight.return_tick,
+            t,
+        ),
+        ConstructionFlightRenderStatus::Terminated => None,
+    }
+}
+
+/// Symmetric early turn-around (the construction `Returning` shape). The drone
+/// flew `origin → dest` at the original speed (reaching `dest` at `arrival`),
+/// turned around at `turn = (dispatch + return) / 2`, and retraces to `origin`
+/// by `return`. `None` outside `[dispatch, return]`.
+fn symmetric_retrace_position(
+    src: GlobalPosition,
+    dst: GlobalPosition,
+    dispatch: Ticks,
+    arrival: Ticks,
+    return_tick: Ticks,
+    t: f64,
+) -> Option<GlobalPosition> {
+    if t < dispatch as f64 || t > return_tick as f64 {
+        return None;
+    }
+    let turn_tick = (dispatch as f64 + return_tick as f64) / 2.0;
+    let out_len = (arrival - dispatch) as f64; // the original outbound leg duration
+    if t <= turn_tick {
+        // Outbound along the original leg at the original speed.
+        let f = leg_fraction(t, dispatch as f64, out_len);
+        Some(lerp_pos(src, dst, f))
+    } else {
+        // Retrace: turn-point → origin over [turn, return].
+        let turn_f = leg_fraction(turn_tick, dispatch as f64, out_len);
+        let turn_point = lerp_pos(src, dst, turn_f);
+        let f = leg_fraction(t, turn_tick, return_tick as f64 - turn_tick);
         Some(lerp_pos(turn_point, src, f))
     }
 }
@@ -484,5 +716,199 @@ mod tests {
                 .active_flight(DroneNetworkId(9), FlightId(0))
                 .is_none()
         );
+    }
+
+    // === Construction-flight interpolation (#208) ===
+
+    use factory_core::world::ConstructionSpec;
+    use factory_types::WorldId;
+
+    /// A construction entry with `origin` at `(0,0)`, `dest` at `(100,0)`,
+    /// and the given schedule/status. Only the position/tick/status fields
+    /// matter to `construction_flight_position_at`.
+    fn c_entry(
+        status: ConstructionFlightRenderStatus,
+        dispatch: Ticks,
+        arrival: Ticks,
+        return_tick: Ticks,
+    ) -> ConstructionFlightRenderEntry {
+        ConstructionFlightRenderEntry {
+            ghost_id: GhostId::new(0, 0, 0),
+            origin: GlobalPosition::at_origin(0, 0),
+            dest: GlobalPosition::at_origin(100, 0),
+            dispatch_tick: dispatch,
+            arrival_tick: arrival,
+            return_tick,
+            status,
+        }
+    }
+
+    fn c_pos(entry: &ConstructionFlightRenderEntry, tick: Ticks) -> Option<GlobalPosition> {
+        construction_flight_position_at(entry, RenderTick::at_tick(tick))
+    }
+
+    #[test]
+    fn construction_outbound_there_and_back() {
+        // dispatch 100 → arrival 110 → return 120 (symmetric 10-tick legs).
+        let e = c_entry(ConstructionFlightRenderStatus::Outbound, 100, 110, 120);
+        assert_eq!(c_pos(&e, 100), Some(GlobalPosition::at_origin(0, 0)));
+        assert_eq!(c_pos(&e, 105), Some(GlobalPosition::at_origin(50, 0)));
+        assert_eq!(c_pos(&e, 110), Some(GlobalPosition::at_origin(100, 0)));
+        assert_eq!(c_pos(&e, 115), Some(GlobalPosition::at_origin(50, 0)));
+        assert_eq!(c_pos(&e, 120), Some(GlobalPosition::at_origin(0, 0)));
+        assert_eq!(c_pos(&e, 99), None); // before dispatch
+        assert_eq!(c_pos(&e, 121), None); // after return
+    }
+
+    #[test]
+    fn construction_returning_early_symmetric_retrace() {
+        // Early turn-around: dispatch 0, original arrival 40 (never reached),
+        // re-stamped return 20 ⇒ turn = (0+20)/2 = 10, turn-point 25% of the
+        // way (10/40) along origin→dest (40,0) = (10,0), retraced to origin
+        // by 20. `dest` at (40,0) so every sampled tick lands on an integer.
+        let e = ConstructionFlightRenderEntry {
+            ghost_id: GhostId::new(0, 0, 0),
+            origin: GlobalPosition::at_origin(0, 0),
+            dest: GlobalPosition::at_origin(40, 0),
+            dispatch_tick: 0,
+            arrival_tick: 40,
+            return_tick: 20,
+            status: ConstructionFlightRenderStatus::Returning,
+        };
+        assert_eq!(c_pos(&e, 0), Some(GlobalPosition::at_origin(0, 0)));
+        assert_eq!(c_pos(&e, 5), Some(GlobalPosition::at_origin(5, 0))); // outbound 12.5%
+        assert_eq!(c_pos(&e, 10), Some(GlobalPosition::at_origin(10, 0))); // the turn
+        assert_eq!(c_pos(&e, 15), Some(GlobalPosition::at_origin(5, 0))); // home halfway
+        assert_eq!(c_pos(&e, 20), Some(GlobalPosition::at_origin(0, 0)));
+        assert_eq!(c_pos(&e, 21), None); // never draws past home
+    }
+
+    #[test]
+    fn construction_returning_normal_arrival_equals_outbound() {
+        // A resync rebuild maps a normally-arrived sim flight to render
+        // `Returning`; with the unchanged `return = 2*arrival − dispatch`
+        // the symmetric turn falls exactly at `arrival`, so the path matches
+        // the live `Outbound` there-and-back.
+        let ret = c_entry(ConstructionFlightRenderStatus::Returning, 100, 110, 120);
+        let out = c_entry(ConstructionFlightRenderStatus::Outbound, 100, 110, 120);
+        for t in [100, 105, 110, 115, 120] {
+            assert_eq!(c_pos(&ret, t), c_pos(&out, t), "mismatch at tick {t}");
+        }
+    }
+
+    #[test]
+    fn construction_terminated_is_none() {
+        let e = c_entry(ConstructionFlightRenderStatus::Terminated, 100, 110, 120);
+        assert_eq!(c_pos(&e, 100), None);
+        assert_eq!(c_pos(&e, 110), None);
+        assert_eq!(c_pos(&e, 115), None);
+    }
+
+    // === Ghost projection: observation gate + per-segment publish ===
+
+    fn ghost_spec() -> GhostSpec {
+        GhostSpec::new(ConstructionSpec::FluidNode)
+    }
+
+    /// Places a ghost on `segment` of a bare server sim (`place_ghost` seeds
+    /// the segment spatial state), returning the sim + the ghost id.
+    fn sim_with_ghost(segment: SegmentId, coords: GlobalPosition) -> (SpatialSim, GhostId) {
+        let mut sim = SpatialSim::new();
+        let (ghost_id, _) = sim.place_ghost(WorldId(0), segment, ghost_spec(), coords);
+        (sim, ghost_id)
+    }
+
+    #[test]
+    fn observe_populates_ghost_bucket() {
+        let seg = SegmentId::new(0, 0);
+        let (sim, ghost_id) = sim_with_ghost(seg, GlobalPosition::at_origin(7, 3));
+        let mut state = SpatialRenderState::default();
+
+        // Unobserved ⇒ no bucket.
+        assert!(state.ghost_render(seg).is_none());
+
+        // Observe ⇒ eager populate with the full row (spec / coords / state).
+        state.observe_segment_ghosts(&sim, seg);
+        let entries = state.ghost_render(seg).expect("observed bucket");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ghost_id, ghost_id);
+        assert_eq!(entries[0].coords, GlobalPosition::at_origin(7, 3));
+        assert_eq!(entries[0].state, GhostState::Intent);
+        assert_eq!(entries[0].spec, ghost_spec());
+    }
+
+    #[test]
+    fn unobserve_drops_ghost_bucket() {
+        let seg = SegmentId::new(0, 0);
+        let (sim, _) = sim_with_ghost(seg, GlobalPosition::at_origin(0, 0));
+        let mut state = SpatialRenderState::default();
+        state.observe_segment_ghosts(&sim, seg);
+        assert!(state.ghost_render(seg).is_some());
+        state.unobserve_segment_ghosts(seg);
+        assert!(state.ghost_render(seg).is_none());
+    }
+
+    #[test]
+    fn ghost_publish_is_generation_gated() {
+        let seg = SegmentId::new(0, 0);
+        let (mut sim, _) = sim_with_ghost(seg, GlobalPosition::at_origin(0, 0));
+        let mut state = SpatialRenderState::default();
+        state.observe_segment_ghosts(&sim, seg);
+        assert_eq!(state.ghost_render(seg).unwrap().len(), 1);
+
+        // A second ghost bumps the segment's cursor; publish rebuilds.
+        sim.place_ghost(
+            WorldId(0),
+            seg,
+            ghost_spec(),
+            GlobalPosition::at_origin(1, 1),
+        );
+        state.publish_from(&sim);
+        assert_eq!(state.ghost_render(seg).unwrap().len(), 2);
+
+        // Discriminating: an idle publish with the SAME cursor must not
+        // rebuild. Desync the bucket by hand, publish, and confirm the gate
+        // leaves the desync in place.
+        state.ghosts.get_mut(&seg).unwrap().entries.clear();
+        state.publish_from(&sim);
+        assert!(
+            state.ghost_render(seg).unwrap().is_empty(),
+            "generation-gated ghost publish rebuilt with an unchanged cursor",
+        );
+    }
+
+    #[test]
+    fn ghost_publish_is_per_segment_isolated() {
+        let seg_a = SegmentId::new(0, 0);
+        let seg_b = SegmentId::new(1, 0);
+        let (mut sim, _) = sim_with_ghost(seg_a, GlobalPosition::at_origin(0, 0));
+        sim.place_ghost(
+            WorldId(0),
+            seg_b,
+            ghost_spec(),
+            GlobalPosition::at_origin(9, 9),
+        );
+
+        let mut state = SpatialRenderState::default();
+        state.observe_segment_ghosts(&sim, seg_a);
+        state.observe_segment_ghosts(&sim, seg_b);
+
+        // Mutating segment A must not move segment B's cursor (isolation).
+        let b_gen_before = sim.ghost_render_generation(seg_b);
+        sim.place_ghost(
+            WorldId(0),
+            seg_a,
+            ghost_spec(),
+            GlobalPosition::at_origin(2, 2),
+        );
+        assert_eq!(
+            sim.ghost_render_generation(seg_b),
+            b_gen_before,
+            "a ghost mutation in A bumped B's per-segment cursor",
+        );
+
+        state.publish_from(&sim);
+        assert_eq!(state.ghost_render(seg_a).unwrap().len(), 2, "A rebuilt");
+        assert_eq!(state.ghost_render(seg_b).unwrap().len(), 1, "B untouched");
     }
 }

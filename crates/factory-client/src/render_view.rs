@@ -12,11 +12,13 @@ use std::borrow::Cow;
 
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry};
 use factory_core::production::FactoryBufferInfo;
-use factory_drone::{ActiveFlight, StationInfo};
+use factory_drone::{ActiveFlight, ConstructionFlightRenderEntry, StationInfo};
 use factory_types::{
     DroneNetworkId, FactoryId, FlightId, FluidTankRef, PowerBufferId, RouterId, SegmentId,
     SlotBankId, StorageId, WorldId,
 };
+
+use crate::GhostRenderEntry;
 
 use crate::belt_cache::LocalBeltCache;
 use crate::entity_cache::EntityCache;
@@ -131,6 +133,26 @@ impl<'a> RenderView<'a> {
         self.services
             .spatial_render()
             .active_flight(network_id, flight_id)
+    }
+
+    /// Iterates the render projection of in-motion **construction** flights
+    /// (GH #208), in `(WorldId, FlightId)` order. The construction analog of
+    /// [`Self::active_flights`] — a services-resident copy read without the
+    /// sim lock. Interpolate a flight's position with
+    /// [`construction_flight_position_at`](crate::construction_flight_position_at).
+    pub fn construction_flights(
+        &self,
+    ) -> impl Iterator<Item = &ConstructionFlightRenderEntry> + '_ {
+        self.services.spatial_render().construction_flights()
+    }
+
+    /// The projected ghost entries for an **observed** `segment` (GH #208), or
+    /// `None` if the segment is not observed for ghosts. Observe a segment's
+    /// ghosts blanket via
+    /// [`ObservationMut::observe_segment_ghosts`](crate::ObservationMut::observe_segment_ghosts);
+    /// this read then never touches the sim lock (services-resident).
+    pub fn ghost_render(&self, segment: SegmentId) -> Option<&[GhostRenderEntry]> {
+        self.services.spatial_render().ghost_render(segment)
     }
 
     /// **Projected** station state for `(segment, station)` — the

@@ -1049,6 +1049,26 @@ impl<'a> ObservationMut<'a> {
         self.services.set_observed_belts(segment, &ids);
     }
 
+    /// Observes `segment`'s construction ghosts for rendering (GH #208) —
+    /// blanket per-segment, since the replicated ghost set mutates
+    /// server-side with no local submit to gate per id. Eagerly populates
+    /// the render bucket from the sim half, so the segment's ghosts are
+    /// drawable through
+    /// [`RenderView::ghost_render`](crate::RenderView::ghost_render) before
+    /// the next tick. Silently no-ops if the segment doesn't belong to this
+    /// world.
+    pub fn observe_segment_ghosts(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.observe_segment_ghosts(self.spatial, segment);
+    }
+
+    /// Stops observing `segment`'s ghosts (drops its render bucket).
+    pub fn unobserve_segment_ghosts(&mut self, segment: SegmentId) {
+        self.services.unobserve_segment_ghosts(segment);
+    }
+
     pub fn factory_cache_mut(
         &mut self,
         segment: SegmentId,

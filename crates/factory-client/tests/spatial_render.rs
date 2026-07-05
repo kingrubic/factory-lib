@@ -9,13 +9,19 @@
 
 use std::sync::Arc;
 
+use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_client::factory_core::world::ConstructionSpec;
 use factory_client::factory_spatial::GlobalPosition;
 use factory_client::factory_types::{
     DroneNetworkId, FlightId, PowerBufferGeneration, PowerBufferId, RequestId, SegmentId,
-    SlotBankId, SlotBankRef, SlotId, TransportMode,
+    SlotBankId, SlotBankRef, SlotId, TransportMode, WorldId,
 };
-use factory_client::{ClientInput, NetworkedClient, RenderTick, flight_position_at};
-use factory_drone::{FlightDirection, FlightInfo};
+use factory_client::{
+    ClientInput, NetworkedClient, RenderTick, construction_flight_position_at, flight_position_at,
+};
+use factory_drone::{
+    ConstructionDepot, ConstructionDronePool, FlightDirection, FlightInfo, GhostSpec, GhostState,
+};
 
 /// A flight with far-future leg ticks so no per-tick cleanup sweep removes it
 /// during the test; `src` at local `(0,0)`, `dst` at `(100,0)`.
@@ -119,4 +125,133 @@ fn status_flip_then_tick_reflects_in_projection() {
     assert_eq!(entry.status, FlightStatus::Cancelled);
     // A Cancelled flight interpolates to None (honest-Option contract).
     assert_eq!(flight_position_at(entry, RenderTick::at_tick(1005)), None);
+}
+
+// =============================================================================
+// Construction flights + ghost projection (GH #208, S2): the Phase-2 publish
+// seam + the world-facade observation, read back through `RenderView`.
+// =============================================================================
+
+/// A standalone client with one factory segment registered in world 0.
+fn client_with_segment() -> (NetworkedClient, WorldId, SegmentId) {
+    let mut client = NetworkedClient::new_standalone();
+    let world = WorldId(0);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .build_for_world(client.universe(), world);
+    let seg_id = client
+        .world_mut(world)
+        .unwrap()
+        .add_segment(segment)
+        .unwrap();
+    (client, world, seg_id)
+}
+
+#[test]
+fn ghost_projection_observe_publish_and_read_via_render_view() {
+    let (mut client, world, seg) = client_with_segment();
+    let coords = GlobalPosition::at_origin(4, 2);
+    let (ghost_id, _) = client.spatial_mut().place_ghost(
+        world,
+        seg,
+        GhostSpec::new(ConstructionSpec::FluidNode),
+        coords,
+    );
+
+    // Unobserved ⇒ no bucket.
+    assert!(client.render_view().ghost_render(seg).is_none());
+
+    // Observe via the world facade ⇒ eager populate (drawable before a tick).
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_segment_ghosts(seg);
+    {
+        let view = client.render_view();
+        let entries = view.ghost_render(seg).expect("observed bucket");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ghost_id, ghost_id);
+        assert_eq!(entries[0].coords, coords);
+        assert_eq!(entries[0].state, GhostState::Intent);
+    }
+
+    // A tick republishes (generation-gated); still one entry.
+    let _ = client.process(receive_tick(1));
+    assert_eq!(client.render_view().ghost_render(seg).unwrap().len(), 1);
+
+    // Unobserve via the facade ⇒ bucket gone.
+    client
+        .observation_mut(world)
+        .unwrap()
+        .unobserve_segment_ghosts(seg);
+    assert!(client.render_view().ghost_render(seg).is_none());
+}
+
+#[test]
+fn ghost_observation_wrong_world_is_rejected() {
+    // The `contains_segment` guard: an observation facade for a non-existent
+    // world can't be built, and observing a segment not in the facade's world
+    // is a silent no-op.
+    let (mut client, _world, _seg) = client_with_segment();
+    assert!(
+        client.observation_mut(WorldId(9)).is_none(),
+        "no facade for a world that doesn't exist",
+    );
+}
+
+#[test]
+fn construction_flight_projection_publishes_and_reads_via_render_view() {
+    let (mut client, world, seg) = client_with_segment();
+    let depot_coords = GlobalPosition::at_origin(0, 0);
+    let ghost_coords = GlobalPosition::at_origin(4, 0);
+    {
+        let sim = client.spatial_mut();
+        // A depot for the origin coords (the dispatch ticks are supplied
+        // explicitly, so no transport-cost config is needed).
+        assert!(sim.place_construction_depot(
+            world,
+            ConstructionDepot {
+                segment: seg,
+                coords: depot_coords,
+                pool: ConstructionDronePool {
+                    total: 1,
+                    in_flight: 0,
+                },
+                power_buffer: PowerBufferId::NONE,
+                power_buffer_generation: PowerBufferGeneration::ZERO,
+                material_station: ConstructionDepot::NO_MATERIAL_STATION,
+                material_station_generation: 0,
+            },
+        ));
+        let (gid, _) = sim.place_ghost(
+            world,
+            seg,
+            GhostSpec::new(ConstructionSpec::FluidNode),
+            ghost_coords,
+        );
+        // Mirror-apply a dispatch (flight slot 0, ticks 100/110/120).
+        sim.mirror_apply_ghost_dispatched(gid, world, FlightId(0), 0, 100, 110, 120);
+    }
+
+    // Sim-half registry populated, but no publish has run yet.
+    assert_eq!(client.render_view().construction_flights().count(), 0);
+
+    // A tick runs the Phase-2 publish.
+    let _ = client.process(receive_tick(1));
+    let view = client.render_view();
+    let entries: Vec<_> = view.construction_flights().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].origin, depot_coords);
+    assert_eq!(entries[0].dest, ghost_coords);
+
+    // Interpolate through the public helper: at dispatch the drone sits at the
+    // depot; mid-outbound, halfway toward the ghost.
+    assert_eq!(
+        construction_flight_position_at(entries[0], RenderTick::at_tick(100)),
+        Some(depot_coords),
+    );
+    assert_eq!(
+        construction_flight_position_at(entries[0], RenderTick::at_tick(105)),
+        Some(GlobalPosition::at_origin(2, 0)), // halfway from (0,0) to (4,0)
+    );
 }

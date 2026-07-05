@@ -123,7 +123,9 @@ pub use render_tick::RenderTick;
 pub use render_view::{ProjectedFactory, RenderView};
 pub use router_cache::RouterCacheEntry;
 pub use services::{ClientServices, OverlayRegistries};
-pub use spatial_render::{SpatialRenderState, flight_position_at};
+pub use spatial_render::{
+    GhostRenderEntry, SpatialRenderState, construction_flight_position_at, flight_position_at,
+};
 pub use station_cache::StationCacheEntry;
 pub use storage_cache::StorageCacheEntry;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
@@ -175,7 +177,10 @@ pub use factory_core::world::mutation::{
     SegmentMutationBatch,
 };
 pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError};
-pub use factory_drone::{DroneError, StationInfo};
+pub use factory_drone::{
+    ConstructionFlightRenderEntry, ConstructionFlightRenderStatus, DroneError, GhostId, GhostSpec,
+    GhostState, StationInfo,
+};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
@@ -183,7 +188,7 @@ use std::sync::Arc;
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame};
 use factory_core::world::{Universe, UniverseContext};
 use factory_dimensional_storage::{DimensionalPoolMirror, DimensionalWireError};
-use factory_drone::{CargoDropped, ConstructionEvent, GhostId, SPATIAL_ADDON_TAG, SpatialSim};
+use factory_drone::{CargoDropped, ConstructionEvent, SPATIAL_ADDON_TAG, SpatialSim};
 use factory_drone_protocol::{
     CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };

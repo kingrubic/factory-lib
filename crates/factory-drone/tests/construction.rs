@@ -22,12 +22,14 @@ use factory_drone::mutation::{
 };
 use factory_drone::{
     ConstructionArrival, ConstructionDepot, ConstructionDronePool, ConstructionEvent,
-    ConstructionFlightArrays, ConstructionFlightState, ConstructionSubsystem, GhostArrays, GhostId,
-    GhostSpec, GhostState, SpatialSim, TransportCostConfig,
+    ConstructionFlightArrays, ConstructionFlightRenderStatus, ConstructionFlightState,
+    ConstructionSubsystem, GhostArrays, GhostId, GhostSpec, GhostState, SpatialSim,
+    TransportCostConfig,
 };
 use factory_spatial::{GlobalPosition, WorldCoords};
 use factory_types::{
-    PowerBufferGeneration, PowerBufferId, ScheduledMutationHandle, SegmentId, Ticks, WorldId,
+    FlightId, PowerBufferGeneration, PowerBufferId, ScheduledMutationHandle, SegmentId,
+    SlotBankGeneration, SlotBankId, Ticks, WorldId,
 };
 
 /// A storage-only segment + a freshly-`new()` server `SpatialSim` (no
@@ -2467,4 +2469,350 @@ fn cancel_building_window_closed_locks() {
         spatial.take_add_cancel_requests().is_empty(),
         "no Add-cancel requested"
     );
+}
+
+// =============================================================================
+// Construction-flight render registry + ghost render generation (GH #208, S2).
+//
+// The render registries are excluded from the determinism oracle (never
+// hashed / saved / wired); these tests pin population, the lifecycle flips,
+// the both-peer identity contract, and the per-segment ghost cursor sweep.
+// =============================================================================
+
+/// Setup + dispatch of one bill-less ghost on a fresh 1-drone-depot server.
+struct Dispatched {
+    server: SpatialSim,
+    universe: Universe,
+    world: WorldId,
+    segment: SegmentId,
+    ghost_id: GhostId,
+    flight: FlightId,
+    dispatch_tick: Ticks,
+    arrival_tick: Ticks,
+    return_tick: Ticks,
+    depot_coords: GlobalPosition,
+    ghost_coords: GlobalPosition,
+}
+
+fn dispatch_one_ghost() -> Dispatched {
+    let mut server = SpatialSim::new();
+    let (mut universe, world, segment) = build_universe_with_segment(&mut server);
+    let depot_coords = GlobalPosition::at_origin(0, 0);
+    let ghost_coords = GlobalPosition::at_origin(5, 0);
+    place_test_depot(&mut server, world, segment, 1);
+    server.request_ghost_placement(
+        world,
+        segment,
+        ConstructionSpec::FluidNode.into(),
+        ghost_coords,
+    );
+    let dispatch_tick = universe.current_tick();
+    server.tick(&mut universe);
+    let outs = server.take_construction_outputs();
+    let (ghost_id, flight, arrival_tick, return_tick) = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched {
+            ghost_id,
+            flight,
+            arrival_tick,
+            return_tick,
+            ..
+        } => (*ghost_id, *flight, *arrival_tick, *return_tick),
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
+    Dispatched {
+        server,
+        universe,
+        world,
+        segment,
+        ghost_id,
+        flight,
+        dispatch_tick,
+        arrival_tick,
+        return_tick,
+        depot_coords,
+        ghost_coords,
+    }
+}
+
+#[test]
+fn dispatch_opens_outbound_construction_render_entry() {
+    let d = dispatch_one_ghost();
+    let entries: Vec<_> = d.server.active_construction_flights().copied().collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "one render entry per in-flight construction drone"
+    );
+    let e = entries[0];
+    assert_eq!(e.ghost_id, d.ghost_id);
+    assert_eq!(e.origin, d.depot_coords, "origin = the launching depot");
+    assert_eq!(e.dest, d.ghost_coords, "dest = the ghost build coords");
+    assert_eq!(e.dispatch_tick, d.dispatch_tick);
+    assert_eq!(e.arrival_tick, d.arrival_tick);
+    assert_eq!(e.return_tick, d.return_tick);
+    assert_eq!(e.status, ConstructionFlightRenderStatus::Outbound);
+    assert!(
+        d.server.construction_render_generation() > 0,
+        "dispatch bumped the construction render cursor",
+    );
+}
+
+#[test]
+fn construction_flight_render_both_peers_converge() {
+    // Server dispatch and mirror replay lay down byte-identical render
+    // entries (the both-peer population contract, with zero new wire data).
+    let mut server = SpatialSim::new();
+    let (mut su, world, segment) = build_universe_with_segment(&mut server);
+    let mut mirror = SpatialSim::new_client_mirror();
+    let (mut cu, _w, _s) = build_universe_with_segment(&mut mirror);
+    let ghost_coords = GlobalPosition::at_origin(5, 0);
+
+    place_test_depot(&mut server, world, segment, 1);
+    server.request_ghost_placement(
+        world,
+        segment,
+        ConstructionSpec::FluidNode.into(),
+        ghost_coords,
+    );
+    server.tick(&mut su);
+    let outs = server.take_construction_outputs();
+    let placed = match &outs.placements[0] {
+        ConstructionEvent::GhostPlaced {
+            ghost_id,
+            world,
+            spec,
+            coords,
+            target_segment,
+        } => (
+            *ghost_id,
+            *world,
+            spec.as_ref().clone(),
+            *coords,
+            *target_segment,
+        ),
+        other => panic!("expected GhostPlaced, got {other:?}"),
+    };
+    let dispatched = match &outs.dispatches[0] {
+        ConstructionEvent::GhostDispatched {
+            ghost_id,
+            world,
+            flight,
+            reserved_energy,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+            ..
+        } => (
+            *ghost_id,
+            *world,
+            *flight,
+            *reserved_energy,
+            *dispatch_tick,
+            *arrival_tick,
+            *return_tick,
+        ),
+        other => panic!("expected GhostDispatched, got {other:?}"),
+    };
+
+    place_test_depot(&mut mirror, world, segment, 1);
+    mirror.tick(&mut cu);
+    let (gid, gw, spec, coords, target) = placed;
+    mirror.mirror_apply_ghost_placed(gid, gw, spec, coords, target);
+    let (dgid, dw, flight, energy, dt, at, rt) = dispatched;
+    mirror.mirror_apply_ghost_dispatched(dgid, dw, flight, energy, dt, at, rt);
+
+    let s: Vec<_> = server.active_construction_flights().copied().collect();
+    let m: Vec<_> = mirror.active_construction_flights().copied().collect();
+    assert_eq!(s.len(), 1);
+    assert_eq!(
+        s, m,
+        "server dispatch and mirror replay hold byte-identical render entries",
+    );
+    assert_eq!(s[0].origin, GlobalPosition::at_origin(0, 0));
+    assert_eq!(s[0].dest, ghost_coords);
+    assert_eq!(s[0].status, ConstructionFlightRenderStatus::Outbound);
+}
+
+#[test]
+fn recall_flips_construction_render_returning() {
+    let mut d = dispatch_one_ghost();
+    // Advance a couple ticks (still well before arrival) so the symmetric
+    // turn-around is a non-degenerate re-stamp.
+    d.server.tick(&mut d.universe);
+    d.server.tick(&mut d.universe);
+    let now = d.universe.current_tick();
+    d.server
+        .recall_ghost_flight(&d.universe, d.ghost_id, d.flight);
+
+    let entries: Vec<_> = d.server.active_construction_flights().copied().collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "recall keeps the render entry (flies home)"
+    );
+    assert_eq!(entries[0].status, ConstructionFlightRenderStatus::Returning);
+    assert_eq!(
+        entries[0].return_tick,
+        now + (now - d.dispatch_tick),
+        "return re-stamped to the symmetric turn-around",
+    );
+}
+
+#[test]
+fn abort_flips_construction_render_returning() {
+    let mut d = dispatch_one_ghost();
+    let abort_return = d.dispatch_tick + 3;
+    // A minimal bill-less DispatchAborted (empty deposit-backs ⇒ the material
+    // fields are unread at apply); both peers apply this shared path.
+    let event = ConstructionEvent::DispatchAborted {
+        ghost_id: d.ghost_id,
+        world: d.world,
+        flight: d.flight,
+        return_tick: abort_return,
+        material_segment: d.segment,
+        material_station: SlotBankId::NONE,
+        material_station_generation: SlotBankGeneration::default(),
+        deposit_at_tick: abort_return,
+        deposit_backs: Vec::new(),
+    };
+    d.server.apply_dispatch_aborted(&d.universe, &event);
+
+    let entries: Vec<_> = d.server.active_construction_flights().copied().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, ConstructionFlightRenderStatus::Returning);
+    assert_eq!(
+        entries[0].return_tick, abort_return,
+        "abort re-stamps the absolute wire return_tick",
+    );
+}
+
+#[test]
+fn depot_teardown_marks_terminated_then_margin_sweeps() {
+    let mut d = dispatch_one_ghost();
+    // RemoveConstructionDepot tears the depot + its flights down.
+    assert!(d.server.remove_construction_depot(&d.universe, d.world));
+    let entries: Vec<_> = d.server.active_construction_flights().copied().collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the render entry lingers as the vanish marker"
+    );
+    assert_eq!(
+        entries[0].status,
+        ConstructionFlightRenderStatus::Terminated
+    );
+
+    // The Terminated entry rides the normal margin sweep (return_tick + 4);
+    // tick well past it and the entry is gone.
+    while d.universe.current_tick() <= d.return_tick + 6 {
+        d.server.tick(&mut d.universe);
+    }
+    assert_eq!(
+        d.server.active_construction_flights().count(),
+        0,
+        "Terminated entry swept past return_tick + margin",
+    );
+}
+
+#[test]
+fn world_removal_drops_construction_render() {
+    let mut d = dispatch_one_ghost();
+    assert_eq!(d.server.active_construction_flights().count(), 1);
+    d.server.remove_world_cache(&mut d.universe, d.world);
+    assert_eq!(
+        d.server.active_construction_flights().count(),
+        0,
+        "world removal drops the world's render entries (no cancel-wire path)",
+    );
+}
+
+#[test]
+fn ghost_render_generation_bumps_on_each_mutation() {
+    // Direct GhostArrays mutation kinds each bump the segment cursor.
+    let seg = SegmentId::new(0, 0);
+    let mut spatial = SpatialSim::new();
+    let spec = || GhostSpec::new(ConstructionSpec::FluidNode);
+
+    let g0 = spatial.ghost_render_generation(seg);
+    let (gid, _) = spatial.place_ghost(WorldId(0), seg, spec(), GlobalPosition::at_origin(0, 0));
+    let g1 = spatial.ghost_render_generation(seg);
+    assert!(g1 > g0, "push bumped");
+
+    spatial.reconfigure_ghost(gid, spec());
+    let g2 = spatial.ghost_render_generation(seg);
+    assert!(g2 > g1, "reconfigure bumped");
+
+    // remove_ghost with a universe that doesn't know the seeded segment: the
+    // row removal still bumps (world_for_segment None only skips remove_build).
+    spatial.remove_ghost(&Universe::new_sequential(), gid);
+    assert!(spatial.ghost_render_generation(seg) > g2, "remove bumped");
+}
+
+#[test]
+fn dispatch_bumps_ghost_render_generation() {
+    // The Intent → Construction state flip changes a rendered ghost field.
+    let d = dispatch_one_ghost();
+    assert!(
+        d.server.ghost_render_generation(d.segment) > 0,
+        "place + dispatch bumped the ghost render cursor",
+    );
+}
+
+#[test]
+fn world_bundle_rebuild_skips_torn_down_ghost() {
+    // Dispatch two ghosts, tear one ghost row down, then replay the world
+    // bundle: the live-ghost flight rebuilds (dest present), the torn-down
+    // ghost's flight is skipped (the #208 best-effort degrade).
+    let mut server = SpatialSim::new();
+    let (mut su, world, segment) = build_universe_with_segment(&mut server);
+    place_test_depot(&mut server, world, segment, 2);
+    let coords_a = GlobalPosition::at_origin(5, 0);
+    let coords_b = GlobalPosition::at_origin(9, 0);
+    server.request_ghost_placement(world, segment, ConstructionSpec::FluidNode.into(), coords_a);
+    server.request_ghost_placement(world, segment, ConstructionSpec::FluidNode.into(), coords_b);
+    server.tick(&mut su);
+    let dispatches: Vec<GhostId> = server
+        .take_construction_outputs()
+        .dispatches
+        .iter()
+        .map(|e| match e {
+            ConstructionEvent::GhostDispatched { ghost_id, .. } => *ghost_id,
+            other => panic!("expected GhostDispatched, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(dispatches.len(), 2);
+    assert_eq!(server.active_construction_flights().count(), 2);
+
+    // Tear the SECOND ghost's row down (its flight's dest becomes unreadable).
+    let torn = dispatches[1];
+    assert!(server.remove_ghost(&su, torn));
+
+    // Capture this world's bundle pieces and replay them (self-resync): the
+    // rebuild reads depot coords (origin) + ghost coords (dest).
+    let seg_spatial = server.segment_spatial_touching_world(&su, world);
+    let flights = server.construction().world_construction_flights(world);
+    let depot = server.construction().world_depot(world);
+    let queue = server.construction().world_build_queue(world).to_vec();
+    let world_segments: Vec<SegmentId> = vec![segment];
+    server.apply_spatial_world_bundle(
+        &su,
+        world,
+        &world_segments,
+        vec![],
+        seg_spatial,
+        queue,
+        depot,
+        flights,
+        0,
+        None,
+    );
+
+    let rebuilt: Vec<_> = server.active_construction_flights().copied().collect();
+    assert_eq!(
+        rebuilt.len(),
+        1,
+        "only the live-ghost flight rebuilds; the torn-down ghost's is skipped",
+    );
+    assert_eq!(rebuilt[0].ghost_id, dispatches[0]);
+    assert_eq!(rebuilt[0].dest, coords_a);
 }

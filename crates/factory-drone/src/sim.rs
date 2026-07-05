@@ -651,6 +651,88 @@ pub enum FlightStatus {
     DeliveryComplete,
 }
 
+/// Universe-level render-only entry tracking one in-motion **construction**
+/// drone (GH #208) — the construction analog of [`ActiveFlight`], keyed
+/// `(WorldId, FlightId)` in [`SpatialSim::active_construction_flights`].
+///
+/// Populated at each rendering peer's own construction-event apply seam with
+/// **zero new wire data** ([`crate::ConstructionEvent::GhostDispatched`]
+/// already carries the `origin` + the three absolute ticks): the server
+/// decider dispatch / `mirror_apply_ghost_dispatched` open it `Outbound`; the
+/// shared pickup-bounce abort / cancel recall flip it `Returning` with an
+/// early turn-around; a depot teardown marks it `Terminated`. The arrival
+/// flip is schedule-derived — a physically-returning-after-arrival drone
+/// stays `Outbound`, its return leg drawn from the ticks. Auto-cleaned past
+/// `return_tick + ACTIVE_FLIGHT_RENDER_MARGIN`.
+///
+/// Not part of the determinism oracle: the parent registry is omitted from
+/// `SpatialSnapshot` (hence from `state_hash` / `world_state_hash` / save /
+/// wire), exactly like [`SpatialSim::active_flights`]. The render-projection
+/// contract lives in `docs/claude/overlay.md`; the interpolation helper is
+/// `factory_client::construction_flight_position_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstructionFlightRenderEntry {
+    /// The ghost this flight builds.
+    pub ghost_id: GhostId,
+    /// The launching depot's coordinates (the trip's home endpoint).
+    pub origin: GlobalPosition,
+    /// The ghost's build coordinates (the trip's far endpoint).
+    pub dest: GlobalPosition,
+    /// Tick the drone left the depot.
+    pub dispatch_tick: Ticks,
+    /// Tick the drone reaches the ghost (the born-config commit fires).
+    pub arrival_tick: Ticks,
+    /// Tick the drone returns to the depot — re-stamped to the symmetric
+    /// turn-around on an early `Returning` flip.
+    pub return_tick: Ticks,
+    /// Render lifecycle disposition.
+    pub status: ConstructionFlightRenderStatus,
+}
+
+impl ConstructionFlightRenderEntry {
+    /// A freshly-dispatched entry on its normal there-and-back schedule.
+    fn outbound(
+        ghost_id: GhostId,
+        origin: GlobalPosition,
+        dest: GlobalPosition,
+        dispatch_tick: Ticks,
+        arrival_tick: Ticks,
+        return_tick: Ticks,
+    ) -> Self {
+        Self {
+            ghost_id,
+            origin,
+            dest,
+            dispatch_tick,
+            arrival_tick,
+            return_tick,
+            status: ConstructionFlightRenderStatus::Outbound,
+        }
+    }
+}
+
+/// Renderer-visible lifecycle of a [`ConstructionFlightRenderEntry`].
+///
+/// * `Outbound` — on the dispatched there-and-back schedule (the
+///   `dispatch`/`arrival`/`return` ticks encode both legs; the arrival flip
+///   is schedule-derived, so a drone returning after a *normal* arrival is
+///   still `Outbound`).
+/// * `Returning` — turned around **early** (a pickup-bounce abort or a cancel
+///   recall); `return_tick` was re-stamped to the symmetric turn-around and
+///   the drone retraces from the turn point.
+/// * `Terminated` — the depot was torn down mid-flight (the #208 "vanish");
+///   the embedder collapses the trail from its own last-drawn state (a
+///   purely-visual fly-home is declined — no schedule data backs it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstructionFlightRenderStatus {
+    /// On the normal dispatched schedule.
+    Outbound,
+    /// Turned around early (abort / recall).
+    Returning,
+    /// Depot torn down mid-flight.
+    Terminated,
+}
+
 /// A server-only supplier-endpoint reconfiguration lock the player-mutation
 /// accept-gate honors. Stored on [`SpatialSim`] keyed
 /// `(StationRef, SlotId, ScheduledMutationHandle)`: the `(station,
@@ -788,6 +870,34 @@ pub struct SpatialSim {
     /// determinism oracle. The render-projection contract lives in
     /// `docs/claude/overlay.md`.
     flights_render_generation: u64,
+    /// Render-only registry of in-motion construction-drone flights (GH
+    /// #208), keyed `(WorldId, FlightId)` (FlightId is per-world). The
+    /// construction analog of [`Self::active_flights`], populated at each
+    /// peer's own construction-event apply seam. `BTreeMap` for a stable
+    /// render iteration order frame-to-frame. Omitted from `spatial_snapshot`
+    /// (render-only, out of the determinism oracle), exactly like
+    /// `active_flights`.
+    active_construction_flights: BTreeMap<(WorldId, FlightId), ConstructionFlightRenderEntry>,
+    /// Monotonic render-only publish cursor for
+    /// [`Self::active_construction_flights`] — the construction analog of
+    /// [`Self::flights_render_generation`] (same omission + wrapping-compare
+    /// contract).
+    construction_render_generation: u64,
+    /// Per-segment monotonic render-only publish cursors for each segment's
+    /// ghost SoA (GH #208 ghost projection). A client's Phase-2 render
+    /// publish rebuilds an observed segment's ghost bucket only when its
+    /// cursor moved — per-segment granularity (a blueprint-paste segment
+    /// republishes alone, a 1000-ghost segment doesn't re-clone on unrelated
+    /// segments' changes). Lives here on `SpatialSim`, **not** on the
+    /// wholesale-replaced [`SegmentSpatialState`](crate::segment_spatial_state::SegmentSpatialState):
+    /// a per-segment field there would reset to its `Skip` default on a
+    /// resync install and could collide with the client's last-published
+    /// cursor (observe-empty-then-resync-adds-ghosts → no rebuild). Keeping
+    /// the counters on the persistent `SpatialSim` makes them monotonic
+    /// across a resync (the install bump is always `>` any prior published
+    /// value). Plain-omitted from `spatial_snapshot` like the two counters
+    /// above. Absent ≡ 0 (no ghost activity in that segment yet).
+    ghost_render_generations: BTreeMap<SegmentId, u64>,
     /// `true` when this driver mirrors an authoritative server. When
     /// set, [`Self::tick`] skips the scheduler entirely (clients receive
     /// authoritative drone outputs on the wire).
@@ -1044,6 +1154,9 @@ impl SpatialSim {
             pending_demand_expired_applies: BTreeMap::new(),
             active_flights: BTreeMap::new(),
             flights_render_generation: 0,
+            active_construction_flights: BTreeMap::new(),
+            construction_render_generation: 0,
+            ghost_render_generations: BTreeMap::new(),
             is_client_mirror: false,
             last_outputs: NetworkOutputs::default(),
             pending_outputs: None,
@@ -1694,6 +1807,7 @@ impl SpatialSim {
                 .expect("spatial lock poisoned")
                 .ghosts_mut()
                 .push(placement.spec.clone(), placement.coords, placement.segment);
+            self.bump_ghost_render_generation(placement.segment);
             let ghost_id = GhostId::from_segment(placement.segment, sequence);
             self.construction.enqueue_build(placement.world, ghost_id);
             self.last_construction_outputs
@@ -1840,6 +1954,13 @@ impl SpatialSim {
                     })
                     .unwrap_or(false);
                 debug_assert!(set, "coords read above proved the row live");
+                // Ghost state Intent → Construction changed a rendered field
+                // (#208). Disjoint-field bump — `depot` borrows
+                // `self.construction` across this scan.
+                Self::bump_ghost_render_generation_in(
+                    &mut self.ghost_render_generations,
+                    ghost.originating_segment(),
+                );
                 self.last_construction_outputs.dispatches.push(
                     ConstructionEvent::GhostDispatched {
                         ghost_id: ghost,
@@ -1858,6 +1979,25 @@ impl SpatialSim {
                         material_correlations: Vec::new(),
                     },
                 );
+                // Open the render-only construction-flight entry (#208),
+                // identical to `mirror_apply_ghost_dispatched`'s
+                // `open_construction_flight_render`. Direct disjoint-field
+                // writes rather than that `&mut self` helper: `depot` borrows
+                // `self.construction` across this dispatch scan (the same
+                // reason the ledger `entry(..)` above is inline).
+                self.active_construction_flights.insert(
+                    (world, flight),
+                    ConstructionFlightRenderEntry::outbound(
+                        ghost,
+                        depot.coords,
+                        dest,
+                        current,
+                        arrival,
+                        return_tick,
+                    ),
+                );
+                self.construction_render_generation =
+                    self.construction_render_generation.wrapping_add(1);
             }
         }
     }
@@ -2031,6 +2171,10 @@ impl SpatialSim {
         let Some((depot, orphans)) = self.construction.remove_depot(world) else {
             return false;
         };
+        // Mark the world's render entries Terminated (#208 "vanish"): the
+        // depot's flights were just dropped from the SoA, so the renderer
+        // collapses their trails. Entries ride the normal margin sweep.
+        self.terminate_construction_flight_render(world);
         let now = core.current_tick();
         for orphan in orphans {
             if orphan.state != ConstructionFlightState::Outbound {
@@ -2083,6 +2227,7 @@ impl SpatialSim {
                 .unwrap_or(false);
             if requeued {
                 self.construction.enqueue_build(world, ghost);
+                self.bump_ghost_render_generation(ghost.originating_segment());
             }
         }
         true
@@ -2163,6 +2308,7 @@ impl SpatialSim {
              — the deterministic free-list desynced",
             ghost_id.sequence
         );
+        self.bump_ghost_render_generation(ghost_id.originating_segment());
         self.construction.enqueue_build(world, ghost_id);
     }
 
@@ -2210,6 +2356,34 @@ impl SpatialSim {
                 .ghosts_mut()
                 .set_state(ghost_id.sequence, GhostState::Construction { flight });
         }
+        self.bump_ghost_render_generation(ghost_id.originating_segment());
+        // Open the render-only construction-flight entry (#208), byte-identical
+        // to the server decider's: `origin` reads the (replicated) depot coords
+        // rather than the dropped wire `origin` (same value on every peer), and
+        // `dest` reads the just-flipped ghost row's coords.
+        let origin = self.construction.world_depot(world).map(|d| d.coords);
+        let dest = self
+            .segment_spatial
+            .get(&ghost_id.originating_segment())
+            .and_then(|arc| {
+                arc.lock()
+                    .ok()
+                    .and_then(|g| g.ghosts().coords(ghost_id.sequence))
+            });
+        if let (Some(origin), Some(dest)) = (origin, dest) {
+            self.open_construction_flight_render(
+                world,
+                flight,
+                ConstructionFlightRenderEntry::outbound(
+                    ghost_id,
+                    origin,
+                    dest,
+                    dispatch_tick,
+                    arrival_tick,
+                    return_tick,
+                ),
+            );
+        }
     }
 
     /// Allocates + stores a construction ghost on `segment`: the
@@ -2249,6 +2423,7 @@ impl SpatialSim {
                 .expect("just-pushed ghost slot has a generation");
             (sequence, generation)
         };
+        self.bump_ghost_render_generation(segment);
         let ghost_id = GhostId::from_segment(segment, sequence);
         self.construction.enqueue_build(world, ghost_id);
         (ghost_id, generation)
@@ -2278,6 +2453,9 @@ impl SpatialSim {
                     .remove(ghost_id.sequence)
             })
             .unwrap_or(false);
+        if removed {
+            self.bump_ghost_render_generation(segment);
+        }
         if let Some(world) = core.world_for_segment(segment) {
             self.construction.remove_build(world, ghost_id);
         }
@@ -2318,6 +2496,12 @@ impl SpatialSim {
             let lines = self.construction.flight_material_lines(world, flight);
             if let Some(energy) = self.construction.turn_around(world, flight, now) {
                 self.release_construction_power(world, energy);
+                // Flip the render entry (#208) to Returning at the symmetric
+                // turn-around tick the SoA just stamped — before `remove_ghost`
+                // below tears the ghost row down (the render entry outlives it).
+                if let Some(new_return) = self.construction.flight_return_tick(world, flight) {
+                    self.set_construction_flight_render_returning(world, flight, new_return);
+                }
             }
             if !lines.is_empty() {
                 // The D5 cancel sweep + binary aboard-gate, at the
@@ -2504,6 +2688,7 @@ impl SpatialSim {
             .unwrap_or(false);
         if requeued {
             self.construction.enqueue_build(world, ghost_id);
+            self.bump_ghost_render_generation(ghost_id.originating_segment());
         } else {
             debug_assert!(
                 false,
@@ -2735,6 +2920,12 @@ impl SpatialSim {
             flipped,
             "DispatchAborted on a non-Outbound flight {flight:?}"
         );
+        // Mirror the flip into the render entry (#208): early turn-around at
+        // the absolute wire `return_tick`. Both peers apply this event, so
+        // both entries flip identically.
+        if flipped {
+            self.set_construction_flight_render_returning(*world, *flight, *return_tick);
+        }
         // The trip's stamped energy was reserved but never drained (the
         // drain fires only at a true arrival) — release the server ledger
         // (a mirror's ledger is empty; uniform no-op).
@@ -2760,6 +2951,7 @@ impl SpatialSim {
             .unwrap_or(false);
         if requeued {
             self.construction.enqueue_build(*world, *ghost_id);
+            self.bump_ghost_render_generation(ghost_id.originating_segment());
         } else {
             debug_assert!(false, "DispatchAborted ghost {ghost_id:?} has no live row");
         }
@@ -3022,7 +3214,8 @@ impl SpatialSim {
     /// bill-equality gate for a dispatched ghost. Returns `true` if a
     /// live row was reconfigured. No-op if the originating segment is absent.
     pub fn reconfigure_ghost(&mut self, ghost_id: GhostId, spec: GhostSpec) -> bool {
-        self.segment_spatial
+        let reconfigured = self
+            .segment_spatial
             .get(&ghost_id.originating_segment())
             .map(|arc| {
                 arc.lock()
@@ -3030,7 +3223,12 @@ impl SpatialSim {
                     .ghosts_mut()
                     .reconfigure(ghost_id.sequence, spec)
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if reconfigured {
+            // The spec (a rendered field) changed (#208).
+            self.bump_ghost_render_generation(ghost_id.originating_segment());
+        }
+        reconfigured
     }
 
     /// Transitions a ghost `Construction → Building { add_apply_tick, add_handle }`:
@@ -3049,7 +3247,8 @@ impl SpatialSim {
         add_apply_tick: Ticks,
         add_handle: ScheduledMutationHandle,
     ) -> bool {
-        self.segment_spatial
+        let transitioned = self
+            .segment_spatial
             .get(&ghost_id.originating_segment())
             .map(|arc| {
                 arc.lock()
@@ -3063,7 +3262,12 @@ impl SpatialSim {
                         },
                     )
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if transitioned {
+            // Ghost state Construction → Building changed a rendered field (#208).
+            self.bump_ghost_render_generation(ghost_id.originating_segment());
+        }
+        transitioned
     }
 
     /// Collects the `(add_handle → ghost_id)` linkage of every live `Building`
@@ -3179,6 +3383,223 @@ impl SpatialSim {
         if self.active_flights.len() != before {
             self.bump_flights_render_generation();
         }
+    }
+
+    // =========================================================================
+    // construction-flight render registry + ghost render generations (GH #208)
+    // =========================================================================
+
+    /// Trail-fade grace: a completed flight's render entry survives this many
+    /// ticks past its effective end-tick before the `pre_core` sweep drops it.
+    /// Shared by the logistics [`Self::cleanup_completed_flights`] and the
+    /// construction [`Self::cleanup_construction_flight_render`] sweeps.
+    const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
+
+    /// Iterates every projected in-motion construction flight, in the
+    /// registry's deterministic `(WorldId, FlightId)` order. Read by a
+    /// client's Phase-2 render publish (never hashed / saved / wired).
+    pub fn active_construction_flights(
+        &self,
+    ) -> impl Iterator<Item = &ConstructionFlightRenderEntry> + '_ {
+        self.active_construction_flights.values()
+    }
+
+    /// The current render-only publish cursor for
+    /// [`Self::active_construction_flights`]. See
+    /// [`Self::flights_render_generation`] for the event-paced-publish
+    /// contract.
+    pub fn construction_render_generation(&self) -> u64 {
+        self.construction_render_generation
+    }
+
+    /// The render-only publish cursor for `segment`'s ghost SoA (absent ≡
+    /// `0`, i.e. no ghost activity yet). A client's Phase-2 render publish
+    /// rebuilds that segment's ghost projection bucket only when this moves.
+    /// Monotonic (wrapping) — compare for inequality, never ordering.
+    pub fn ghost_render_generation(&self, segment: SegmentId) -> u64 {
+        self.ghost_render_generations
+            .get(&segment)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn bump_construction_render_generation(&mut self) {
+        self.construction_render_generation = self.construction_render_generation.wrapping_add(1);
+    }
+
+    /// Bumps `segment`'s ghost render cursor (allocating the entry at `1` on
+    /// first ghost activity). Called at every `GhostArrays` mutation site +
+    /// the resync installs. A missed bump = a silently stale ghost
+    /// projection (the render analog of a missed wake); over-bumping only
+    /// costs a redundant per-segment wholesale copy.
+    #[inline]
+    fn bump_ghost_render_generation(&mut self, segment: SegmentId) {
+        Self::bump_ghost_render_generation_in(&mut self.ghost_render_generations, segment);
+    }
+
+    /// Disjoint-field form of [`Self::bump_ghost_render_generation`] — takes
+    /// the map directly so it can bump at a mutation site where a
+    /// `self.construction` (`depot`) borrow is live across the scan (the
+    /// dispatch decider), where the `&mut self` method would not borrow-check.
+    #[inline]
+    fn bump_ghost_render_generation_in(
+        generations: &mut BTreeMap<SegmentId, u64>,
+        segment: SegmentId,
+    ) {
+        let cursor = generations.entry(segment).or_insert(0);
+        *cursor = cursor.wrapping_add(1);
+    }
+
+    /// Opens an `Outbound` render entry for a freshly-dispatched
+    /// construction flight (the `&mut self` path — the client mirror apply).
+    /// The server decider inlines the equivalent disjoint-field writes
+    /// because its `depot` binding borrows `self.construction` across the
+    /// dispatch scan; both build the identical [`ConstructionFlightRenderEntry`]
+    /// via [`ConstructionFlightRenderEntry::outbound`], so every peer
+    /// populates the registry identically.
+    fn open_construction_flight_render(
+        &mut self,
+        world: WorldId,
+        flight: FlightId,
+        entry: ConstructionFlightRenderEntry,
+    ) {
+        self.active_construction_flights
+            .insert((world, flight), entry);
+        self.bump_construction_render_generation();
+    }
+
+    /// Flips a live render entry to `Returning` with an early turn-around
+    /// `return_tick` (pickup-bounce abort / cancel recall). Best-effort: a
+    /// no-op if the entry is absent (a peer that never opened it — e.g. a
+    /// late-joiner whose bundle rebuild skipped the torn-down ghost).
+    fn set_construction_flight_render_returning(
+        &mut self,
+        world: WorldId,
+        flight: FlightId,
+        return_tick: Ticks,
+    ) {
+        if let Some(entry) = self.active_construction_flights.get_mut(&(world, flight)) {
+            entry.return_tick = return_tick;
+            entry.status = ConstructionFlightRenderStatus::Returning;
+            self.bump_construction_render_generation();
+        }
+    }
+
+    /// Marks every render entry of `world` `Terminated` (depot teardown —
+    /// the #208 "vanish"). The entries then ride the normal margin sweep;
+    /// `factory_client::construction_flight_position_at` returns `None` for a
+    /// `Terminated` entry so the embedder collapses the trail.
+    fn terminate_construction_flight_render(&mut self, world: WorldId) {
+        let mut changed = false;
+        for ((w, _), entry) in self.active_construction_flights.iter_mut() {
+            if *w == world && entry.status != ConstructionFlightRenderStatus::Terminated {
+                entry.status = ConstructionFlightRenderStatus::Terminated;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_construction_render_generation();
+        }
+    }
+
+    /// Drops every render entry of `world` (world removal / unsubscribe) —
+    /// unlike logistics flights there is no per-flight cancel wire to
+    /// converge through, so the scrub-site drop is the primary path (the
+    /// margin sweep is the backstop).
+    fn drop_construction_flight_render_for_world(&mut self, world: WorldId) {
+        let before = self.active_construction_flights.len();
+        self.active_construction_flights
+            .retain(|(w, _), _| *w != world);
+        if self.active_construction_flights.len() != before {
+            self.bump_construction_render_generation();
+        }
+    }
+
+    /// Auto-cleans render entries whose effective end-tick (`return_tick`,
+    /// re-stamped on a turn-around) is at or before `current_tick - margin`
+    /// — the construction analog of [`Self::cleanup_completed_flights`],
+    /// giving renderers a few ticks of grace for the trail to fade.
+    fn cleanup_construction_flight_render(&mut self, current_tick: Ticks, margin: Ticks) {
+        let cutoff = current_tick.saturating_sub(margin);
+        let before = self.active_construction_flights.len();
+        self.active_construction_flights
+            .retain(|_, entry| entry.return_tick > cutoff);
+        if self.active_construction_flights.len() != before {
+            self.bump_construction_render_generation();
+        }
+    }
+
+    /// Rebuilds `world`'s construction-flight render entries from the
+    /// installed sim-half rows (the per-world resync REPLACE). Best-effort
+    /// (the #208 degrade): a flight whose ghost row is already torn down has
+    /// no `dest` and is **skipped** — never fabricate coordinates. Always
+    /// bumps the cursor (a wholesale REPLACE the client must re-publish
+    /// from). `origin` = the depot coords; `dest` = the ghost row coords;
+    /// `status` mirrors the sim-half [`ConstructionFlightState`]
+    /// (`Returning`'s symmetric interpolation is position-correct for a
+    /// normally-arrived flight too, since its unchanged `return_tick` makes
+    /// the turn point fall exactly at `arrival_tick`).
+    fn rebuild_construction_flight_render_for_world(&mut self, world: WorldId) {
+        self.active_construction_flights
+            .retain(|(w, _), _| *w != world);
+        let Some(depot_coords) = self.construction.world_depot(world).map(|d| d.coords) else {
+            self.bump_construction_render_generation();
+            return;
+        };
+        let flights = self.construction.world_construction_flights(world);
+        let mut rebuilt: Vec<((WorldId, FlightId), ConstructionFlightRenderEntry)> = Vec::new();
+        for flight in flights.active_flight_ids() {
+            let (
+                Some(ghost_id),
+                Some(dispatch_tick),
+                Some(arrival_tick),
+                Some(return_tick),
+                Some(state),
+            ) = (
+                flights.ghost_id(flight),
+                flights.dispatch_tick(flight),
+                flights.arrival_tick(flight),
+                flights.return_tick(flight),
+                flights.state(flight),
+            )
+            else {
+                continue;
+            };
+            let Some(dest) = self
+                .segment_spatial
+                .get(&ghost_id.originating_segment())
+                .and_then(|arc| {
+                    arc.lock()
+                        .ok()
+                        .and_then(|g| g.ghosts().coords(ghost_id.sequence))
+                })
+            else {
+                // Return-leg flight whose ghost row is already torn down —
+                // no dest, skip (never invent coordinates).
+                continue;
+            };
+            let status = match state {
+                ConstructionFlightState::Outbound => ConstructionFlightRenderStatus::Outbound,
+                ConstructionFlightState::Returning => ConstructionFlightRenderStatus::Returning,
+            };
+            rebuilt.push((
+                (world, flight),
+                ConstructionFlightRenderEntry {
+                    ghost_id,
+                    origin: depot_coords,
+                    dest,
+                    dispatch_tick,
+                    arrival_tick,
+                    return_tick,
+                    status,
+                },
+            ));
+        }
+        for (key, entry) in rebuilt {
+            self.active_construction_flights.insert(key, entry);
+        }
+        self.bump_construction_render_generation();
     }
 }
 
@@ -6914,6 +7335,13 @@ impl SpatialSim {
         // rebuilds from the durable flights (Σ Outbound stamps).
         self.construction = spatial.construction;
         self.rebuild_construction_power_ledger();
+        // The universe context carries no per-segment ghost coords (they ride
+        // the per-world bundles that follow in the resync stream), so the
+        // construction-flight render registry (#208) can't rebuild `dest`
+        // here — clear the stale entries + bump; each per-world
+        // `apply_spatial_world_bundle` repopulates from its installed ghosts.
+        self.active_construction_flights.clear();
+        self.bump_construction_render_generation();
         // The logistics trip-energy ledger rebuilds the same way — from
         // the stamped `DroneNetwork` flight rows just installed, never
         // the live `power_source` link (GH #191).
@@ -7024,6 +7452,19 @@ impl SpatialSim {
             construction_build_time,
             construction_transport_cost,
         );
+        // Rebuild this world's construction-flight render registry (#208)
+        // from the just-installed flights + ghost coords (best-effort: a
+        // return-leg flight whose ghost row is already torn down is skipped),
+        // and bump each installed segment's ghost render cursor so the client
+        // republishes that segment's ghost projection bucket. The ghost gen is
+        // monotonic on the persistent `SpatialSim`, so the post-install bump is
+        // always `>` the client's last-published cursor (no reset collision).
+        self.rebuild_construction_flight_render_for_world(world_id);
+        for (&seg, &assigned) in core.segment_to_world() {
+            if assigned == world_id {
+                self.bump_ghost_render_generation(seg);
+            }
+        }
     }
 
     /// Spatial-tier sibling of `Universe::from_snapshot`.
@@ -7904,6 +8345,14 @@ impl SpatialSim {
             .expect("spatial lock poisoned");
         Some(f(&guard))
     }
+
+    /// True if `seg_id` has registered spatial state — a lock-free liveness
+    /// probe (a plain map lookup, no `Mutex` acquired, no mid-tick
+    /// `debug_assert`). Used by the client render publish's unconditional
+    /// per-pass prune of ghost projection buckets whose segment was removed.
+    pub fn has_segment_spatial(&self, seg_id: SegmentId) -> bool {
+        self.segment_spatial.contains_key(&seg_id)
+    }
 }
 
 // =============================================================================
@@ -8176,8 +8625,15 @@ impl SpatialSim {
         // pool/build-time (the stale-WorldId-reuse hazard). World-keyed, so
         // independent of the segment scrubs below.
         self.construction.remove_world(world_id);
+        // Drop this world's construction-flight render entries (#208): unlike
+        // logistics flights there is no per-flight cancel wire to converge
+        // through, so this scrub-site drop is the primary path.
+        self.drop_construction_flight_render_for_world(world_id);
         for seg in &removed.segments {
             self.segment_spatial.remove(seg);
+            // Drop the removed segment's ghost render cursor (bounds the map;
+            // the client prunes its bucket via the segment-liveness check).
+            self.ghost_render_generations.remove(seg);
         }
         let removed_set: BTreeSet<SegmentId> = removed.segments.iter().copied().collect();
         let scrubbed = self.scrub_drone_networks_for_removed_segments(&removed_set);
@@ -8616,10 +9072,11 @@ impl crate::composition::Addon for SpatialSim {
         self.apply_due_demand_expirations(core, current_tick);
 
         // -- drone: auto-cleanup of completed flights — keep the render
-        // registry bounded across long sessions. Margin gives renderers
-        // a few ticks of grace for the trail to fade.
-        const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
-        self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
+        // registries bounded across long sessions. Margin gives renderers
+        // a few ticks of grace for the trail to fade. Both the logistics
+        // and construction (#208) render registries share the margin.
+        self.cleanup_completed_flights(current_tick, Self::ACTIVE_FLIGHT_RENDER_MARGIN);
+        self.cleanup_construction_flight_render(current_tick, Self::ACTIVE_FLIGHT_RENDER_MARGIN);
 
         // -- drone pre-phase: drain the per-segment SPATIAL scheduler
         // queue. One segment-lock + spatial-lock pair per segment, in

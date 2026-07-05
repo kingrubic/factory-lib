@@ -1,6 +1,6 @@
 # Client-addon render projections (#214) — implementation plan
 
-**Status: S1 LANDED (2026-07-04). S2/S3 PENDING.** Design LOCKED (user,
+**Status: S1 + S2 LANDED (S2 2026-07-05). S3 PENDING.** Design LOCKED (user,
 2026-07-04); codex constrained design-review GO (4 rounds) + internal Claude
 constrained pass GO (§8). **Kickoff contract:** run each session as *"Execute
 S\<n\> of docs/plans/client-addon-render-214.md"* (one session ≈ one commit,
@@ -62,6 +62,81 @@ client layer exists so renderers interpolate/read data **without acquiring locks
 `&mut` on the sim**; the library provides the render data, the embedder draws it. This
 plan adds the missing **render half** of a client addon; the sim half (mirror + tick +
 tag-routed wire ingest) landed with #182/#184 and is untouched.
+
+## S2 landed (2026-07-05)
+
+Construction flights (#208) + observation-gated ghost projection, end-to-end,
+byte-identical, on the unchanged PROTOCOL 46 / SAVE 40 / SPATIAL 40 baseline
+(parity binary 25/25 byte-identical — the new registries are out of the
+determinism oracle; full gate green, 2704 nextest pass). Delivered:
+- **factory-drone (`sim.rs`):** the render-only `ConstructionFlightRenderEntry
+  { ghost_id, origin, dest, dispatch/arrival/return_tick, status:
+  ConstructionFlightRenderStatus{Outbound|Returning|Terminated} }` type +
+  `active_construction_flights: BTreeMap<(WorldId,FlightId), _>` registry +
+  `construction_render_generation` (plain-omitted from `spatial_snapshot`,
+  exactly like `flights_render_generation`). Populated at each peer's own seam
+  via one shared `ConstructionFlightRenderEntry::outbound` builder: the server
+  decider (disjoint-field insert — `depot` borrows `self.construction` across
+  the scan) + `mirror_apply_ghost_dispatched` (`&mut self`
+  `open_construction_flight_render`; reads the **replicated depot coords** for
+  `origin`, so no new wire field is needed vs the dropped `GhostDispatched.origin`);
+  the shared `apply_dispatch_aborted` + `recall_ghost_flight` flip `Returning`
+  (`set_construction_flight_render_returning`); `teardown_depot` marks
+  `Terminated`; a new `cleanup_construction_flight_render` sweep in `pre_core`
+  (the `ACTIVE_FLIGHT_RENDER_MARGIN` local const **promoted** to a shared
+  `SpatialSim::ACTIVE_FLIGHT_RENDER_MARGIN`); `remove_world_cache` drops the
+  world's entries; both resync installs handle it (`apply_spatial_universe_context`
+  clears + bumps — no per-segment ghost coords there; `apply_spatial_world_bundle`
+  runs `rebuild_construction_flight_render_for_world` — best-effort, skips a
+  return-leg flight whose ghost row is torn down).
+- **factory-drone ghost render generation — DIVERGENCE FROM D6 (user-approved
+  2026-07-05):** per-segment ghost render cursors live in a **`SpatialSim`-level
+  `ghost_render_generations: BTreeMap<SegmentId,u64>`** (plain-omitted), **not**
+  as a `#[rkyv(with=Skip)]` field on `SegmentSpatialState` as D6/the internal
+  pass specified. Reason: `SegmentSpatialState` is wholesale-replaced on a resync
+  install, so a `Skip` field deserializes back to its `0` default and can collide
+  with the client's last-published cursor (observe-an-empty-segment → resync-adds-ghosts
+  → `0==0` → no rebuild → silently stale). Keeping the cursors on the persistent
+  `SpatialSim` makes them monotonic across a resync (the install-seam bump is always
+  `>` any prior published value) **and** avoids all rkyv/`world_state_hash`/manual-`PartialEq`
+  risk. Bumped at all 11 `GhostArrays` mutation sites (via `bump_ghost_render_generation`,
+  or the disjoint-field `bump_ghost_render_generation_in` at the decider) + the
+  world-bundle install (per live segment) + dropped at world removal. Added a
+  lock-free `has_segment_spatial(seg)` liveness probe for the client's per-pass prune.
+- **Decision — S2 ships `construction_flight_position_at` (user-approved
+  2026-07-05).** §3's construction row stops at the `construction_flights()`
+  accessor, but D4 fully specifies the construction retrace, and the S1 precedent
+  is "library interpolates, embedder draws". So factory-client gains the helper:
+  `Outbound` → `two_leg_position(origin,dest,dispatch,arrival,return)`; `Returning`
+  → a **symmetric** retrace at `turn=(dispatch+return)/2` (distinct from the
+  logistics one-full-leg-home convert — for a resync-rebuilt normally-arrived
+  flight the unchanged `return` makes `turn==arrival`, degenerating to the same
+  there-and-back); `Terminated` → `None`. The construction registry is a
+  **`BTreeMap`** (not the D5 `HashMap`) for a stable render iteration order.
+- **factory-client (`spatial_render.rs`):** `SpatialRenderState` extended with
+  `construction_flights: Vec<_>` (+ `published_construction_generation`) and
+  `ghosts: BTreeMap<SegmentId, GhostSegmentRender{entries, published_generation}>`;
+  `publish_from` split into three generation-gated halves (`publish_ghosts_from`
+  prunes dead-segment buckets unconditionally via `has_segment_spatial`, then
+  rebuilds gen-moved observed buckets under one `with_segment_spatial` lock);
+  `GhostRenderEntry{ghost_id, state, coords, target_segment, spec}`;
+  `observe_segment_ghosts`/`unobserve_segment_ghosts` (eager rebuild on observe).
+  `ClientServices` gains `observe/unobserve_segment_ghosts` + the extended
+  `publish_spatial_render` (all three halves at the **same three S1 sites** — no
+  new publish wiring); `ObservationMut::{observe,unobserve}_segment_ghosts`
+  (mirrors `observe_segment_belts`, `contains_segment`-guarded);
+  `RenderView::{construction_flights, ghost_render(seg)}` (borrow unchanged).
+- **Tests:** 8 construction-interpolation + ghost-publish unit
+  (`spatial_render.rs`: Outbound/Returning-symmetric/normal-arrival-equiv/Terminated;
+  observe/unobserve/gen-gate/per-segment-isolation); 10 drone render
+  (`construction.rs`: both-peer identity, dispatch→Outbound, recall/abort→Returning,
+  teardown→Terminated+margin-sweep, world-removal drop, world-bundle rebuild
+  skips torn-down ghost, ghost-gen sweep on each mutation kind, dispatch bumps
+  ghost gen); 3 client integration (`tests/spatial_render.rs`: ghost observe→publish→read
+  via facade + RenderView, wrong-world reject, construction publish→read + interp).
+- **Gate:** `fmt`; `clippy --all-targets --all-features` + `--no-default-features`
+  (`-D warnings`); full `nextest --features sanity-check` (2704 pass); doctests;
+  **parity binary 25/25 byte-identical** (no re-records); full `cargo doc --all-features`.
 
 ## 1. Problem
 
@@ -339,7 +414,10 @@ convert-apply math. Acceptance: parity binary byte-identical (run explicitly); n
 movement; `state_hash` tests unaffected.
 Commit: `feat(#214): S1 — spatial render projection seam + flight projection/interpolation`.
 
-**S2 — construction flights (#208) + ghost projection.**
+**S2 — construction flights (#208) + ghost projection. ✅ LANDED 2026-07-05
+(see the "S2 landed" block at the top for the as-built delta + the two
+user-approved divergences: ghost render generation moved to a `SpatialSim`-level
+per-segment map, and S2 ships `construction_flight_position_at`).**
 `factory-drone`: the D5 registry + `construction_render_generation`, populated in the
 shared `ConstructionEvent` apply paths + the recall hook + depot-teardown site;
 per-segment ghost render generation next to `GhostArrays`; world-bundle best-effort

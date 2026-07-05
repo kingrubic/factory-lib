@@ -218,22 +218,40 @@ impl ClientServices {
 
     // === Spatial render projection ===
 
-    /// The render half of the spatial client-addon (drone flights). Read via
-    /// [`RenderView::active_flights`](crate::RenderView::active_flights).
+    /// The render half of the spatial client-addon: drone flights,
+    /// construction flights (#208), and observed segments' ghost projections.
+    /// Read via [`RenderView`](crate::RenderView).
     pub fn spatial_render(&self) -> &SpatialRenderState {
         &self.spatial_render
     }
 
-    /// Generation-gated Phase-2 publish of the flight render projection from
-    /// the sim-half [`SpatialSim`](factory_drone::SpatialSim). No-op unless
-    /// the sim half's `flights_render_generation` moved since the last
-    /// publish, so idle ticks copy nothing. Called both at the
-    /// `post_tick_sync` tail (primary) and as the post-sync late-publish
-    /// (which catches sim-half mutations the post-sync phase makes — the S2
-    /// born-config ghost teardown); the gate makes the second call free when
-    /// the registry is unchanged. Both callers hold the services-write window.
+    /// Generation-gated Phase-2 publish of the whole spatial render half from
+    /// the sim-half [`SpatialSim`](factory_drone::SpatialSim): the logistics
+    /// flight registry, the construction-flight registry (#208), and each
+    /// observed segment's ghost bucket. Each half is generation-gated, so idle
+    /// ticks copy nothing. Called both at the `post_tick_sync` tail (primary)
+    /// and as the post-sync late-publish (which catches sim-half mutations the
+    /// post-sync phase makes — the born-config ghost teardown); the gates make
+    /// the second call free when nothing changed. Both callers hold the
+    /// services-write window.
     pub fn publish_spatial_render(&mut self, spatial: &factory_drone::SpatialSim) {
         self.spatial_render.publish_from(spatial);
+    }
+
+    /// Marks `segment` observed for ghost rendering (blanket per-segment) and
+    /// eagerly populates its bucket from the sim half. Called by
+    /// [`ObservationMut::observe_segment_ghosts`](crate::ObservationMut::observe_segment_ghosts).
+    pub fn observe_segment_ghosts(
+        &mut self,
+        spatial: &factory_drone::SpatialSim,
+        segment: factory_types::SegmentId,
+    ) {
+        self.spatial_render.observe_segment_ghosts(spatial, segment);
+    }
+
+    /// Stops observing `segment`'s ghosts (drops its projection bucket).
+    pub fn unobserve_segment_ghosts(&mut self, segment: factory_types::SegmentId) {
+        self.spatial_render.unobserve_segment_ghosts(segment);
     }
 
     /// Disjoint split: `(&mut OverlayRegistries, OverlayCacheView)` for
