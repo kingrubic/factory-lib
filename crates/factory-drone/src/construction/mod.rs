@@ -506,10 +506,13 @@ pub enum ConstructionEvent {
         /// The allocated construction-flight slot
         /// (carried by [`GhostState::Construction`]).
         flight: FlightId,
-        /// The launching depot's coords — the flight's origin. Carried for
-        /// the render interpolation (origin + the ghost's dest + the ticks)
-        /// and to keep the event self-contained for a future mobile origin;
-        /// the P1 depot itself is derivable (world → its one depot).
+        /// The launching depot's coords — the flight's origin. Kept so the
+        /// event stays self-contained for a future mobile origin (#206 — a
+        /// personal-roboport dispatch has no depot row to read). Today no
+        /// peer consumes it: the construction render entry's `origin` is
+        /// populated from the replicated depot coords on every peer
+        /// (byte-equal to this field), so a mobile origin must switch that
+        /// populate to consume this carried value instead.
         origin: GlobalPosition,
         /// The trip's stamped energy cost, reserved against the depot's
         /// buffer at dispatch and drained at arrival. **Carried on the wire**

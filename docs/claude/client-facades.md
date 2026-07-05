@@ -171,15 +171,18 @@ counterparts with two locks (no feature flag; always available):
 - `parking_lot::RwLock<ClientServices>` — render caches **and the addon
   render projection** (drone flights / construction flights / ghosts, on
   `ClientServices::spatial_render`). Render threads hold read guards for each
-  frame; the sim thread takes a write guard for the render-cache sync, held
-  across the networked `ReceiveTick`'s post-sync phase (see below).
+  frame. On the listen-host wrapper the sim thread takes the write guard only
+  for overlay dispatch + the render-cache sync; on the networked wrapper the
+  guard is acquired **before the sim phase** and held through sync, post-sync,
+  and the addon late-publish (see below).
 
 **Lock order**: always **sim before services**. Every method that takes
 both locks acquires sim first.
 
 | Phase | Wrapper method | Locks held | Render impact |
 |---|---|---|---|
-| 1. tick_sim | `tick_sim()` | sim | none |
+| 1. tick_sim (listen-host) | `ConcurrentListenHost::tick_sim()` | sim | none — the long server tick runs sim-only |
+| 1. tick_sim (networked) | `ConcurrentNetworkedClient::tick_sim()` | sim + services-write | blocked for the phase — `UniverseOp::RemoveWorld` may scrub services mid-phase, so the write guard is held (unused in steady state) |
 | 2. sync | `sync_render_caches()` | sim + services-write | brief block (µs) |
 | 3. render | `render_view()` | services-read | concurrent reads OK |
 | 3. render (addon) | `render_view().active_flights()` / `construction_flights()` / `ghost_render(seg)` | services-read | concurrent reads OK — the drone / ghost / construction render projection lives on `ClientServices`, so these never take the sim lock |
@@ -192,14 +195,16 @@ per-variant lock cadence:
 - `ReceiveTick`: sim mutex held continuously across the sim phase, the
   services-write window, and the post-sync wire bookkeeping (id-mapping drift,
   `SegmentMutationApplied` / `WorldMutationApplied` emission, checksum desync,
-  `SendTickAck`). The services-write guard is acquired **once** at the render
-  sync and held **across the post-sync phase and the addon render late-publish**
-  — the born-config ghost teardown + its no-flicker republish, the `RemoveWorld`
-  services scrub, and the overlay reconcile all mutate services *after* the sync,
-  so the guard is **not** released and reacquired between sync and post-sync
-  (that would open a reader window for a ghost+entity double-draw). The long sim
-  tick does **not** hold services-write; render reads block only for the
-  sync + post-sync window (bounded — a copy-on-change publish plus bookkeeping).
+  `SendTickAck`). The services-write guard is acquired **once, up front —
+  before the sim phase** (`UniverseOp::RemoveWorld` applies during the sim
+  phase and must scrub services in lockstep; the `ReceiveTick` arm's own
+  comment records this) and held across sim → deferred-bundle install →
+  render sync → post-sync → the addon render late-publish. It is **not**
+  released and reacquired anywhere in that chain — a release between the sync
+  and the late-publish would open a reader window for a ghost+entity
+  double-draw at the born-config teardown. Render reads therefore block for
+  the full `ReceiveTick` processing (one write acquisition per tick; the
+  pre-sync span mutates services only on a `RemoveWorld` apply).
 - Resync-stream variants (`ReceiveUniverseContext`,
   `ReceiveWorldSnapshot`, `ReceiveResyncComplete`): both locks held for
   the duration. The first two are allocation + REPLACE; the third

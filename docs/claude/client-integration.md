@@ -507,9 +507,12 @@ There is **no client-side prediction layer**. Ghost placement, rollback on rejec
 
 Both `factory-client` and `factory-host` expose wrapper types that let
 a sim thread run ticks concurrently with one or more render threads.
-The render thread blocks only during the services-write window — the
-render-cache sync plus, on the networked `ReceiveTick` path, the post-sync
-phase held under the same guard — never for the duration of `tick_sim`. No
+The render thread blocks only while the sim thread holds services-write:
+on `ConcurrentListenHost` that is overlay dispatch + the render-cache sync
+(the long server tick runs sim-only); on `ConcurrentNetworkedClient`'s
+`ReceiveTick` path the guard spans the whole chain — acquired before the sim
+phase (`RemoveWorld` scrubs services in lockstep) and held through sync,
+post-sync, and the addon late-publish. No
 feature flag — the wrappers are always available.
 
 Setup happens on the bare `ListenHost`; wrap when ready to share.
@@ -558,8 +561,8 @@ loop {
 ```
 
 **Lock structure** (see [`client-facades.md`](client-facades.md#concurrent-wrappers) for the full table):
-- Sim thread holds `Mutex<SimSlot>` during `tick_sim` (long phase). Render is **not** blocked.
-- Both locks are taken during the render-cache sync (services-write window), extended across the post-sync phase on the networked `ReceiveTick` path (see below). Render is blocked only for that bounded window.
+- Sim thread holds `Mutex<SimSlot>` during `tick_sim` (long phase). On the listen-host wrapper render is **not** blocked (the server tick runs sim-only); on the networked wrapper `tick_sim` / `ReceiveTick` also hold services-write for the phase (the `RemoveWorld` scrub), so render is blocked for its duration.
+- Both locks are taken during the render-cache sync (services-write window); on the networked `ReceiveTick` path the same guard was already acquired before the sim phase and extends across post-sync + the addon late-publish (see below).
 - Render threads hold `RwLock<ClientServices>` reads concurrently.
 - Lock order: **sim before services**, always.
 
@@ -575,13 +578,13 @@ via `into_inner` + `from_inner` — the friction is intentional.
 cadence — `ReceiveTick` holds sim continuously across the sim phase, the
 render-cache sync, and the post-sync wire bookkeeping (id-mapping drift,
 applied-mutation emission, checksum desync, `SendTickAck`). The services-write
-guard is acquired **once** at the sync and held **across the post-sync phase and
-the addon render late-publish** — the born-config ghost teardown's no-flicker
-republish and the `RemoveWorld` services scrub mutate services *after* the sync,
-so the guard is **not** released and reacquired between sync and post-sync (that
-would open a reader window for a ghost+entity double-draw). Services-write is
-**not** held across the long sim tick, so render reads block only for the
-bounded sync + post-sync window. The resync-stream variants
+guard is acquired **once, before the sim phase** (`UniverseOp::RemoveWorld`
+applies during the sim phase and must scrub services in lockstep) and held
+across sim → sync → post-sync → the addon render late-publish — never released
+and reacquired mid-chain (a release between the sync and the late-publish would
+open a reader window for a ghost+entity double-draw at the born-config
+teardown). Render reads therefore block for the full `ReceiveTick` processing;
+in steady state the pre-sync span holds the guard unused. The resync-stream variants
 (`ReceiveUniverseContext` / `ReceiveWorldSnapshot` / `ReceiveResyncComplete`)
 hold both locks for their duration (allocation + REPLACE, brief by
 nature). All other variants are sim-only. See `client-facades.md` for
