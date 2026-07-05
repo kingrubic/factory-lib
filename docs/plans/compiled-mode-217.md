@@ -134,17 +134,27 @@ identically with zero extra messages.
 - **No accept-gate/conflict-matrix integration.** Compile is non-destructive;
   a later mutating batch simply decompiles (one-shot D2). Last-write-wins is
   the intended multiplayer semantics.
-- **Decompile observability (no wire).** Both peers compute every decompile
-  identically. Surface a per-tick `Vec<(SegmentId, DecompileReason)>` through
-  the existing per-tick output path (same pattern as `satisfaction_changed`),
-  exposed via client services so the UI can show "segment decompiled:
-  <reason>". Fed from **every decompile site** (review r1 fix — a post-run
-  compiled-status diff would lose the reason): the `commit_inner` coarse hook
-  (mutation-triggered, the most common), `run_compiled`'s runtime triggers,
-  and the §5.2 power-topology hook. Accepted cosmetic quirk: a mutate+compile
-  batch on an already-compiled segment surfaces a decompile→recompile pair
-  within one tick. Compile success is observable via the op result; rejection
-  via the per-op failure.
+- **Decompile observability (no wire): a PUSHED client event (P2
+  clarification, user-ratified 2026-07-05).** Both peers compute every
+  decompile identically in their own core, so nothing rides the wire. The
+  core→client transport stays the per-tick output path (segments drain their
+  decompile log post-run, same pattern as `satisfaction_changed`); the
+  client-facing edge is a pushed `ClientOutput::SegmentDecompiled { segment,
+  reason }` returned from `tick_sim`, mirroring the `CargoDropped`
+  observational-event precedent (plus the matching factory-host
+  `LocalClientEvent` variant + translation for listen-host symmetry — the
+  same plumbing `CargoDropped` already exercises). Rationale over a polled
+  `ClientServices` getter: a decompile is an edge-triggered occurrence with a
+  reason payload, not state — the state ("compiled?") is already readable
+  from the segment, and event-for-transition / getter-for-state is the clean
+  split; a polled event-vec is neither, with drain-ownership ambiguity for
+  usually-empty reads. Fed from **every decompile site** (review r1 fix — a
+  post-run compiled-status diff would lose the reason): the `commit_inner`
+  coarse hook (mutation-triggered, the most common), `run_compiled`'s runtime
+  triggers, and the §5.2 power-topology hook. Accepted cosmetic quirk: a
+  mutate+compile batch on an already-compiled segment surfaces a
+  decompile→recompile pair within one tick. Compile success is observable via
+  the op result; rejection via the per-op failure.
 
 ### 5.2 Validator hardening (conservation becomes real)
 
