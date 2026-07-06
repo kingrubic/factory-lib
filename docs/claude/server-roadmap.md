@@ -465,8 +465,8 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 
 1. **Server-side mutation-history ring.** Transport per-client send buffer is the implicit replay log under the contract below. A behind-but-not-too-behind client catches up by draining its socket queue. A behind-too-far client hits the liveness timeout and gets a snapshot resync. There is no third tier.
 
-   **Transport contract this depends on (the embedder's responsibility):**
-   - Ordered, reliable delivery (TCP, QUIC, or equivalent).
+   **Transport contract this depends on (the embedder's responsibility)** — the embedder-facing statement is promoted to [`networking.md`](networking.md) §Transport contract (including the one-ordered-stream-for-lockstep-families / parallel-streams-for-out-of-band-advisory split); summary:
+   - Ordered, reliable delivery (TCP, QUIC, or equivalent) on a **single logical stream** for the lockstep families.
    - Server-side per-client queuing of unsent `ServerTick` frames during transient slowness — i.e., the transport buffers, not blocks, when the client is behind.
    - Client tick-loop drains buffered frames faster than the server emits them while behind. There is no built-in rate limiter on `tick_sim`; the embedder's tick driver decides cadence and must be willing to run extra ticks to catch up.
 

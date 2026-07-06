@@ -225,7 +225,10 @@ variants the embedder routes:
   advisory channel is assumed **ordered + reliable** (it rides the tick
   transport); a dropped or reordered delta is not self-healing (it leaves a stale
   value until that item next changes or a full resync), but that does not arise on
-  the lockstep tick wire.
+  the lockstep tick wire. Equivalently, the embedder may route this family on its
+  **own parallel ordered stream** — it needs ordering only relative to itself,
+  never relative to the lockstep stream (see
+  [`networking.md`](networking.md) §Transport contract).
 - `SendDimensional { client, payload }` — a `DimensionalMessage::Snapshot` of the
   **full** `{buckets, caps}`, emitted per-client immediately after
   `SendUniverseContext` at welcome / full-resync (universe-tier; subscribe-driven

@@ -32,6 +32,20 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with the resync stream (`SendUniverseContext` head for full resync + per-world `SendWorldSnapshot` + `ResyncComplete` terminator).
 7. **Liveness is a single hard timeout** (`LIVENESS_TIMEOUT_TICKS`, defined in `factory-protocol`, currently 480 ticks = 15s @ 32 TPS). Healthy and AwaitingResync clients share the same drift check; snapshot delivery resets `acked_tick = current` so the resyncing client gets a fresh window.
 
+## Transport contract
+
+Transport-agnostic does not mean assumption-free. The embedder's socket layer must provide, per connected client:
+
+1. **One reliable, totally-ordered stream (per direction) carrying every lockstep-family message** — everything in `factory-protocol` and `factory-drone-protocol`: ticks, the mutation lifecycle, cancels, resync streams, addon frames. One TCP connection or a single QUIC stream qualifies; **spreading these messages across parallel QUIC streams does not** — QUIC orders only within a stream, and cross-message order is load-bearing in at least two places: drone replay rejection is bundle-level via `SpatialTick.tick` under an explicit in-order assumption (§Replay rejection below; `last_drone_apply_tick` in `crates/factory-client/src/lib.rs`), and the resync stream depends on subsequent `ServerTick`s queuing *behind* the snapshot bundles in the same ordered queue ([`server-roadmap.md`](server-roadmap.md) §6.5).
+2. **Buffering, not blocking, during transient client slowness.** The server-side per-client send queue is the implicit replay log — there is deliberately no mutation-history ring (rationale in [`server-roadmap.md`](server-roadmap.md) §7).
+3. **A client tick-driver willing to run faster than the server while behind.** There is no built-in rate limiter on `tick_sim`; catch-up cadence is the embedder's job.
+
+If any of these break, `LIVENESS_TIMEOUT_TICKS` is the hard backstop (disconnect); a violated ordering assumption typically surfaces earlier as a per-world checksum mismatch → resync.
+
+**Out-of-band advisory wires may ride parallel streams.** Wire families off the lockstep contract are not `ClientInput` and may use their own stream — e.g. the dimensional-storage advisory wire (`DimensionalMessage`, handed to `NetworkedClient::apply_dimensional_advisory` by the embedder; see [`dimensional-storage.md`](dimensional-storage.md)), or a future embedder-side channel at a higher tickrate (combat). Each such family needs ordering + reliability **within its own stream** (dimensional deltas carry absolute values, so re-delivery is idempotent, but a drop or reorder leaves a stale value until the next delta or snapshot) and needs **no ordering relative to the lockstep stream** — nothing in the lockstep families synchronizes against it.
+
+**Robustness beyond the contract is defense-in-depth, not license.** The client sorts same-tick scheduled-mutation buckets by server-allocated handle before applying (`drain_due_scheduled` in `crates/factory-client/src/mutation_pump.rs`), so same-tick apply order tolerates arrival reordering — but the mechanisms above still require the ordered stream.
+
 ## Protocol Messages (`factory-protocol`)
 
 ### Client → Server
