@@ -78,7 +78,7 @@ pub mod concurrent;
 
 use factory_addon_types::decode_addon_frame;
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
-use factory_client::factory_core::logistics::SlotLimitConfig;
+use factory_client::factory_core::logistics::{SlotLimitConfig, StackSizeConfig};
 use factory_client::factory_core::power::{
     NetworkStats, PassiveGeneratorError, PowerAttachResult, PowerConnectionMutationResult,
     PowerDetachResult, PowerDisconnectionMutationResult, PowerNodeError,
@@ -636,6 +636,38 @@ impl ListenHost {
         Ok((handle, translate_server_outputs(outputs)))
     }
 
+    /// Injects a server-origin scheduled universe-tier mutation
+    /// ([`UniverseOp`] — research caps, slot-limit / stack-size config ops,
+    /// world removal). Forwards to
+    /// [`ServerSubsystem::schedule_server_universe_mutation`] and routes the
+    /// resulting broadcast through the listen-host translator so the
+    /// in-process event stream mirrors what a networked client would see.
+    ///
+    /// This is the single-player embedder path to fire config ops
+    /// (GH #143) through the same lockstep pipeline as networked mode —
+    /// mid-session config changes MUST ride this (not the direct
+    /// `set_slot_limit_config` / `set_stack_size_config` setters) or the
+    /// local client's registry diverges from the authoritative server.
+    ///
+    /// [`UniverseOp`]: factory_protocol::mutation::UniverseOp
+    pub fn schedule_server_universe_mutation(
+        &mut self,
+        op: factory_protocol::mutation::UniverseOp,
+        delay: Ticks,
+    ) -> Result<
+        (
+            factory_protocol::ScheduledMutationHandle,
+            Vec<LocalClientEvent>,
+        ),
+        ScheduleError,
+    > {
+        let universe = self.client.universe();
+        let (handle, outputs) = self
+            .server
+            .schedule_server_universe_mutation(universe, op, delay)?;
+        Ok((handle, translate_server_outputs(outputs)))
+    }
+
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`. Returns translated events
@@ -927,8 +959,41 @@ impl ListenHost {
     }
 
     /// Registers a new slot-limit config.
+    ///
+    /// **Boot-fixture API.** Safe before the loopback client is live; a
+    /// mid-session add MUST instead ride
+    /// [`Self::schedule_server_universe_mutation`] with
+    /// `UniverseOp::AddSlotLimitConfig` or the registry diverges from the
+    /// authoritative server (GH #143).
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.client.add_slot_limit_config(config)
+    }
+
+    /// Replaces the slot-limit config at `id`. Returns `true` if the ID was
+    /// valid.
+    ///
+    /// **Boot-fixture API.** Safe before the loopback client is live; a
+    /// mid-session change MUST instead ride
+    /// [`Self::schedule_server_universe_mutation`] with
+    /// `UniverseOp::SetSlotLimitConfig` (raise-only in v1) or the local
+    /// registry diverges from the authoritative server (GH #143).
+    pub fn set_slot_limit_config(
+        &mut self,
+        id: SlotLimitConfigId,
+        config: SlotLimitConfig,
+    ) -> bool {
+        self.client.set_slot_limit_config(id, config)
+    }
+
+    /// Replaces the universe-wide output stack-size config.
+    ///
+    /// **Boot-fixture API.** Safe before the loopback client is live; a
+    /// mid-session change MUST instead ride
+    /// [`Self::schedule_server_universe_mutation`] with
+    /// `UniverseOp::SetStackSizeConfig` or the local config diverges from the
+    /// authoritative server (GH #143).
+    pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
+        self.client.set_stack_size_config(config)
     }
 
     // --- Power -------------------------------------------------------------

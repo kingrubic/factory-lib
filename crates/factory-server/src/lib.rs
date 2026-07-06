@@ -792,6 +792,23 @@ pub enum ScheduleError {
     /// applies first, then the reconfig references it as `External`). A future
     /// phase that installs at creator-resolve time may lift this.
     CrossBatchReconfigUnsupported { segment: SegmentId },
+    /// A [`UniverseOp::SetSlotLimitConfig`] failed schedule-time validation
+    /// against the *current* registry (GH #143 D2): either the target `id`
+    /// is out of the registry's bounds, or `config` is not a per-item raise
+    /// of the current value (the v1 raise-only contract — a shrink below a
+    /// storage's live occupancy would trip the `sanity-check` occupancy
+    /// assertions).
+    ///
+    /// Best-effort UX: a pending earlier `SetSlotLimitConfig` can change the
+    /// current value before this op's apply tick, so the shared
+    /// `apply_universe_op` body re-validates (the deterministic authority)
+    /// and silently no-ops on a raced violation. This error is the loud
+    /// signal a buggy caller gets at schedule time; a raced drop is silent.
+    ///
+    /// [`UniverseOp::SetSlotLimitConfig`]: factory_protocol::mutation::UniverseOp::SetSlotLimitConfig
+    InvalidSlotLimitConfig {
+        id: factory_types::SlotLimitConfigId,
+    },
 }
 
 /// Failures when cancelling a scheduled mutation via
@@ -2180,6 +2197,20 @@ impl ServerSubsystem {
         op: factory_protocol::mutation::UniverseOp,
         delay: Ticks,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        // D2 schedule-time validation (best-effort UX): a SetSlotLimitConfig
+        // that can't currently apply gets a typed error instead of a
+        // silently-dead op. Apply-time re-validates against the registry at
+        // apply — the deterministic authority — because a pending earlier
+        // SetSlotLimitConfig can move "current" before this op's apply tick.
+        if let factory_protocol::mutation::UniverseOp::SetSlotLimitConfig { id, config } = &op {
+            let raises = universe
+                .slot_limit_config(*id)
+                .is_some_and(|current| config.is_raise_of(current));
+            if !raises {
+                return Err(ScheduleError::InvalidSlotLimitConfig { id: *id });
+            }
+        }
+
         let current = universe.current_tick();
         let floor = self.effective_floor();
         let effective_delay = delay.max(floor);
@@ -7212,6 +7243,277 @@ mod tests {
                 .universe()
                 .research_cap(factory_types::ResearchTypeId(5)),
         );
+    }
+
+    /// Ack + advance `n` ticks, acking the current tick before each so
+    /// `try_tick` can advance (single client `ClientHandle(1)`).
+    fn drive_ticks(server: &mut DedicatedServer, n: u32) {
+        for _ in 0..n {
+            server.process(ServerInput::ClientTickAck {
+                client: ClientHandle(1),
+                tick: server.current_tick(),
+            });
+            let _ = server.try_tick();
+        }
+    }
+
+    /// Server + a seeded client universe; both registries seed one config at
+    /// `cfg` with `default`. Returns the server, the client universe, and the
+    /// shared config id (identical on both sides — both start from the
+    /// `with_unlimited` seed + one add).
+    fn server_and_client_with_config(
+        default: u16,
+    ) -> (DedicatedServer, Universe, SlotLimitConfigId) {
+        use factory_core::logistics::SlotLimitConfig;
+        let mut server = DedicatedServer::empty();
+        register_client(&mut server, ClientHandle(1), &[]);
+        let cfg = server
+            .view_mut()
+            .universe
+            .add_slot_limit_config(SlotLimitConfig::new(default));
+
+        let mut client_universe = Universe::new_client();
+        let client_cfg = client_universe.add_slot_limit_config(SlotLimitConfig::new(default));
+        assert_eq!(cfg, client_cfg, "seed must mint the same id on both peers");
+        (server, client_universe, cfg)
+    }
+
+    #[test]
+    fn set_slot_limit_config_raise_via_wire_lockstep() {
+        // Server schedules a raise; both server and client apply it through
+        // the shared apply body and agree on the registry value. Validates
+        // the SetSlotLimitConfig wire variant + apply_universe_op raise path.
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_protocol::mutation::UniverseOp;
+
+        let (mut server, mut client_universe, cfg) = server_and_client_with_config(10);
+
+        let raised = SlotLimitConfig::new(64);
+        let view = server.view_mut();
+        let (_handle, _outs) = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetSlotLimitConfig {
+                    id: cfg,
+                    config: raised.clone(),
+                },
+                1,
+            )
+            .expect("raise schedules");
+
+        // Not applied yet.
+        assert_eq!(
+            server
+                .universe()
+                .slot_limit_config(cfg)
+                .unwrap()
+                .default_limit(),
+            10
+        );
+
+        // Floor is DEFAULT_MIN_APPLY_LATENCY; drive that many ticks to apply.
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+        assert_eq!(
+            server
+                .universe()
+                .slot_limit_config(cfg)
+                .unwrap()
+                .default_limit(),
+            64,
+            "server applied the raise"
+        );
+
+        // Client applies the same op through the shared body.
+        let mut client_spatial = SpatialSim::new_client_mirror();
+        let _ = factory_protocol::mutation::apply_universe_op(
+            &mut client_universe,
+            &mut client_spatial,
+            UniverseOp::SetSlotLimitConfig {
+                id: cfg,
+                config: raised,
+            },
+        );
+        assert_eq!(
+            client_universe
+                .slot_limit_config(cfg)
+                .unwrap()
+                .default_limit(),
+            server
+                .universe()
+                .slot_limit_config(cfg)
+                .unwrap()
+                .default_limit(),
+            "both peers agree on the config value (lockstep)"
+        );
+    }
+
+    #[test]
+    fn schedule_set_slot_limit_config_rejects_shrink_and_out_of_bounds() {
+        // D2 schedule-time validation: a shrink or an out-of-bounds id gets a
+        // typed error, a raise schedules.
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_protocol::mutation::UniverseOp;
+
+        let (mut server, _client, cfg) = server_and_client_with_config(20);
+
+        // Shrink (default 10 < current 20) → rejected.
+        let view = server.view_mut();
+        let err = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetSlotLimitConfig {
+                    id: cfg,
+                    config: SlotLimitConfig::new(10),
+                },
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ScheduleError::InvalidSlotLimitConfig { id } if id == cfg));
+
+        // Out-of-bounds id → rejected.
+        let view = server.view_mut();
+        let err = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetSlotLimitConfig {
+                    id: SlotLimitConfigId(999),
+                    config: SlotLimitConfig::new(100),
+                },
+                1,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ScheduleError::InvalidSlotLimitConfig { id } if id == SlotLimitConfigId(999))
+        );
+
+        // Raise (default 30 > current 20) → schedules.
+        let view = server.view_mut();
+        assert!(
+            view.server
+                .schedule_server_universe_mutation(
+                    view.universe,
+                    UniverseOp::SetSlotLimitConfig {
+                        id: cfg,
+                        config: SlotLimitConfig::new(30),
+                    },
+                    1,
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn set_slot_limit_config_apply_noops_on_raced_shrink() {
+        // Both A (raise to 30) and B (raise to 20) pass schedule-time
+        // validation against the current value (10). They land at the same
+        // apply tick, sorted by handle: A applies first (10→30), then B is a
+        // shrink relative to A's result (20 < 30) and no-ops at apply. Final
+        // value is A's raise — the apply-time re-validation is the authority.
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_protocol::mutation::UniverseOp;
+
+        let (mut server, _client, cfg) = server_and_client_with_config(10);
+
+        let view = server.view_mut();
+        view.server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetSlotLimitConfig {
+                    id: cfg,
+                    config: SlotLimitConfig::new(30),
+                },
+                1,
+            )
+            .expect("A (30 > 10) schedules");
+        let view = server.view_mut();
+        view.server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetSlotLimitConfig {
+                    id: cfg,
+                    config: SlotLimitConfig::new(20),
+                },
+                1,
+            )
+            .expect("B (20 > 10 at schedule time) schedules");
+
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+        assert_eq!(
+            server
+                .universe()
+                .slot_limit_config(cfg)
+                .unwrap()
+                .default_limit(),
+            30,
+            "B's raced shrink dropped at apply; A's raise stands"
+        );
+    }
+
+    #[test]
+    fn add_slot_limit_config_via_wire_full_cycle() {
+        // AddSlotLimitConfig mints a fresh id at apply, readable back from the
+        // registry (D4 read-after-apply). No schedule-time validation.
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut server = DedicatedServer::empty();
+        register_client(&mut server, ClientHandle(1), &[]);
+        let len_before = server.universe().slot_limit_registry().len();
+
+        let view = server.view_mut();
+        view.server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::AddSlotLimitConfig {
+                    config: SlotLimitConfig::new(77),
+                },
+                1,
+            )
+            .expect("add schedules");
+
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+
+        // The new id is `len_before` (len()-based mint), now readable.
+        let new_id = SlotLimitConfigId(len_before as u32);
+        assert_eq!(
+            server.universe().slot_limit_registry().len(),
+            len_before + 1
+        );
+        assert_eq!(
+            server
+                .universe()
+                .slot_limit_config(new_id)
+                .unwrap()
+                .default_limit(),
+            77
+        );
+    }
+
+    #[test]
+    fn set_stack_size_config_via_wire_full_cycle() {
+        // SetStackSizeConfig is unrestricted; the value reads back after apply.
+        use factory_core::logistics::StackSizeConfig;
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut server = DedicatedServer::empty();
+        register_client(&mut server, ClientHandle(1), &[]);
+
+        let view = server.view_mut();
+        view.server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetStackSizeConfig {
+                    config: StackSizeConfig::new(8),
+                },
+                1,
+            )
+            .expect("stack-size set schedules");
+
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+        assert_eq!(server.universe().stack_size_config().default_size(), 8);
     }
 
     #[test]

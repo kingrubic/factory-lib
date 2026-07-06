@@ -22,7 +22,7 @@ use factory_client::factory_types::{
 use factory_drone::DroneCountChange;
 use factory_drone::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
-use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
+use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp, UniverseOp};
 use factory_protocol::power_topology::{
     PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, WorldMutationRequest,
 };
@@ -281,6 +281,53 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
     }
 
     assert_eq!(listen.current_tick(), start + 3);
+}
+
+/// Server-origin universe-tier config op (GH #143) through the listen-host
+/// `schedule_server_universe_mutation` forwarder: a `SetSlotLimitConfig`
+/// raise schedules, lands at `apply_at_tick`, and the shared registry reads
+/// back the raised value. Exercises the D6 host forwarder + the shared
+/// `apply_universe_op` body in listen mode.
+#[test]
+fn listen_mode_schedule_server_universe_mutation_config_op_applies() {
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    // Boot: seed a slot-limit config at default 10.
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::new(10));
+
+    let (_handle, _events) = listen
+        .schedule_server_universe_mutation(
+            UniverseOp::SetSlotLimitConfig {
+                id: cfg,
+                config: SlotLimitConfig::new(64),
+            },
+            3,
+        )
+        .unwrap();
+
+    // Lead-in ticks: not applied yet.
+    listen.tick(vec![]);
+    listen.tick(vec![]);
+    assert_eq!(
+        listen
+            .universe()
+            .slot_limit_config(cfg)
+            .unwrap()
+            .default_limit(),
+        10,
+        "config unchanged during the lead-in"
+    );
+
+    // Apply tick: the raise lands, registry reads back 64.
+    listen.tick(vec![]);
+    assert_eq!(
+        listen
+            .universe()
+            .slot_limit_config(cfg)
+            .unwrap()
+            .default_limit(),
+        64,
+        "raise applied at apply_at_tick"
+    );
 }
 
 /// Server-origin schedule then cancel before apply: the pending entry is

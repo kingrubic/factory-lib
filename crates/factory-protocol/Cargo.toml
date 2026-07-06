@@ -25,6 +25,10 @@ factory-addon-types = { workspace = true }
 # reaches `factory-drone`.
 factory-composition = { workspace = true }
 rkyv = { workspace = true }
+# #143: the shared `apply_universe_op` body warns (identically on both peers)
+# when a `SetSlotLimitConfig` / `SetStackSizeConfig` no-ops at apply on an
+# apply-time validation violation (the universe-tier failure taxonomy).
+tracing = { workspace = true }
 
 [dev-dependencies]
 # Tests construct a concrete `SpatialSim` to exercise the apply path through

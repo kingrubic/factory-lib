@@ -705,7 +705,19 @@ pub struct UnsubscribeWorld {
 ///   `SegmentMutationErrorKind::CompileRejected`. No save-state or spatial
 ///   payload: `SAVE_VERSION` (41) and `SPATIAL_PROTOCOL_VERSION` (40)
 ///   unchanged.
-pub const PROTOCOL_VERSION: u32 = 49;
+/// - `50`: GH #143 P1 — the universe config-registry reaches the wire.
+///   `UniverseOp` gains `SetSlotLimitConfig { id, config }` (raise-only in
+///   v1), `AddSlotLimitConfig { config }` (deterministic `len()`-based mint,
+///   read-after-apply), and `SetStackSizeConfig { config }` (unrestricted) —
+///   three appended variants carrying the existing rkyv-derived
+///   `factory_core::logistics::{SlotLimitConfig, StackSizeConfig}` payloads
+///   (already on the wire inside `UniverseContext`), reshaping the
+///   `UniverseMutationScheduled` rkyv archive. Server-origin only; the shared
+///   `apply_universe_op` body re-validates + (for `SetSlotLimitConfig`) wakes
+///   affected segments on both peers. No save-state or spatial payload:
+///   `factory_core::world::SAVE_VERSION` (41) and
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged.
+pub const PROTOCOL_VERSION: u32 = 50;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

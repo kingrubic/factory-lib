@@ -1380,11 +1380,24 @@ impl NetworkedClient {
     /// Avoids handing out `&mut StackSizeConfig` which would hold a
     /// `&mut SimState` borrow and block `tick()` for the reference's
     /// lifetime.
+    ///
+    /// **Boot-fixture API.** This mutates only the *local* mirror. Calling it
+    /// mid-session desyncs this client from the authoritative server — the
+    /// value never rode the wire. Mid-session config changes are
+    /// server-driven via `UniverseOp::SetStackSizeConfig` (GH #143); the
+    /// wire apply updates this mirror in lockstep. Use this setter only at
+    /// boot, before connecting.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
         self.host.universe_mut().set_stack_size_config(config);
     }
 
     /// Registers a new slot limit config and returns its ID.
+    ///
+    /// **Boot-fixture API.** This mutates only the *local* mirror. Calling it
+    /// mid-session desyncs this client from the authoritative server.
+    /// Mid-session registry growth is server-driven via
+    /// `UniverseOp::AddSlotLimitConfig` (GH #143). Use this setter only at
+    /// boot, before connecting.
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.host.universe_mut().add_slot_limit_config(config)
     }
@@ -1395,6 +1408,13 @@ impl NetworkedClient {
     }
 
     /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
+    ///
+    /// **Boot-fixture API.** This mutates only the *local* mirror. Calling it
+    /// mid-session desyncs this client from the authoritative server — the
+    /// value never rode the wire. Mid-session config changes are
+    /// server-driven via `UniverseOp::SetSlotLimitConfig` (raise-only in v1;
+    /// GH #143); the wire apply updates this mirror in lockstep. Use this
+    /// setter only at boot, before connecting.
     pub fn set_slot_limit_config(
         &mut self,
         id: SlotLimitConfigId,

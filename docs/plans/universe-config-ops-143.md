@@ -1,7 +1,7 @@
 # Universe config-registry wire ops (#143) — implementation plan
 
-**Status: PLANNED (2026-07-06), Wave 1.** Pattern-following work on the landed
-§6.4 universe-mutation lifecycle (design-of-record:
+**Status: P1 LANDED (2026-07-06), P2 pending, Wave 1.** Pattern-following work
+on the landed §6.4 universe-mutation lifecycle (design-of-record:
 [`universe-mutation-audit.md`](../claude/universe-mutation-audit.md) +
 [`server-roadmap.md`](../claude/server-roadmap.md) §6.4) — no separate
 design-review round; the §4 locked decisions are challengeable at the landing
@@ -267,6 +267,57 @@ separate design.
 - `factory-host`: the three D6 forwarders + a listen-mode smoke test (config
   op through `schedule_server_universe_mutation` → applied → registry reads
   back).
+
+#### P1 — LANDED (implementation notes)
+
+Grounded + implemented against `6cadf21`. **PROTOCOL 49 → 50** (HEAD was 49;
+#222 had not landed, so #143 took 50). SAVE 41 / SPATIAL 40 untouched. Full
+pre-commit gate green + `cargo nextest --all-features` (wake_traj/state_traj
+byte-identical — no golden carries new-op traffic, as predicted §6).
+
+Decisions confirmed / made during implementation (all conformant with §4;
+worth the landing review's eyes):
+
+- **`tracing` added to `factory-protocol`'s deps** (it had none). The shared
+  `apply_universe_op` body needs `tracing::warn!` for the D5 apply-time no-op
+  taxonomy. Minor, expected — noted in the Cargo.toml.
+- **Zero-value defense is load-bearing, not merely belt-and-suspenders.**
+  The `SetSlotLimitConfig` apply arm orders the verdict **bounds → zero →
+  raise**. The zero check is *not* subsumed by the raise check in one case:
+  `AddSlotLimitConfig` validates nothing (D2), so a zero could enter the
+  registry; a later `Set` of `0` for that item would pass `is_raise_of`
+  (`0 >= 0`) — the explicit zero check catches it. `SetStackSizeConfig`'s only
+  gate is the zero check (unrestricted otherwise).
+- **`is_raise_of`** lives on `SlotLimitConfig` (natural owner); `has_zero_value`
+  added to **both** config types. Union-walk = `self.default < old.default`
+  short-circuit + a walk over `self.per_item ∪ old.per_item` keys comparing
+  effective `get()` values.
+- **D3 routers-excluded scope is sound (not a silent-stall gap).** Verified
+  the runtime's own wake model: `wake_storage_neighbors` wakes only **belts**,
+  and a belt that gains back-space during its step wakes its upstream
+  router/factory (`batch_exec.rs` `wake_on_back_space` →
+  `wake_graph_node_disjoint` → `router_arrays.wake`). Belts are the wake
+  *conduit*; waking all belts in an affected segment transitively re-engages
+  routers. So "factories + belts" mirrors how the sim already propagates a
+  storage-space event — no direct router wake needed.
+- **`ScheduleError::InvalidSlotLimitConfig { id }`** — one variant covering
+  both schedule-time reject reasons (out-of-bounds id ∨ non-raise), documented.
+  Schedule-time validation is scoped to `SetSlotLimitConfig` only (D2); `Add`
+  and `SetStackSize` schedule unconditionally.
+- **Seed fact confirming D4:** `Universe::new()` *and* `new_client()` both seed
+  one unlimited config at id 0 (`SlotLimitConfigRegistry::with_unlimited`), so
+  `AddSlotLimitConfig`'s `len()`-based mint is identical on both peers with no
+  wire mapping — the lockstep test asserts `server_cfg_id == client_cfg_id`.
+- **Tests landed**: `is_raise_of` union-walk edge cases + `has_zero_value`
+  (config.rs); `wake_slot_limit_config_consumers` (storage-cite, factory-cite,
+  no-cite) + the 3 mutators (orchestrator.rs); all-variant rkyv roundtrips +
+  `UniverseMutationScheduled`/`AppliedUniverseMutation` (mutation.rs); server
+  lockstep-raise / schedule-reject (shrink + OOB) / raced-shrink apply-no-op /
+  Add + SetStackSize full-cycle (server lib.rs); listen-mode config-op smoke
+  (listen_mode.rs). The full `universe_mutation_schedule_broadcast_apply_full_
+  cycle` mirror per-op was folded into the more valuable server+client
+  lockstep + full-cycle tests; handle-dedupe rides the generic queue unchanged
+  (no op-specific test added — nothing about the new ops touches dedupe).
 
 ### P2 — integration + docs
 

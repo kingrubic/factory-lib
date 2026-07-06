@@ -741,6 +741,65 @@ pub enum UniverseOp {
     /// with [`crate::UnsubscribeReason::WorldRemoved`] per affected
     /// client.
     RemoveWorld { world_id: factory_types::WorldId },
+    /// Replace the slot-limit config at `id` in the universe registry
+    /// (GH #143). The consumer is server-side game logic changing storage
+    /// slot limits mid-session (the classic progression case: research
+    /// raises limits); it also closes the silent-desync foot-gun the direct
+    /// [`factory_core::world::Universe::set_slot_limit_config`] boot API is
+    /// in networked mode.
+    ///
+    /// **Raise-only (v1 contract)**: applies only if `config` is a per-item
+    /// raise of the registry's *current* value at apply
+    /// ([`factory_core::logistics::SlotLimitConfig::is_raise_of`]). A shrink
+    /// below a storage's live occupancy would trip the `sanity-check`
+    /// occupancy assertions; shrink support is future work. A raced shrink
+    /// (an earlier `SetSlotLimitConfig` moved the value between schedule and
+    /// apply) or an out-of-bounds `id` **no-ops with a `tracing::warn!`
+    /// identically on both peers** — the universe-tier failure taxonomy has
+    /// no `Cancelled` escalation.
+    ///
+    /// **Wake**: the apply wakes every factory and belt in each segment
+    /// citing `id` (blanket per-affected-segment) so a raise unblocks a
+    /// stalled producer instead of leaving it silently asleep.
+    SetSlotLimitConfig {
+        id: factory_types::SlotLimitConfigId,
+        config: factory_core::logistics::SlotLimitConfig,
+    },
+    /// Append a new slot-limit config to the universe registry, minting a
+    /// fresh [`factory_types::SlotLimitConfigId`] (GH #143).
+    ///
+    /// **Deterministic mint, read-after-apply**: the minted id is
+    /// `registry.len()` at apply. Every peer applies the same ordered op
+    /// stream against registries seeded in lockstep from `UniverseContext`,
+    /// so the id is identical everywhere without a wire mapping —
+    /// [`AppliedUniverseMutation`] stays payload-free. The id is **readable
+    /// after `apply_at_tick`** (query the registry), *not* at schedule time:
+    /// a segment op citing the new id (e.g. `AddStorage`) must be submitted
+    /// **after** this add applies, or the server's projected-state
+    /// validation rejects it (the id does not exist yet).
+    ///
+    /// Pure append — validates nothing, always succeeds, never wakes
+    /// (nothing cites the new id yet).
+    AddSlotLimitConfig {
+        config: factory_core::logistics::SlotLimitConfig,
+    },
+    /// Replace the universe-wide output stack-size config (GH #143). Closes
+    /// the same networked-mode desync foot-gun as
+    /// [`factory_core::world::Universe::set_stack_size_config`].
+    ///
+    /// **Unrestricted**: no raise constraint (no sanity assertion ties state
+    /// to stack size — a shrink only changes future belt-emission batching,
+    /// and there is no "sleeping because stack size is small" state, so no
+    /// wake fires). The apply arm defensively no-ops with a `tracing::warn!`
+    /// on a config containing a zero value (the constructors'
+    /// `debug_assert!(size > 0)` invariant is not enforced in release).
+    ///
+    /// **Override caveat**: entities created with an
+    /// `output_stack_size_override` bake their size at creation and never
+    /// observe a global change.
+    SetStackSizeConfig {
+        config: factory_core::logistics::StackSizeConfig,
+    },
 }
 
 /// A universe-mutation scheduled for future application. Universally
@@ -912,6 +971,66 @@ pub fn apply_universe_op(
             // ordering + its own cache scrub behind `on_world_removed`.
             let world_removed = hook.on_world_removed(universe, world_id);
             UniverseOpOutcome { world_removed }
+        }
+        // Slot-limit config replace. Apply-time is the deterministic
+        // authority (#143 D2): re-validate against the registry AT APPLY
+        // — bounds, non-zero, raise-only — because a pending earlier
+        // `SetSlotLimitConfig` can move the value after the schedule-time
+        // check. On any violation, no-op with a warn identically on both
+        // peers (#143 D5 — the universe tier has no `Cancelled` escalation;
+        // the precedent `UpdateResearchBlocked` self-drops the same way).
+        //
+        // The `wake_slot_limit_config_consumers` sweep (#143 D3) runs on
+        // both peers via this shared body, so the wake set is identical at
+        // the same tick — the one side effect of the op.
+        UniverseOp::SetSlotLimitConfig { id, config } => {
+            // Compute the verdict while borrowing the registry, then drop the
+            // borrow before mutating.
+            let verdict: Result<(), &'static str> = match universe.slot_limit_config(id) {
+                None => Err("id out of registry bounds"),
+                Some(_) if config.has_zero_value() => Err("config contains a zero value"),
+                Some(old) if !config.is_raise_of(old) => {
+                    Err("not a per-item raise (v1 raise-only contract)")
+                }
+                Some(_) => Ok(()),
+            };
+            match verdict {
+                Ok(()) => {
+                    universe.set_slot_limit_config(id, config);
+                    universe.wake_slot_limit_config_consumers(id);
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        id = ?id,
+                        reason,
+                        "SetSlotLimitConfig rejected at apply; no-op"
+                    );
+                }
+            }
+            UniverseOpOutcome::default()
+        }
+        // Pure append (#143 D2/D4): mints `registry.len()` as the id,
+        // identical on every peer. No validation, no wake (nothing cites the
+        // new id yet). The minted id is intentionally not echoed on the wire
+        // — callers read it back from the registry after `apply_at_tick`.
+        UniverseOp::AddSlotLimitConfig { config } => {
+            let _id = universe.add_slot_limit_config(config);
+            UniverseOpOutcome::default()
+        }
+        // Stack-size config replace (#143 D2). Unrestricted (no raise
+        // constraint, no wake — stack size sizes pull batches, it never
+        // *blocks*). The zero-value defense is the last line before install:
+        // the constructors' `debug_assert!(size > 0)` is not enforced in
+        // release, and a zero stack size is not installable state.
+        UniverseOp::SetStackSizeConfig { config } => {
+            if config.has_zero_value() {
+                tracing::warn!(
+                    "SetStackSizeConfig rejected at apply: config contains a zero value; no-op"
+                );
+            } else {
+                universe.set_stack_size_config(config);
+            }
+            UniverseOpOutcome::default()
         }
     }
 }
@@ -1409,6 +1528,128 @@ mod tests {
         assert_eq!(rt.storages.len(), 1);
         assert!(rt.routers.is_empty());
         assert_eq!(rt.belts.len(), 2);
+    }
+
+    // =========================================================================
+    // Universe-tier op roundtrips (GH #143 — closing the discovered gap:
+    // previously only the segment tier had rkyv roundtrip coverage)
+    // =========================================================================
+
+    fn sample_slot_limit_config() -> factory_core::logistics::SlotLimitConfig {
+        let mut c = factory_core::logistics::SlotLimitConfig::new(64);
+        c.set_for_item(5, 100);
+        c.set_for_item(9, 200);
+        c
+    }
+
+    fn sample_stack_size_config() -> factory_core::logistics::StackSizeConfig {
+        let mut c = factory_core::logistics::StackSizeConfig::new(4);
+        c.set_for_item(7, 16);
+        c
+    }
+
+    #[test]
+    fn universe_op_set_research_cap_roundtrip() {
+        let op = UniverseOp::SetResearchCap {
+            rt: factory_types::ResearchTypeId(5),
+            cap: Some(777),
+        };
+        assert_eq!(roundtrip!(op, UniverseOp), op);
+        let op_none = UniverseOp::SetResearchCap {
+            rt: factory_types::ResearchTypeId(0),
+            cap: None,
+        };
+        assert_eq!(roundtrip!(op_none, UniverseOp), op_none);
+    }
+
+    #[test]
+    fn universe_op_update_research_blocked_roundtrip() {
+        let mut bitmap = factory_core::utils::PackedBitmap::new(256);
+        bitmap.set(3);
+        bitmap.set(200);
+        let op = UniverseOp::UpdateResearchBlocked { bitmap };
+        assert_eq!(roundtrip!(op, UniverseOp), op);
+    }
+
+    #[test]
+    fn universe_op_remove_world_roundtrip() {
+        let op = UniverseOp::RemoveWorld {
+            world_id: factory_types::WorldId(3),
+        };
+        assert_eq!(roundtrip!(op, UniverseOp), op);
+    }
+
+    #[test]
+    fn universe_op_set_slot_limit_config_roundtrip() {
+        let op = UniverseOp::SetSlotLimitConfig {
+            id: SlotLimitConfigId(2),
+            config: sample_slot_limit_config(),
+        };
+        let rt = roundtrip!(op, UniverseOp);
+        assert_eq!(rt, op);
+        // Spot-check the nested config's per-item Vec survived.
+        match rt {
+            UniverseOp::SetSlotLimitConfig { id, config } => {
+                assert_eq!(id, SlotLimitConfigId(2));
+                assert_eq!(config.get(5), 100);
+                assert_eq!(config.get(9), 200);
+                assert_eq!(config.get(1), 64); // default
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn universe_op_add_slot_limit_config_roundtrip() {
+        let op = UniverseOp::AddSlotLimitConfig {
+            config: sample_slot_limit_config(),
+        };
+        assert_eq!(roundtrip!(op, UniverseOp), op);
+    }
+
+    #[test]
+    fn universe_op_set_stack_size_config_roundtrip() {
+        let op = UniverseOp::SetStackSizeConfig {
+            config: sample_stack_size_config(),
+        };
+        let rt = roundtrip!(op, UniverseOp);
+        assert_eq!(rt, op);
+        match rt {
+            UniverseOp::SetStackSizeConfig { config } => {
+                assert_eq!(config.get(7), 16);
+                assert_eq!(config.get(1), 4);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn universe_mutation_scheduled_roundtrip() {
+        use crate::ScheduledMutationHandle;
+        let msg = UniverseMutationScheduled {
+            handle: ScheduledMutationHandle(42),
+            apply_at_tick: 101,
+            op: UniverseOp::SetSlotLimitConfig {
+                id: SlotLimitConfigId(0),
+                config: sample_slot_limit_config(),
+            },
+        };
+        let rt = roundtrip!(msg, UniverseMutationScheduled);
+        assert_eq!(rt.handle.0, 42);
+        assert_eq!(rt.apply_at_tick, 101);
+        assert_eq!(rt.op, msg.op);
+    }
+
+    #[test]
+    fn applied_universe_mutation_roundtrip() {
+        use crate::ScheduledMutationHandle;
+        let msg = AppliedUniverseMutation {
+            handle: ScheduledMutationHandle(7),
+            apply_at_tick: 55,
+        };
+        let rt = roundtrip!(msg, AppliedUniverseMutation);
+        assert_eq!(rt.handle.0, 7);
+        assert_eq!(rt.apply_at_tick, 55);
     }
 
     // =========================================================================

@@ -22,11 +22,11 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_spatial::{WorldCoords, WorldGeometry};
 use factory_types::{
-    BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, EntityKind, FactoryId,
+    BeltId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, EntityKind, FactoryId,
     FactoryRef, FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId,
     PowerBufferRef, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole,
     PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotBankRef, SlotLimitConfigId,
-    StorageRef, Ticks, WorldId,
+    StorageId, StorageRef, Ticks, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -2000,6 +2000,77 @@ impl Universe {
         }
     }
 
+    /// Wakes every factory and belt in each segment that references the
+    /// slot-limit config `id` (via a live storage or a live factory output
+    /// buffer citing it). The single side effect of a
+    /// `UniverseOp::SetSlotLimitConfig` apply (GH #143 D3).
+    ///
+    /// A raise that would unblock a **sleeping** producer — a factory
+    /// stalled on a full output slot, a belt stalled feeding a
+    /// slot-limit-full storage — otherwise leaves it asleep until an
+    /// unrelated material event: a silent stall, the exact class the
+    /// wake-correctness discipline exists for. The config mutators are
+    /// wake-free and no wake path keys off a config change, so the wake
+    /// rides the apply arm directly (unlike research, which derives its wake
+    /// from the `UpdateResearchBlocked` bitmap diff).
+    ///
+    /// **Blanket per-affected-segment wake**: computing the exact
+    /// blocked-pusher set (the factory → belt → storage targeting graph)
+    /// buys nothing for a rare one-shot op; a spuriously-woken entity
+    /// re-evaluates once and re-sleeps. Storages carry no wake schedule and
+    /// need no wake; routers are relays that re-engage when their belts wake.
+    ///
+    /// **Determinism**: segments iterate in `all_segment_arcs` order (world
+    /// then segment id — both ordered maps, never a `HashMap`) and entities
+    /// in SoA index order, so server and every client wake the identical set
+    /// at the same tick. `wake` is min-wins per entity, so wake order within
+    /// the sweep does not affect the resulting schedule either way.
+    pub fn wake_slot_limit_config_consumers(&mut self, id: SlotLimitConfigId) {
+        let _span = info_span!("wake_slot_limit_config_consumers").entered();
+        let next_tick = self.current_tick + 1;
+        for segment_arc in self.all_segment_arcs() {
+            let mut segment_guard = segment_arc.lock().expect("segment lock poisoned");
+            // Explicit reborrow off the MutexGuard so the disjoint field
+            // borrows below see a &mut Segment, not a &mut MutexGuard.
+            let segment: &mut Segment = &mut segment_guard;
+
+            // Affected iff a live storage or a live factory output buffer
+            // cites `id`. `get(sid)` / `alive_factories` skip tombstones.
+            let storage_cites = (0..segment.storages.len()).any(|idx| {
+                segment
+                    .storages
+                    .get(StorageId::new(idx as u16))
+                    .is_some_and(|s| s.slot_limit_config_id() == id)
+            });
+            let factory_cites = segment
+                .factory_arrays
+                .alive_factories()
+                .any(|fid| segment.factory_arrays.slot_limit_config_id(fid) == id);
+            if !(storage_cites || factory_cites) {
+                continue;
+            }
+
+            // Blanket wake: every live factory and every live belt in the
+            // affected segment. Disjoint field borrows (factories /
+            // belt-sleep / cache are distinct fields) share the cache_tracking
+            // borrow across both loops.
+            let belt_count = segment.belts.len();
+            let fids: Vec<FactoryId> = segment.factory_arrays.alive_factories().collect();
+            let factory_arrays = &mut segment.factory_arrays;
+            let belt_sleep_arrays = &mut segment.belt_sleep_arrays;
+            let cache_tracking = &mut segment.cache_tracking;
+            for fid in fids {
+                factory_arrays.wake(fid, next_tick, Some(cache_tracking));
+            }
+            for belt_idx in 0..belt_count {
+                let belt_id = BeltId::new(belt_idx as u16);
+                if belt_sleep_arrays.is_valid(belt_id) {
+                    belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
+                }
+            }
+        }
+    }
+
     /// Returns a reference to the stack size configuration.
     pub fn stack_size_config(&self) -> &StackSizeConfig {
         &self.stack_size_config
@@ -2009,6 +2080,14 @@ impl Universe {
     ///
     /// Avoids handing out `&mut StackSizeConfig` which would hold a `&mut Universe`
     /// borrow and block `run()` for the reference's lifetime.
+    ///
+    /// **Boot-fixture API.** Safe before any client connects (the value
+    /// rides `UniverseContext` at welcome). A **mid-session** change in
+    /// networked mode silently desyncs every connected client — their copy
+    /// never changes and per-world `state_hash` diverges on the next
+    /// evaluation that reads the config. Mid-session config changes MUST ride
+    /// `UniverseOp::SetStackSizeConfig` (defined in `factory-protocol`) or
+    /// clients silently desync (GH #143).
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
         self.stack_size_config = config;
     }
@@ -2028,6 +2107,13 @@ impl Universe {
     }
 
     /// Registers a new slot limit config and returns its ID.
+    ///
+    /// **Boot-fixture API.** Safe before any client connects (the registry
+    /// rides `UniverseContext` at welcome). A **mid-session** add in
+    /// networked mode silently desyncs every connected client — their
+    /// registry never grows the new id. Mid-session registry growth MUST
+    /// ride `UniverseOp::AddSlotLimitConfig` (defined in `factory-protocol`)
+    /// or clients silently desync (GH #143).
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.slot_limit_registry.add(config)
     }
@@ -2038,6 +2124,14 @@ impl Universe {
     }
 
     /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
+    ///
+    /// **Boot-fixture API.** Safe before any client connects (the registry
+    /// rides `UniverseContext` at welcome). A **mid-session** replace in
+    /// networked mode silently desyncs every connected client — their copy
+    /// of the config never changes and per-world `state_hash` diverges on
+    /// the next evaluation that reads it. Mid-session config changes MUST
+    /// ride `UniverseOp::SetSlotLimitConfig` (defined in `factory-protocol`;
+    /// raise-only in v1) or clients silently desync (GH #143).
     pub fn set_slot_limit_config(
         &mut self,
         id: SlotLimitConfigId,
@@ -5189,5 +5283,174 @@ mod segment_id_cap_tests {
         let none_id = SegmentId::new(u16::MAX, 0);
         let err = universe.insert_segment(world, none_id, seg).unwrap_err();
         assert!(matches!(err, AddSegmentError::IdSpaceExhausted));
+    }
+}
+
+#[cfg(test)]
+mod slot_limit_config_ops_tests {
+    //! GH #143 — the universe config-registry wire-op mechanism (core half):
+    //! the `wake_slot_limit_config_consumers` blanket wake (D3) and the three
+    //! direct config mutators (previously zero-coverage at the `Universe`
+    //! layer).
+    use super::*;
+    use crate::logistics::Belt;
+    use crate::logistics::storage::Storage;
+    use crate::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, TICK_NEVER};
+
+    fn universe_with_world() -> (Universe, WorldId) {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
+        (universe, world)
+    }
+
+    fn add_segment(universe: &mut Universe, world: WorldId) -> SegmentId {
+        universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(universe, world),
+            )
+            .unwrap()
+    }
+
+    fn tiny_belt() -> Belt {
+        Belt::new(
+            (5 * ITEM_SIZE as u32) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+        )
+    }
+
+    /// Adds a belt and forces it asleep (`wake_at_tick = TICK_NEVER`),
+    /// undoing the fresh wake `add_belt` seeds. Returns its id.
+    fn add_sleeping_belt(universe: &Universe, seg_id: SegmentId) -> BeltId {
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let bid = seg.add_belt(tiny_belt());
+        seg.belt_sleep_arrays.clear_scheduled_wake(bid);
+        assert_eq!(
+            seg.belt_sleep_arrays.get_wake_at_tick(bid),
+            TICK_NEVER,
+            "belt should start asleep"
+        );
+        bid
+    }
+
+    fn belt_wake_at(universe: &Universe, seg_id: SegmentId, bid: BeltId) -> Ticks {
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        seg.belt_sleep_arrays.get_wake_at_tick(bid)
+    }
+
+    // -------------------------------------------------------------------------
+    // wake_slot_limit_config_consumers (D3)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn wake_affects_only_segments_citing_the_config_via_storage() {
+        let (mut universe, world) = universe_with_world();
+        let seg_a = add_segment(&mut universe, world);
+        let seg_b = add_segment(&mut universe, world);
+
+        // seg_a's storage cites config 7; seg_b's cites config 9.
+        {
+            let a = universe.segment(seg_a).unwrap();
+            a.lock()
+                .unwrap()
+                .storages
+                .add(Storage::new(4, SlotLimitConfigId(7)));
+            let b = universe.segment(seg_b).unwrap();
+            b.lock()
+                .unwrap()
+                .storages
+                .add(Storage::new(4, SlotLimitConfigId(9)));
+        }
+        let belt_a = add_sleeping_belt(&universe, seg_a);
+        let belt_b = add_sleeping_belt(&universe, seg_b);
+
+        universe.wake_slot_limit_config_consumers(SlotLimitConfigId(7));
+
+        // current_tick is 0 for a fresh universe → the wake targets tick 1.
+        assert_eq!(
+            belt_wake_at(&universe, seg_a, belt_a),
+            universe.current_tick() + 1,
+            "belt in the citing segment must wake"
+        );
+        assert_eq!(
+            belt_wake_at(&universe, seg_b, belt_b),
+            TICK_NEVER,
+            "belt in the non-citing segment must stay asleep"
+        );
+    }
+
+    #[test]
+    fn wake_detects_factory_buffer_citing_the_config() {
+        let (mut universe, world) = universe_with_world();
+        let seg = add_segment(&mut universe, world);
+
+        // A factory (no storage) citing config 3 makes the segment affected.
+        {
+            let s = universe.segment(seg).unwrap();
+            let mut guard = s.lock().unwrap();
+            FactoryBuilder::source(1, 1, 5).add_to(&mut guard.factory_arrays, SlotLimitConfigId(3));
+        }
+        let belt = add_sleeping_belt(&universe, seg);
+
+        universe.wake_slot_limit_config_consumers(SlotLimitConfigId(3));
+        assert_eq!(
+            belt_wake_at(&universe, seg, belt),
+            universe.current_tick() + 1,
+            "a factory-buffer citation must mark the segment affected"
+        );
+    }
+
+    #[test]
+    fn wake_is_noop_when_nothing_cites_the_config() {
+        let (mut universe, world) = universe_with_world();
+        let seg = add_segment(&mut universe, world);
+        {
+            let s = universe.segment(seg).unwrap();
+            s.lock()
+                .unwrap()
+                .storages
+                .add(Storage::new(4, SlotLimitConfigId(1)));
+        }
+        let belt = add_sleeping_belt(&universe, seg);
+
+        // No entity cites config 42 → no wake anywhere.
+        universe.wake_slot_limit_config_consumers(SlotLimitConfigId(42));
+        assert_eq!(belt_wake_at(&universe, seg, belt), TICK_NEVER);
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct config mutators (zero-coverage closure)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn add_slot_limit_config_mints_sequential_ids_readable_back() {
+        // `Universe::new()` may seed a default config, so mint two and assert
+        // they are consecutive + read back — not that they start at 0.
+        let mut universe = Universe::new();
+        let id0 = universe.add_slot_limit_config(SlotLimitConfig::new(10));
+        let id1 = universe.add_slot_limit_config(SlotLimitConfig::new(20));
+        assert_eq!(id1.0, id0.0 + 1, "ids mint consecutively (len()-based)");
+        assert_eq!(universe.slot_limit_config(id0).unwrap().default_limit(), 10);
+        assert_eq!(universe.slot_limit_config(id1).unwrap().default_limit(), 20);
+    }
+
+    #[test]
+    fn set_slot_limit_config_replaces_and_reports_validity() {
+        let mut universe = Universe::new();
+        let id = universe.add_slot_limit_config(SlotLimitConfig::new(10));
+        assert!(universe.set_slot_limit_config(id, SlotLimitConfig::new(64)));
+        assert_eq!(universe.slot_limit_config(id).unwrap().default_limit(), 64);
+        // An unregistered id is a no-op returning false.
+        assert!(!universe.set_slot_limit_config(SlotLimitConfigId(999), SlotLimitConfig::new(5)));
+    }
+
+    #[test]
+    fn set_stack_size_config_replaces_readable_back() {
+        let mut universe = Universe::new();
+        universe.set_stack_size_config(StackSizeConfig::new(8));
+        assert_eq!(universe.stack_size_config().default_size(), 8);
     }
 }
