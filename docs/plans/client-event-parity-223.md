@@ -1,10 +1,15 @@
 # Client-event parity + multiplayer hygiene (#223 + #147 residual + late-arrival diagnostic) — implementation plan
 
-**Status: PLANNED (2026-07-06), Wave 1.** Small-surface hygiene bundle; no
-design-review round (each item follows a landed precedent; §8 locked defaults
-are challengeable at the landing review). Two Opus sessions (S1 parity, S2
-hygiene). **No version bumps anywhere** — `LocalClientEvent` is in-process
-API, not wire; the other two items are client-local.
+**Status: S1 LANDED (2026-07-06); S2 PLANNED, Wave 1.** Small-surface hygiene
+bundle; no design-review round (each item follows a landed precedent; §8 locked
+defaults are challengeable at the landing review). Two Opus sessions (S1
+parity — **done**, S2 hygiene — pending). **No version bumps anywhere** —
+`LocalClientEvent` is in-process API, not wire; the other two items are
+client-local. S1 shipped exactly to the D1/D5 design (three `LocalClientEvent`
+arms + the `SendAddonTick` frame drain + docstring/table docs); parity goldens
+byte-identical (`--all-features` wake-trace oracle green). **No design
+divergences** — see the S1 executor notes in §5 for the two test-mechanics
+decisions (T3 timing, T1 trigger) and the D2 verification result.
 
 Issues: [#223](https://github.com/richkcho/factory-lib/issues/223) (the whole
 of S1), [#147](https://github.com/richkcho/factory-lib/issues/147) (its one
@@ -223,6 +228,51 @@ apply-late behavior and the checksum/resync self-heal are unchanged.
     field-correct (not just "no panic"); where a networked-mode sibling test
     already covers the same scenario, name it in a comment (parity contract).
 - Docs: `client-integration.md` event-table rows.
+
+#### S1 executor notes (landed 2026-07-06)
+
+Shipped exactly to D1/D5. The drain (`crates/factory-host/src/lib.rs`
+`SendAddonTick` arm) walks `spatial.construction_events`
+(`GhostBuildFailed` → `LocalClientEvent::GhostBuildFailed`; `DispatchAborted` →
+`ConstructionDispatchAborted`; other kinds boundary-invisible) then
+`spatial.cargo_dropped` → `CargoDropped`, in frame order, with **no** discard
+discipline (the encoder drained the stagings once for all clients). Three
+tests in `crates/factory-host/tests/listen_mode.rs`, all green under
+`--features sanity-check` and `--all-features`:
+
+- **D2 VERIFIED (T3).** A material-step pickup bounce **does** reach the local
+  `SpatialTick` frame's `construction_events` as a first-class
+  `DispatchAborted` in listen-host mode — no new staging path was needed, the
+  design premise held. The networked recompute site (`factory-client`
+  `apply_dispatch_material_effects` `Aborted` arm) is correctly unreachable in
+  listen-host (the authoritative bridge emits the first-class event).
+- **T3 timing technique (test-mechanics only, not a design change).** The
+  abort's reserve→pickup window is a fixed **one tick** (`dispatch →
+  dispatch+1`, `MIN_CONSTRUCTION_TRAVEL_TICKS`), and the `min_apply_latency`
+  floor (≥ the one-tick lead) means it can't be hit *reactively* through the
+  `ListenHost::tick` loop. The re-type (`SegmentOp::SetSlotItemType` via
+  `schedule_server_mutation`) is instead **pre-scheduled** off the empirically
+  pinned dispatch timing: ghost placed at `current == 3` ⇒ dispatch+reserve at
+  core tick 3, pickup at core tick 4, so the re-type is scheduled at
+  `current == 2` with `delay == 3` (`apply_at_tick == 5`). Deterministic (not
+  flaky); a mid-run `reserved == 4` assertion fails loudly if the scheduler's
+  dispatch timing ever shifts, rather than silently vacuously passing.
+- **T1 trigger choice.** `CargoDropped` is driven via the **construction
+  material** path (material-station `RemoveSlotBank` + a `CancelGhost` ghost
+  mutation, the `depot_materials`
+  `cancel_with_material_station_removed_notifies_cargo_dropped` scenario),
+  reusing T3's material-station fixture — **not** the logistics drone-network
+  path, whose supplier/demander segment builders are test-only in the
+  `factory-drone` crate (`tests/common/mod.rs`) and unavailable cross-crate.
+  The removal is scheduled one tick before the cancel so the cancel's
+  aboard-gate reads the owner as gone. Both applies land inside the wide
+  kit-aboard window (10-tick travel).
+- **Setup-API note.** `ListenHost::commit_segment_batch` is the paired
+  (`SpatialSim` + `Universe`) commit (via `ClientWorldMut`), so the material
+  station adds through it; the slot-bank family (`AddSlotBank` /
+  `RemoveSlotBank` / `SetSlotItemType`) all exist as core wire `SegmentOp`s,
+  so removal/re-type ride `schedule_server_mutation` — the same in-contract
+  path the `SegmentDecompiled` test uses.
 
 ### S2 — hygiene pair
 

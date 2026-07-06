@@ -178,15 +178,61 @@ pub enum LocalClientEvent {
     /// the listen-host mirror of networked
     /// `ClientOutput::SegmentDecompiled`. Drained from the shared universe's
     /// per-segment decompile logs after the authoritative tick; **no wire**
-    /// (the local core computed it). Deliberately surfaced on the listen host
-    /// even though the ambient observational family (cargo drops etc.) is
-    /// networked-only (that broader gap is #223): a decompile is the delayed
-    /// lifecycle completion of a *user-initiated* compile op, so the
-    /// one-shot feedback loop (compile → learn it reverted → re-compile) must
-    /// reach the single-player embedder too.
+    /// (the local core computed it). Note the *mechanism* difference from the
+    /// ambient observational family below (`GhostBuildFailed` /
+    /// `ConstructionDispatchAborted` / `CargoDropped`): those ride the
+    /// per-client `SpatialTick` frame the authoritative encoder already built,
+    /// while a decompile is a universe-resident side channel this arm drains
+    /// once. All are surfaced at the listen-host boundary — the #223 parity
+    /// contract: the local client observes the same observational events a
+    /// networked client does, so single-player UI feedback (a decompile's
+    /// compile→revert→re-compile loop; a cargo drop; a build failure) is not
+    /// lost to the deployment mode.
     SegmentDecompiled {
         segment: SegmentId,
         reason: factory_core::world::DecompileReason,
+    },
+    /// A construction ghost's born-config build **failed** —
+    /// **observational** (#223 parity with networked
+    /// `ClientOutput::GhostBuildFailed`). The ghost is torn down by the
+    /// unconditional handle-match teardown (for an `AddFailed`); this notifies
+    /// the embedder so it can surface / re-place. Never a hashed effect.
+    /// Drained from the local `SpatialTick` frame's `construction_events`
+    /// (already delivered to the local client, previously dropped).
+    GhostBuildFailed {
+        ghost_id: factory_drone::GhostId,
+        reason: factory_drone::GhostBuildFailureReason,
+    },
+    /// A construction drone's dispatch **aborted at the material pickup** —
+    /// **observational** (#223 parity with networked
+    /// `ClientOutput::ConstructionDispatchAborted`, GH #192 P1b). The ghost is
+    /// untouched: it fell back to `Intent` and rejoins the build queue for a
+    /// later re-dispatch; the drone turns around and any debited lines fly home
+    /// as deposit-backs. The state changes are replicated on every peer — this
+    /// only notifies the embedder. Never a hashed effect. Drained from the
+    /// local `SpatialTick` frame's `construction_events`.
+    ConstructionDispatchAborted {
+        ghost_id: factory_drone::GhostId,
+        world: WorldId,
+    },
+    /// In-flight drone cargo left the simulation deterministically —
+    /// **observational** (#223 parity with networked
+    /// `ClientOutput::CargoDropped`). A PULL delivery bounced (the demander/home
+    /// slot was retyped mid-flight), a PUSH carry-home redirect re-bounced, or a
+    /// station was removed with cargo aboard; the addon drops the cargo rather
+    /// than scheduling a new return flight. The drop itself is on the
+    /// deterministic path (omission of re-issue on every peer); this only
+    /// notifies the embedder, which decides drop-vs-disappear. Never a hashed
+    /// effect. Drained from the local `SpatialTick` frame's `cargo_dropped`.
+    CargoDropped {
+        correlation: factory_types::RequestId,
+        /// The station the drop is attributed to: the flight's owner/home for a
+        /// PULL bounce or a PUSH re-bounce; the demander where the original
+        /// deposit bounced when a PUSH carry-home redirect could not complete;
+        /// the removed owner/home for a station-removal drop.
+        station: factory_types::SlotBankRef,
+        item: factory_types::ItemType,
+        qty: u16,
     },
     /// The server accepted a previously-submitted
     /// [`LocalClientRequest::Mutation`] and scheduled it for
@@ -1532,6 +1578,19 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // contract as `SegmentMutationApplied`). The generic
             // `SendAddonTick` frame is decoded back to the typed
             // `SpatialTick` here.
+            //
+            // The same frame also carries the **ambient observational**
+            // family (#223 parity): `construction_events`
+            // (`GhostBuildFailed` / `DispatchAborted`) and `cargo_dropped`.
+            // The authoritative tick staged and `encode_per_client_tick_frames`
+            // drained these exactly once for every registered client
+            // (including the local one), so this is a pure surface — no new
+            // staging, no discard discipline (contrast the universe-resident
+            // decompile side channel, drained separately). Walk in frame order
+            // (deterministically built by the encoder). Non-observational
+            // `ConstructionEvent` kinds (`GhostPlaced` / `GhostDispatched` /
+            // `GhostCommitting`) drive networked mirror state the shared
+            // universe already holds — boundary-invisible here.
             ServerOutput::SendAddonTick {
                 client,
                 tag,
@@ -1544,6 +1603,41 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                         events.push(LocalClientEvent::SpatialMutationApplied(Box::new(
                             applied.clone(),
                         )));
+                    }
+                    for event in spatial.construction_events.iter() {
+                        match event {
+                            factory_drone::ConstructionEvent::GhostBuildFailed {
+                                ghost_id,
+                                reason,
+                                ..
+                            } => {
+                                events.push(LocalClientEvent::GhostBuildFailed {
+                                    ghost_id: *ghost_id,
+                                    reason: *reason,
+                                });
+                            }
+                            factory_drone::ConstructionEvent::DispatchAborted {
+                                ghost_id,
+                                world,
+                                ..
+                            } => {
+                                events.push(LocalClientEvent::ConstructionDispatchAborted {
+                                    ghost_id: *ghost_id,
+                                    world: *world,
+                                });
+                            }
+                            factory_drone::ConstructionEvent::GhostPlaced { .. }
+                            | factory_drone::ConstructionEvent::GhostDispatched { .. }
+                            | factory_drone::ConstructionEvent::GhostCommitting { .. } => {}
+                        }
+                    }
+                    for drop in spatial.cargo_dropped.iter() {
+                        events.push(LocalClientEvent::CargoDropped {
+                            correlation: drop.correlation,
+                            station: drop.station,
+                            item: drop.item,
+                            qty: drop.qty,
+                        });
                     }
                 }
             }

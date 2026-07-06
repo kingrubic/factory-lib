@@ -16,8 +16,8 @@ use factory_client::factory_core::utils::TombstonedArrays;
 use factory_client::factory_core::world::{FactorySpec, mutation::SlotBankSpec, segment::Segment};
 use factory_client::factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_client::factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerRole, SlotBankId, SlotLimitConfigId, TransportMode,
-    WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerBufferGeneration, PowerBufferId, PowerRole,
+    SegmentId, SlotBankId, SlotId, SlotLimitConfigId, TransportMode, WorldId,
 };
 use factory_drone::DroneCountChange;
 use factory_drone::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
@@ -422,7 +422,6 @@ fn listen_mode_local_client_stays_live_across_long_run() {
 fn listen_mode_compiled_segment_decompile_surfaces_event() {
     use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
     use factory_client::factory_core::world::DecompileReason;
-    use factory_types::SegmentId;
 
     const PRODUCT: ItemType = 3;
     const CYCLE: u16 = 5;
@@ -503,7 +502,6 @@ fn listen_mode_compiled_segment_decompile_surfaces_event() {
 fn listen_mode_compile_and_decompile_via_wire_op() {
     use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
     use factory_client::factory_core::world::DecompileReason;
-    use factory_types::SegmentId;
 
     const PRODUCT: ItemType = 3;
     // A long cycle keeps the executed source comfortably mid-cycle across the
@@ -1470,4 +1468,472 @@ fn listen_mode_restore_spatial_snapshot_rejects_subfloor_delay() {
     let donor = factory_drone::SpatialSim::with_pipeline_delay(5);
     let snap = donor.spatial_snapshot(listen.universe());
     listen.restore_spatial_snapshot(snap);
+}
+
+// =========================================================================
+// #223 S1 — ambient observational-event parity (listen-host mirror of the
+// networked `ClientOutput` family: GhostBuildFailed / DispatchAborted /
+// CargoDropped). Each event rides the local client's per-tick `SpatialTick`
+// frame (built authoritatively by `encode_per_client_tick_frames` for the
+// LISTEN_HOST_LOCAL_CLIENT) and is drained in the translator's
+// `SendAddonTick` arm. The networked siblings are covered by the
+// `client_server_integration` construction / drone-cargo suites; these
+// assert the single-player embedder observes the same signals.
+// =========================================================================
+
+/// Zero-energy, 10-tick fixed-travel transport cost (the construction tests'
+/// convention): the power gate passes with `PowerBufferId::NONE` (no core
+/// buffer entity) and every trip leg is a flat 10 ticks.
+fn zero_cost_transport() -> factory_drone::TransportCostConfig {
+    factory_drone::TransportCostConfig {
+        local_static_energy: 0,
+        local_energy_per_distance: 0,
+        local_static_ticks: 10,
+        local_distance_per_tick: 0,
+        global_static_energy: 0,
+        global_energy_per_distance: 0,
+        global_static_ticks: 10,
+        global_distance_per_tick: 0,
+        max_drone_capacity: 0,
+    }
+}
+
+/// Places a zero-cost construction depot in `world` (anchored to `segment`)
+/// with `drones` construction drones and the [`zero_cost_transport`] config,
+/// so a placed ghost dispatches. `material_station` links the depot to a
+/// material station (or `NO_MATERIAL_STATION` for a bill-less depot).
+fn place_depot(
+    listen: &mut ListenHost,
+    world: WorldId,
+    segment: SegmentId,
+    drones: u16,
+    material_station: factory_client::factory_types::SlotBankRef,
+    material_station_generation: u16,
+) {
+    listen
+        .spatial_mut()
+        .set_construction_transport_cost(world, zero_cost_transport());
+    assert!(
+        listen.spatial_mut().place_construction_depot(
+            world,
+            factory_drone::ConstructionDepot {
+                segment,
+                coords: GlobalPosition::at_origin(0, 0),
+                pool: factory_drone::ConstructionDronePool {
+                    total: drones,
+                    in_flight: 0,
+                },
+                material_station,
+                material_station_generation,
+                power_buffer: PowerBufferId::NONE,
+                power_buffer_generation: PowerBufferGeneration::ZERO,
+            },
+        ),
+        "world already had a construction depot"
+    );
+}
+
+/// #223 S1-T2 — the listen-host parity arm for `GhostBuildFailed`. A ghost
+/// whose born-config `Add` fails per-op (a Belt to a non-existent router)
+/// surfaces `LocalClientEvent::GhostBuildFailed { AddFailed }` — the
+/// single-player mirror of the networked `ClientOutput::GhostBuildFailed`
+/// (the `construction_ghost_failed_add_tears_down_symmetrically_two_clients`
+/// server test covers the same scenario over the wire). Drained from the
+/// local `SpatialTick` frame's `construction_events`.
+#[test]
+fn listen_mode_ghost_build_failed_surfaces_event() {
+    use factory_client::factory_core::logistics::RouterPortSlot;
+    use factory_client::factory_core::logistics::router::RouterPortKind;
+    use factory_client::factory_core::world::ConstructionSpec;
+    use factory_client::factory_core::world::RouterIdRef;
+    use factory_client::factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, PendingEdgeSpec,
+    };
+    use factory_client::factory_types::{RouterGeneration, RouterId};
+
+    let world = WorldId(0);
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let segment_id = listen.add_segment(world, empty_segment()).unwrap();
+    place_depot(
+        &mut listen,
+        world,
+        segment_id,
+        1,
+        factory_drone::ConstructionDepot::NO_MATERIAL_STATION,
+        0,
+    );
+
+    // Let the depot settle for a few ticks before placing the ghost.
+    for _ in 0..5 {
+        listen.tick(vec![]);
+    }
+
+    // Born-config Belt to a non-existent router → the Add applies with a
+    // per-op failure (no entity created), exercising the failure teardown.
+    let spec = ConstructionSpec::Belt(PendingEdgeSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Connected(ConnectionTarget::Router {
+            router: RouterIdRef::External {
+                id: RouterId::new(99),
+                generation: RouterGeneration::from_raw(0),
+            },
+            slot: RouterPortSlot::append(RouterPortKind::Priority),
+        }),
+        belt_length: 128,
+        belt_speed: 1,
+    });
+    listen.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        spec.into(),
+        GlobalPosition::at_origin(9, 9),
+    );
+
+    // Drive past dispatch → flight → arrival → the failed born-config Add.
+    let mut events = Vec::new();
+    for _ in 0..40 {
+        events.extend(listen.tick(vec![]));
+    }
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::GhostBuildFailed {
+                reason: factory_drone::GhostBuildFailureReason::AddFailed,
+                ..
+            }
+        )),
+        "the failed born-config Add must surface a listen-host GhostBuildFailed \
+         event, got {events:?}"
+    );
+}
+
+// ---- material-station construction helpers (T1/T3) ----
+
+/// Reads the reserved-outgoing count on `station` slot `slot` (the material
+/// reservation the dispatch step stamps at the pickup leg).
+fn slot_reserved(
+    listen: &ListenHost,
+    station: factory_client::factory_types::SlotBankRef,
+    slot: u32,
+) -> u16 {
+    listen
+        .universe()
+        .segment_arc(station.segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .slot_banks()
+        .slot_bank(station.local)
+        .and_then(|s| s.reserved_outgoing(slot as usize))
+        .unwrap_or(0)
+}
+
+fn slot_items(
+    listen: &ListenHost,
+    station: factory_client::factory_types::SlotBankRef,
+    slot: u32,
+) -> u16 {
+    listen
+        .universe()
+        .segment_arc(station.segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .slot_banks()
+        .slot_bank(station.local)
+        .map(|s| s.item_count_unchecked(slot as usize))
+        .unwrap_or(0)
+}
+
+fn station_generation(
+    listen: &ListenHost,
+    station: factory_client::factory_types::SlotBankRef,
+) -> u16 {
+    listen
+        .universe()
+        .segment_arc(station.segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .slot_banks()
+        .generation(station.local.idx())
+        .unwrap()
+        .raw()
+}
+
+/// Adds a single-slot material station (demand `item`, `capacity`, seeded with
+/// `stock` items; restock demand suppressed via `min_batch_size = capacity`)
+/// on `segment`, linked to drone `network`. Returns its ref.
+fn setup_material_station(
+    listen: &mut ListenHost,
+    segment: SegmentId,
+    network: DroneNetworkId,
+    item: ItemType,
+    capacity: u16,
+    stock: u16,
+    cfg: SlotLimitConfigId,
+) -> factory_client::factory_types::SlotBankRef {
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+    use factory_client::factory_spatial::TransportSeed;
+
+    let station_config = SlotBankConfig::new(
+        vec![SlotConfig::demand(item, capacity).with_min_batch_size(capacity)],
+        cfg,
+    );
+    let mut batch = SegmentMutationBatch::new();
+    let pending = batch.add_slot_bank(SlotBankSpec {
+        config: station_config,
+        seed: TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: network,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        },
+    });
+    if stock > 0 {
+        batch.slot_add_items(pending, SlotId(0), stock);
+    }
+    listen
+        .commit_segment_batch(segment, batch)
+        .expect("segment present")
+        .expect("material station add commits");
+    factory_client::factory_types::SlotBankRef::new(segment, SlotBankId::new(0))
+}
+
+/// #223 S1-T3 — the listen-host parity arm for `ConstructionDispatchAborted`,
+/// AND the D2 verification that a material-step abort reaches the local
+/// `SpatialTick` frame's `construction_events` (rather than the networked
+/// recompute site, which is unreachable in listen-host: the authoritative
+/// bridge produces a first-class `DispatchAborted`).
+///
+/// The abort needs a slot re-typed inside the **one-tick reserve→pickup
+/// window** (a construction pickup `PortWithdraw` bounces the wave head). That
+/// window (`dispatch → dispatch+1`, fixed by `MIN_CONSTRUCTION_TRAVEL_TICKS`)
+/// cannot be hit *reactively* through the listen-host loop — the
+/// `min_apply_latency` floor exceeds the one-tick lead — so the re-type is
+/// **pre-scheduled** to land exactly at the pickup tick, off the empirically
+/// pinned dispatch timing:
+///
+/// - ghost placed at `current == 3` ⇒ dispatch + reserve during the call
+///   `3→4` (core tick 3), pickup withdraw during the call `4→5` (core tick 4);
+///   so the re-type must apply at `apply_at_tick == 5`
+/// - `schedule_server_mutation(delay = 3)` at `current == 2` ⇒
+///   `apply_at_tick == 5`; the scheduled apply's pre-wave slot beats the
+///   wave-head pickup, so the withdraw bounces
+///
+/// The networked sibling is the `depot_materials` `pickup_bounce_aborts_
+/// dispatch_and_ghost_falls_back_to_intent` unit (same abort, `spatial.tick`
+/// direct). If dispatch timing shifts, the mid-run `reserved == 4` assertion
+/// fails loudly rather than silently skipping the abort.
+#[test]
+fn listen_mode_construction_dispatch_aborted_surfaces_event() {
+    use factory_client::factory_core::world::{ConstructionSpec, SlotBankIdRef};
+    use factory_client::factory_types::SlotBankGeneration;
+    use factory_drone::GhostSpec;
+
+    const IRON: ItemType = 101;
+    const BOGUS: ItemType = 999;
+    let world = WorldId(0);
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment_id = listen.add_segment(world, empty_segment()).unwrap();
+    let network = listen.spatial_mut().add_drone_network();
+    let station = setup_material_station(&mut listen, segment_id, network, IRON, 200, 10, cfg);
+    let generation = station_generation(&listen, station);
+    place_depot(&mut listen, world, segment_id, 1, station, generation);
+
+    // Settle to current == 2, then pre-schedule the IRON→BOGUS re-type to
+    // apply at tick 5 (the pickup tick for a ghost dispatched at core tick 3).
+    for _ in 0..2 {
+        listen.tick(vec![]);
+    }
+    assert_eq!(listen.current_tick(), 2);
+    listen
+        .schedule_server_mutation(
+            world,
+            segment_id,
+            vec![SegmentOp::SetSlotItemType {
+                bank: SlotBankIdRef::existing(
+                    station.local,
+                    SlotBankGeneration::from_raw(generation),
+                ),
+                slot: SlotId(0),
+                item_type: Some(BOGUS),
+            }],
+            3,
+        )
+        .expect("re-type schedules");
+
+    // current == 3: place the ghost (buffered → dispatched at core tick 3).
+    listen.tick(vec![]);
+    assert_eq!(listen.current_tick(), 3);
+    listen.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        GhostSpec::with_materials(ConstructionSpec::FluidNode, vec![(IRON, 4)]),
+        GlobalPosition::at_origin(3, 4),
+    );
+
+    // Call 3→4: dispatch + reserve the pickup leg.
+    let mut events = listen.tick(vec![]);
+    assert_eq!(listen.current_tick(), 4);
+    assert_eq!(
+        slot_reserved(&listen, station, 0),
+        4,
+        "dispatch must have reserved the 4-IRON pickup leg at core tick 3"
+    );
+
+    // Call 4→5: the re-type applies (apply_at_tick 5), then the pickup
+    // withdraw bounces at the wave head → first-class DispatchAborted → the
+    // frame's construction_events → the drained listen-host event. A couple
+    // more ticks let the abort react settle.
+    for _ in 0..4 {
+        events.extend(listen.tick(vec![]));
+    }
+
+    let aborted_world = events.iter().find_map(|e| match e {
+        LocalClientEvent::ConstructionDispatchAborted { world, .. } => Some(*world),
+        _ => None,
+    });
+    assert_eq!(
+        aborted_world,
+        Some(world),
+        "a material-step pickup bounce must surface a listen-host \
+         ConstructionDispatchAborted for world {world:?}, got {events:?}"
+    );
+
+    // Non-vacuous: the ghost fell back to Intent and re-queued (untouched),
+    // and the aborted event names it.
+    let queue = listen.spatial().construction().world_build_queue(world);
+    assert_eq!(queue.len(), 1, "the aborted ghost re-queued as Intent");
+    let aborted_ghost = events.iter().find_map(|e| match e {
+        LocalClientEvent::ConstructionDispatchAborted { ghost_id, .. } => Some(*ghost_id),
+        _ => None,
+    });
+    assert_eq!(
+        aborted_ghost,
+        Some(queue[0]),
+        "the DispatchAborted names the re-queued ghost"
+    );
+}
+
+/// #223 S1-T1 — the listen-host parity arm for `CargoDropped`. A construction
+/// drone picks up its material kit, then the depot's **material station is
+/// removed** while the kit is aboard and the ghost is **cancelled**: the
+/// cancel's aboard-gate reads the owner identity as gone and notifies via an
+/// observational drop rather than donating the kit to a reused slot →
+/// `LocalClientEvent::CargoDropped`. The single-player mirror of the networked
+/// `ClientOutput::CargoDropped` (the `depot_materials`
+/// `cancel_with_material_station_removed_notifies_cargo_dropped` unit covers
+/// the same scenario, `spatial.tick` direct). Drained from the local
+/// `SpatialTick` frame's `cargo_dropped`.
+#[test]
+fn listen_mode_cargo_dropped_surfaces_event() {
+    use factory_client::factory_core::world::{ConstructionSpec, SlotBankIdRef};
+    use factory_client::factory_types::SlotBankGeneration;
+    use factory_drone::mutation::{GhostIdRef, GhostMutationRequest, GhostOp};
+    use factory_drone::{GhostId, GhostSpec};
+
+    const IRON: ItemType = 101;
+    const QTY: u16 = 4;
+    let world = WorldId(0);
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment_id = listen.add_segment(world, empty_segment()).unwrap();
+    let network = listen.spatial_mut().add_drone_network();
+    let station = setup_material_station(&mut listen, segment_id, network, IRON, 200, 10, cfg);
+    let station_gen = station_generation(&listen, station);
+    place_depot(&mut listen, world, segment_id, 1, station, station_gen);
+
+    // Place a bill-ghost (10-tick travel each way ⇒ a wide kit-aboard window).
+    listen.spatial_mut().request_ghost_placement(
+        world,
+        segment_id,
+        GhostSpec::with_materials(ConstructionSpec::FluidNode, vec![(IRON, QTY)]),
+        GlobalPosition::at_origin(3, 4),
+    );
+
+    // Tick until the pickup fires (kit aboard): the station slot debits.
+    let mut guard = 0;
+    while slot_items(&listen, station, 0) == 10 {
+        listen.tick(vec![]);
+        guard += 1;
+        assert!(guard < 30, "the ghost never picked up its material kit");
+    }
+    assert_eq!(
+        slot_items(&listen, station, 0),
+        10 - QTY,
+        "the pickup debited the kit — cargo is aboard"
+    );
+
+    // Resolve the (only) ghost — it's dispatched (Construction), so it's not in
+    // the build queue; construct its ref from the segment + sequence 0.
+    let ghost_gen = listen
+        .spatial()
+        .segment_spatial(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .ghosts()
+        .generation(0)
+        .expect("ghost 0 is live");
+    let ghost_ref = GhostIdRef::External {
+        id: GhostId::from_segment(segment_id, 0),
+        generation: ghost_gen,
+    };
+
+    // Schedule the material-station removal, then (one tick later) the ghost
+    // cancel — so the cancel applies strictly AFTER the removal and its
+    // aboard-gate reads the owner as gone. Both land while the kit is still
+    // aboard (10-tick travel ⇒ arrival is far off).
+    listen
+        .schedule_server_mutation(
+            world,
+            segment_id,
+            vec![SegmentOp::RemoveSlotBank {
+                bank: SlotBankIdRef::existing(
+                    station.local,
+                    SlotBankGeneration::from_raw(station_gen),
+                ),
+                cascade: false,
+            }],
+            3,
+        )
+        .expect("station removal schedules");
+    listen.tick(vec![]);
+    let mut events = listen.tick(vec![LocalClientRequest::GhostMutation(
+        GhostMutationRequest {
+            request_id: 1,
+            world_id: world,
+            operations: vec![GhostOp::CancelGhost { ghost: ghost_ref }],
+        },
+    )]);
+
+    // Drive both applies + the drop react.
+    for _ in 0..8 {
+        events.extend(listen.tick(vec![]));
+    }
+
+    let drop = events.iter().find_map(|e| match e {
+        LocalClientEvent::CargoDropped {
+            station: s,
+            item,
+            qty,
+            correlation,
+        } => Some((*s, *item, *qty, *correlation)),
+        _ => None,
+    });
+    let (drop_station, drop_item, drop_qty, _corr) = drop.unwrap_or_else(|| {
+        panic!("the owner-gone cancel must surface a listen-host CargoDropped, got {events:?}")
+    });
+    assert_eq!(
+        drop_station, station,
+        "drop keyed on the removed material station"
+    );
+    assert_eq!(drop_item, IRON, "the dropped item is the kit line");
+    assert_eq!(drop_qty, QTY, "the whole debited kit line dropped");
 }
