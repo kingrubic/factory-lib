@@ -1,222 +1,305 @@
 # Compiled-mode segment execution
 
-Compiled mode is an optimisation: a segment whose flow is closed and balanced
-can skip its intermediate factories every tick and only step the boundary
-entities (sources, exits, power generators). Net production matches what the
-interpreted path would produce; per-tick belt and intermediate state can drift.
+Compiled mode is a **user-initiated, one-shot** optimisation (GH #217): a
+segment whose flow is closed and balanced skips per-tick execution of its
+entire intermediate layer — **both factories and belts** — and steps only its
+boundary ("executed") factories. Net item production matches interpreted
+execution; per-tick belt residency and frozen intermediate state deliberately
+drift. The player compiles a segment they consider finished via a lockstep
+wire op; the library validates eligibility (typed rejection) and decompiles
+the moment any invariant fails at runtime. A decompile turns the mode off
+until the player re-compiles (one-shot — no auto-compile/recompile, see
+#218).
 
 The implementation lives in:
 
-- `crates/factory-core/src/world/compiled_state.rs` — `CompiledSegmentState`,
-  `DecompileReason`, `ExternalInput`, `ExternalOutput`.
-- `crates/factory-core/src/world/segment.rs` — `Segment::compile`,
-  `Segment::decompile`, `Segment::run_compiled`, dispatch in `Segment::run`.
-- `crates/factory-core/src/world/validation.rs` —
-  `validate_compilation_eligibility`, `validate_and_build_external_io`,
-  `validate_factory_readiness`, `validate_throughput`.
-- `crates/factory-core/src/world/mutation.rs` — auto-decompile hook in
-  `commit_inner`.
+- `crates/factory-core/src/world/compiled_state.rs` — `CompiledSegmentState`
+  (rkyv-archived since P4), `DecompileReason`, `ExternalInput`,
+  `ExternalOutput`.
+- `crates/factory-core/src/world/segment.rs` — `Segment::{compile, decompile,
+  can_compile, is_compiled}`, the `run()` dispatch, `run_compiled` (plan/apply
+  passes + `CompiledOutcome`), the depletion-horizon sidecar, the
+  decompile-event log.
+- `crates/factory-core/src/world/validation.rs` — the eligibility validator
+  chain under `validate_compilation_eligibility` (+ `CompileRejectionKind`,
+  the compact wire mirror).
+- `crates/factory-core/src/world/mutation.rs` — the coarse decompile hook +
+  D5 exemption in `commit_inner`, the trailing compile-control category.
+- `crates/factory-core/src/world/power_api.rs` — the power-topology decompile
+  hooks (`sync_factory_network` + the two `remap_power_network` sites).
+- `crates/factory-core/src/world/segment/sanity.rs` — compiled-coherence
+  sanity block + the restore-only eligibility assert.
 
-## Conservation contract
+## Lifecycle
 
-The user-facing guarantee is on **net global inventory**, not tick-exact
-behaviour. After any sequence of `compile() → tick* → decompile() → tick*`,
-total items across all storages match what fully-interpreted execution would
-produce, modulo bounded per-tick drift in:
+**Trigger = a replicated wire op; every decompile = deterministic sim-internal
+logic.** That split is what makes the mode lockstep-safe: both peers compile
+at the same apply tick, and both peers hit every decompile trigger
+identically, so no decompile message exists on the wire.
 
-- belt residency (compiled mode never touches belts);
-- intermediate factory phases and their input/output buffers (frozen);
-- the timing of individual cycle completions.
+- `SegmentOp::{CompileSegment, DecompileSegment}` ride the standard
+  **Scheduled lane** (`segment_batch_floor`), landed PROTOCOL 47. They carry
+  no entity refs: wire ingress/resolver passes are no-ops, and every other
+  `SegmentOp` consumer (reconfig accept-gate, render overlay / pending-intent
+  detectors, drone, dimensional) lets them fall through its `_ =>` arm —
+  they are server-authoritative, applied on broadcast, **never locally
+  predicted** (no ghost, no overlay projection, no reconfig lock, no
+  accept-gate conflict row).
+- **Compile applies strictly last in its batch** (a trailing
+  `categorize_operations` category in `commit_inner`, before
+  `finalize_commit`): a mutate-then-compile batch compiles against
+  post-mutation topology. The eligibility validator builds its own
+  `FlowGraph` from the arrays, so it is execution-order-independent;
+  `finalize_commit`'s `recompute_execution_order` + `sanity_check` then run
+  against the just-compiled segment.
+- **Apply-time validation, typed per-op failure**: an ineligible
+  `CompileSegment` fails per-op (#211 pattern) with
+  `MutationError::CompileRejected { first, error_count }` carrying
+  `CompileRejectionKind` — a compact wire mirror of `ValidationError`
+  (`ValidationError::rejection_kind()` is the exhaustive mapping; a new
+  validator error forces a new kind at compile time). The heavy
+  `Vec<ValidationError>` never rides the wire; `WorldRef::can_compile` (a
+  core facade method, reached by the client via `ClientWorldRef` deref — the
+  `segment_entity_counts` pre-submit-validator pattern) returns the full
+  error list for UI detail.
+- **Decompile observability is a pushed event, both arms.** All decompile
+  sites funnel through `Segment::decompile(reason)`, whose single event-push
+  feeds a Skip'd `sync_decompile_events` log drained per tick into
+  `ClientOutput::SegmentDecompiled { segment, reason }` (networked mirror)
+  and `LocalClientEvent::SegmentDecompiled` (listen host). The listen-host
+  arm deliberately diverges from the networked-only ambient observational
+  family (#223): a decompile is the delayed lifecycle completion of a
+  *user-initiated* op, so the one-shot feedback loop must reach the
+  single-player embedder. Known cosmetic quirk: a mutate+compile batch on an
+  already-compiled segment surfaces a decompile→recompile pair in one tick.
 
-The throughput validator is **load-bearing for conservation.** Compiled mode
-trusts that the segment's production and consumption rates balance. Any hole
-in `validate_throughput` (`validation.rs:1070-1076`) becomes a hole in the
-conservation guarantee — runtime cannot detect imbalance because the
-intermediate buffers that would back-pressure don't update.
+## Eligibility (the validator chain)
 
-## Rules
+`validate_compilation_eligibility` — conservative by design: **reject
+anything the runtime cannot model**. Classification first, then the checks:
 
-The design's load-bearing axioms. `run_compiled` enforces (1)–(3) at runtime;
-`validate_compilation_eligibility` enforces (4)–(9) at compile time.
+- **Executed** = graph-sources ∪ graph-dests ∪ power-generators ∪
+  **factories with ≥1 storage edge**. The storage-touch term is load-bearing:
+  external attribution and the drain/push machinery exist only for executed
+  factories, so a storage-touching factory must *run* for its external I/O to
+  happen (a `storage → factory → storage` pure converter is executed on both
+  sides). Everything else is **intermediate** (frozen).
+- **Per-item, per-flow-component exact balance over INTERNAL flow**: for
+  every item type, each connected component of the intra-segment flow graph
+  must have internal production == internal consumption (rational
+  cross-multiplication; **surplus and deficit both reject**). A factory's
+  externally-attributed I/O (declared `ExternalInput` drains /
+  `ExternalOutput` pushes) is excluded from the equation — those flows are
+  owned by the runtime drain/push + pre-checks + the depletion horizon.
+  Storage-fed inputs are therefore legal: the storage is a finite reservoir,
+  not a rate source.
+- **Fan-out is demand-adaptive**: round-robin routers skip blocked outputs,
+  so `produce 3 → consume 1 + consume 2` validates (component balance
+  3 == 3). Non-round-robin router modes reject (`UnsupportedRouterMode`,
+  → #220). **Known gap (#224)**: per-edge belt capacity is not checked
+  against demand-attributed flow (router-output belts are assigned zero
+  required rate), so a belt-bottlenecked segment compiles and runs at
+  **nominal** rate where interpreted would throttle — conservation-safe
+  (drain/fill stay in recipe ratio) but a throughput-fidelity divergence.
+  Until #224, nominal-rate execution is the contract.
+- **Readiness (steady state at compile)**: executed factories must be
+  strictly mid-cycle (`remaining > 0`) with no `emission_pending` (else the
+  completer predicate would phantom-emit on the first compiled tick);
+  intermediates may be mid-cycle or cleanly startable; and **every
+  power-consuming factory must be online** (`FactoryOffline` otherwise) —
+  see the power contract below. A freshly-built, un-primed segment is not
+  eligible; retry after it cycles.
+- **Rejected outright**: fluid I/O anywhere; research-contributing
+  *intermediates* (frozen research would silently stop accruing — executed
+  factories accrue correctly); dangling graph edges (exactly one endpoint —
+  the cross-segment / dead-end shape compiled mode cannot model,
+  `CrossSegmentFlowInCompiledSegment`); mixed external+internal edges on one
+  side of an executed factory (`MixedExternalInternalIO`) or two storages
+  feeding one slot (`AmbiguousExternalIO`); multiple power networks among the
+  segment's powered factories.
 
-1. **Sources drain external storage on cycle start.** When an executed
-   factory's cycle remaining-ticks hits zero and the factory has an
-   `external_inputs` entry, drain `quantity` items of `item_type` from each
-   listed storage. If any storage is short, decompile with
-   `SourceInputDepleted`.
-2. **Exits push to external storage on cycle completion.** After a successful
-   pre-push availability check (`Storage::can_accept`), the recipe's output
-   quantity is pushed to each `external_outputs` storage. If pre-check fails,
-   decompile with `ExitOutputBlocked`. If the push itself fails despite the
-   pre-check, decompile with `StorageOverflow` (invariant violation).
-3. **Exits skip the input check.** Their inputs are intra-segment intermediate
-   flow; we trust the throughput validator. The input buffer stays frozen.
-4. **Power must be fully satisfied.** Any `satisfaction < 1024` decompiles
-   with `NoPower`. The compiled hot loop always advances 1 tick per
-   executed factory; partial-power scaling does not exist.
-5. **Single power network.** All powered factories on the segment must share
-   one `PowerNetworkId` at compile time. Cross-network segments compile-fail
-   with `MultipleNetworksInCompiledSegment`.
-6. **Closed under intra-segment connections aside from declared external I/O.**
-   Encoded indirectly through the rules below; there is no "closure" check
-   per se because mixed I/O and ambiguous I/O are rejected up-front.
-7. **Throughput must balance.** `validate_throughput` (belt capacity, router
-   capacity, production-vs-consumption) must accept the segment.
-8. **Fluid factories cannot compile.** Any factory with non-empty
-   `fluid_inputs` or `fluid_outputs` rejects with
-   `FluidFactoriesInCompiledSegment`. Fluid networks are segment-local and
-   compiled mode does not model them.
-9. **Executed factories must be all-external or all-internal per side.**
-   Mixed external (Storage) + internal (factory/router/belt/station-slot)
-   edges on the same input or output side reject with
-   `MixedExternalInternalIO`. Two storage edges feeding the same factory slot
-   reject with `AmbiguousExternalIO` — recipe-quantity attribution is
-   otherwise under-determined.
+## Runtime (`run_compiled`) and the conservation contract
 
-## Worked examples
+The guarantee is on **net item inventory**, not tick-exact behaviour: after
+`compile → tick* → decompile → tick*`, totals match interpreted execution
+modulo frozen belt residency, frozen intermediate phases, and cycle-completion
+timing.
 
-1. **Pure source → belt → exit, balanced.** Source produces 1 PRODUCT every
-   5 ticks; exit consumes 1 PRODUCT every 5 ticks; belt between them.
-   Compiles; conservation holds per cycle. Belt residency in compiled mode
-   stays frozen at the compile-time snapshot.
+Two passes per tick, split by `CompiledOutcome`:
 
-2. **Source → splitter → 2 intermediates → combiner → exit, balanced.** All
-   four executed factories (source, both intermediates? — no: just the
-   source, because intermediates are skipped) are stepped each tick. Source
-   pushes once per cycle to its external output; combiner pushes once per
-   cycle to its external output; intermediates and the splitter and combiner
-   stay frozen.
+- **Plan pass (pre-apply, atomic)**: check network satisfaction
+  (`< 1024` → `NoPower` — full power is required; partial-power scaling does
+  not exist), research caps (`ResearchCapped`), cumulative external-input
+  availability (`SourceInputDepleted`) and external-output acceptance via
+  `Storage::can_accept` (`ExitOutputBlocked`). Any failure →
+  `AbortBeforeApply`: nothing has mutated, the segment decompiles and
+  **interpreted execution runs this same tick**.
+- **Apply pass**: advance the tick; executed factories decrement/restart
+  (`remaining <= 1` restarts to `ticks_per_cycle`, so executed factories stay
+  `remaining >= 1` between ticks — an invariant the restore assert relies
+  on); completers drain `ExternalInput` storages and push `ExternalOutput`
+  storages directly (buffers/belts are bypassed — internal flow is virtual),
+  accrue research contributions, and set `sync_executed_factories` bits
+  (belts/routers/intermediates are never marked — the client renders them
+  frozen). A push overflow despite the pre-check (distinct item types
+  contending for shared slots) pushes what fits, lands the remainder in the
+  completer's own frozen output buffer, **completes the tick**, then →
+  `DecompileAfterApply(StorageOverflow)` — decompile at end of run *without*
+  re-running interpreted (the tick was consumed; re-running would
+  double-advance). **Known gap (#225)**: the buffer landing is debug-asserted
+  only — if it also overflows, release drops the leftover.
 
-3. **Imbalanced rates.** Source produces 1/5 ticks; exit consumes 1/4 ticks.
-   `validate_throughput` rejects with `ProductionDeficit` before compile is
-   reached.
-
-4. **Recipe `2 ore → 1 widget`, both factories same cycle time.** Source
-   factory drains 2 ore from external storage on each cycle start.
-
-5. **Multi-storage-per-recipe-item.** A factory whose input slot 0 has two
-   `Storage → Factory` edges is rejected with `AmbiguousExternalIO` — we don't
-   guess which storage to drain.
-
-6. **Mixed external + internal I/O.** A sink factory with input slot 0 fed by
-   another factory (internal) and slot 1 fed by a storage (external) is
-   rejected with `MixedExternalInternalIO` on the input side.
-
-7. **Mid-run external input runs dry.** Source factory's external storage
-   drains to zero between cycles; on the next cycle start, the pre-check
-   sees insufficient items and decompiles with `SourceInputDepleted`. The
-   factory's phase is restored from the snapshot; interpreted mode resumes.
-
-8. **Mid-run topology change.** A `SegmentMutation` (closure form) or a
-   `SegmentMutationBatch` submitted via `commit_segment_batch` (owned-batch
-   form) adds, removes, or rewires anything on a compiled segment. Both
-   forms route through `SegmentMutationBatch::commit_inner`, which detects
-   `compiled_state.is_some()` and decompiles with `TopologyChanged`
-   *before* applying the operations, so the snapshot can never be used
-   against a mutated segment.
+**The depletion horizon** (`compiled_depletion_check_at`, a Skip'd
+non-serialized sidecar): min over `ExternalInput`s of the drain boundary at
+which contents run out — a scheduling/UX signal ("compiled, projected stable
+until tick T"), recomputed at compile, at the apply-pass tail, at restore, and
+from a `poke` colocated with `mark_storage_dirty` (guarded `is_compiled`, so
+the interpreted hot path pays one branch). It is **determinism-inert**: the
+runtime pre-checks remain the sole authoritative decompile trigger; the
+horizon gates nothing (the #219 precondition — the moment it gates execution
+it must become hashed/serialized state).
 
 ## Decompile triggers
 
-`DecompileReason` (`compiled_state.rs:114-155`):
+All sites funnel through `Segment::decompile(reason)` — single event-push,
+single `compiled_state`-clearing site, no missable path. Wake semantics:
+decompile wakes every frozen factory/router/belt at `current_tick + 1`
+(freeze-in-place; **there are no snapshots to restore**).
 
-| Variant | Where it fires | Rule violated |
-|---|---|---|
-| `SourceInputDepleted { factory, item_type }` | `run_compiled` cycle-start drain pre-check | (1) |
-| `ExitOutputBlocked { factory, item_type }` | `run_compiled` cycle-complete push pre-check via `Storage::can_accept` | (2) |
-| `StorageOverflow { factory, storage, item_type }` | `run_compiled` push returned overflow despite the pre-check (invariant violation) | (2) |
-| `NoPower` | `run_compiled` saw `satisfaction < 1024` | (4) |
-| `ResearchCapped { factory }` | `run_compiled` saw a factory whose research output is at cap | runtime cap |
-| `TopologyChanged` | `SegmentMutationBatch::commit_inner` saw a non-empty mutation on a compiled segment (reached via either `SegmentMutation::commit` or `Universe::commit_segment_batch`) | (6) |
-| `UserRequested` | external `Segment::decompile` call from API | n/a |
-
-## What is frozen vs stepped
-
-| Component | Compiled mode |
+| Reason | Fires where |
 |---|---|
-| Source factory `remaining_ticks` | decremented every tick, restarted on cycle complete |
-| Exit factory `remaining_ticks` | decremented every tick, restarted on cycle complete |
-| Power-generator factory `remaining_ticks` | decremented every tick, restarted on cycle complete |
-| Intermediate factory `remaining_ticks` | **frozen** — restored from snapshot on decompile |
-| Source / exit / generator factory input buffer | **frozen**; external drain bypasses it (rule 1) |
-| Source / exit / generator factory output buffer | **frozen**; external push bypasses it (rule 2) |
-| Belts (item residency, sleep state) | **frozen** — woken on decompile |
-| Routers (round-robin indices) | **frozen** — restored from snapshot on decompile |
-| Connection buffers | **frozen** |
-| External storages on `external_inputs` paths | drained on cycle start |
-| External storages on `external_outputs` paths | filled on cycle complete |
-| Sync bitmaps (`sync_executed_factories`) | bits set for executed factories each tick |
-| Fluid networks, consumer/producer buffers | n/a — fluid factories can't compile |
+| `SourceInputDepleted` / `ExitOutputBlocked` / `NoPower` / `ResearchCapped` | `run_compiled` plan pass (`AbortBeforeApply` — interpreted runs same tick) |
+| `StorageOverflow` | `run_compiled` apply pass (`DecompileAfterApply` — tick consumed, interpreted resumes next tick) |
+| `TopologyChanged` | the coarse `commit_inner` hook: any queued batch **not exclusively** in the exemption set (below) on a compiled segment, before the batch applies |
+| `PowerTopologyChanged` | the power-wire apply path: any op changing network membership of an entity in the segment (`AttachToPowerNode` / `DetachFromPower` via `sync_factory_network`, merges/splits via the two `remap_power_network` sites) — these bypass `commit_inner`, hence the dedicated hooks |
+| `UserRequested` | `SegmentOp::DecompileSegment` (the trailing compile-control category) |
 
-## Mutation hook
+**The exemption set** — a batch consisting exclusively of
+`{StoragePull, StoragePushStacks, DrainPowerBuffer}` (+ the compile-control
+ops themselves) does **not** decompile. This is what keeps dimensional
+storage, combat, and construction pickups from thrashing compiled segments.
+Membership criterion: **content-only, attribution-invariant** ops —
+`run_compiled` reads storages fresh each tick with runtime pre-checks, and
+`DrainPowerBuffer` targets state compiled execution never reads. (The
+criterion is load-bearing twice: a `[StoragePull, CompileSegment]` batch on
+an already-compiled segment no-ops the compile and *keeps the prior
+attribution*.) Compile-control ops are exempt for a different reason: the
+trailing category owns the transition and its reason — without it, a bare
+`DecompileSegment` would be clobbered to `TopologyChanged`.
 
-`SegmentMutationBatch::commit_inner` decompiles any compiled segment with at
-least one queued operation, before applying the operations. Reached by both
-`SegmentMutation::commit` (closure form, which destructures
-`{ segment, batch }` and delegates) and `Universe::commit_segment_batch`
-(owned-batch form, which constructs `SegmentMutation::from_batch` and
-delegates) — neither path can skip the trigger. Coarse on purpose: a
-recompile after the mutation lands is cheap relative to the risk of running
-with a stale `CompiledSegmentState`. Empty mutations are a no-op and leave
-compiled state intact (see test `empty_mutation_does_not_decompile`).
+## Addon interaction contract
 
-## Brownout decompile
+The wave head is compiled-agnostic: `prepare_and_run_segment` applies due
+substrate effects (`PortWithdraw` / `PortDeposit` / `PowerBufferDrain`),
+caches power state, and charges segment power buffers **before** the
+compiled/interpreted dispatch inside `run()`. That is safe because
+`run_compiled` and `CompiledSegmentState` **never read slot banks or power
+buffers** (external I/O is `StorageId`-keyed; slot-bank-fed executed
+factories are validator-rejected, → #221). Drone deposits/withdraws land
+normally on a compiled segment; the drone scheduler's capacity broadcasts
+read live substrate, never frozen intermediate state. Structural events are
+mutation-only, so they are mode-identical. A construction drone completing a
+build rides `SegmentOp::Add*` through `commit_inner` → decompiles
+(`TopologyChanged`) — a real topology change, by design.
 
-`run_compiled` checks `network_satisfactions[network_id] < 1024` at the top
-of every tick and returns `NoPower`. This means satisfaction is always full
-during compiled execution, which is why the loop body advances exactly 1
-tick per executed factory and no partial-power
-(`power_delivered_at_compile` / `power_delta`) plumbing exists.
+## Power contract
+
+While compiled, the segment's factory power demand (and non-cyclic generator
+production) stays **pinned at compile-instant accumulator values** —
+`run_compiled` never calls `report_consumer_online/offline`. Segment power
+buffers keep charging live at the wave head; cyclic/environmental generation
+keeps modulating. Because eligibility requires every power-consuming factory
+to be **online at compile** (`FactoryOffline` — restored post-review,
+PROTOCOL 49), the pinned values equal the all-online steady-state draw, so
+shared-network satisfaction matches interpreted steady state and diverges
+only transiently around compile boundaries. Deterministic on both peers
+(identical frozen values) — a compiled-vs-interpreted modelling contract, not
+a lockstep concern.
+
+## Lockstep + persistence contract
+
+- `compiled_state` is **in** the rkyv archive, `PartialEq`, `eq_diff`, and
+  `state_hash` (SAVE 41 / PROTOCOL 48): peers must agree on compile status,
+  and the parity oracle says so. The welcome/full-resync
+  `WorldSnapshotBundle.segments` carries `Segment` values directly, so
+  compiled state reaches late-joiners with no separate encode path.
+- The horizon sidecar and the decompile-event log stay `Skip` +
+  `PartialEq`-excluded (determinism-inert render/UX state — never a hashed
+  byte).
+- **Restore/late-join trusts the serialized `compiled_state`** — no
+  unilateral re-validate-and-decompile (a late-joiner decompiling alone would
+  hash-diverge from the live server). Safety rests on **eligibility
+  invariance under compiled execution**: every input the validator reads is
+  either invariant while compiled (executed `remaining >= 1` by the restart
+  rule; `emission_pending` untouched; topology/config changes decompile via
+  the coarse hook; network membership changes decompile via the power hooks)
+  or not a validator input at all (storage contents, research caps). Restore
+  (`rebuild_derived_state`) recomputes the horizon and clears the event log;
+  under `--features sanity-check`, `debug_assert_restored_compiled_eligibility`
+  **hard-fails** (real `assert!`) a corrupt-but-compiled archive at both
+  restore sites — corruption-only by construction.
+- A compiled parity scenario (`parity/compiled.rs`: compile via wire op →
+  compiled run → save/restore → decompile → interpreted, seq + par4) keeps
+  the whole feature byte-identity-enforced in the golden matrix.
 
 ## Sanity invariants under `--features sanity-check`
 
-`Segment::sanity_check` adds a `compiled_state.is_some()` block:
+`Segment::sanity_check`'s compiled block: all recorded factory ids in-bounds;
+`executed ∩ intermediate == ∅` and the two sets partition the live factories;
+`power_network_id` matches every powered factory; every `external_inputs` /
+`external_outputs` storage in-bounds. Plus the restore-only eligibility
+assert above (deliberately *not* per-tick — eligibility is a compile/restore
+boundary invariant, and the check builds a `FlowGraph`).
 
-- All factory IDs in `source_factories`, `exit_factories`,
-  `executed_factories`, `intermediate_factories`, `factory_phases` are
-  in-bounds for `factory_arrays`.
-- `executed_factories ∩ intermediate_factories == ∅`.
-- Recorded `power_network_id` matches every powered factory's
-  `config.network_id`.
-- Every storage referenced by `external_inputs` / `external_outputs` is
-  in-bounds for `storages`.
+## Known limitations / forward work
 
-## Known limitations
-
-- **No auto-compile heuristic.** `Segment::compile()` is manual; the system
-  doesn't yet promote stable segments automatically. Adding such a heuristic
-  is an explicit follow-up.
-- **Slot-bank-fed executed factories are not supported.** A factory whose
-  inputs or outputs go to/from `GraphNode::Port` (a slot-bank slot) is treated
-  as internal-side by `validate_and_build_external_io`. If such a factory is
-  also classified as executed (e.g., a power generator with slot-bank
-  inputs), the mixed-I/O check will reject it. Compiled-mode drain/fill of
-  slot-bank ports is future work.
-- **Power-network mutations outside the segment.** A power-line mutation that
-  splits/merges a network can leave a compiled segment with a stale
-  `power_network_id`. This is not yet hooked. Today's safeguard is that
-  segment-level mutations decompile, and most power changes go through the
-  segment-level mutation path indirectly.
-- **No fluid in compiled segments.** Any factory with fluid I/O blocks
-  compile.
+- **#218** sticky-intent compile (deterministic auto-recompile) — the one-shot
+  model is v1 policy.
+- **#219** horizon v2 (output-fill symmetry, pre-check subsumption — hashed-
+  state precondition recorded, incremental maintenance).
+- **#220** priority routers; **#221** slot-bank(`Port`)-fed executed
+  factories; **#222** fluid + cross-segment compiled flow.
+- **#224** per-edge demand-based belt validation (until then: nominal-rate
+  execution on belt-bottlenecked segments is the contract).
+- **#225** StorageOverflow remainder loss in release when the output-buffer
+  landing itself overflows.
+- **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
 
-End-to-end coverage in
-`crates/factory-core/tests/execution/compiled_mode.rs`. The load-bearing test
-is `conservation_through_compile_decompile_cycle`: it runs two parallel
-segments (one fully interpreted, one compiled-then-decompiled) and asserts
-total inventory across all storages matches.
+`crates/factory-core/tests/execution/compiled_mode.rs` — the load-bearing
+conservation oracle is `deep_chain_conservation_with_frozen_intermediates`
+(compiled-vs-interpreted twins, exact net-inventory match, frozen
+intermediates asserted non-advancing); balance bidirectionality
+(surplus / disjoint-component rejects, demand-adaptive split accepts);
+per-trigger, exemption + horizon, apply-last, rejection-mirror, and
+`FactoryOffline` bidirectional tests. Lockstep:
+`client_server_integration.rs::compiled_segment_wire_op_keeps_peers_in_lockstep`
+(byte-identity while compiled) + the listen-host twin. Persistence:
+`factory-drone/tests/world/snapshot.rs` round-trip/resync +
+`world::segment::restore_tests` (corruption hard-fail, crate-internal by
+necessity). Parity: `parity/compiled.rs` goldens (seq + par4).
 
-Per-trigger coverage:
+## Maintenance clause
 
-- `decompile_on_no_power` — `NoPower` at `sat == 0`.
-- `decompile_on_brownout` — `NoPower` at `sat = 512` (rule 4).
-- `decompile_on_exit_output_blocked` — `ExitOutputBlocked` via the
-  `can_accept` pre-check.
-- `decompile_on_source_input_depleted` *(unit-level)* — exercises
-  `Storage::take_items_of_type` directly; the integration path is covered by
-  conservation.
-- `mutation_decompiles_compiled_segment` / `empty_mutation_does_not_decompile`
-  — the coarse mutation hook (rule 6).
-- `mixed_external_internal_io_rejected` — rule 9 mixed-I/O case.
-- `ambiguous_external_io_rejected` — rule 9 ambiguous-storage case.
+Keep this doc current with the seams it names. In particular:
+
+1. **Wave-head ordering** (`prepare_and_run_segment`: effects → power cache →
+   buffer fill → `run()`) and the "compiled never reads slot banks / power
+   buffers" pair must survive any orchestrator refactor — together they are
+   why addon effects are safe on compiled segments.
+2. **Exemption-set membership** stays *content-only and
+   attribution-invariant*. A new exempt op that can re-type slots, change
+   edges, or mutate any eligibility input breaks both the runtime soundness
+   argument and the no-op re-compile path.
+3. **Eligibility invariance**: any new mutation path that touches a validator
+   input on a live segment must decompile at source (coarse hook, power
+   hooks, or a new sibling) — otherwise the restore assert can fire on
+   legitimate saves and resyncs.
+4. **The two decompile paths' tick semantics** (`AbortBeforeApply` = same-tick
+   interpreted re-run; `DecompileAfterApply` = tick consumed, no re-run) must
+   not be merged; conflating them double-advances the tick.
+5. The **horizon stays determinism-inert** unless it is first promoted to
+   hashed/serialized state (#219's precondition).
+6. A new `ValidationError` variant requires a `CompileRejectionKind` variant
+   (compile-enforced; append-only for wire stability) and a PROTOCOL bump.
