@@ -258,7 +258,9 @@ boundary invariant, and the check builds a `FlowGraph`).
 - **#219** horizon v2 (output-fill symmetry, pre-check subsumption — hashed-
   state precondition recorded, incremental maintenance).
 - **#220** priority routers; **#221** slot-bank(`Port`)-fed executed
-  factories; **#222** fluid + cross-segment compiled flow.
+  factories; **#222** fluid compiled flow (plan:
+  `docs/plans/compiled-fluid-222.md`); **#228** cross-segment compiled flow
+  (split from #222; #210-gated).
 - **#224** per-edge demand-based belt validation (until then: nominal-rate
   execution on belt-bottlenecked segments is the contract).
 - **#225** StorageOverflow remainder loss in release when the output-buffer
