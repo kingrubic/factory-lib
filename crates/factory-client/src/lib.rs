@@ -1504,7 +1504,12 @@ impl NetworkedClient {
                 self.apply_addon_mutation_rejected(tag, &payload)
             }
             ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
-                handle_universe_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+                let current_tick = self.current_tick();
+                handle_universe_mutation_scheduled_inner(
+                    &mut self.sim_state,
+                    scheduled,
+                    current_tick,
+                )
             }
             ClientInput::ReceiveUniverseMutationApplied(applied) => {
                 handle_universe_mutation_applied_inner(&mut self.sim_state, applied)
@@ -1771,8 +1776,14 @@ impl NetworkedClient {
         &mut self,
         scheduled: SegmentMutationScheduled,
     ) -> Vec<ClientOutput> {
+        let current_tick = self.current_tick();
         let registries = self.services.split_overlay_and_pending_mut();
-        handle_segment_mutation_scheduled_inner(&mut self.sim_state, registries, scheduled)
+        handle_segment_mutation_scheduled_inner(
+            &mut self.sim_state,
+            registries,
+            scheduled,
+            current_tick,
+        )
     }
 
     fn handle_segment_mutation_rejected(
@@ -1787,7 +1798,8 @@ impl NetworkedClient {
         &mut self,
         scheduled: WorldMutationScheduled,
     ) -> Vec<ClientOutput> {
-        handle_world_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+        let current_tick = self.current_tick();
+        handle_world_mutation_scheduled_inner(&mut self.sim_state, scheduled, current_tick)
     }
 
     // -- Generic addon wire-frame decode/route (the client thin layer).
@@ -1906,7 +1918,12 @@ impl NetworkedClient {
         &mut self,
         scheduled: factory_drone::mutation::SpatialSegmentMutationScheduled,
     ) -> Vec<ClientOutput> {
-        handle_spatial_segment_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+        let current_tick = self.current_tick();
+        handle_spatial_segment_mutation_scheduled_inner(
+            &mut self.sim_state,
+            scheduled,
+            current_tick,
+        )
     }
 
     fn handle_spatial_mutation_rejected(
@@ -1921,8 +1938,14 @@ impl NetworkedClient {
         scheduled: factory_drone::mutation::GhostMutationScheduled,
     ) -> Vec<ClientOutput> {
         // Disjoint field borrows: `services` (registries) vs `sim_state`.
+        let current_tick = self.current_tick();
         let registries = self.services.split_overlay_and_pending_mut();
-        handle_ghost_mutation_scheduled_inner(&mut self.sim_state, registries, scheduled)
+        handle_ghost_mutation_scheduled_inner(
+            &mut self.sim_state,
+            registries,
+            scheduled,
+            current_tick,
+        )
     }
 
     fn handle_ghost_mutation_rejected(
@@ -2350,6 +2373,8 @@ pub fn tick_sim_inner(
     mutation_pump::apply_scheduled_power_topology_impl(
         host.universe_mut(),
         &mut sim_state.requests.scheduled_power_topology,
+        &mut sim_state.requests.handle_mappings,
+        &mut sim_state.requests.handle_mapping_apply_ticks,
         &mut sim_state.requests.request_to_handle,
     );
 
@@ -4414,6 +4439,33 @@ pub fn on_world_removed_inner(
     vec![]
 }
 
+/// Diagnostic warn for a scheduled entry that arrives at or after its own
+/// `apply_at_tick`. The mutation pumps drain at `current_tick + 1`, so an
+/// entry whose `apply_at_tick <= current_tick` at ingest can no longer be
+/// applied on its intended tick: it lands in an already-past bin and the
+/// drain applies it late (see [`mutation_pump::drain_due_scheduled`]'s
+/// stale-bin warn), diverging this world's checksum until the next
+/// resync. The usual cause is the `min_apply_latency` floor being
+/// under-provisioned for this client's real RTT (or a transient RTT
+/// spike, or a post-resync subscribe-driven replay of an entry that would
+/// apply late anyway). Log-only — the ingest still queues the entry
+/// exactly as before; this only makes the failure mode legible to an
+/// operator instead of surfacing solely as a churn of resyncs.
+///
+/// The boundary is `<=`, not `<`: an arrival at exactly `current_tick + 1`
+/// is on time (that is the tick the pumps drain), so it does not warn.
+fn warn_if_scheduled_late(family: &str, apply_at_tick: Ticks, current_tick: Ticks) {
+    if apply_at_tick <= current_tick {
+        warn!(
+            "Scheduled {family} arrived at/after its apply tick \
+             (apply_at_tick={apply_at_tick}, current_tick={current_tick}): the \
+             min_apply_latency floor is under-provisioned for this client's RTT \
+             (or an RTT spike / post-resync replay). It will apply late and \
+             desync this world until the next checksum-driven resync.",
+        );
+    }
+}
+
 /// Free-fn body of [`NetworkedClient::handle_segment_mutation_scheduled`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
@@ -4421,6 +4473,7 @@ pub fn handle_segment_mutation_scheduled_inner(
     sim_state: &mut SimState,
     registries: &mut OverlayRegistries,
     scheduled: SegmentMutationScheduled,
+    current_tick: Ticks,
 ) -> Vec<ClientOutput> {
     let OverlayRegistries {
         overlay,
@@ -4432,6 +4485,7 @@ pub fn handle_segment_mutation_scheduled_inner(
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
     let handle = scheduled.handle;
+    warn_if_scheduled_late("segment mutation", apply_at_tick, current_tick);
 
     // Only consume the pending-map entry if this broadcast originated
     // from _this_ client. Matching strictly against `my_client_id`
@@ -4562,10 +4616,12 @@ pub fn handle_segment_mutation_rejected_inner(
 pub fn handle_world_mutation_scheduled_inner(
     sim_state: &mut SimState,
     scheduled: WorldMutationScheduled,
+    current_tick: Ticks,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
     let handle = scheduled.handle;
+    warn_if_scheduled_late("power-topology mutation", apply_at_tick, current_tick);
 
     // Strict origin match — see sibling `handle_segment_mutation_scheduled_inner`
     // for rationale.
@@ -4619,9 +4675,11 @@ pub fn handle_world_mutation_scheduled_inner(
 pub fn handle_universe_mutation_scheduled_inner(
     sim_state: &mut SimState,
     scheduled: factory_protocol::mutation::UniverseMutationScheduled,
+    current_tick: Ticks,
 ) -> Vec<ClientOutput> {
     let apply_at_tick = scheduled.apply_at_tick;
     let handle = scheduled.handle;
+    warn_if_scheduled_late("universe mutation", apply_at_tick, current_tick);
     let already_queued = sim_state
         .requests
         .scheduled_universe_mutations
@@ -4698,10 +4756,12 @@ pub fn handle_world_mutation_rejected_inner(
 pub fn handle_spatial_segment_mutation_scheduled_inner(
     sim_state: &mut SimState,
     scheduled: factory_drone::mutation::SpatialSegmentMutationScheduled,
+    current_tick: Ticks,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
     let handle = scheduled.handle;
+    warn_if_scheduled_late("spatial-segment mutation", apply_at_tick, current_tick);
 
     let is_ours = match (scheduled.origin, sim_state.my_client_id) {
         (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => sender == my_id,
@@ -4787,10 +4847,12 @@ pub fn handle_ghost_mutation_scheduled_inner(
     sim_state: &mut SimState,
     registries: &mut OverlayRegistries,
     scheduled: factory_drone::mutation::GhostMutationScheduled,
+    current_tick: Ticks,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
     let handle = scheduled.handle;
+    warn_if_scheduled_late("ghost mutation", apply_at_tick, current_tick);
 
     let is_ours = match (scheduled.origin, sim_state.my_client_id) {
         (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => sender == my_id,
@@ -5192,3 +5254,96 @@ const _: fn() = || {
     assert_send_sync::<SimState>();
     assert_send_sync::<ClientServices>();
 };
+
+#[cfg(test)]
+mod world_removal_tests {
+    use super::*;
+    use factory_core::world::{RemovedWorldCache, WorldIdMappings};
+    use factory_protocol::mutation::SegmentIdMappings;
+    use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
+    use factory_types::{SegmentId, WorldId};
+
+    /// #147 residual: now that the client power-topology pump indexes
+    /// `AppliedMappings::World` entries (see the sibling
+    /// `mutation_pump::power_topology_pump_indexes_world_tier_handle_mappings`),
+    /// the `RemoveWorld` cleanup arm in [`on_world_removed_inner`] that
+    /// scrubs world-tier handle-index entries is finally reachable — it was
+    /// dead code while no world entry was ever inserted. This drives that
+    /// arm: the removed world's world-tier entry is dropped while a sibling
+    /// world's entry and an unrelated segment entry survive (world-selective,
+    /// no over-scrub).
+    #[test]
+    fn remove_world_scrubs_world_tier_handle_mappings() {
+        let mut client = NetworkedClient::new();
+
+        let removed_world = WorldId(3);
+        let other_world = WorldId(4);
+        let survivor_segment = SegmentId::new(9, 0);
+
+        let removed_handle = ScheduledMutationHandle::new(1, 100);
+        let other_world_handle = ScheduledMutationHandle::new(1, 101);
+        let segment_handle = ScheduledMutationHandle::new(1, 102);
+
+        {
+            let hm = &mut client.sim_state.requests.handle_mappings;
+            hm.insert(
+                removed_handle,
+                AppliedMappings::World {
+                    world_id: removed_world,
+                    mappings: WorldIdMappings::default(),
+                },
+            );
+            hm.insert(
+                other_world_handle,
+                AppliedMappings::World {
+                    world_id: other_world,
+                    mappings: WorldIdMappings::default(),
+                },
+            );
+            hm.insert(
+                segment_handle,
+                AppliedMappings::Segment {
+                    segment_id: survivor_segment,
+                    mappings: SegmentIdMappings::default(),
+                },
+            );
+        }
+        {
+            let at = &mut client.sim_state.requests.handle_mapping_apply_ticks;
+            at.insert(removed_handle, 50);
+            at.insert(other_world_handle, 50);
+            at.insert(segment_handle, 50);
+        }
+
+        // Empty `segments`: the world-tier scrub is independent of segment
+        // membership, so isolating the World arm here also leaves the
+        // Segment decoy untouched (it isn't listed for removal).
+        let removed = RemovedWorldCache {
+            world_id: removed_world,
+            segments: Vec::new(),
+        };
+        let _ = on_world_removed_inner(&mut client.sim_state, &mut client.services, removed);
+
+        let hm = &client.sim_state.requests.handle_mappings;
+        assert!(
+            !hm.contains_key(&removed_handle),
+            "the removed world's world-tier entry must be scrubbed (the revived arm)",
+        );
+        assert!(
+            hm.contains_key(&other_world_handle),
+            "a sibling world's world-tier entry must survive (world-selective)",
+        );
+        assert!(
+            hm.contains_key(&segment_handle),
+            "an unrelated segment entry must survive",
+        );
+
+        let at = &client.sim_state.requests.handle_mapping_apply_ticks;
+        assert!(
+            !at.contains_key(&removed_handle),
+            "parallel apply-tick index scrubbed too"
+        );
+        assert!(at.contains_key(&other_world_handle));
+        assert!(at.contains_key(&segment_handle));
+    }
+}

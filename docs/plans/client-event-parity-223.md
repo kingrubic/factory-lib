@@ -1,15 +1,19 @@
 # Client-event parity + multiplayer hygiene (#223 + #147 residual + late-arrival diagnostic) — implementation plan
 
-**Status: S1 LANDED (2026-07-06); S2 PLANNED, Wave 1.** Small-surface hygiene
-bundle; no design-review round (each item follows a landed precedent; §8 locked
-defaults are challengeable at the landing review). Two Opus sessions (S1
-parity — **done**, S2 hygiene — pending). **No version bumps anywhere** —
+**Status: S1 LANDED (2026-07-06); S2 LANDED (2026-07-06), Wave 1.** Small-surface
+hygiene bundle; no design-review round (each item follows a landed precedent; §8
+locked defaults are challengeable at the landing review). Two Opus sessions (S1
+parity — **done**, S2 hygiene — **done**). **No version bumps anywhere** —
 `LocalClientEvent` is in-process API, not wire; the other two items are
 client-local. S1 shipped exactly to the D1/D5 design (three `LocalClientEvent`
 arms + the `SendAddonTick` frame drain + docstring/table docs); parity goldens
-byte-identical (`--all-features` wake-trace oracle green). **No design
-divergences** — see the S1 executor notes in §5 for the two test-mechanics
-decisions (T3 timing, T1 trigger) and the D2 verification result.
+byte-identical (`--all-features` wake-trace oracle green). S2 shipped D3 (#147
+thread-and-insert) + D4 (late-arrival diagnostic) exactly to design, with **one
+minor doc divergence** flagged for review (§5 S2 notes: the curated
+`ClientInput`/`ClientOutput` ASCII subset in `networking.md` was left untouched;
+the ambient family is documented via the synced `LocalClientEvent` listing + a
+new parity note instead). **Close-out (prune this plan; close #223; tick the
+#147 residual; note the diagnostic on #138) remains for Fable.**
 
 Issues: [#223](https://github.com/richkcho/factory-lib/issues/223) (the whole
 of S1), [#147](https://github.com/richkcho/factory-lib/issues/147) (its one
@@ -290,6 +294,86 @@ tests in `crates/factory-host/tests/listen_mode.rs`, all green under
 - Close-out (Fable, not the executor): prune this plan; close #223; tick the
   #147 residual (closing #147 if that empties it); note the diagnostic on the
   #138 epic.
+
+#### S2 executor notes (landed 2026-07-06)
+
+Shipped D3 + D4 to design; grounded against live `PROTOCOL 50 / SAVE 41 /
+SPATIAL 40` (the plan was written at 49 — #143 took 50 since; irrelevant here,
+no bumps). Full gate green (`--features sanity-check` + `--all-features`
+wake-trace oracle); parity goldens byte-identical.
+
+- **D3 (#147) — thread-and-insert, exactly as designed.**
+  `apply_scheduled_power_topology_impl` gained `handle_mappings` + `apply_ticks`
+  params (order mirrors the segment sibling: `scheduled, handle_mappings,
+  apply_ticks, request_to_handle`); after a successful `apply_world_ops` it
+  inserts `AppliedMappings::World { world_id: req.world_id, mappings:
+  result.id_mappings }` + the apply tick — the exact content the server's
+  `index_transition_applied` records (`factory-server`
+  `apply_pending_power_topology_impl`). Insert lives **after** the
+  missing-world `else`-continue, so a failed apply indexes nothing on either
+  peer (mirrors the segment pump's insert-on-commit placement). **No GC
+  change** confirmed sound: the pump order in `tick_sim_inner` is universe →
+  segment → spatial → ghost → power-topology, and the segment pump runs
+  `gc_handle_mappings` over the **shared** `handle_mappings`/`apply_ticks` maps
+  before the power-topology pump inserts, so world-tier entries GC on the same
+  liveness window as segment entries. **No resolver change** (world-tier
+  `PendingInScheduled` still nonexistent; the segment resolver keeps rejecting
+  `AppliedMappings::World` as `CrossScopeRef`) — the insert only revives the
+  `on_world_removed_inner` World-scrub arm and matches the server's index.
+
+- **D4 — ingest-site warn, log-only.** A single shared `warn_if_scheduled_late`
+  helper (condition `apply_at_tick <= current_tick`; `<=` because the pumps
+  drain at `current + 1`, so exactly-`current+1` is on time) is called near the
+  top of all five `*_scheduled_inner` fns after each computes `apply_at_tick`.
+  It fires **unconditionally** at ingest (not gated on the `already_queued`
+  dedupe) so subscribe-driven replays that would apply late also warn — the
+  intended behavior per §2(C). `current_tick: Ticks` is a new **trailing**
+  param on all five inner fns, threaded at every call site: the 5 bare callers
+  compute `self.current_tick()` into a local **before** the disjoint
+  `&mut self.sim_state` borrow (the method borrows all of `self`, so it must be
+  a local first); the 5 concurrent callers compute
+  `sim.host.universe().current_tick()` into a local before `&mut sim.sim_state`.
+  The shared `drain_due_scheduled` warn was reworded to name both causes (late
+  wire arrival vs snapshot-rehydration replant). **No new `ClientOutput`
+  variant** and **no tracing-capture test** — `grep -rn "tracing::subscriber\|
+  with_default\|tracing_test"` found only example-binary setup, so per the plan
+  D4 ships with no test harness (the warn is exercised by the existing pump
+  paths; asserting log text would require building capture infra the plan
+  forbids for a warn).
+
+- **Tests — both #147 tests, non-vacuous.**
+  (a) `power_topology_pump_indexes_world_tier_handle_mappings` (inline
+  `mutation_pump.rs` `mod tests`, where the `pub(crate)` pump lives): drives the
+  pump with a one-op `AddPowerNode` world batch and asserts the inserted
+  `AppliedMappings::World` matches a **twin universe's** `apply_world_ops`
+  output, compared field-by-field (`WorldIdMappings` derives no `PartialEq`).
+  **Neuter-verified**: with the D3 insert stubbed out the test fails "expected
+  `AppliedMappings::World`, got `None`". (b)
+  `remove_world_scrubs_world_tier_handle_mappings` (new inline lib.rs
+  `world_removal_tests` module — `on_world_removed_inner` needs `SimState` +
+  `ClientServices`, whose fields are `pub(crate)`, so it builds a
+  `NetworkedClient::new()` and split-borrows its private `sim_state`/`services`;
+  an integration test in `tests/` can't reach those). Pre-populates
+  `handle_mappings` with a removed-world World entry + a **sibling-world** World
+  decoy + an unrelated Segment decoy, calls `on_world_removed_inner`, and
+  asserts the removed-world entry (and its parallel `apply_ticks` index) is
+  gone while both decoys survive — proving the revived arm is world-selective
+  and doesn't over-scrub.
+
+- **Doc divergence (flagged for review).** D5 lists the `networking.md`
+  `### ClientInput / ClientOutput` ASCII diagram for update. I synced the
+  genuinely-stale artifact — the `LocalClientEvent` enum listing under
+  `### Loopback API` (it was missing all four ambient variants, including S1's
+  `SegmentDecompiled`) — and added a new "Ambient event parity" prose note. I
+  **left the `ClientInput`/`ClientOutput` box-drawing diagram untouched**: it is
+  an explicitly-curated subset that already omits `SegmentDecompiled` (a
+  pre-existing `ClientOutput` variant since #217) and ~10 others, S1/S2 added
+  **zero** new `ClientOutput` variants (the ambient family pre-existed as
+  networked-only), and one left-column entry already fills the aligned width so
+  adding a right column would force repadding the whole block. The parity note
+  names the networked `ClientOutput` siblings in prose, so the contract is
+  documented without expanding a fragile subset diagram. Reversible in a
+  one-line follow-up if the reviewer prefers the diagram expanded.
 
 ## 6. Test matrix (summary)
 

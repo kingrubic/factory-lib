@@ -412,6 +412,14 @@ pub enum LocalClientRequest {
 
 pub enum LocalClientEvent {
     TickCompleted { tick: Ticks },
+    // Ambient observational family — the listen-host mirror of the
+    // networked `ClientOutput` siblings (#217 SegmentDecompiled, #223 the
+    // other three). Surfaced at the boundary so single-player UI feedback
+    // is not lost to the deployment mode. See "Ambient event parity" below.
+    SegmentDecompiled { segment: SegmentId, reason: DecompileReason },
+    GhostBuildFailed { ghost_id: GhostId, reason: GhostBuildFailureReason },
+    ConstructionDispatchAborted { ghost_id: GhostId, world: WorldId },
+    CargoDropped { correlation: RequestId, station: SlotBankRef, item: ItemType, qty: u16 },
     SegmentMutationAccepted { request_id: u64, apply_at_tick: Ticks, handle: ScheduledMutationHandle },
     SegmentMutationRejected { request_id: u64, error: SegmentMutationErrorKind },
     SegmentMutationApplied(Box<AppliedSegmentMutation>),
@@ -428,6 +436,8 @@ pub enum LocalClientEvent {
 ```
 
 Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle. The returned events are the translation of server outputs addressed to the local client.
+
+**Ambient event parity.** The observational family (`SegmentDecompiled`, `GhostBuildFailed`, `ConstructionDispatchAborted`, `CargoDropped`) is surfaced at the listen-host boundary as a first-class parity contract (#217 generalized by #223): a single-player embedder observes the same observational events a networked client does, so UI feedback — a compiled segment's compile→revert loop, a construction build failure, a dispatch abort, a dropped cargo — is not lost to the deployment mode. Two delivery mechanisms sit behind the one contract: the three construction/cargo events are drained from the per-client `SpatialTick` frame the authoritative encoder already built for every registered client (including the local one) in the `SendAddonTick` translator arm — surfacing only, no state application, since the shared universe is already authoritative — while `SegmentDecompiled` drains a universe-resident side channel once per tick. These are the only `LocalClientEvent`s with no corresponding `LocalClientRequest`; every other variant is an ack/reject/apply for a submitted request. In-process API, no wire version bump.
 
 `ClientInput` is **deliberately NOT reused** at the listen-host boundary. Its variants (`ReceiveTick`, `ReceiveWelcome`, `ReceiveSegmentMutationScheduled`, `ReceiveUniverseContext`, `ReceiveWorldSnapshot`, `ReceiveResyncComplete`, …) all model "the server sent me something" — meaningless in a single-process loopback where the server's output feeds directly back in. Routing `ClientInput::ReceiveTick` through listen-host would double-tick the universe.
 

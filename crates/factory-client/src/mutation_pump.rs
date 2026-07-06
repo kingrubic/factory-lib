@@ -131,7 +131,9 @@ fn drain_due_scheduled<T: ScheduledMutation>(
             if t < apply_tick {
                 tracing::warn!(
                     "Client draining stale scheduled {kind} planted at tick {t} (now applying at {apply_tick}); \
-                     likely a snapshot-rehydration race",
+                     either a late wire arrival (the min_apply_latency floor under-provisioned for this \
+                     client's RTT — see the ingest-time warn) or a snapshot-rehydration replant. Applies \
+                     late and desyncs this world until the next checksum-driven resync.",
                 );
             }
             // Unstable is fine: handles are unique within a bucket (single
@@ -451,9 +453,25 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
 /// Phase 1: advances `&mut Universe`, pushes per-world `(world_id,
 /// affected_factories)` entries into `batch.power_topology_commits`. Cache
 /// sync runs in Phase 2 via [`apply_commit_batch`].
+///
+/// On a successful apply, the returned [`WorldIdMappings`] is inserted
+/// into the shared `handle_mappings` mirror keyed by the request's handle
+/// as an [`AppliedMappings::World`], exactly mirroring the server's
+/// `index_transition_applied` in `apply_pending_power_topology_impl`. This
+/// keeps the client mirror's handle index in lockstep with the server's
+/// (so the `RemoveWorld` cleanup arm in `on_world_removed_inner` can scrub
+/// world-tier entries) even though no world-tier `PendingInScheduled`
+/// resolver reads them today — the resolver rejects `AppliedMappings::World`
+/// as `CrossScopeRef`, and this pump plants no cross-batch dependency. GC of
+/// the shared map is the segment pump's job ([`gc_handle_mappings`], run
+/// earlier in the same tick), so no sweep is needed here.
+///
+/// [`WorldIdMappings`]: factory_core::world::WorldIdMappings
 pub(crate) fn apply_scheduled_power_topology_impl(
     universe: &mut Universe,
     scheduled: &mut BTreeMap<Ticks, Vec<WorldMutationScheduled>>,
+    handle_mappings: &mut HashMap<ScheduledMutationHandle, AppliedMappings>,
+    apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
@@ -481,6 +499,21 @@ pub(crate) fn apply_scheduled_power_topology_impl(
             apply_tick,
             result.op_failures.len(),
         );
+        // Mirror the server's world-tier handle index
+        // (`index_transition_applied` with `AppliedMappings::World` in
+        // `factory-server::apply_pending_power_topology_impl`): record the
+        // allocated id mappings under this handle. Insert only after a
+        // successful apply (the `else`-continue above skips a missing world),
+        // matching the segment pump's insert-on-commit placement — a failed
+        // apply indexes nothing on either peer.
+        handle_mappings.insert(
+            req.handle,
+            AppliedMappings::World {
+                world_id: req.world_id,
+                mappings: result.id_mappings,
+            },
+        );
+        apply_ticks.insert(req.handle, apply_tick);
         // No batch push: power-topology effects propagate through the
         // segment-level dirty bitmap (sync_satisfaction_changed during
         // next tick's power phase).
@@ -655,5 +688,95 @@ mod tests {
         // should be dropped (cutoff saturating_sub to 0).
         gc_handle_mappings(&mut mappings, &mut apply_ticks, 100);
         assert!(mappings.contains_key(&h));
+    }
+
+    /// #147 residual: the power-topology pump must index the applied
+    /// world-tier id mappings into the shared `handle_mappings` mirror,
+    /// exactly as the server's `apply_pending_power_topology_impl` does
+    /// (`index_transition_applied` with `AppliedMappings::World`). The
+    /// pre-#147 client discarded `result.id_mappings`, so this entry never
+    /// appeared and the `RemoveWorld` cleanup arm for world entries was
+    /// dead code. Sibling of the server-side round-trip test in
+    /// `factory-server` (`client_server_integration`).
+    #[test]
+    fn power_topology_pump_indexes_world_tier_handle_mappings() {
+        use factory_protocol::ScheduledMutationOrigin;
+        use factory_protocol::power_topology::{PowerTopologyOp, WorldOp};
+
+        let mut universe = Universe::new();
+        let world_id = universe.add_world(factory_spatial::WorldCoords::default());
+        let apply_tick = universe.current_tick() + 1;
+        let handle = ScheduledMutationHandle::new(1, 7);
+
+        // Expected content: a twin universe applying the identical op. Both
+        // start empty so the id allocation is identical — the pump must
+        // store exactly this, not the default-empty `WorldIdMappings`.
+        let expected = {
+            let mut twin = Universe::new();
+            let twin_world = twin.add_world(factory_spatial::WorldCoords::default());
+            let mut w = twin.world_mut(twin_world).unwrap();
+            apply_world_ops(
+                &mut w,
+                &[WorldOp::PowerTopology(PowerTopologyOp::AddPowerNode)],
+            )
+        };
+        assert_eq!(
+            expected.id_mappings.power_nodes.len(),
+            1,
+            "AddPowerNode must mint exactly one node id",
+        );
+
+        let scheduled = WorldMutationScheduled {
+            request_id: 42,
+            handle,
+            origin: ScheduledMutationOrigin::Server,
+            world_id,
+            ops: vec![WorldOp::PowerTopology(PowerTopologyOp::AddPowerNode)],
+            accepted_at_tick: universe.current_tick(),
+            apply_at_tick: apply_tick,
+        };
+        let mut scheduled_map: BTreeMap<Ticks, Vec<WorldMutationScheduled>> = BTreeMap::new();
+        scheduled_map.entry(apply_tick).or_default().push(scheduled);
+
+        let mut handle_mappings: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        let mut apply_ticks: HashMap<ScheduledMutationHandle, Ticks> = HashMap::new();
+        let mut request_to_handle: HashMap<u64, ScheduledMutationHandle> = HashMap::new();
+        request_to_handle.insert(42, handle);
+
+        apply_scheduled_power_topology_impl(
+            &mut universe,
+            &mut scheduled_map,
+            &mut handle_mappings,
+            &mut apply_ticks,
+            &mut request_to_handle,
+        );
+
+        match handle_mappings.get(&handle) {
+            Some(AppliedMappings::World {
+                world_id: wid,
+                mappings,
+            }) => {
+                assert_eq!(*wid, world_id);
+                // `WorldIdMappings` lacks `PartialEq`; compare its four
+                // allocation vecs (all `Vec<(u16, Id, u16)>`) against the
+                // twin apply's output.
+                assert_eq!(mappings.power_nodes, expected.id_mappings.power_nodes);
+                assert_eq!(
+                    mappings.passive_generators,
+                    expected.id_mappings.passive_generators
+                );
+                assert_eq!(mappings.energy_buffers, expected.id_mappings.energy_buffers);
+                assert_eq!(
+                    mappings.passive_consumers,
+                    expected.id_mappings.passive_consumers
+                );
+            }
+            other => panic!("expected AppliedMappings::World, got {other:?}"),
+        }
+        assert_eq!(apply_ticks.get(&handle), Some(&apply_tick));
+        // The scheduled bin drained and the forward request→handle index
+        // was consumed (the pump removes it unconditionally).
+        assert!(scheduled_map.is_empty());
+        assert!(!request_to_handle.contains_key(&42));
     }
 }

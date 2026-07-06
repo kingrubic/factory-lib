@@ -415,9 +415,15 @@ impl ConcurrentNetworkedClient {
                 // Lock order: sim before services. Overlay lives on
                 // services; mutation lifecycle hooks need both.
                 let mut sim = self.sim.lock();
+                let current_tick = sim.host.universe().current_tick();
                 let mut services = self.services.write();
                 let registries = services.split_overlay_and_pending_mut();
-                handle_segment_mutation_scheduled_inner(&mut sim.sim_state, registries, scheduled)
+                handle_segment_mutation_scheduled_inner(
+                    &mut sim.sim_state,
+                    registries,
+                    scheduled,
+                    current_tick,
+                )
             }
             ClientInput::ReceiveSegmentMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
@@ -427,7 +433,8 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveWorldMutationScheduled(scheduled) => {
                 let mut sim = self.sim.lock();
-                handle_world_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+                let current_tick = sim.host.universe().current_tick();
+                handle_world_mutation_scheduled_inner(&mut sim.sim_state, scheduled, current_tick)
             }
             ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
@@ -450,13 +457,24 @@ impl ConcurrentNetworkedClient {
                 match scheduled {
                     factory_drone::mutation::SpatialAddonScheduled::Segment(s) => {
                         let mut sim = self.sim.lock();
-                        handle_spatial_segment_mutation_scheduled_inner(&mut sim.sim_state, s)
+                        let current_tick = sim.host.universe().current_tick();
+                        handle_spatial_segment_mutation_scheduled_inner(
+                            &mut sim.sim_state,
+                            s,
+                            current_tick,
+                        )
                     }
                     factory_drone::mutation::SpatialAddonScheduled::Ghost(s) => {
                         let mut sim = self.sim.lock();
+                        let current_tick = sim.host.universe().current_tick();
                         let mut services = self.services.write();
                         let registries = services.split_overlay_and_pending_mut();
-                        handle_ghost_mutation_scheduled_inner(&mut sim.sim_state, registries, s)
+                        handle_ghost_mutation_scheduled_inner(
+                            &mut sim.sim_state,
+                            registries,
+                            s,
+                            current_tick,
+                        )
                     }
                 }
             }
@@ -484,7 +502,12 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
                 let mut sim = self.sim.lock();
-                handle_universe_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+                let current_tick = sim.host.universe().current_tick();
+                handle_universe_mutation_scheduled_inner(
+                    &mut sim.sim_state,
+                    scheduled,
+                    current_tick,
+                )
             }
             ClientInput::ReceiveUniverseMutationApplied(applied) => {
                 let mut sim = self.sim.lock();
