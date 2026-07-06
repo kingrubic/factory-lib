@@ -368,6 +368,14 @@ diverges only transiently around compile boundaries. Deterministic on both
 peers (identical frozen values). The compiled-mode.md rewrite (§6) states
 this as the power contract.
 
+*Post-landing review note (2026-07-06):* P1 as-built had silently dropped the
+locked power-online clause, which made the equality claim above false for an
+idle-at-compile consumer intermediate (its demand pinned OUT of the
+accumulators for the whole compiled window). Restored post-review:
+`ValidationError::FactoryOffline` — every power-consuming factory must be
+online (cycling) at compile; `CompileRejectionKind::FactoryOffline` appended
+(PROTOCOL 48→49). The contract as written now holds as-built.
+
 ## 6. Architecture-doc rewrite (`docs/claude/compiled-mode.md`) — deliverable
 
 Rewrite, not patch (D7). Corrections (F14): freeze-in-place + wake-on-decompile
@@ -529,7 +537,14 @@ yet — that is P3), so blast radius is tests + the compiled path.
   conservation-critical given part a; noted as a follow-up rather than folded,
   to keep P1 low-risk). The **round-robin-only guard** *did* land:
   `validate_router_modes` rejects any priority router port
-  (`UnsupportedRouterMode { routers }`, → #220).
+  (`UnsupportedRouterMode { routers }`, → #220). *Post-landing review
+  (2026-07-06): the deferral is conservation-SOUND (the component balance
+  locks external drain/fill in recipe ratio; router-output belts are assigned
+  zero required rate, so nothing rejects — and nothing mints), but it leaves
+  a real compiled-vs-interpreted THROUGHPUT-fidelity divergence: a
+  belt-bottlenecked segment compiles and runs at nominal where interpreted
+  would throttle. Filed as **#224**; the §6 doc states nominal-rate execution
+  as the interim contract.*
 
 - **D-D — Readiness strictness (F4/F6).** Executed factories must be **strictly
   mid-cycle** (`remaining > 0`) with no pending emission; intermediates may be
@@ -541,7 +556,13 @@ yet — that is P3), so blast radius is tests + the compiled path.
   compiled un-primed were updated to prime first, and
   `test_multi_stage_processing_chain` now asserts *only readiness* blocks the
   (otherwise valid) chain, which doubles as the reclassification/balance
-  acceptance proof for the canonical deep chain.
+  acceptance proof for the canonical deep chain. *Post-landing review
+  (2026-07-06): this decision silently dropped the locked design's
+  power-online clause — restored as `ValidationError::FactoryOffline` (every
+  power-consuming factory must be online at compile; PROTOCOL 48→49 for the
+  appended `CompileRejectionKind`), with the bidirectional regression test
+  `compile_rejects_offline_startable_consumer_intermediate`. See the §5.6
+  note.*
 
 - **D-E — StorageOverflow (F3).** New private `CompiledOutcome`
   enum { `Ok`, `AbortBeforeApply(reason)`, `DecompileAfterApply(reason)` }
@@ -554,7 +575,11 @@ yet — that is P3), so blast radius is tests + the compiled path.
   `ExternalOutput.output_index` → `output_buffer_ids(fid)[idx]`), completes the
   tick, then → `DecompileAfterApply` (no interpreted re-run). The old
   `debug_assert_eq!(overflow, 0)` is repurposed to assert the output buffer
-  accepts the remainder (zero loss).
+  accepts the remainder (zero loss). *Post-landing review (2026-07-06): the
+  "(zero loss)" is debug-only — the buffer landing can itself overflow (frozen
+  residuals + remainder > capacity) and release silently drops the leftover;
+  F3 narrowed, not closed. Filed as **#225** (fix direction: shared-slot-
+  cumulative pre-check so apply overflow is unreachable).*
 
 - **D-F — Power-topology hook (F12).** `DecompileReason::PowerTopologyChanged`.
   Decompile fires in `sync_factory_network` (attach / detach / disconnect-split

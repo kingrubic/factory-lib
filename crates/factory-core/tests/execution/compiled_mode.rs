@@ -1814,6 +1814,105 @@ fn compile_rejects_unprimed_executed_factory() {
     );
 }
 
+/// Power-online clause (#217 post-landing review): a power-consuming
+/// intermediate that is idle-but-startable (inputs staged in its buffer,
+/// never started) is OFFLINE, so compiling would freeze its demand OUT of the
+/// network accumulators for the whole compiled window — reject with
+/// `FactoryOffline`. Bidirectional: once priming starts it (online,
+/// mid-cycle), the same segment compiles.
+#[test]
+fn compile_rejects_offline_startable_consumer_intermediate() {
+    use factory_core::logistics::Stack;
+    use factory_core::production::FactoryBufferPort;
+    use factory_core::world::mutation::SegmentMutationBatch;
+
+    let s = &mut make_test_setup();
+    // A real generator on the node: the consumer must actually progress
+    // during the accept-half priming (satisfaction is recomputed from the
+    // passed network, so a generator-less network would pin it mid-cycle).
+    let generator = s
+        .universe
+        .world_mut(s.world)
+        .unwrap()
+        .add_passive_generator(400);
+    s.universe
+        .world_mut(s.world)
+        .unwrap()
+        .attach_passive_generator(generator, s.power_node)
+        .unwrap();
+    let seg_id = SegmentId::new(0, 0);
+    let segment = SegmentBuilder::new()
+        .with_id(seg_id)
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+        .factory(
+            FactoryBuilder::processor(vec![(RAW, 1)], vec![(MID, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_consumer(s.power_node, 100),
+        )
+        .factory(FactoryBuilder::processor(
+            vec![(MID, 1)],
+            vec![(PRODUCT, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage(1000, s.cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .connect_factory_to_storage(2, 0)
+        .build_for_world(&s.universe, s.world);
+    s.universe.insert_segment(s.world, seg_id, segment).unwrap();
+
+    // Stage inputs into the consumer's buffer WITHOUT ticking: idle
+    // (remaining == 0) + startable (inputs present) + offline (never cycled).
+    // The pre-review validator accepted exactly this state.
+    let consumer = FactoryId::new(1);
+    let mut stage = SegmentMutationBatch::new();
+    stage.factory_buffer_push(consumer, FactoryBufferPort::Input(0), Stack::new(RAW, 2));
+    // Also stage the exit: a 1:1:1 same-cycle chain has zero slack, so with
+    // belt latency the exit idles between arrivals at every inter-tick
+    // observation point. A standing buffered item keeps it back-to-back
+    // (strictly mid-cycle) once primed, making the accept half reachable.
+    stage.factory_buffer_push(
+        FactoryId::new(2),
+        FactoryBufferPort::Input(0),
+        Stack::new(MID, 2),
+    );
+    s.universe
+        .commit_segment_batch(seg_id, stage)
+        .expect("segment exists")
+        .expect("buffer stage commits");
+
+    let arc = s.universe.segment(seg_id).unwrap();
+    let mut seg = arc.lock().unwrap();
+    let errors = validate_compilation_eligibility(&seg, &s.registry).errors;
+    assert!(
+        errors.iter().any(
+            |e| matches!(e, ValidationError::FactoryOffline { factory } if *factory == consumer)
+        ),
+        "offline-but-startable consumer intermediate must reject with FactoryOffline, got: {errors:?}"
+    );
+
+    // Prime: the consumer starts and cycles on the powered network -> the
+    // offline rejection clears. This is the bidirectional complement of the
+    // reject half: the clause keys on online state, not on being a consumer.
+    // (Full-compile acceptance of a powered segment is covered by
+    // `power_topology_split_decompiles`; this staged chain phase-locks its
+    // executed exit into per-cycle idle windows, so it is deliberately not
+    // used as a full-eligibility subject.)
+    prime_for_compile(&mut seg, &s.universe, s.network, &s.registry, 40);
+    let errors = validate_compilation_eligibility(&seg, &s.registry).errors;
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FactoryOffline { .. })),
+        "an online mid-cycle consumer must not trip the power-online clause, got: {errors:?}"
+    );
+    // Vacuity guard: the exoneration above only means something if the
+    // consumer is genuinely in the online regime (mid-cycle implies online).
+    assert!(
+        seg.factory_arrays().remaining_ticks_in_cycle(consumer) > 0,
+        "priming should leave the powered consumer mid-cycle"
+    );
+}
+
 #[test]
 fn compile_rejects_emission_pending_executed_factory() {
     // A *limited* slot config (stack limit 1) so the factory output buffer +

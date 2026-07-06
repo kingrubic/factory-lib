@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use factory_types::{BeltId, FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
+use factory_types::{
+    BeltId, FactoryId, ItemType, PowerNetworkId, PowerRole, RouterId, StorageId, Ticks,
+};
 
 use crate::utils::TombstonedArrays;
 
@@ -336,6 +338,19 @@ pub enum ValidationError {
         /// The routers with at least one priority port.
         routers: Vec<RouterId>,
     },
+    /// A power-consuming factory is offline (not cycling) at compile time.
+    ///
+    /// Frozen power demand (the D4 contract) pins each factory's
+    /// compile-instant online state into the network accumulators for the
+    /// whole compiled window. An offline consumer would under-count the
+    /// segment's steady-state draw on a shared network for as long as it
+    /// stays compiled, so every consumer must be online when compiled. An
+    /// idle consumer is offline by definition (online flips on cycle start),
+    /// so this is a transient — re-compile after the factory starts.
+    FactoryOffline {
+        /// The offline power-consuming factory.
+        factory: FactoryId,
+    },
     /// Executed factory has both external (storage) and internal
     /// (belt/factory/router) edges on the same side.
     ///
@@ -411,6 +426,7 @@ pub enum CompileRejectionKind {
     MixedExternalInternalIO,
     AmbiguousExternalIO,
     OutOfRangeFactorySlot,
+    FactoryOffline,
 }
 
 impl ValidationError {
@@ -453,6 +469,7 @@ impl ValidationError {
             Self::MixedExternalInternalIO { .. } => CompileRejectionKind::MixedExternalInternalIO,
             Self::AmbiguousExternalIO { .. } => CompileRejectionKind::AmbiguousExternalIO,
             Self::OutOfRangeFactorySlot { .. } => CompileRejectionKind::OutOfRangeFactorySlot,
+            Self::FactoryOffline { .. } => CompileRejectionKind::FactoryOffline,
         }
     }
 }
@@ -621,6 +638,14 @@ impl std::fmt::Display for ValidationError {
                     "compiled segment routes through {} non-round-robin (priority) router(s); \
                      only round-robin routers are supported in v1",
                     routers.len()
+                )
+            }
+            Self::FactoryOffline { factory } => {
+                write!(
+                    f,
+                    "factory {factory:?} consumes power but is offline (not cycling); \
+                     compiled mode pins compile-instant demand, so an offline consumer \
+                     would under-count the network draw — start it before compiling"
                 )
             }
             Self::ProductionSurplus {
@@ -1933,6 +1958,14 @@ fn validate_single_power_network(
 ///   startable. A frozen factory stuck at `remaining == 0` that cannot start
 ///   has an ambiguous steady-state rate, so the nominal-rate balance analysis
 ///   would not reflect reality; reject it.
+/// - **Power-online (all tiers):** every power-consuming factory must be
+///   online (cycling). Compiled mode pins compile-instant demand into the
+///   network accumulators (the D4 frozen-demand contract), so an offline
+///   consumer would under-count the segment's steady-state draw on a shared
+///   network for the whole compiled window. Executed factories are online
+///   whenever strictly mid-cycle; this clause bites exactly the
+///   idle-but-startable consumer window (a transient — retry after it
+///   starts).
 ///
 /// **Compile-time-only check.** Asked once at compile; the answer is then
 /// thrown away. Exit factories explicitly skip the input check at *runtime*
@@ -1950,6 +1983,15 @@ fn validate_factory_readiness(
     for fid_idx in 0..segment.factory_arrays().len() {
         let fid = FactoryId::new(fid_idx as u16);
         let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
+
+        // Power-online clause (all tiers): frozen demand pins each factory's
+        // compile-instant online state for the whole compiled window.
+        if let Some(config) = segment.factory_arrays().config(fid)
+            && matches!(config.power_role, PowerRole::Consumer { .. })
+            && !segment.factory_arrays().is_online(fid)
+        {
+            errors.push(ValidationError::FactoryOffline { factory: fid });
+        }
 
         if executed_set.contains(&fid) {
             // Strict tier: mid-cycle, no pending emission.

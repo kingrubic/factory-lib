@@ -696,7 +696,16 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION 40 → 41` bumps in parallel;
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) is unchanged (no
 ///   spatial payload).
-pub const PROTOCOL_VERSION: u32 = 48;
+/// - `49`: GH #217 post-landing architecture review — the eligibility
+///   validator regains the locked power-online readiness clause (an offline
+///   power-consuming factory rejects compile; frozen compile-instant demand
+///   would otherwise under-count its steady-state draw for the whole compiled
+///   window). `CompileRejectionKind` gains `FactoryOffline` (appended) — a
+///   defensive bump for the enum-shape change riding
+///   `SegmentMutationErrorKind::CompileRejected`. No save-state or spatial
+///   payload: `SAVE_VERSION` (41) and `SPATIAL_PROTOCOL_VERSION` (40)
+///   unchanged.
+pub const PROTOCOL_VERSION: u32 = 49;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to
