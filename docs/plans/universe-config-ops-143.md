@@ -1,6 +1,6 @@
 # Universe config-registry wire ops (#143) — implementation plan
 
-**Status: P1 LANDED (2026-07-06), P2 pending, Wave 1.** Pattern-following work
+**Status: P1 + P2 LANDED (2026-07-06), close-out (Fable) pending, Wave 1.** Pattern-following work
 on the landed §6.4 universe-mutation lifecycle (design-of-record:
 [`universe-mutation-audit.md`](../claude/universe-mutation-audit.md) +
 [`server-roadmap.md`](../claude/server-roadmap.md) §6.4) — no separate
@@ -340,6 +340,56 @@ worth the landing review's eyes):
   `server-roadmap.md` §6.4 remaining-slices line + §9 issue-map row.
 - Close-out (Fable, not the executor): prune this plan, tick #143 off the
   #138 epic, close #143.
+
+#### P2 — LANDED (implementation notes)
+
+Grounded + implemented against `1cd11c3` (P1). **No version bumps** (P2 is
+tests + docs only; the PROTOCOL +1 → **50** landed in P1). Full pre-commit gate
+green: fmt, clippy (all-features + no-features), `cargo doc`, nextest
+sanity-check (**2765**, +3), nextest `--all-features` (**2792**, +3 —
+`wake_traj`/`state_traj` **byte-identical**, as predicted §6: the new wakes fire
+only on new-op traffic no golden carries), doctests. No divergence from the §4
+locked design — all three tests + all doc sites landed as specified.
+
+Decisions / groundings made during implementation:
+
+- **Tests live in the existing `multi_world_state_hash_tests` module**, not a
+  new one. That module owns the `dispatch` wire-translation harness (~120 lines,
+  already handling `Broadcast{Universe,Applied}UniverseMutation`) and
+  `build_three_world_universe` — the exact P2(a) target. A new module would have
+  to duplicate or re-export the harness; co-locating is the lower-risk choice
+  (matches the "API-wrapper smell" instinct — don't parallel an existing seam).
+  Added imports: `StackSizeConfig`, `FactoryStatus`, `FactoryId`, `FactoryRef`.
+- **Wake regression (c) non-vacuity verified bidirectionally**: temporarily
+  env-gated `Universe::wake_slot_limit_config_consumers` to an early-return
+  no-op and re-ran — the test **failed at exactly the load-bearing assertion**
+  ("raising the slot limit did not wake the parked producer"); the hook was
+  removed after verification (`orchestrator.rs` shows no diff). The neuter-check
+  is documented in the test's doc-comment.
+- **(c) mechanism grounding**: a source factory's output buffer *and* its
+  downstream storage are both bounded by the cited `SlotLimitConfig`
+  (`OutputItemBuffer::max_acceptable_item_count(cfg)` / the storage per-slot
+  limit). When saturated the source parks at `wake_at_tick == TICK_NEVER`
+  reporting `FactoryStatus::OutputsFull` — an *unpowered* factory has full
+  satisfaction (`factory_satisfaction` returns `POWER_SCALE` for a
+  non-consumer), so it is `OutputsFull`, never `NoPower`. The **load-bearing
+  proof is `storage_item_count` growth**, not `factory_status`:
+  `factory_status` recomputes live against the *new* registry and would flip to
+  `Ready` even with the wake neutered (the factory is still parked at
+  `TICK_NEVER` and never runs), so the status check is a non-vacuity *pre-raise*
+  gate only. Setup: `SLOTS=2`, `OLD_LIMIT=3` (saturate at 6), `NEW_LIMIT=24`.
+- **(a) determinism**: config-op firing is gated to the first `loop_len - 10`
+  ticks + a 6-tick drain, so every op applies on both peers before the final
+  read-backs; expected values are computed from `num_adds` / `num_stacks`
+  counters (not hardcoded), robust to `CHECKSUM_INTERVAL_TICKS`. A boot-time
+  `raisable` config (id known pre-server) lets `SetSlotLimitConfig` raise a
+  concrete id (a mid-session `Add`'s id is only readable post-apply, D4).
+- **(b) in-flight replay path** is the connect handler
+  (`handle_client_connected_impl`, `lib.rs:~3395`) shipping
+  `BroadcastUniverseMutationScheduled { recipients: [client] }` for every
+  pending op; the resync path re-ships (deduped by handle). Non-vacuity: the
+  test asserts the connect stream actually carries the op **and** the client
+  registry is unchanged pre-apply, so convergence can only come from the replay.
 
 ## 6. Versions / parity / gates
 

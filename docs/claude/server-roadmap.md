@@ -131,6 +131,7 @@ Wire bumps: `PROTOCOL_VERSION` 6 → 7 (1.6A additive schema), 7 → 8 (1.6E del
 - **§6.4 universe-tier mutation lifecycle ✅** — `UniverseOp` (server-origin only), `UniverseMutationScheduled` / `AppliedUniverseMutation`, `pending_universe_mutations` queue on `ServerSubsystem`, broadcast/apply paths. Apply path uses a `matches!` peek to derive `should_clear_target: bool` (avoids cloning the `PackedBitmap`-carrying op on the hot path; 2N). Op variants:
   - `UniverseOp::SetResearchCap { rt, cap }` (2D) — Approach A wake decoupling: `Universe::set_research_cap` / `remove_research_cap` / `drain_research` no longer auto-wake; the wake fires from 2E's apply path.
   - `UniverseOp::UpdateResearchBlocked { bitmap }` (2E) — server-side detection in `execute_tick_impl` *after* the sim advance (`spatial.tick(universe)`) schedules an op when `proposed_research_blocked_bitmap()` diverges from current. Apply runs revalidate-at-apply on the server (`!SpatialSim::is_client_mirror()`); client trusts the wire value. Both sides wake factories for 1→0 bitmap transitions, computing the wake list *before* the bitmap replace so the new bitmap doesn't need a separate clone (2N).
+  - `UniverseOp::{SetSlotLimitConfig, AddSlotLimitConfig, SetStackSizeConfig}` (#143) — the config-registry trio (core slices). `SetSlotLimitConfig` is raise-only (`is_raise_of`; validated at schedule via `ScheduleError::InvalidSlotLimitConfig` and re-validated at apply as the deterministic authority), no-ops-with-warn on an apply-time violation (D5), and wakes every factory + belt in each citing segment on apply (D3). `AddSlotLimitConfig` mints `registry.len()` identically on every peer (read the id after apply — `AppliedUniverseMutation` stays payload-free). `SetStackSizeConfig` is unrestricted (zero-value defensive no-op only). `PROTOCOL_VERSION` +1; `SAVE`/`SPATIAL` untouched.
   - (`UniverseOp::Stub` placeholder used in 2C scaffolding was deleted in 2N once the two real variants provided lifecycle test surface.)
 - **Phase 2F `cancel_at_tick`** — `Cancelled` carries `cancel_at_tick: Ticks`. Server stamps `min(current + effective_floor(), apply_at_tick - 1)` (2N — the 2F initial shape was `current + 1`, which left no wire-fanout budget for floors ≥ 2). Both sides drop the entry at the same simulation tick. Client drain is range-based (`..=apply_tick`) so a Cancelled queued at a past tick (post-resync replay or wire-latency race) still fires.
 - **Phase 2G/2H AwaitingResync gating** — server rejects ingress (`MutationErrorKind::AwaitingResync` etc); client `WorldMutator` / `subscribe_world` short-circuit before the wire. `ClientWorldMut` direct-mutation methods debug_assert on `awaiting_resync` to catch embedder misuse symmetric with the player-input gate (2N).
@@ -211,9 +212,9 @@ Audit doc: [`universe-mutation-audit.md`](universe-mutation-audit.md). The audit
 - `UniverseOp::SetResearchCap { rt, cap: Option<u64> }` — server-origin (game logic on server).
 - `UniverseOp::UpdateResearchBlocked { bitmap }` — server-origin, fired when the `proposed_research_blocked_bitmap` detection sees a flip.
 
-These are the simplest possible universe-mutation ops (single field, predictable side-effects) and validate the lifecycle. The remaining slices are tracked per-family under the #138 epic — config registries (**#143**), world lifecycle (**#144**), drone-network lifecycle (**#145**); the families and their ops:
+These are the simplest possible universe-mutation ops (single field, predictable side-effects) and validate the lifecycle. The remaining slices are tracked per-family under the #138 epic — config registries (**#143** — the **core** slot-limit + stack-size slices **✅ landed**), world lifecycle (**#144**), drone-network lifecycle (**#145**); the families and their ops:
 
-- config registries (#143): `SetSlotLimitConfig`, `AddSlotLimitConfig`, `SetTransportCostConfig`, `AddTransportCostConfig`, `SetStackSizeConfig`
+- config registries (#143, **✅ landed**): `SetSlotLimitConfig` (raise-only in v1, D3 wake sweep on apply), `AddSlotLimitConfig` (deterministic `registry.len()` mint), `SetStackSizeConfig` (unrestricted). The transport-cost registry is spatial-resident post-#187, so `Set/AddTransportCostConfig` moved to the spatial wire family under **#145** (out of `UniverseOp` scope).
 - world lifecycle (#144): `AddWorld`, `AddWorldSegment` (`RemoveWorld` already landed Phase 3D)
 - drone-network lifecycle (#145): `AddDroneNetwork`, `SetDroneNetworkTransportCostConfig`, and `RemoveDroneNetwork` when remove paths land — the latter needs the wire-ABA generation gate
 
@@ -532,6 +533,7 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 - **pending-constructions-rehydration** (Phase 2 follow-up → Phase 3B) — closed via the same `drop_for_segments` pattern (registry has `segment_id` natively).
 - **universe-op-remove-world** (§6.6 / §6.4, Phase 3D/3E) — `UniverseOp::RemoveWorld { world_id }` + `UnsubscribeReason { UserRequested, WorldRemoved }` + `ClientRequestId::NONE` sentinel + `DedicatedServer::schedule_server_universe_mutation` forwarder. Server runs the station-removal cascade; client-side apply is `is_client_mirror`-gated (cascade is server-only). `PROTOCOL_VERSION` 21 → 22.
 - **multi-world-test-harness** (§6.6, Phase 3F) — `dispatch` helper + `build_three_world_universe` + `partial_subscription_keeps_per_world_state_hash_in_lockstep_under_traffic`. Phase 3 exit-criterion test.
+- **universe-config-registry-ops** (§6.4, #143, Wave 1) — `UniverseOp::{SetSlotLimitConfig, AddSlotLimitConfig, SetStackSizeConfig}` (the **core** slices: slot-limit registry + stack-size config). `SetSlotLimitConfig` is raise-only (schedule-time `ScheduleError::InvalidSlotLimitConfig` + apply-time re-validate as the deterministic authority; blanket per-affected-segment D3 wake sweep on apply); `Add` mints `registry.len()` deterministically (read-after-apply, no wire mapping); `SetStackSizeConfig` is unrestricted (zero-value defensive no-op). Server-origin only, no `UniverseIdMappings`, silent no-op-warn on apply-time violation (no `Cancelled` escalation). `PROTOCOL_VERSION` +1; `SAVE`/`SPATIAL` untouched. Transport-cost ops rescoped to **#145** (spatial-resident post-#187). Landed the three integration tests (multi-world traffic lockstep + config read-back, late-joiner in-flight replay, non-vacuous slot-limit-raise wake regression) on top of the P1 mechanism.
 
 ### Outstanding — tracked as GitHub issues
 
@@ -539,7 +541,7 @@ The outstanding worklist now lives in GitHub under the **#138** multiplayer / au
 
 | Concern | Roadmap § | Issue |
 |---|---|---|
-| Universe-mutation-op slices — config registries / world lifecycle / drone-network lifecycle | §6.4 | #143 / #144 / #145 |
+| Universe-mutation-op slices — config registries (**✅ landed**, core slot-limit + stack-size) / world lifecycle / drone-network lifecycle | §6.4 | #143 ✅ / #144 / #145 |
 | Dead-code `validate_*_ref` wire-op coverage | [`wire-aba-validation.md`](wire-aba-validation.md) | #141 (under #137) |
 | Client known limitations — drone-network scrub on `RemoveWorld`, world-mapping symmetry | §6.6 / §6.3 | #147 |
 | Phase 4 UX — bootstrap-grace, spectator demotion, subscribe-time auth | §6.8 | #148 |

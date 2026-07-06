@@ -8306,9 +8306,11 @@ mod scheduler_pipeline_wire_lockstep {
 mod multi_world_state_hash_tests {
     use super::*;
     use factory_core::CHECKSUM_INTERVAL_TICKS;
+    use factory_core::logistics::StackSizeConfig;
+    use factory_core::production::FactoryStatus;
     use factory_protocol::mutation::{SegmentOp, UniverseOp};
     use factory_spatial::WorldCoords;
-    use factory_types::ResearchTypeId;
+    use factory_types::{FactoryId, FactoryRef, ResearchTypeId};
 
     /// Build a 3-world universe with one storage segment in each
     /// world. Returns `(universe, worlds, segments)` aligned by index.
@@ -8734,6 +8736,458 @@ mod multi_world_state_hash_tests {
             client.universe().world_state_hash(world_a),
             server.universe().world_state_hash(world_a),
             "subscribed world_A hash diverged across the research-bitmap propagation",
+        );
+    }
+
+    // =========================================================================
+    // GH #143 P2 — universe config-registry wire ops end-to-end.
+    //
+    // The three `UniverseOp` config variants (`AddSlotLimitConfig`,
+    // `SetSlotLimitConfig`, `SetStackSizeConfig`) ride the same server-origin
+    // universe-mutation lifecycle these tests already exercise for
+    // `SetResearchCap` / `UpdateResearchBlocked`. These cover the three things
+    // the unit + server-lockstep tests do not: (a) config ops interleaved with
+    // real multi-world segment traffic keep every subscribed world's
+    // `state_hash` in lockstep while the client's registry / stack-size config
+    // read back the new values; (b) a late-joiner receives an in-flight config
+    // op via the connect-time replay and applies it at the same tick; (c) the
+    // D3 wake sweep is non-vacuously load-bearing — a raise re-engages a
+    // producer that had parked asleep on a full slot-limited output.
+    // =========================================================================
+
+    /// (a) Config ops interleaved with multi-world segment traffic: every
+    /// subscribed world's `state_hash` stays in lockstep, and the partial
+    /// subscriber's registry + stack-size config read back every replicated
+    /// value. Adds mint deterministic ids on both peers (D4), a `Set` raises an
+    /// existing config (D2), and `SetStackSizeConfig` replaces the global size —
+    /// all while `AddStorage` traffic churns across all three worlds.
+    #[test]
+    fn universe_config_ops_replicate_under_multi_world_traffic() {
+        let (mut universe, worlds, segments) = build_three_world_universe();
+        // A boot-time small-limit config whose id is known before the server
+        // starts, so a mid-session `SetSlotLimitConfig` can raise it (a config
+        // minted mid-session by `Add` is only readable after its apply tick).
+        let raisable = universe.add_slot_limit_config(SlotLimitConfig::new(4));
+        // AddStorage traffic reuses the seeded unlimited config at id 0.
+        let cfg = SlotLimitConfigId(0);
+
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[worlds[0]]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![worlds[0]]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        let initial_len = server.universe().slot_limit_registry().len();
+        let mut num_adds: u16 = 0;
+        let mut num_stacks: u16 = 0;
+        let mut raised = false;
+        let loop_len = CHECKSUM_INTERVAL_TICKS * 3 + 5;
+        for tick_iter in 0..loop_len {
+            // Segment traffic across all three worlds (mirrors the sibling
+            // multi-world hash test — the client only sees world A's arm).
+            if tick_iter % 4 == 0 {
+                for i in 0..3 {
+                    let (_h, sched_outs) = server
+                        .schedule_server_mutation(
+                            worlds[i],
+                            segments[i],
+                            vec![SegmentOp::AddStorage {
+                                spec: StorageSpec::new(50 + tick_iter, cfg),
+                            }],
+                            1,
+                        )
+                        .expect("schedule segment op");
+                    dispatch(&mut client, client_handle, &sched_outs);
+                }
+            }
+            // Universe config-op traffic — gated to the first portion so every
+            // op has applied on both peers before the assertions run.
+            if tick_iter < loop_len - 10 {
+                if tick_iter.is_multiple_of(10) {
+                    let (_h, outs) = server
+                        .schedule_server_universe_mutation(
+                            UniverseOp::AddSlotLimitConfig {
+                                config: SlotLimitConfig::new(10 + num_adds),
+                            },
+                            1,
+                        )
+                        .expect("schedule add");
+                    dispatch(&mut client, client_handle, &outs);
+                    num_adds += 1;
+                }
+                if tick_iter.is_multiple_of(14) {
+                    num_stacks += 1;
+                    let (_h, outs) = server
+                        .schedule_server_universe_mutation(
+                            UniverseOp::SetStackSizeConfig {
+                                config: StackSizeConfig::new(4 + num_stacks),
+                            },
+                            1,
+                        )
+                        .expect("schedule stack-size");
+                    dispatch(&mut client, client_handle, &outs);
+                }
+                if tick_iter == 20 && !raised {
+                    let (_h, outs) = server
+                        .schedule_server_universe_mutation(
+                            UniverseOp::SetSlotLimitConfig {
+                                id: raisable,
+                                config: SlotLimitConfig::new(16),
+                            },
+                            1,
+                        )
+                        .expect("schedule raise");
+                    dispatch(&mut client, client_handle, &outs);
+                    raised = true;
+                }
+            }
+
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+
+            let current_tick = server.current_tick();
+            if current_tick > 0 && current_tick.is_multiple_of(CHECKSUM_INTERVAL_TICKS) {
+                assert_eq!(
+                    client.universe().world_state_hash(worlds[0]),
+                    server.universe().world_state_hash(worlds[0]),
+                    "tick {tick_iter}: world-A hash diverged under config-op traffic",
+                );
+            }
+        }
+        // Drain: flush any still-pending config op so the final reads are
+        // deterministic on both peers.
+        for _ in 0..6 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+        }
+
+        // Non-vacuity: the traffic was actually meaningful.
+        assert!(
+            num_adds >= 3 && num_stacks >= 2 && raised,
+            "config-op traffic too sparse to be meaningful (adds={num_adds}, stacks={num_stacks}, raised={raised})",
+        );
+
+        // Every `AddSlotLimitConfig` minted the same id on both peers (D4).
+        let server_len = server.universe().slot_limit_registry().len();
+        assert_eq!(
+            server_len,
+            initial_len + num_adds as usize,
+            "server registry grew by exactly the number of adds",
+        );
+        assert_eq!(
+            client.universe().slot_limit_registry().len(),
+            server_len,
+            "client registry did not converge with the server's",
+        );
+        // Every config (seeded, added, raised) reads back identically.
+        for idx in 0..server_len {
+            let id = SlotLimitConfigId(idx as u32);
+            assert_eq!(
+                client
+                    .universe()
+                    .slot_limit_config(id)
+                    .map(|c| c.default_limit()),
+                server
+                    .universe()
+                    .slot_limit_config(id)
+                    .map(|c| c.default_limit()),
+                "slot-limit config {idx} diverged between client and server",
+            );
+        }
+        // The minted adds carry their scheduled per-op defaults.
+        for j in 0..num_adds {
+            let id = SlotLimitConfigId((initial_len + j as usize) as u32);
+            assert_eq!(
+                server
+                    .universe()
+                    .slot_limit_config(id)
+                    .expect("minted config present")
+                    .default_limit(),
+                10 + j,
+                "minted add {j} default",
+            );
+        }
+        // The raise landed on both peers.
+        assert_eq!(
+            server
+                .universe()
+                .slot_limit_config(raisable)
+                .unwrap()
+                .default_limit(),
+            16,
+        );
+        assert_eq!(
+            client
+                .universe()
+                .slot_limit_config(raisable)
+                .unwrap()
+                .default_limit(),
+            16,
+            "SetSlotLimitConfig raise did not replicate to the client",
+        );
+        // Stack-size config replicated to the last scheduled value.
+        assert_eq!(
+            server.universe().stack_size_config().default_size(),
+            4 + num_stacks,
+        );
+        assert_eq!(
+            client.universe().stack_size_config().default_size(),
+            server.universe().stack_size_config().default_size(),
+            "SetStackSizeConfig did not replicate to the client",
+        );
+    }
+
+    /// (b) A late-joiner connecting while a config op is still pending receives
+    /// it through the connect-time in-flight replay and applies it at the same
+    /// tick as the server — its registry converges without ever having seen the
+    /// original schedule broadcast.
+    #[test]
+    fn late_joiner_applies_in_flight_config_op_via_replay() {
+        let mut universe = Universe::new();
+        let world = universe.add_world(WorldCoords::new(0, 0, 0));
+        let seg = SegmentBuilder::new()
+            .storage(100, SlotLimitConfigId(0))
+            .build_for_world(&universe, world);
+        let _seg_id = universe.add_segment(world, seg).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+        let server_len_before = server.universe().slot_limit_registry().len();
+
+        // Schedule an add BEFORE any client connects, with a delay large enough
+        // to still be pending after the connect + resync handshake.
+        let (_h, _sched) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddSlotLimitConfig {
+                    config: SlotLimitConfig::new(7),
+                },
+                4,
+            )
+            .expect("schedule add");
+
+        // Connect the late-joiner. The connect stream must carry the pending op
+        // addressed to just this client (the in-flight replay).
+        let client_handle = ClientHandle(1);
+        let mut client = NetworkedClient::new();
+        let connect_outputs = register_client(&mut server, client_handle, &[world]);
+        assert!(
+            connect_outputs.iter().any(|o| matches!(
+                o,
+                ServerOutput::BroadcastUniverseMutationScheduled { recipients, .. }
+                    if recipients.contains(&client_handle)
+            )),
+            "connect must replay the in-flight universe op to the late-joiner",
+        );
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // Still pending — neither peer has grown the registry yet.
+        assert_eq!(
+            client.universe().slot_limit_registry().len(),
+            server_len_before,
+            "op must not have applied yet on the client",
+        );
+        assert_eq!(
+            server.universe().slot_limit_registry().len(),
+            server_len_before,
+            "op must not have applied yet on the server",
+        );
+
+        // Drive ticks past the apply tick. The op applies at the same tick on
+        // both peers; the world hash never diverges across it.
+        for _ in 0..8 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+            assert_eq!(
+                client.universe().world_state_hash(world),
+                server.universe().world_state_hash(world),
+                "world hash diverged across the in-flight config-op apply",
+            );
+        }
+
+        // The late-joiner applied the replayed op: registry converged and the
+        // new config reads back identically.
+        let server_len_after = server.universe().slot_limit_registry().len();
+        assert_eq!(
+            server_len_after,
+            server_len_before + 1,
+            "server applied the pending add",
+        );
+        assert_eq!(
+            client.universe().slot_limit_registry().len(),
+            server_len_after,
+            "late-joiner's registry converged with the server's",
+        );
+        let new_id = SlotLimitConfigId((server_len_after - 1) as u32);
+        assert_eq!(
+            client
+                .universe()
+                .slot_limit_config(new_id)
+                .map(|c| c.default_limit()),
+            Some(7),
+            "the replayed config did not read back on the late-joiner",
+        );
+    }
+
+    /// (c) Non-vacuous wake regression: a source factory feeding a
+    /// slot-limited storage parks asleep once the storage saturates
+    /// (`FactoryStatus::OutputsFull`). Raising the slot-limit config lifts the
+    /// ceiling but touches no entity, so nothing wakes the producer *except*
+    /// the D3 sweep in the `SetSlotLimitConfig` apply arm. The load-bearing
+    /// assertion is that the storage's item count grows past its old saturation
+    /// point after the raise; neuter `wake_slot_limit_config_consumers`
+    /// (make it a no-op) and the producer stays parked, the count stays flat,
+    /// and this test fails — verified by hand during authoring.
+    #[test]
+    fn slot_limit_raise_wakes_stalled_producer_in_lockstep() {
+        const ITEM_A: factory_types::ItemType = 1;
+        const SLOTS: u32 = 2;
+        const OLD_LIMIT: u16 = 3;
+        const NEW_LIMIT: u16 = 24;
+
+        let mut universe = Universe::new();
+        // One small-limit config cited by BOTH the source's output buffer and
+        // the storage, so the raise widens both and the D3 sweep sees the
+        // segment as a citing consumer.
+        let small = universe.add_slot_limit_config(SlotLimitConfig::new(OLD_LIMIT));
+        let world = universe.add_world(WorldCoords::new(0, 0, 0));
+        let seg = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(ITEM_A, 1, 1).with_slot_limit_config(small))
+            .storage(SLOTS, small)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world);
+        let seg_id = universe.add_segment(world, seg).unwrap();
+        let storage_ref = StorageRef::new(seg_id, StorageId::new(0));
+        let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
+
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // Saturate: run until the storage is full at SLOTS*OLD_LIMIT and the
+        // source reports OutputsFull (its output buffer topped off, now parked).
+        let saturated = SLOTS * OLD_LIMIT as u32;
+        let mut stalled = false;
+        for _ in 0..200 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+            if server.universe().storage_item_count(storage_ref) == Some(saturated)
+                && server.universe().factory_status(factory_ref) == Some(FactoryStatus::OutputsFull)
+            {
+                stalled = true;
+                break;
+            }
+        }
+        assert!(stalled, "producer never parked on the slot-limited storage");
+
+        // Confirm the park is genuine: no progress across idle ticks.
+        let before = server.universe().storage_item_count(storage_ref);
+        assert_eq!(before, Some(saturated));
+        for _ in 0..10 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+        }
+        assert_eq!(
+            server.universe().storage_item_count(storage_ref),
+            before,
+            "parked producer made progress before the raise — stall is not real",
+        );
+        assert_eq!(
+            client.universe().world_state_hash(world),
+            server.universe().world_state_hash(world),
+            "world hash diverged before the raise",
+        );
+
+        // Raise the slot-limit config via the wire op. Its apply fires the D3
+        // wake sweep on BOTH peers.
+        let (_h, sched) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::SetSlotLimitConfig {
+                    id: small,
+                    config: SlotLimitConfig::new(NEW_LIMIT),
+                },
+                1,
+            )
+            .expect("raise schedules");
+        dispatch(&mut client, client_handle, &sched);
+
+        // Within a bounded window the producer resumes and the storage grows
+        // past its old saturation point — the wake is what makes this happen.
+        let mut resumed = false;
+        for _ in 0..40 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+            assert_eq!(
+                client.universe().world_state_hash(world),
+                server.universe().world_state_hash(world),
+                "world hash diverged across the wake",
+            );
+            if server
+                .universe()
+                .storage_item_count(storage_ref)
+                .unwrap_or(0)
+                > saturated
+            {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(
+            resumed,
+            "raising the slot limit did not wake the parked producer — the D3 \
+             wake sweep is load-bearing (neuter it and this assert fails)",
+        );
+
+        // The client mirrored the same resumed production in lockstep.
+        assert_eq!(
+            client.universe().storage_item_count(storage_ref),
+            server.universe().storage_item_count(storage_ref),
+            "client did not mirror the resumed production",
         );
     }
 }
