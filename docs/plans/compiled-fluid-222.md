@@ -23,7 +23,9 @@ Issue [#222](https://github.com/richkcho/factory-lib/issues/222) was rescoped
 [#228](https://github.com/richkcho/factory-lib/issues/228) (gated on the #210
 coupling-law design). This plan makes fluid-touching segments compile-eligible.
 
-Grounded in code as of `1324c38` (PROTOCOL 49 / SAVE 41 / SPATIAL 40). File:line
+Grounded in code as of `1324c38` (PROTOCOL 49 / SAVE 41 / SPATIAL 40; PROTOCOL
+is **50 at HEAD** — #143 landed 2026-07-06 and took 50, so this plan's bump is
+50→51). File:line
 refs rot — re-verify anchors at session start with the greps in §8.
 
 ## 1. Problem
@@ -285,7 +287,7 @@ and note the limitation; the law and D2 are unaffected.
 `FluidPortDetached { factories: Vec<FactoryId> }`. Mirror each in
 `CompileRejectionKind` (the exhaustive `rejection_kind()` mapping makes the
 compiler enforce this). Reshaping the kind enum is a wire change →
-**PROTOCOL 49→50** (one bump in P1; breaking is fine — BuildCompat rejects
+**PROTOCOL 50→51** (one bump in P1 — #143 took 50; breaking is fine — BuildCompat rejects
 mixed builds). `WorldRef::can_compile` (`world/view.rs:219-227`) needs no
 signature change — new variants flow through the `Vec<ValidationError>`.
 
@@ -372,7 +374,7 @@ lesson: render projections have their own disposition matrix).
   coherence debug-assert), the static pool-capacity floor, satisfaction +
   detached-port readiness, pure-fluid classification refinement.
 - D6 wire surface: variant rename + 4 new variants + `CompileRejectionKind`
-  mirror + PROTOCOL 49→50 (changelog entries per house pattern).
+  mirror + PROTOCOL 50→51 (changelog entries per house pattern; #143 took 50).
 - Tests (in `tests/execution/compiled_mode.rs`, existing naming style):
   bidirectional eligibility (each new reject variant + its exoneration twin),
   law matrix (P==C accepts; P-surplus/deficit/source-deficit reject;
@@ -453,7 +455,7 @@ lesson: render projections have their own disposition matrix).
 
 ## 7. Versions / parity / gates
 
-- **PROTOCOL 49→50** (P1: `CompileRejectionKind` reshape + additions).
+- **PROTOCOL 50→51** (P1: `CompileRejectionKind` reshape + additions; #143 took 50 — re-read the constant at session start).
   **SAVE 41 unchanged** (no archived shape changes — D2 mutates values only).
   **SPATIAL 40 untouched.**
 - Existing parity goldens (incl. `compiled_deep_chain_*`) byte-identical at
