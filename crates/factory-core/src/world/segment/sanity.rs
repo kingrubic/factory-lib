@@ -7,6 +7,8 @@
 use std::collections::HashSet;
 
 use crate::logistics::SlotLimitConfigRegistry;
+#[cfg(feature = "sanity-check")]
+use crate::utils::TombstonedArrays;
 
 use super::Segment;
 
@@ -184,10 +186,10 @@ impl Segment {
             }
 
             // 11b. executed_factories and intermediate_factories partition the
-            //      factory set: disjoint AND together cover every factory
-            //      slot (alive or tombstoned — neither vector should reference
-            //      a tombstoned factory because compile() rejects those, but
-            //      we don't differentiate here for simplicity).
+            //      LIVE factories: disjoint AND together cover exactly the
+            //      alive slots. Tombstoned slots appear in neither vector — the
+            //      eligibility classification skips them (a dead slot has no
+            //      external I/O to run and no state to freeze).
             let executed: HashSet<_> = compiled.executed_factories.iter().copied().collect();
             let intermediate: HashSet<_> =
                 compiled.intermediate_factories.iter().copied().collect();
@@ -197,12 +199,12 @@ impl Segment {
             );
             debug_assert_eq!(
                 executed.len() + intermediate.len(),
-                n_factories,
+                self.factory_arrays.alive_count(),
                 "compiled_state: executed ({}) + intermediate ({}) factories \
-                 don't cover all {} factory slots",
+                 don't cover all {} live factory slots",
                 executed.len(),
                 intermediate.len(),
-                n_factories
+                self.factory_arrays.alive_count()
             );
 
             // 11c. Recorded power_network_id matches every powered factory's network
@@ -255,7 +257,7 @@ impl Segment {
     #[inline]
     pub fn sanity_check(&self, _slot_limit_registry: &SlotLimitConfigRegistry) {}
 
-    /// Restore-time corruption backstop (#217 §5.5). A serialized compiled
+    /// Restore-time corruption backstop (#217). A serialized compiled
     /// segment must still be eligible **by construction**: every change that
     /// would invalidate eligibility decompiles at its source (the coarse
     /// mutation hook, `run_compiled`'s runtime pre-checks, the power-topology
@@ -282,7 +284,7 @@ impl Segment {
             assert!(
                 eligibility.is_eligible,
                 "restored compiled segment {:?} is ineligible — corrupt save/resync bytes: \
-                 {:?}. Restore must hard-fail here, never silently decompile one peer (#217 §5.5).",
+                 {:?}. Restore must hard-fail here, never silently decompile one peer (#217).",
                 self.id, eligibility.errors
             );
         }

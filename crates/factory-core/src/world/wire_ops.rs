@@ -357,8 +357,8 @@ pub enum SegmentOp {
         buffer: PowerBufferIdRef,
         amount: CompactEnergy,
     },
-    /// Compile the target segment for optimized steady-state execution (#217
-    /// §5.1). Maps to `SegmentMutationBatch::compile_segment`. The
+    /// Compile the target segment for optimized steady-state execution (#217).
+    /// Maps to `SegmentMutationBatch::compile_segment`. The
     /// user-initiated, replicated compile trigger — because it rides the wire
     /// as a normal scheduled segment op, both peers compile at the same apply
     /// tick and stay in lockstep. Applies **strictly last** in its batch (a
@@ -371,7 +371,7 @@ pub enum SegmentOp {
     /// structural mutations. Preview/detail is client-side — see
     /// `WorldRef::can_compile`.
     CompileSegment,
-    /// Decompile the target segment back to interpreted execution (#217 §5.1),
+    /// Decompile the target segment back to interpreted execution (#217),
     /// the user-initiated one-shot decompile → `DecompileReason::UserRequested`.
     /// Maps to `SegmentMutationBatch::decompile_segment`. A no-op on an
     /// already-interpreted segment. Applies last in its batch; Scheduled lane.

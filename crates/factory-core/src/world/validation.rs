@@ -305,7 +305,7 @@ pub enum ValidationError {
     /// clean mid-cycle steady state at compile time — it sits at `remaining ==
     /// 0` (idle/just-completed) or carries a pending emission. Compiled mode's
     /// completer predicate would phantom-emit on the first tick, and the frozen
-    /// power demand (D4) would be wrong. Executed factories must be strictly
+    /// power demand would be wrong. Executed factories must be strictly
     /// mid-cycle with no pending emission.
     ExecutedFactoryNotSteadyState {
         /// The executed factory that isn't in a clean steady state.
@@ -340,7 +340,7 @@ pub enum ValidationError {
     },
     /// A power-consuming factory is offline (not cycling) at compile time.
     ///
-    /// Frozen power demand (the D4 contract) pins each factory's
+    /// Frozen power demand pins each factory's
     /// compile-instant online state into the network accumulators for the
     /// whole compiled window. An offline consumer would under-count the
     /// segment's steady-state draw on a shared network for as long as it
@@ -397,7 +397,7 @@ pub enum ValidationError {
 /// user-initiated `CompileSegment` op that fails apply-time eligibility
 /// validation can report *why* in one compact discriminant without shipping the
 /// heavy `ValidationError` payload (node lists, rate pairs, factory vecs) across
-/// the wire (#217 §5.1, ruling R2). The client's read-only `can_compile`
+/// the wire (#217). The client's read-only `can_compile`
 /// pre-submit validator (`WorldRef::can_compile`) still returns the full
 /// `Vec<ValidationError>` for UI detail; only the on-the-wire per-op failure is
 /// compacted.
@@ -433,7 +433,7 @@ impl ValidationError {
     /// The compact wire-mirror [`CompileRejectionKind`] of this error
     /// (discriminant only). Used to build
     /// [`MutationError::CompileRejected`](crate::world::mutation::MutationError::CompileRejected)
-    /// from the first error a failed compile produced (#217 §5.1).
+    /// from the first error a failed compile produced (#217).
     pub fn rejection_kind(&self) -> CompileRejectionKind {
         match self {
             Self::NoSourceNodes { .. } => CompileRejectionKind::NoSourceNodes,
@@ -1019,8 +1019,23 @@ impl FlowGraph {
     pub fn build(segment: &Segment) -> Self {
         let mut graph = FlowGraph::new();
 
-        // 1. Add all factories as nodes
+        // 1. Add all live factories as nodes. Tombstoned slots are skipped
+        //    (matching the storage loop below): a dead factory is an isolated
+        //    node whose edges were cascade-removed, so `source_nodes()` /
+        //    `dest_nodes()` would classify it as *both* a graph source and dest
+        //    and pull the dead slot into the compiled executed set. Worse, a
+        //    tombstone keeps stale cycle state — `FactoryArrays::remove` resets
+        //    the config to recipe-less `Default` but leaves
+        //    `ticks_per_cycle_stored` untouched, so the `ticks_per_cycle > 0`
+        //    branch below would call `output_products()` on a recipe-less
+        //    config and panic. Skipping dead slots closes both.
         for fid in 0..segment.factory_arrays().len() {
+            if !segment
+                .factory_arrays()
+                .is_valid(FactoryId::new(fid as u16))
+            {
+                continue;
+            }
             let node = GraphNode::Factory(FactoryId::new(fid as u16));
             graph.add_node(node);
 
@@ -1298,7 +1313,7 @@ pub fn validate_throughput(graph: &FlowGraph) -> Vec<ValidationError> {
 }
 
 /// Exact per-connected-component internal-flow balance (the compiled-mode
-/// conservation gate — fixes F1 surplus-passes and F2 fan-out over-count).
+/// conservation gate — rejects surplus and fan-out over-count).
 ///
 /// The **balance domain is the intra-segment internal flow only**: a factory's
 /// externally-attributed I/O (a declared `ExternalInput` drain / `ExternalOutput`
@@ -1666,11 +1681,15 @@ pub fn validate_compilation_eligibility(
     let mut executed_factories: Vec<FactoryId> = executed_set.iter().copied().collect();
     executed_factories.sort_by_key(|f| f.idx());
 
-    // Intermediate factories = all factories - executed factories.
-    // Ordered by construction (0..n).
+    // Intermediate factories = all LIVE factories not in the executed set.
+    // Ordered by construction (0..n). Tombstoned slots are excluded (they are
+    // already absent from `executed_set` via the `FlowGraph::build` guard, but
+    // filter here too so a dead slot never lands in the frozen set — it has no
+    // state to freeze), so executed ∪ intermediate partitions the LIVE
+    // factories exactly (asserted in `Segment::sanity_check`).
     let intermediate_factories: Vec<FactoryId> = (0..segment.factory_arrays().len())
         .map(|i| FactoryId::new(i as u16))
-        .filter(|fid| !executed_set.contains(fid))
+        .filter(|fid| segment.factory_arrays().is_valid(*fid) && !executed_set.contains(fid))
         .collect();
 
     // 3. Validate external/internal I/O classification + build the I/O maps
@@ -1951,7 +1970,7 @@ fn validate_single_power_network(
 ///   mid-cycle (`remaining > 0`) with no pending emission. An executed factory
 ///   at `remaining == 0` is idle/just-completed; compiled mode's completer
 ///   predicate (`remaining <= 1`) would treat it as completing and phantom-emit
-///   on the first tick, and the frozen power demand (D4) would be wrong. A
+///   on the first tick, and the frozen power demand would be wrong. A
 ///   pending emission means a completed cycle's output is still undelivered —
 ///   compiling over it would double-count.
 /// - **Intermediate factories** (frozen) may be mid-cycle *or* cleanly
@@ -1960,7 +1979,7 @@ fn validate_single_power_network(
 ///   would not reflect reality; reject it.
 /// - **Power-online (all tiers):** every power-consuming factory must be
 ///   online (cycling). Compiled mode pins compile-instant demand into the
-///   network accumulators (the D4 frozen-demand contract), so an offline
+///   network accumulators (the frozen-demand contract), so an offline
 ///   consumer would under-count the segment's steady-state draw on a shared
 ///   network for the whole compiled window. Executed factories are online
 ///   whenever strictly mid-cycle; this clause bites exactly the
@@ -1982,6 +2001,15 @@ fn validate_factory_readiness(
 
     for fid_idx in 0..segment.factory_arrays().len() {
         let fid = FactoryId::new(fid_idx as u16);
+        // Skip tombstoned slots. A dead slot carries stale cycle state
+        // (`remove()` resets the config but not `remaining_ticks_in_cycle`), so
+        // without this guard a factory removed while idle (`remaining == 0`)
+        // would trip the executed-tier `ExecutedFactoryNotSteadyState` check
+        // and reject an otherwise-eligible compile citing a factory that no
+        // longer exists.
+        if !segment.factory_arrays().is_valid(fid) {
+            continue;
+        }
         let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
 
         // Power-online clause (all tiers): frozen demand pins each factory's

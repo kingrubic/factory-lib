@@ -50,7 +50,7 @@ pub struct ExternalInput {
 /// updates lazy-compute accounting per executed factory each tick, so the
 /// post-decompile state is already a valid interpreted resume point.
 ///
-/// **Persistence (#217 P4).** This state rides the save blob and the
+/// **Persistence (#217).** This state rides the save blob and the
 /// welcome/full-resync `Segment` snapshot via the rkyv derives below (it is no
 /// longer `Skip`ped on `Segment::compiled_state`). A restored compiled segment
 /// is trusted as-is — every invalidating change decompiles at its source, so a

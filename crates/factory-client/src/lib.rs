@@ -523,13 +523,13 @@ pub enum ClientOutput {
         item: factory_types::ItemType,
         qty: u16,
     },
-    /// A compiled segment reverted to interpreted execution this tick (#217
-    /// §5.1). **Observational, no wire** — every peer's own core computes its
+    /// A compiled segment reverted to interpreted execution this tick (#217).
+    /// **Observational, no wire** — every peer's own core computes its
     /// decompiles identically (a replicated compile trigger + deterministic
     /// runtime/mutation decompiles), so this is emitted locally from the
     /// mirror tick, nothing crosses the wire. Unlike the ambient
     /// observational family (`CargoDropped` etc.), this is the delayed
-    /// lifecycle completion of a *user-initiated* compile op — the D2 one-shot
+    /// lifecycle completion of a *user-initiated* compile op — the one-shot
     /// feedback loop (compile → learn it reverted → re-compile) — so the UI
     /// can surface "your segment decompiled: `<reason>`". `reason` carries the
     /// attributing factory/storage where relevant.
@@ -2559,31 +2559,19 @@ pub fn tick_sim_inner(
         }
     }
 
-    // Surface this tick's compiled→interpreted flips (#217 §5.1). NO WIRE:
-    // the mirror's own core computed these decompiles deterministically (a
+    // Surface this tick's compiled→interpreted flips (#217). NO WIRE: the
+    // mirror's own core computed these decompiles deterministically (a
     // replicated compile trigger + deterministic runtime/mutation triggers),
-    // so draining each segment's per-tick log here emits exactly what the
-    // server observed. `take_decompile_events` empties each log so the next
-    // tick re-accumulates cleanly. The log holds both this tick's
-    // mutation-time reasons (the coarse hook, applied above before
-    // `CompositionDriver::run`) and its run-time reasons (`run_compiled`) —
-    // the log survives `prepare_sync_bitmaps` for exactly this reason. Full
-    // sweep: compiled (hence decompiling) segments are rare, so most logs are
-    // empty; P3's Universe-level compiled-segment tracking can narrow this if
-    // profiling flags it.
-    for segment_id in host.universe().segment_ids() {
-        if let Some(segment_arc) = host.universe().segment(segment_id) {
-            let reasons = segment_arc
-                .lock()
-                .expect("segment lock poisoned")
-                .take_decompile_events();
-            for reason in reasons {
-                build_failures.push(ClientOutput::SegmentDecompiled {
-                    segment: segment_id,
-                    reason,
-                });
-            }
-        }
+    // so the centralized drain emits exactly what the server observed. The
+    // log holds both this tick's mutation-time reasons (the coarse hook,
+    // applied above before `CompositionDriver::run`) and its run-time reasons
+    // (`run_compiled`) — it survives `prepare_sync_bitmaps` for exactly this
+    // reason — and is emptied here so the next tick re-accumulates cleanly.
+    for (segment_id, reason) in host.universe().drain_segment_decompile_events() {
+        build_failures.push(ClientOutput::SegmentDecompiled {
+            segment: segment_id,
+            reason,
+        });
     }
 
     let tick = host.universe().current_tick();

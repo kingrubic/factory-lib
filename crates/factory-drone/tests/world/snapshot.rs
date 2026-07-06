@@ -1621,7 +1621,7 @@ fn segment_compiled_horizon(
 /// Builds an unpowered pure converter — `storage(RAW) → proc(RAW→FIN) →
 /// storage(FIN)` — as the sole segment of a bare world, driven by a drone-free
 /// `SpatialSim`. The storage-fed input gives it a **finite** depletion horizon,
-/// so the restore-time horizon recompute (#217 §5.3) is non-vacuously exercised.
+/// so the restore-time horizon recompute (#217) is non-vacuously exercised.
 fn build_converter_world(initial_raw: u16) -> (Universe, SpatialSim, factory_types::SegmentId) {
     const RAW: factory_types::ItemType = 20;
     const FIN: factory_types::ItemType = 23;

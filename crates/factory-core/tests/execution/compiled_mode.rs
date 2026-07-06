@@ -7,9 +7,10 @@
 use super::super::common::BeltOrderChecker;
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_core::world::mutation::FactorySpec;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
 use factory_core::world::{DecompileReason, Universe};
-use factory_types::{FactoryId, ItemType, SegmentId};
+use factory_types::{FactoryId, ItemBatch, ItemType, SegmentId};
 
 // Item type constants
 const PRODUCT: ItemType = 3;
@@ -101,6 +102,98 @@ fn single_source_factory_can_compile() {
         .expect("Should have compiled state");
     assert!(state.is_source(FactoryId::new(0)));
     assert!(state.is_executed(FactoryId::new(0)));
+}
+
+/// Regression (#217 review): a segment that stays eligible after a factory is
+/// removed must still compile, and the dead slot must appear in neither
+/// classification vector.
+///
+/// A tombstoned slot keeps stale cycle state — `FactoryArrays::remove` resets
+/// the config to recipe-less `Default` but leaves `ticks_per_cycle_stored` and
+/// `remaining_ticks_in_cycle` untouched. The eligibility path iterated every
+/// `0..len()` slot with no liveness guard, so a dead slot: (1) **panicked**
+/// `FlowGraph::build` — its stale `ticks_per_cycle > 0` entered the rate-extract
+/// branch, which called `output_products()` on the recipe-less config; and,
+/// absent that, (2) as an isolated graph node was classified as both a graph
+/// source and dest → pulled into the executed set, where an idle removal
+/// (`remaining == 0`) tripped `ExecutedFactoryNotSteadyState` (spurious reject
+/// citing a dead factory) and a mid-cycle removal rode in as a churned dead
+/// entry. The classification now skips tombstones.
+#[test]
+fn removed_factory_does_not_block_compile() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let power_node_id = {
+        let __w = world;
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let network_id = universe
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    let mut segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
+        )
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    // Add then remove a stray *recipe-bearing* factory, leaving a tombstoned
+    // slot whose config is now recipe-less but whose `ticks_per_cycle_stored`
+    // stays stale at 5 — exactly the shape that panicked `FlowGraph::build`.
+    // (Recipe-bearing so the panic is attributable to the tombstone, not to a
+    // live recipe-less factory.)
+    let stray = {
+        let mut m = segment.begin_mutation();
+        let pending = m.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: PRODUCT,
+                quantity: 1,
+            }],
+            PROCESSOR_CYCLE_TICKS,
+            0,
+            1,
+            cfg,
+        ));
+        let result = m.commit(&registry).expect("add stray factory");
+        result.factory(pending).expect("resolve stray factory id")
+    };
+    {
+        let mut m = segment.begin_mutation();
+        m.remove_factory(stray);
+        m.commit(&registry).expect("remove stray factory");
+    }
+
+    // Prime the real source to mid-cycle, then compile. Before the fix this
+    // panicked in `FlowGraph::build`.
+    prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
+    let result = segment.compile(&registry);
+    assert!(
+        result.is_ok(),
+        "a removed (tombstoned) factory must not block an otherwise-eligible \
+         compile: {:?}",
+        result
+    );
+    assert!(segment.is_compiled());
+
+    // The dead slot appears in neither classification vector — so `run_compiled`
+    // never churns it and readiness never rejects on its stale cycle state.
+    let state = segment.compiled_state().expect("compiled state");
+    assert!(
+        !state.executed_factories.contains(&stray),
+        "tombstoned factory {stray:?} must not be executed: {:?}",
+        state.executed_factories
+    );
+    assert!(
+        !state.intermediate_factories.contains(&stray),
+        "tombstoned factory {stray:?} must not be a frozen intermediate: {:?}",
+        state.intermediate_factories
+    );
 }
 
 /// Tests that compilation fails when factories are on multiple power networks.
@@ -1495,9 +1588,9 @@ fn conservation_through_compile_decompile_cycle() {
 // P1 (#217) core-conservation-hardening tests: T1–T5.
 //
 // These exercise the hardened validator + runtime introduced by P1: real
-// frozen intermediates (closes F13), exact per-component balance (F1/F2),
-// resurrected StorageOverflow (F3), the readiness/research/cross-segment
-// rejects (F4/F5/F8), and the power-topology decompile hook (F12).
+// frozen intermediates, exact per-component balance, resurrected
+// StorageOverflow, the readiness/research/cross-segment rejects, and the
+// power-topology decompile hook.
 // =============================================================================
 
 const RAW: ItemType = 20;
@@ -1520,7 +1613,7 @@ fn tick_unpowered(
     }
 }
 
-/// T1 — Deep-chain conservation with real frozen intermediates (closes F13).
+/// Deep-chain conservation with real frozen intermediates.
 ///
 /// `source(RAW) → procA(RAW→MID) → procB(MID→GOO) → procC(GOO→FIN) → storage`,
 /// balanced 1:1 at cycle 5. `procC` touches the storage so it is an executed
@@ -1578,7 +1671,7 @@ fn deep_chain_conservation_with_frozen_intermediates() {
     let state = compiled.compiled_state().expect("compiled");
     assert!(
         state.is_intermediate(proc_a) && state.is_intermediate(proc_b),
-        "procA/procB must be frozen intermediates (closes F13)"
+        "procA/procB must be frozen intermediates"
     );
     assert!(
         state.is_executed(FactoryId::new(0)) && state.is_executed(FactoryId::new(3)),
@@ -1614,7 +1707,7 @@ fn deep_chain_conservation_with_frozen_intermediates() {
     );
 }
 
-/// T2 — Exact per-component balance, both directions.
+/// Exact per-component balance, both directions.
 ///
 /// Uses `validate_compilation_eligibility` directly so the balance verdict is
 /// isolated from the (un-primed) readiness rejection. Surplus rejects, a
@@ -1724,7 +1817,7 @@ fn balance_accepts_demand_adaptive_split() {
     );
 }
 
-/// T3 — StorageOverflow resurrection (F3): a push that passes the per-item
+/// StorageOverflow resurrection: a push that passes the per-item
 /// pre-check but overflows shared slots lands its remainder in the factory's
 /// own output buffer and decompiles the tick *after* it completes. Two sources
 /// push different item types into a shared 1-slot storage.
@@ -1789,7 +1882,7 @@ fn storage_overflow_lands_in_output_buffer_and_decompiles() {
     );
 }
 
-/// T4 — Readiness / research / cross-segment rejects (F4/F5/F8).
+/// Readiness / research / cross-segment rejects.
 #[test]
 fn compile_rejects_unprimed_executed_factory() {
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
@@ -2044,7 +2137,7 @@ fn compile_rejects_dangling_cross_segment_belt() {
     );
 }
 
-/// T5 — Power-topology decompile (F12): splitting the compiled segment's power
+/// Power-topology decompile: splitting the compiled segment's power
 /// network decompiles it, via the power-wire apply hook (which bypasses the
 /// coarse `commit_inner` mutation hook).
 #[test]
@@ -2121,15 +2214,15 @@ fn power_topology_split_decompiles() {
     let seg = arc.lock().unwrap();
     assert!(
         !seg.is_compiled(),
-        "a power-network split must decompile the compiled segment (F12)"
+        "a power-network split must decompile the compiled segment"
     );
 }
 
 // =============================================================================
 // P2 (#217) lifecycle-plumbing tests: T6.
 //
-// Decompile-hook narrowing (§5.4), the depletion horizon (§5.3), and the
-// per-tick decompile-event observability surface (§5.1). Compiled mode is
+// Decompile-hook narrowing, the depletion horizon, and the per-tick
+// decompile-event observability surface. Compiled mode is
 // still test-only (no wire op until P3), so these drive segments directly.
 // =============================================================================
 
@@ -2156,9 +2249,9 @@ fn build_converter_segment(
         .build()
 }
 
-/// T6a — an exempt-only `StoragePull` batch leaves a compiled segment compiled
-/// (F9/D5) AND moves its depletion horizon earlier; a following exempt
-/// `StoragePushStacks` deposit pushes the horizon back out. (§5.3/§5.4)
+/// An exempt-only `StoragePull` batch leaves a compiled segment compiled
+/// AND moves its depletion horizon earlier; a following exempt
+/// `StoragePushStacks` deposit pushes the horizon back out.
 #[test]
 fn exempt_batch_leaves_compiled_and_moves_horizon() {
     use factory_core::logistics::Stack;
@@ -2183,7 +2276,7 @@ fn exempt_batch_leaves_compiled_and_moves_horizon() {
             .expect("an external input yields a finite horizon")
     };
 
-    // Exempt-only batch: pull RAW out of storage0. Must stay compiled (F9),
+    // Exempt-only batch: pull RAW out of storage0. Must stay compiled,
     // and the reservoir shrinks → the horizon moves EARLIER.
     let mut pull = SegmentMutationBatch::new();
     pull.storage_pull(StorageId::new(0), 1, 20);
@@ -2196,7 +2289,7 @@ fn exempt_batch_leaves_compiled_and_moves_horizon() {
         let seg = arc.lock().unwrap();
         assert!(
             seg.is_compiled(),
-            "an exempt-only StoragePull batch must NOT decompile (F9/D5)"
+            "an exempt-only StoragePull batch must NOT decompile"
         );
         seg.compiled_depletion_horizon().expect("still finite")
     };
@@ -2227,10 +2320,10 @@ fn exempt_batch_leaves_compiled_and_moves_horizon() {
     );
 }
 
-/// T6b — a mixed batch (one exempt op + one non-exempt structural op)
-/// decompiles the whole segment (F9 membership check), and the reason is
+/// A mixed batch (one exempt op + one non-exempt structural op)
+/// decompiles the whole segment (membership check), and the reason is
 /// surfaced on the per-tick decompile-event log; `take_decompile_events`
-/// drains it. (§5.4/§5.1)
+/// drains it.
 #[test]
 fn mixed_batch_decompiles_and_logs_reason() {
     use factory_core::world::mutation::{SegmentMutationBatch, StorageSpec};
@@ -2263,7 +2356,7 @@ fn mixed_batch_decompiles_and_logs_reason() {
     let mut seg = arc.lock().unwrap();
     assert!(
         !seg.is_compiled(),
-        "a batch with any non-exempt op must decompile (F9 membership check)"
+        "a batch with any non-exempt op must decompile (membership check)"
     );
     assert_eq!(
         seg.decompile_events(),
@@ -2284,10 +2377,10 @@ fn mixed_batch_decompiles_and_logs_reason() {
     );
 }
 
-/// T6c — reaching the depletion horizon forces the authoritative re-evaluate:
+/// Reaching the depletion horizon forces the authoritative re-evaluate:
 /// the source input runs dry, `run_compiled`'s per-tick pre-check decompiles
 /// with `SourceInputDepleted`, and the horizon had predicted that exact tick.
-/// (§5.3 — the horizon is a scheduling projection; the pre-check is the
+/// (the horizon is a scheduling projection; the pre-check is the
 /// authoritative conservation backstop.)
 #[test]
 fn horizon_reached_forces_source_input_depleted() {
@@ -2422,7 +2515,7 @@ fn compile_op_commit_path_rejects_ineligible_and_succeeds_primed() {
 /// against post-add topology. Were the compile applied anywhere but last, the
 /// coarse hook would fire *after* it and leave the segment decompiled — the
 /// opposite end-state — so "compiled + TopologyChanged logged" uniquely proves
-/// the mutate-then-recompile ordering (§5.1's accepted cosmetic quirk).
+/// the mutate-then-recompile ordering (the accepted cosmetic quirk).
 #[test]
 fn compile_op_applies_last_after_the_coarse_decompile_hook() {
     use super::super::common::{run_checked, with_segment};

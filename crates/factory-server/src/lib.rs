@@ -1711,14 +1711,33 @@ impl DedicatedServer {
     /// Returns empty if not all clients have acknowledged the current tick.
     /// Returns `TickCompleted` and `SendTick` outputs on success.
     pub fn try_tick(&mut self) -> Vec<ServerOutput> {
-        self.view_mut().try_tick()
+        let out = self.view_mut().try_tick();
+        self.discard_decompile_events();
+        out
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
     ///
     /// Use this for single-player mode or when clients are considered optional.
     pub fn force_tick(&mut self) -> Vec<ServerOutput> {
-        self.view_mut().force_tick()
+        let out = self.view_mut().force_tick();
+        self.discard_decompile_events();
+        out
+    }
+
+    /// Drains and discards this tick's compiled→interpreted decompile logs
+    /// (#217). A dedicated server is authoritative but has no local client, so
+    /// it emits no `SegmentDecompiled` event — each networked client recomputes
+    /// its own decompiles deterministically from the mirror tick. The
+    /// per-segment logs (fed by `run_compiled`, the coarse `commit_inner` hook,
+    /// and the power-topology hooks) would otherwise grow unbounded for the
+    /// server's whole uptime. This lives on the dedicated-server tick entry
+    /// points, NOT the shared `execute_tick_impl` — the listen host reaches
+    /// that impl too (via `ServerView::force_tick`) and its own tick drains the
+    /// logs to *surface* the events, so draining in the shared path would steal
+    /// them from the listen host.
+    fn discard_decompile_events(&self) {
+        let _ = self.host.universe().drain_segment_decompile_events();
     }
 
     /// Returns whether all clients have acknowledged the current tick.

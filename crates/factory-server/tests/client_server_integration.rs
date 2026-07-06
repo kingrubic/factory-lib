@@ -555,6 +555,55 @@ fn compiled_segment_wire_op_keeps_peers_in_lockstep() {
     );
 }
 
+/// Regression (#217 review): a dedicated server must DRAIN its per-segment
+/// decompile logs every tick, not leak them. The server is authoritative but
+/// has no local client, so it emits no `SegmentDecompiled` event — yet
+/// `Segment::decompile` still pushes a reason onto the per-segment log every
+/// time a compiled segment reverts. Without a drain on the dedicated-server
+/// tick entry the log grows unbounded for the server's whole uptime. This
+/// asserts the log is empty after a compile→decompile cycle (it would still
+/// hold the undrained `UserRequested` reason without the fix).
+#[test]
+fn dedicated_server_drains_decompile_log() {
+    let mut h = TestHarness::with_compilable_segment(1, 3);
+    let segment_id = h.segment_id;
+
+    for _ in 0..4 {
+        h.tick();
+    }
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(h.server_segment_compiled());
+
+    h.submit_mutation(0, vec![SegmentOp::DecompileSegment]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(
+        !h.server_segment_compiled(),
+        "the wire DecompileSegment must have reverted the server's segment"
+    );
+
+    // The decompile pushed a `UserRequested` reason onto the segment's log
+    // during the apply tick; the dedicated-server tick entry must have drained
+    // it (it would otherwise sit here and accumulate for the server's uptime).
+    let log_len = h
+        .server
+        .universe()
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .decompile_events()
+        .len();
+    assert_eq!(
+        log_len, 0,
+        "dedicated server must drain its decompile log each tick (found {log_len} undrained)"
+    );
+}
+
 #[test]
 fn invalid_mutation_rejected_no_state_change() {
     let mut h = TestHarness::new(1);

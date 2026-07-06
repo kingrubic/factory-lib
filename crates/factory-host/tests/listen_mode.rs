@@ -362,7 +362,7 @@ fn listen_mode_local_client_stays_live_across_long_run() {
     );
 }
 
-/// #217 §5.1 — the listen-host decompile-observability arm. A compiled segment
+/// #217 — the listen-host decompile-observability arm. A compiled segment
 /// reverts to interpreted when a non-exempt scheduled mutation applies (the
 /// server's coarse decompile hook fires inside `force_tick`, BEFORE
 /// `prepare_sync_bitmaps`), and the reason surfaces as a

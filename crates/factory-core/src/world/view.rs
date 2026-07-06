@@ -203,7 +203,7 @@ impl<'a> WorldRef<'a> {
         self.universe.segment_entity_counts(segment)
     }
 
-    /// Read-only compiled-mode eligibility preview for `segment` (#217 §5.1):
+    /// Read-only compiled-mode eligibility preview for `segment` (#217):
     /// `Some(Ok(()))` if the segment could compile right now, `Some(Err(errors))`
     /// with the full [`ValidationError`](super::validation::ValidationError) list
     /// otherwise, `None` if the segment isn't in this world. The pre-submit

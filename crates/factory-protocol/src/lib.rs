@@ -691,7 +691,7 @@ pub struct UnsubscribeWorld {
 ///   `Option<CompiledSegmentState>` now rides the welcome/full-resync
 ///   `WorldSnapshotBundle.segments` — a `Segment` archive reshape that reaches
 ///   the wire because the resync bundle carries `Segment` values directly (no
-///   separate re-encode; sweep-complete per ruling R3). No new wire *type* —
+///   separate re-encode; sweep-complete). No new wire *type* —
 ///   the `SegmentOp::{CompileSegment, DecompileSegment}` trigger landed in 47.
 ///   `factory_core::world::SAVE_VERSION 40 → 41` bumps in parallel;
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) is unchanged (no

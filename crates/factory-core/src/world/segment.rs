@@ -618,7 +618,7 @@ pub struct Segment {
     /// State for compiled (mega-factory) execution mode.
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
     ///
-    /// **Persisted (#217 P4).** Rides the save blob and the welcome/full-resync
+    /// **Persisted (#217).** Rides the save blob and the welcome/full-resync
     /// `Segment` snapshot (rkyv-derived, NOT `Skip`ped) and is included in
     /// `PartialEq`/`state_hash` so peers must agree on compile status — a
     /// replicated compile trigger flips both peers at the same apply tick, and
@@ -627,7 +627,7 @@ pub struct Segment {
     /// `debug_assert_restored_compiled_eligibility`.
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 
-    /// Depletion horizon (#217 §5.3): the earliest tick at which a finite
+    /// Depletion horizon (#217): the earliest tick at which a finite
     /// `ExternalInput` storage could deplete and force a `SourceInputDepleted`
     /// decompile. `TICK_NEVER` when the segment is not compiled or has no
     /// external inputs. **Determinism-inert derived data** — recomputed at
@@ -640,7 +640,7 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     compiled_depletion_check_at: Ticks,
 
-    /// Per-tick decompile-event log (#217 §5.1): every `decompile()` that
+    /// Per-tick decompile-event log (#217): every `decompile()` that
     /// actually flips a compiled segment back to interpreted pushes its
     /// `DecompileReason` here. Both peers compute decompiles identically
     /// (replicated compile trigger + deterministic runtime/mutation
@@ -759,7 +759,7 @@ impl PartialEq for Segment {
             // `SpatialSim.segment_spatial`).
             && self.port_state == other.port_state
 
-            // Compiled-mode state (#217 P4): persisted + replicated, so peers
+            // Compiled-mode state (#217): persisted + replicated, so peers
             // must agree on compile status. `CompiledSegmentState: PartialEq`.
             && self.compiled_state == other.compiled_state
 
@@ -775,7 +775,7 @@ impl PartialEq for Segment {
         // - slot_* maps (cached topology)
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
-        // - compiled_state is NOT skipped (#217 P4) — persisted + replicated, compared above
+        // - compiled_state is NOT skipped (#217) — persisted + replicated, compared above
         // - compiled_depletion_check_at, sync_decompile_events (#217:
         //   determinism-inert derived/per-tick data — recomputed/reproduced
         //   on both peers, never hashed or serialized; see their field docs)
@@ -1025,10 +1025,10 @@ impl Segment {
         // CacheTracking is reset to default; `prepare_sync_bitmaps` on
         // the next tick grows each bitmap to the right arena size.
         self.cache_tracking = CacheTracking::default();
-        // Compiled-mode sidecars (#217 P4): `compiled_state` now rides the
+        // Compiled-mode sidecars (#217): `compiled_state` now rides the
         // snapshot, so a deserialized segment may be compiled. The depletion
         // horizon is determinism-inert derived data (`Skip`ped, never
-        // serialized — ruling R4), so recompute it from the restored external
+        // serialized), so recompute it from the restored external
         // inputs + live storage contents; `recompute_...` yields `TICK_NEVER`
         // when the restored segment is interpreted. The per-tick decompile log
         // is transient output — clear it. Restore trusts the serialized
@@ -1587,7 +1587,7 @@ impl Segment {
         };
 
         self.compiled_state = Some(compiled_state);
-        // Seed the depletion horizon (#217 §5.3) from the just-captured
+        // Seed the depletion horizon (#217) from the just-captured
         // external inputs + current storage contents. Recomputed thereafter
         // on every storage mutation (the `mark_storage_dirty` poke) and at
         // the tail of each compiled tick's apply pass.
@@ -1616,7 +1616,7 @@ impl Segment {
         );
 
         // Record the decompile reason for the per-tick observability surface
-        // (#217 §5.1). This is the single funnel every decompile site routes
+        // (#217). This is the single funnel every decompile site routes
         // through (the coarse mutation hook, `run_compiled`'s runtime
         // triggers, the power-topology hook), so logging here structurally
         // covers all of them — no per-site plumbing, no missed site. Guarded
@@ -1666,7 +1666,7 @@ impl Segment {
     }
 
     // =========================================================================
-    // Compiled-mode depletion horizon (#217 §5.3) + decompile observability
+    // Compiled-mode depletion horizon (#217) + decompile observability
     // =========================================================================
 
     /// Absolute tick at which a single `ExternalInput` depletes: the
@@ -1702,7 +1702,7 @@ impl Segment {
     /// call it without re-borrowing `compiled_state`.
     ///
     /// v1 recomputes the full min rather than incrementally patching the
-    /// touched storage (D3 "start simple"; incremental maintenance is parked
+    /// touched storage (incremental maintenance is parked
     /// in #219). It is deliberately conservative-but-cheap: `external_inputs`
     /// is small, and the value is determinism-inert UX/scheduling data.
     fn compute_depletion_horizon(
@@ -1731,7 +1731,7 @@ impl Segment {
 
     /// Recomputes [`Self::compiled_depletion_horizon`] from live storage
     /// contents + factory cycle phases. `TICK_NEVER` when not compiled.
-    /// Called at compile and from the `mark_storage_dirty` poke (§5.3 update
+    /// Called at compile and from the `mark_storage_dirty` poke (the update
     /// points); `run_compiled` updates it inline post-apply from its already
     /// borrowed `external_inputs`.
     fn recompute_compiled_depletion_horizon(&mut self) {
@@ -1759,7 +1759,7 @@ impl Segment {
         }
     }
 
-    /// This tick's decompile-event log (#217 §5.1): the reasons for every
+    /// This tick's decompile-event log (#217): the reasons for every
     /// compiled→interpreted flip since the last [`Self::take_decompile_events`]
     /// drain. Read-only; the consumer drains via `take_decompile_events`.
     pub fn decompile_events(&self) -> &[super::compiled_state::DecompileReason] {
@@ -1948,7 +1948,7 @@ impl Segment {
         let external_inputs = &compiled.external_inputs;
 
         // Reset scratch to the empty state. The Vecs are held on `Segment`
-        // (closes N1) so their capacity is preserved across ticks; only the
+        // so their capacity is preserved across ticks; only the
         // contents are re-derived. Sorted-by-key invariant maintained on
         // insert via binary_search_by_key, so iteration is deterministic
         // without an explicit sort step (closes the BTreeMap-style
@@ -2076,8 +2076,8 @@ impl Segment {
         //           drain (unchecked — pre-check proved feasibility),
         //           and research-counter accumulation.
         //
-        //    (closes N2: previous code did 4 separate passes over
-        //    `executed_factories` + 3 over `completers`.)
+        //    (a single merged pass over `executed_factories`, plus one
+        //    over `completers`.)
         // ---------------------------------------------------------------
 
         self.current_tick = self.current_tick.wrapping_add(1);
@@ -2181,7 +2181,7 @@ impl Segment {
             }
         }
 
-        // Refresh the depletion horizon (#217 §5.3) from post-apply storage
+        // Refresh the depletion horizon (#217) from post-apply storage
         // contents. Pure drains keep the absolute horizon invariant, but a
         // completer that PUSHES into a storage another `ExternalInput` drains
         // (both externally attributed on the same storage) does move it, so
@@ -3297,9 +3297,9 @@ impl Segment {
     pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
         self.cache_tracking
             .mark_storage_dirty(self.storages.len(), id);
-        // #217 §5.3 depletion-horizon poke, colocated with the dirty mark:
+        // #217 depletion-horizon poke, colocated with the dirty mark:
         // the set of seams that mutate a storage is exactly the set that
-        // dirty-marks it, so every depositor/withdrawer (the D5-exempt queued
+        // dirty-marks it, so every depositor/withdrawer (the exempt queued
         // ops, in-place immediate methods, future depositors) refreshes the
         // horizon for free. Guarded so the interpreted hot path (belt-step
         // endpoint marks) pays only an `is_some` branch; only a compiled

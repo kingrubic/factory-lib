@@ -1,4 +1,4 @@
-//! Restore-time compiled-eligibility corruption tests (#217 §5.5, T8).
+//! Restore-time compiled-eligibility corruption tests (#217).
 //!
 //! These synthesize a **corrupt-but-compiled** segment — a state unreachable
 //! through the public API, because that unreachability *is* the safety
@@ -55,7 +55,7 @@ fn restored_eligible_compiled_segment_passes() {
 /// restart to a full cycle — so it only arises from corrupt bytes) must
 /// **hard-fail** the restore backstop rather than silently decompile one peer
 /// (a late-joiner decompiling while the live server stays compiled is itself an
-/// instant hash divergence; #217 §5.5).
+/// instant hash divergence; #217).
 #[test]
 #[should_panic(expected = "ineligible")]
 fn restored_ineligible_compiled_segment_hard_fails() {

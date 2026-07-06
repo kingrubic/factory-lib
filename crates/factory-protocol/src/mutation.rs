@@ -552,7 +552,7 @@ pub struct OperationFailureInfo {
     /// Structured error kind, when one is available. Populated today for
     /// [`SegmentMutationErrorKind::EntityCapExceeded`] (#211) — so an embedder's
     /// entity-limit UI can read the `EntityKind` without parsing `reason` — and
-    /// [`SegmentMutationErrorKind::CompileRejected`] (#217 §5.1) — the compact
+    /// [`SegmentMutationErrorKind::CompileRejected`] (#217) — the compact
     /// first-error-kind + count of a rejected `CompileSegment`; every other
     /// failure producer leaves this `None`. A dependency-cascade victim of a
     /// cap-failed op keeps `None` — its own error is the dependency miss, not
@@ -563,7 +563,7 @@ pub struct OperationFailureInfo {
 /// Maps a core [`MutationError`] to the structured wire detail carried on
 /// [`OperationFailureInfo::detail`]. Two errors have a structured wire twin
 /// today: [`MutationError::EntityCapExceeded`] (#211) and
-/// [`MutationError::CompileRejected`] (#217 §5.1); every other error surfaces
+/// [`MutationError::CompileRejected`] (#217); every other error surfaces
 /// through the human-readable `reason` alone, so this returns `None` for them.
 fn operation_failure_detail(error: &MutationError) -> Option<SegmentMutationErrorKind> {
     match error {
@@ -1052,11 +1052,11 @@ pub enum SegmentMutationErrorKind {
     /// build client-side before submitting. `kind` names the *binding* family
     /// for a multi-mint op (the first to run out of headroom).
     EntityCapExceeded { kind: EntityKind },
-    /// A user-initiated `SegmentOp::CompileSegment` (#217 §5.1) failed
+    /// A user-initiated `SegmentOp::CompileSegment` (#217) failed
     /// apply-time eligibility validation. The structured form of the per-op
     /// apply failure a rejected compile produces: carried on
     /// [`OperationFailureInfo::detail`] (the actual apply-time path). A
-    /// **compact mirror** (ruling R2) — the [`CompileRejectionKind`] of the
+    /// **compact mirror** — the [`CompileRejectionKind`] of the
     /// *first* eligibility error plus the total error count — so the heavy
     /// `Vec<ValidationError>` never rides the wire. An embedder that wants the
     /// full detail runs the client-side read-only pre-submit validator
@@ -1549,7 +1549,7 @@ mod tests {
         assert!(!rt.is_dependency_failure);
     }
 
-    /// The compiled-mode reject contract's structured wire surface (#217 §5.1):
+    /// The compiled-mode reject contract's structured wire surface (#217):
     /// `operation_failure_detail` maps `MutationError::CompileRejected` to the
     /// compact `SegmentMutationErrorKind::CompileRejected` (first kind + count),
     /// and both survive an rkyv round-trip on `OperationFailureInfo.detail`.

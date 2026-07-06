@@ -998,6 +998,39 @@ impl Universe {
             .flat_map(|(_, w)| w.segment_ids_cache.iter().copied())
     }
 
+    /// Drains every segment's per-tick decompile-event log (#217), returning a
+    /// `(segment, reason)` for each compiled→interpreted flip since the last
+    /// drain and leaving each log empty.
+    ///
+    /// **Determinism-inert** — the logs are `Skip`ped and excluded from
+    /// `PartialEq`/`state_hash`, so this is a pure render/UX surface. It is the
+    /// single centralized drain every embedder tick calls: the networked
+    /// mirror and listen host surface the reasons as
+    /// `SegmentDecompiled` events; a **dedicated server calls it and discards**
+    /// so the logs (fed by `run_compiled`, the coarse `commit_inner` hook, and
+    /// the power-topology hooks) cannot grow unbounded on the authoritative
+    /// process. Every tick MUST call it exactly once.
+    ///
+    /// Iterates all segments today; narrowing to only compiled segments (a
+    /// `Universe`-level compiled-segment index) is tracked in #227.
+    pub fn drain_segment_decompile_events(
+        &self,
+    ) -> Vec<(SegmentId, super::compiled_state::DecompileReason)> {
+        let mut events = Vec::new();
+        for segment_id in self.segment_ids() {
+            if let Some(seg_arc) = self.segment_arc(segment_id) {
+                for reason in seg_arc
+                    .lock()
+                    .expect("segment lock poisoned")
+                    .take_decompile_events()
+                {
+                    events.push((segment_id, reason));
+                }
+            }
+        }
+        events
+    }
+
     /// Returns an iterator over all segment arcs across all worlds.
     pub(super) fn all_segment_arcs(&self) -> impl Iterator<Item = &Arc<Mutex<Segment>>> {
         self.worlds.iter().flat_map(|(_, w)| w.segments.values())
@@ -1152,7 +1185,7 @@ impl Universe {
         )
     }
 
-    /// Read-only compiled-mode eligibility check for `segment` (#217 §5.1):
+    /// Read-only compiled-mode eligibility check for `segment` (#217):
     /// `Some(Ok(()))` if the segment could compile right now, `Some(Err(errors))`
     /// with the full [`ValidationError`](super::validation::ValidationError) list
     /// if not, `None` if the segment isn't in this universe. The client-side
@@ -3051,7 +3084,7 @@ impl Universe {
             segment.rebuild_derived_state();
             // Late-join resync trusts the serialized `compiled_state`; under
             // `sanity-check` this hard-fails corrupt bytes rather than silently
-            // decompiling one peer (#217 §5.5). No-op in release.
+            // decompiling one peer (#217). No-op in release.
             segment.debug_assert_restored_compiled_eligibility(slot_limit_registry);
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
@@ -3123,7 +3156,7 @@ impl Universe {
             segment.rebuild_derived_state();
             // Restore trusts the serialized `compiled_state`; under
             // `sanity-check` this hard-fails corrupt bytes rather than silently
-            // decompiling one peer (#217 §5.5). No-op in release.
+            // decompiling one peer (#217). No-op in release.
             segment.debug_assert_restored_compiled_eligibility(&snapshot.slot_limit_registry);
             let world_id = segment_to_world.get(&id).copied().unwrap_or_else(|| {
                 panic!(
