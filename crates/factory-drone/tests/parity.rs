@@ -19,6 +19,7 @@
 mod common;
 
 mod parity {
+    mod compiled;
     mod drone_seam;
     mod harness;
 }

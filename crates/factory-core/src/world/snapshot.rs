@@ -767,7 +767,20 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   to 46) and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION
 //   39 → 40` (the spec rides the spatial wire inside `ConstructionSpec`)
 //   bump in parallel.
-pub const SAVE_VERSION: u32 = 40;
+// - `41`: GH #217 P4 — compiled mode's state persists. `Segment::compiled_state`
+//   loses its `#[rkyv(with = Skip)]` (and `CompiledSegmentState` /
+//   `ExternalInput` / `ExternalOutput` gain rkyv derives), so the compiled
+//   `Option<CompiledSegmentState>` now occupies a fixed archived slot on
+//   **every** segment (rkyv sizes an `Option` slot to its payload even when
+//   `None`) — reshaping the segment archive carried in `UniverseSnapshot` and
+//   the welcome/full-resync `WorldSnapshotBundle`. `factory_protocol::
+//   PROTOCOL_VERSION 47 → 48` bumps in parallel (the resync bundle reuses the
+//   `Segment` rkyv — sweep-complete per ruling R3, no separate re-encode);
+//   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 40` is unchanged (no
+//   spatial payload). Behavior-neutral for non-compiled segments — `wake_traj`
+//   parity goldens stay byte-identical; only `state_traj` re-records (the
+//   archived-layout growth touches every segment's `state_hash`).
+pub const SAVE_VERSION: u32 = 41;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

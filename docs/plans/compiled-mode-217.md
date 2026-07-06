@@ -3,7 +3,8 @@
 **Status: design LOCKED (user, 2026-07-05); constrained design review DONE
 2026-07-05 — GO from both reviewers. P1 LANDED 2026-07-05 (see §11 for the
 as-built notes + decisions). P2 LANDED 2026-07-05 (see §12). P3 LANDED
-2026-07-06 (see §13). READY FOR P4.**
+2026-07-06 (see §13). P4 LANDED 2026-07-06 (SAVE 40→41 / PROTOCOL 47→48; see
+§14). READY FOR P5 (docs).**
 Tracking issue:
 [#217](https://github.com/richkcho/factory-lib/issues/217). **Review history
 (per `docs/claude/design-review.md`): Codex 2 rounds** (r1 NO-GO: 2 BLOCKING —
@@ -442,7 +443,8 @@ Kickoff: *"Execute P\<n\> of docs/plans/compiled-mode-217.md"*.
   validator + T7. **LANDED 2026-07-06 — see §13 for as-built notes +
   decisions.**
 - **P4 — Persistence + resync** (SAVE + PROTOCOL bumps): §5.5 in full +
-  T8/T9 + golden regen.
+  T8/T9 + golden regen. **LANDED 2026-07-06 — see §14 for as-built notes +
+  decisions.**
 - **P5 — Docs**: §6 rewrite, CLAUDE.md reference-table gloss refresh, prune
   this plan into it.
 
@@ -775,3 +777,117 @@ compact mirror's first kind asserted equal to the facade's first full-error kind
 + `compile_op_applies_last_after_the_coarse_decompile_hook` +
 `mutation.rs::compile_rejected_detail_conversion_and_roundtrip` (the wire
 `detail` rkyv round-trip).
+
+## 14. P4 as-built (landed 2026-07-06, SAVE 40→41 / PROTOCOL 47→48)
+
+§5.5 in full: `compiled_state` un-`Skip`ped + rkyv-derived, in `PartialEq`/
+`state_hash`, restore trusts-and-recomputes (horizon) + hard-fails corruption
+under `sanity-check`; SAVE + PROTOCOL bumps; T8/T9 + all 25 parity goldens
+regenerated. Full gate green (fmt / clippy no-features + all-features
+`-D warnings` / `cargo doc` / `nextest --features sanity-check` 2731/2731 /
+`--all-features` 2758/2758 incl. wake-trace parity / `-p factory-core
+--no-default-features` 1470/1470 / doctests). **`wake_traj` byte-identical
+across every regenerated golden** (`git diff …/goldens | grep '^[+-]wake '`
+empty) — the un-Skip is behavior-neutral; only `state_traj`/`state_chain`
+re-recorded (the archived-`Option<CompiledSegmentState>` fixed slot grows every
+segment's `state_hash`, even non-compiled — the textbook layout-only signature:
+all divergences at tick 0).
+
+**Decisions & divergences (raised + confirmed during implementation):**
+
+- **D-S — Restore-eligibility corruption check is a dedicated restore-only
+  method, NOT folded into the per-tick `sanity_check`.** `Segment::
+  debug_assert_restored_compiled_eligibility(registry)` (`sanity.rs`,
+  `#[cfg(feature = "sanity-check")]` real / no-op otherwise) is called at the
+  two restore sites *after* `rebuild_derived_state`. Chosen over adding the
+  eligibility re-validation to `sanity_check`'s §11 compiled-coherence block
+  (which runs **every tick** via `run()`): `validate_compilation_eligibility`
+  builds a `FlowGraph`, so per-tick re-validation is wasteful and conceptually
+  wrong — eligibility is a compile/restore-boundary invariant, not a per-tick
+  one. Faithful to §5.5's "debug-assert eligibility … at restore". Uses
+  `assert!` (not `debug_assert!`) inside the feature gate so it hard-fails even
+  under release+`sanity-check`. Verified safe against readiness transients:
+  compiled execution restarts completers to a full cycle, so every executed
+  factory stays `remaining >= 1` between ticks — a saved compiled segment
+  satisfies the readiness validator by construction (the very invariance §5.5
+  relies on).
+
+- **D-T — Horizon recompute moved *into* `rebuild_derived_state` (registry-
+  free); the eligibility check stayed at the call sites (registry-bearing).**
+  `rebuild_derived_state` replaced its `compiled_depletion_check_at =
+  TICK_NEVER` reset with `recompute_compiled_depletion_horizon()` (which yields
+  `TICK_NEVER` when interpreted), so both restore paths (`from_snapshot` +
+  `apply_world_snapshot`) recompute the §5.3 horizon for free. The eligibility
+  check could not follow it in — `validate_compilation_eligibility` needs the
+  `SlotLimitConfigRegistry`, which `rebuild_derived_state` (a general derived-
+  state rebuild, no registry) does not hold — so it is a separate call at each
+  site (`from_snapshot` reads `snapshot.slot_limit_registry`; `apply_world_
+  snapshot` reads the disjoint `self.slot_limit_registry` field while the
+  `world` borrow is live). The horizon recompute is ordered *before*
+  `recompute_execution_order` (no dependency — it reads factory phases +
+  storage contents + `external_inputs` only).
+
+- **D-U — R3 sweep-completeness confirmed: the resync bundle reuses `Segment`
+  rkyv, no separate re-encode.** `WorldSnapshotBundle.segments:
+  Vec<(SegmentId, Segment)>` carries `Segment` values directly, so un-Skipping
+  `compiled_state` reaches the welcome/full-resync wire automatically — the
+  PROTOCOL bump covers it. Grep confirmed nothing in `factory-protocol` /
+  `factory-drone-protocol` / `SpatialSnapshot` projects a per-segment payload
+  outside the full `Segment` archive; `SPATIAL_PROTOCOL_VERSION` stays 40
+  (compiled state is core segment state, no spatial payload).
+
+- **D-V — T8c corruption test lives crate-internal
+  (`world::segment::restore_tests`, `#[cfg(all(test, feature =
+  "sanity-check"))]`), not in the integration `tests/` tree.** Synthesizing a
+  corrupt-but-compiled segment (an executed factory forced to `remaining == 0`)
+  requires private/`pub(super)` field access — the corruption is *unreachable*
+  through the public API, which is precisely the safety invariant. A child
+  module of `world::segment` is the only home with that access (matches the
+  test-visibility convention: private-access tests live in-crate). Two tests:
+  the eligible segment passes (no false-positive), the forced-ineligible one
+  `#[should_panic(expected = "ineligible")]`.
+
+- **D-W — T9 parity scenario homed in a new `parity/compiled.rs`; compile via
+  `commit_segment_batch_paired` (Direct, applied between ticks).** Kept the
+  compiled-mode golden separate from `drone_seam.rs`. The compile op rides the
+  real apply path (`commit_inner` → `categorize_operations` → trailing compile
+  category → apply-last); the paired commit applies it synchronously between
+  ticks rather than deferring by `min_apply_latency` — the scheduled-lane
+  lockstep *timing* is already oracle-covered by P3's two-peer T7, and a
+  single-universe golden only needs the compile to land at a deterministic
+  tick. Scenario: unpowered balanced deep chain (T1 topology, frozen
+  intermediates) → prime → **compile (wire op) → compiled-run → rkyv
+  save/restore (stays compiled) → run-on → decompile (wire op) → interpreted**,
+  100 ticks, seq + par4 variants (byte-identical state_traj — thread-count-
+  invariant — and wake_traj). Note: `Universe::from_snapshot` yields a
+  1-thread pool, so the par4 variant runs single-threaded *after* the tick-65
+  restore; harmless (state_hash is thread-count-invariant, the golden is
+  self-consistent).
+
+**Persisted layout note (rkyv):** un-Skipping a `#[rkyv(with = Skip)]`
+`Option<CompiledSegmentState>` grows the archived `Segment` by that `Option`'s
+fixed slot **on every segment, even `None`** — so SAVE + PROTOCOL both bump and
+every `state_hash`-based golden re-records (verified with the parity harness,
+not predicted). `compiled_depletion_check_at` + `sync_decompile_events` stay
+`Skip`ped + `PartialEq`-excluded (determinism-inert; the #219 precondition).
+
+**New public surface:** `CompiledSegmentState` / `ExternalInput` /
+`ExternalOutput` gain rkyv `Archive`/`Serialize`/`Deserialize` (+ `PartialEq`
+on `CompiledSegmentState`); `Segment::compiled_state` un-`Skip`ped + in
+`PartialEq`/`eq_diff`; `Segment::debug_assert_restored_compiled_eligibility`
+(`pub(crate)`). `SAVE_VERSION` 40→41; `PROTOCOL_VERSION` 47→48.
+
+**Tests:** T8 (save) `world/snapshot.rs::compiled_segment_survives_snapshot_
+roundtrip` (compile via wire op → 8 compiled ticks → rkyv snapshot round-trip →
+still compiled + horizon recomputed to the same finite value + byte-equal
+`state_hash` to the live twin + `assert_worlds_eq` [now compares
+`compiled_state`] + 150-tick lockstep including a mid-window `SourceInput
+Depleted` decompile firing identically on both twins); T8 (resync)
+`compiled_segment_mirrors_through_resync_bundle` (`universe_context_snapshot` +
+`world_snapshot` + segment bundle → fresh client `apply_universe_context` +
+`apply_world_snapshot` → mirrors compiled + horizon recomputed + byte-equal
+per-world `state_hash`); T8 (corruption)
+`world::segment::restore_tests::{restored_eligible_compiled_segment_passes,
+restored_ineligible_compiled_segment_hard_fails}`. T9 (parity)
+`parity/compiled.rs::compiled_deep_chain_{sequential,parallel4}` → new goldens
+`compiled_deep_chain_{seq,par4}.txt`.

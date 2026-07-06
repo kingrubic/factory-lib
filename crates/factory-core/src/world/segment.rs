@@ -93,6 +93,8 @@ mod fluid;
 mod graph_algorithms;
 mod power;
 mod queries;
+#[cfg(all(test, feature = "sanity-check"))]
+mod restore_tests;
 mod sanity;
 mod scalar_exec;
 mod schedule;
@@ -615,7 +617,14 @@ pub struct Segment {
     // === Compiled Execution State ===
     /// State for compiled (mega-factory) execution mode.
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
-    #[rkyv(with = rkyv::with::Skip)]
+    ///
+    /// **Persisted (#217 P4).** Rides the save blob and the welcome/full-resync
+    /// `Segment` snapshot (rkyv-derived, NOT `Skip`ped) and is included in
+    /// `PartialEq`/`state_hash` so peers must agree on compile status — a
+    /// replicated compile trigger flips both peers at the same apply tick, and
+    /// every decompile is deterministic sim-internal logic. Restore trusts the
+    /// serialized value (eligibility invariance under compiled execution); see
+    /// `debug_assert_restored_compiled_eligibility`.
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 
     /// Depletion horizon (#217 §5.3): the earliest tick at which a finite
@@ -708,6 +717,9 @@ impl Segment {
         if self.port_state != other.port_state {
             diffs.push("port_state");
         }
+        if self.compiled_state != other.compiled_state {
+            diffs.push("compiled_state");
+        }
         diffs
     }
 }
@@ -747,6 +759,10 @@ impl PartialEq for Segment {
             // `SpatialSim.segment_spatial`).
             && self.port_state == other.port_state
 
+            // Compiled-mode state (#217 P4): persisted + replicated, so peers
+            // must agree on compile status. `CompiledSegmentState: PartialEq`.
+            && self.compiled_state == other.compiled_state
+
         // Note: We intentionally skip:
         // - execution_order, wake_bitmap, order_dirty (derived from topology)
         // - *_to_order_index maps (cached indices)
@@ -759,7 +775,7 @@ impl PartialEq for Segment {
         // - slot_* maps (cached topology)
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
-        // - compiled_state (compilation is deterministic given same input state)
+        // - compiled_state is NOT skipped (#217 P4) — persisted + replicated, compared above
         // - compiled_depletion_check_at, sync_decompile_events (#217:
         //   determinism-inert derived/per-tick data — recomputed/reproduced
         //   on both peers, never hashed or serialized; see their field docs)
@@ -1009,11 +1025,17 @@ impl Segment {
         // CacheTracking is reset to default; `prepare_sync_bitmaps` on
         // the next tick grows each bitmap to the right arena size.
         self.cache_tracking = CacheTracking::default();
-        // Compiled-mode sidecars: `compiled_state` is `Skip`ped (until #217
-        // P4 persists it), so a deserialized segment is never compiled — the
-        // horizon resets to `TICK_NEVER` and the decompile log clears. When
-        // P4 restores `compiled_state`, recompute the horizon from it here.
-        self.compiled_depletion_check_at = TICK_NEVER;
+        // Compiled-mode sidecars (#217 P4): `compiled_state` now rides the
+        // snapshot, so a deserialized segment may be compiled. The depletion
+        // horizon is determinism-inert derived data (`Skip`ped, never
+        // serialized — ruling R4), so recompute it from the restored external
+        // inputs + live storage contents; `recompute_...` yields `TICK_NEVER`
+        // when the restored segment is interpreted. The per-tick decompile log
+        // is transient output — clear it. Restore trusts the serialized
+        // `compiled_state`; the eligibility corruption check that backstops that
+        // trust runs at the restore call sites (which hold the slot-limit
+        // registry) via `debug_assert_restored_compiled_eligibility`.
+        self.recompute_compiled_depletion_horizon();
         self.sync_decompile_events.clear();
 
         // Mark topology as dirty so recompute_execution_order runs fully

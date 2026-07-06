@@ -684,7 +684,19 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION` (40, compiled state is still Skip until
 ///   P4) and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are
 ///   unchanged (no save-state or spatial payload).
-pub const PROTOCOL_VERSION: u32 = 47;
+/// - `48`: GH #217 P4 — compiled mode's state persists + replicates.
+///   `factory_core::world::segment::Segment::compiled_state` loses its
+///   `#[rkyv(with = Skip)]` (and `CompiledSegmentState` / `ExternalInput` /
+///   `ExternalOutput` gain rkyv derives), so the compiled
+///   `Option<CompiledSegmentState>` now rides the welcome/full-resync
+///   `WorldSnapshotBundle.segments` — a `Segment` archive reshape that reaches
+///   the wire because the resync bundle carries `Segment` values directly (no
+///   separate re-encode; sweep-complete per ruling R3). No new wire *type* —
+///   the `SegmentOp::{CompileSegment, DecompileSegment}` trigger landed in 47.
+///   `factory_core::world::SAVE_VERSION 40 → 41` bumps in parallel;
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) is unchanged (no
+///   spatial payload).
+pub const PROTOCOL_VERSION: u32 = 48;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

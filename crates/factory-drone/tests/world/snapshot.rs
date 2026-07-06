@@ -1603,3 +1603,213 @@ fn snapshot_multi_world_determinism() {
         restored.storage_item_count(store_b).unwrap()
     );
 }
+
+// =========================================================================
+// Compiled-Mode Persistence (#217 P4 — T8 save path)
+// =========================================================================
+
+/// Locks a compiled segment's live depletion horizon + compile status.
+fn segment_compiled_horizon(
+    universe: &Universe,
+    seg_id: factory_types::SegmentId,
+) -> (bool, Option<factory_types::Ticks>) {
+    let seg = universe.segment(seg_id).expect("segment exists");
+    let guard = seg.lock().expect("segment lock");
+    (guard.is_compiled(), guard.compiled_depletion_horizon())
+}
+
+/// Builds an unpowered pure converter — `storage(RAW) → proc(RAW→FIN) →
+/// storage(FIN)` — as the sole segment of a bare world, driven by a drone-free
+/// `SpatialSim`. The storage-fed input gives it a **finite** depletion horizon,
+/// so the restore-time horizon recompute (#217 §5.3) is non-vacuously exercised.
+fn build_converter_world(initial_raw: u16) -> (Universe, SpatialSim, factory_types::SegmentId) {
+    const RAW: factory_types::ItemType = 20;
+    const FIN: factory_types::ItemType = 23;
+
+    let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let cfg = slot_cfg(&mut universe, u16::MAX);
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::processor(vec![(RAW, 1)], vec![(FIN, 1)], 5))
+        .storage_with_items(cfg, RAW, initial_raw)
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(0, 1)
+        .build_for_world(&universe, world);
+
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    (universe, spatial, seg_id)
+}
+
+/// Builds the converter world, primes it to a clean mid-cycle steady state,
+/// compiles it **via the wire op** (real apply path: categorize → trailing
+/// compile category → apply-last), and runs a few compiled ticks so the frozen
+/// SoA + horizon are non-trivial at the snapshot boundary.
+fn primed_compiled_converter(initial_raw: u16) -> (Universe, SpatialSim, factory_types::SegmentId) {
+    use factory_core::world::SegmentMutationBatch;
+
+    let (mut universe, mut spatial, seg_id) = build_converter_world(initial_raw);
+    for _ in 0..22 {
+        spatial.tick(&mut universe);
+    }
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment();
+        spatial
+            .commit_segment_batch_paired(&mut universe, seg_id, batch)
+            .expect("segment exists")
+            .expect("primed pure converter must compile");
+    }
+    for _ in 0..8 {
+        spatial.tick(&mut universe);
+    }
+    let (compiled, _) = segment_compiled_horizon(&universe, seg_id);
+    assert!(
+        compiled,
+        "converter must be compiled after priming + the wire op"
+    );
+    (universe, spatial, seg_id)
+}
+
+/// T8 (save path) — a segment compiled via the wire op survives snapshot →
+/// rkyv → `from_snapshot` **still compiled**, with the (non-serialized)
+/// depletion horizon recomputed to the same value and byte-equal `state_hash`
+/// to the never-saved live twin. Running both forward stays in lockstep, and
+/// `Segment::eq_diff` (which now compares `compiled_state`) surfaces any drift.
+#[test]
+fn compiled_segment_survives_snapshot_roundtrip() {
+    // A small input reservoir so it depletes within the post-restore lockstep
+    // window — exercising a runtime `SourceInputDepleted` decompile that must
+    // fire identically on both twins (guarded by the per-tick hash +
+    // `assert_worlds_eq` below, which now compares `compiled_state`).
+    let (mut universe, mut spatial, seg_id) = primed_compiled_converter(30);
+
+    let (compiled_before, horizon_before) = segment_compiled_horizon(&universe, seg_id);
+    assert!(
+        compiled_before,
+        "segment must be compiled before the snapshot"
+    );
+    let finite_horizon = horizon_before.expect("a storage-fed input yields a finite horizon");
+    let hash_before = spatial.state_hash(&universe);
+
+    // Snapshot → rkyv → from_snapshot (+ spatial half).
+    let (restored, restored_spatial) = snapshot_roundtrip(&universe, &spatial);
+
+    // (1) Still compiled, (2) horizon recomputed to the SAME finite value
+    // (it is `Skip`ped, never serialized — recomputed at restore from the
+    // round-tripped storage contents + cycle phases), (3) byte-equal hash.
+    let (compiled_after, horizon_after) = segment_compiled_horizon(&restored, seg_id);
+    assert!(
+        compiled_after,
+        "restored segment must stay compiled — restore trusts compiled_state, never decompiles"
+    );
+    assert_eq!(
+        horizon_after,
+        Some(finite_horizon),
+        "the non-serialized depletion horizon must be recomputed to the same value on restore"
+    );
+    assert_eq!(
+        restored_spatial.state_hash(&restored),
+        hash_before,
+        "state_hash (which now covers compiled_state) must be invariant across the round-trip"
+    );
+    assert_worlds_eq(
+        &universe,
+        &restored,
+        "compiled segment in-memory round-trip",
+    );
+
+    // Lockstep forward: the restored compiled segment must evolve identically
+    // to the live twin, including across any runtime decompile.
+    let mut restored = restored;
+    let mut restored_spatial = restored_spatial;
+    for tick in 0..150 {
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
+        assert_eq!(
+            spatial.state_hash(&universe),
+            restored_spatial.state_hash(&restored),
+            "compiled segment diverged from its restored twin at tick {}",
+            tick + 1
+        );
+    }
+    assert_worlds_eq(
+        &universe,
+        &restored,
+        "compiled segment after 150 ticks post round-trip",
+    );
+
+    // The small reservoir must have depleted within the window, forcing a
+    // runtime `SourceInputDepleted` decompile identically on both twins —
+    // proving the restored compiled segment's runtime-decompile path stays in
+    // lockstep, not just its steady-state compiled execution.
+    let (live_compiled, _) = segment_compiled_horizon(&universe, seg_id);
+    let (twin_compiled, _) = segment_compiled_horizon(&restored, seg_id);
+    assert!(
+        !live_compiled && !twin_compiled,
+        "the input reservoir should have depleted and decompiled both twins by tick 150"
+    );
+}
+
+/// T8 (resync path) — a late-join resync mirrors a compiled segment. The
+/// per-world resync bundle carries `Segment` values (compiled_state included),
+/// and `Universe::apply_world_snapshot` → `rebuild_derived_state` restores the
+/// mode + recomputes the horizon on the joining peer. Byte-equal per-world
+/// `state_hash` is the lockstep oracle: a resync that silently dropped the mode
+/// (or decompiled only the late-joiner) would diverge it from the server.
+#[test]
+fn compiled_segment_mirrors_through_resync_bundle() {
+    use factory_core::world::Segment;
+
+    // "Server": a compiled converter (roomy reservoir — this is a static
+    // snapshot-mirror check, no depletion needed).
+    let (server, _server_spatial, seg_id) = primed_compiled_converter(200);
+    let world = server
+        .world_for_segment(seg_id)
+        .expect("segment routed to a world");
+    let (server_compiled, server_horizon) = segment_compiled_horizon(&server, seg_id);
+    assert!(server_compiled);
+    let server_hash = server.world_state_hash(world).expect("world exists");
+
+    // Extract the resync stream the server would ship: the universe context
+    // (mints the world bucket + restores the slot-limit registry) plus the
+    // per-world segment bundle (carries the compiled `Segment` values). The
+    // drone-free converter needs no spatial bundle, and `world_state_hash` is
+    // core-only.
+    let ctx = server.universe_context_snapshot();
+    let world_snapshot = server.world_snapshot(world).expect("world exists");
+    let segments: Vec<(factory_types::SegmentId, Segment)> = server
+        .segment_ids()
+        .filter(|id| server.world_for_segment(*id) == Some(world))
+        .map(|id| {
+            let seg = server.segment(id).unwrap().lock().unwrap().clone();
+            (id, seg)
+        })
+        .collect();
+
+    // "Late-joining client": rebuild purely from the resync stream.
+    let mut client = Universe::new_client();
+    client.apply_universe_context(ctx);
+    client
+        .apply_world_snapshot(world, world_snapshot, segments)
+        .expect("apply_world_snapshot succeeds for the context-minted world");
+
+    // The joining peer mirrors compiled mode, recomputes the horizon, and
+    // hashes byte-identically to the server.
+    let (client_compiled, client_horizon) = segment_compiled_horizon(&client, seg_id);
+    assert!(
+        client_compiled,
+        "resync must mirror compiled mode, never silently decompile the late-joiner"
+    );
+    assert_eq!(
+        client_horizon, server_horizon,
+        "the depletion horizon must be recomputed on resync"
+    );
+    assert_eq!(
+        client.world_state_hash(world),
+        Some(server_hash),
+        "per-world state_hash (now covering compiled_state) must match the server after resync",
+    );
+}

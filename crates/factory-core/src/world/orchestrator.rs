@@ -3043,8 +3043,16 @@ impl Universe {
 
         // Install bundle segments fresh. World borrow stays alive
         // for the whole loop — no inner re-fetch / unwrap needed.
+        // (`self.slot_limit_registry` is a disjoint field from
+        // `self.worlds`, so the restore-eligibility check reads it while the
+        // `world` borrow is live.)
+        let slot_limit_registry = &self.slot_limit_registry;
         for (id, mut segment) in segments {
             segment.rebuild_derived_state();
+            // Late-join resync trusts the serialized `compiled_state`; under
+            // `sanity-check` this hard-fails corrupt bytes rather than silently
+            // decompiling one peer (#217 §5.5). No-op in release.
+            segment.debug_assert_restored_compiled_eligibility(slot_limit_registry);
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
         }
@@ -3113,6 +3121,10 @@ impl Universe {
         let segment_to_world = snapshot.segment_to_world;
         for (id, mut segment) in snapshot.segments {
             segment.rebuild_derived_state();
+            // Restore trusts the serialized `compiled_state`; under
+            // `sanity-check` this hard-fails corrupt bytes rather than silently
+            // decompiling one peer (#217 §5.5). No-op in release.
+            segment.debug_assert_restored_compiled_eligibility(&snapshot.slot_limit_registry);
             let world_id = segment_to_world.get(&id).copied().unwrap_or_else(|| {
                 panic!(
                     "snapshot segment_to_world missing entry for segment {:?}",

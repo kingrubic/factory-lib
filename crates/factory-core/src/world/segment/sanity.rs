@@ -254,4 +254,48 @@ impl Segment {
     #[cfg(not(feature = "sanity-check"))]
     #[inline]
     pub fn sanity_check(&self, _slot_limit_registry: &SlotLimitConfigRegistry) {}
+
+    /// Restore-time corruption backstop (#217 §5.5). A serialized compiled
+    /// segment must still be eligible **by construction**: every change that
+    /// would invalidate eligibility decompiles at its source (the coarse
+    /// mutation hook, `run_compiled`'s runtime pre-checks, the power-topology
+    /// hook), so a compiled snapshot is eligible or its bytes are corrupt.
+    /// Under `sanity-check`, re-validate and **hard-fail** on violation —
+    /// restore must NEVER silently decompile one peer (a late-joiner
+    /// decompiling while the live server stays compiled is itself an instant
+    /// hash divergence). No-op in release: trust the bytes.
+    ///
+    /// Called at the two restore sites (`Universe::from_snapshot` /
+    /// `Universe::apply_world_snapshot`) *after* `rebuild_derived_state`, which
+    /// rebuilds the topology `validate_compilation_eligibility` reads.
+    /// Interpreted segments short-circuit (nothing to validate).
+    #[cfg(feature = "sanity-check")]
+    pub(crate) fn debug_assert_restored_compiled_eligibility(
+        &self,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) {
+        if self.is_compiled() {
+            let eligibility = crate::world::validation::validate_compilation_eligibility(
+                self,
+                slot_limit_registry,
+            );
+            assert!(
+                eligibility.is_eligible,
+                "restored compiled segment {:?} is ineligible — corrupt save/resync bytes: \
+                 {:?}. Restore must hard-fail here, never silently decompile one peer (#217 §5.5).",
+                self.id, eligibility.errors
+            );
+        }
+    }
+
+    /// No-op when the `sanity-check` feature is disabled — restore trusts the
+    /// serialized `compiled_state` (eligibility invariance under compiled
+    /// execution).
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub(crate) fn debug_assert_restored_compiled_eligibility(
+        &self,
+        _slot_limit_registry: &SlotLimitConfigRegistry,
+    ) {
+    }
 }

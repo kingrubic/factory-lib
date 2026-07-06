@@ -7,9 +7,10 @@
 use std::collections::BTreeMap;
 
 use factory_types::{FactoryId, ItemType, PowerNetworkId, StorageId, Ticks};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// External connection from a factory output to storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ExternalOutput {
     /// The storage this output connects to.
     pub storage: StorageId,
@@ -25,7 +26,7 @@ pub struct ExternalOutput {
 }
 
 /// External connection from storage to a factory input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ExternalInput {
     /// The storage this input connects from.
     pub storage: StorageId,
@@ -48,7 +49,15 @@ pub struct ExternalInput {
 /// `run_compiled` keeps phase progression bit-exact with interpreted mode and
 /// updates lazy-compute accounting per executed factory each tick, so the
 /// post-decompile state is already a valid interpreted resume point.
-#[derive(Debug, Clone)]
+///
+/// **Persistence (#217 P4).** This state rides the save blob and the
+/// welcome/full-resync `Segment` snapshot via the rkyv derives below (it is no
+/// longer `Skip`ped on `Segment::compiled_state`). A restored compiled segment
+/// is trusted as-is — every invalidating change decompiles at its source, so a
+/// serialized compiled segment is eligible by construction (see
+/// `Segment::debug_assert_restored_compiled_eligibility`, which hard-fails
+/// corruption under `sanity-check` rather than silently decompiling one peer).
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CompiledSegmentState {
     /// Power network ID (all factories must be on the same network).
     /// None if no powered factories exist.
