@@ -26,8 +26,8 @@ use rkyv::{Archive, Deserialize, Serialize};
 // factory-core. Keeping the re-export here also avoids a wire-level crate
 // boundary hop for consumers that already import from this module.
 pub use factory_core::world::{
-    OpResult, SegmentOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
-    apply_ops_to_batch, apply_ops_to_mutation, build_pending_remap_tables,
+    CompileRejectionKind, OpResult, SegmentOp, WireCascadeReason, WireRefKind, WireStaleRefDetail,
+    WireValidationError, apply_ops_to_batch, apply_ops_to_mutation, build_pending_remap_tables,
     collect_wire_validation_failures, invert_pending_remap, remap_pending_refs_in_op,
     validate_wire_ops,
 };
@@ -549,24 +549,32 @@ pub struct OperationFailureInfo {
     pub reason: String,
     /// Whether this was a direct failure or cascaded from a dependency.
     pub is_dependency_failure: bool,
-    /// Structured error kind, when one is available. Populated today only for
-    /// [`SegmentMutationErrorKind::EntityCapExceeded`] (#211), so an embedder's
-    /// entity-limit UI can read the `EntityKind` without parsing `reason`;
-    /// every other failure producer leaves this `None`. A dependency-cascade
-    /// victim of a cap-failed op keeps `None` — its own error is the dependency
-    /// miss, not the cap, so the structured detail is not propagated down the
-    /// cascade.
+    /// Structured error kind, when one is available. Populated today for
+    /// [`SegmentMutationErrorKind::EntityCapExceeded`] (#211) — so an embedder's
+    /// entity-limit UI can read the `EntityKind` without parsing `reason` — and
+    /// [`SegmentMutationErrorKind::CompileRejected`] (#217 §5.1) — the compact
+    /// first-error-kind + count of a rejected `CompileSegment`; every other
+    /// failure producer leaves this `None`. A dependency-cascade victim of a
+    /// cap-failed op keeps `None` — its own error is the dependency miss, not
+    /// the cap, so the structured detail is not propagated down the cascade.
     pub detail: Option<SegmentMutationErrorKind>,
 }
 
 /// Maps a core [`MutationError`] to the structured wire detail carried on
-/// [`OperationFailureInfo::detail`]. Only [`MutationError::EntityCapExceeded`]
-/// has a structured wire twin today (#211); every other error surfaces through
-/// the human-readable `reason` alone, so this returns `None` for them.
+/// [`OperationFailureInfo::detail`]. Two errors have a structured wire twin
+/// today: [`MutationError::EntityCapExceeded`] (#211) and
+/// [`MutationError::CompileRejected`] (#217 §5.1); every other error surfaces
+/// through the human-readable `reason` alone, so this returns `None` for them.
 fn operation_failure_detail(error: &MutationError) -> Option<SegmentMutationErrorKind> {
     match error {
         MutationError::EntityCapExceeded { kind } => {
             Some(SegmentMutationErrorKind::EntityCapExceeded { kind: *kind })
+        }
+        MutationError::CompileRejected { first, error_count } => {
+            Some(SegmentMutationErrorKind::CompileRejected {
+                first: *first,
+                error_count: *error_count,
+            })
         }
         _ => None,
     }
@@ -1044,6 +1052,20 @@ pub enum SegmentMutationErrorKind {
     /// build client-side before submitting. `kind` names the *binding* family
     /// for a multi-mint op (the first to run out of headroom).
     EntityCapExceeded { kind: EntityKind },
+    /// A user-initiated `SegmentOp::CompileSegment` (#217 §5.1) failed
+    /// apply-time eligibility validation. The structured form of the per-op
+    /// apply failure a rejected compile produces: carried on
+    /// [`OperationFailureInfo::detail`] (the actual apply-time path). A
+    /// **compact mirror** (ruling R2) — the [`CompileRejectionKind`] of the
+    /// *first* eligibility error plus the total error count — so the heavy
+    /// `Vec<ValidationError>` never rides the wire. An embedder that wants the
+    /// full detail runs the client-side read-only pre-submit validator
+    /// (`WorldRef::can_compile`) against its mirror. `first` names which check
+    /// bit so a UI can label the failure without parsing `reason`.
+    CompileRejected {
+        first: CompileRejectionKind,
+        error_count: u32,
+    },
     /// The client is in `AwaitingResync` and the server
     /// rejects any ingress until a `ResyncComplete` resets the sync
     /// state. The client-side gate blocks well-behaved
@@ -1476,6 +1498,10 @@ mod tests {
             SegmentMutationErrorKind::EntityCapExceeded {
                 kind: EntityKind::ConnectionBuffer,
             },
+            SegmentMutationErrorKind::CompileRejected {
+                first: CompileRejectionKind::ProductionSurplus,
+                error_count: 3,
+            },
         ];
         for variant in variants {
             let rejected = SegmentMutationRejected {
@@ -1521,6 +1547,39 @@ mod tests {
             })
         ));
         assert!(!rt.is_dependency_failure);
+    }
+
+    /// The compiled-mode reject contract's structured wire surface (#217 §5.1):
+    /// `operation_failure_detail` maps `MutationError::CompileRejected` to the
+    /// compact `SegmentMutationErrorKind::CompileRejected` (first kind + count),
+    /// and both survive an rkyv round-trip on `OperationFailureInfo.detail`.
+    #[test]
+    fn compile_rejected_detail_conversion_and_roundtrip() {
+        let detail = operation_failure_detail(&MutationError::CompileRejected {
+            first: CompileRejectionKind::ExecutedFactoryNotSteadyState,
+            error_count: 2,
+        });
+        assert!(matches!(
+            detail,
+            Some(SegmentMutationErrorKind::CompileRejected {
+                first: CompileRejectionKind::ExecutedFactoryNotSteadyState,
+                error_count: 2,
+            }),
+        ));
+
+        let info = OperationFailureInfo {
+            reason: "compile rejected".into(),
+            is_dependency_failure: false,
+            detail,
+        };
+        let rt = roundtrip!(info, OperationFailureInfo);
+        assert!(matches!(
+            rt.detail,
+            Some(SegmentMutationErrorKind::CompileRejected {
+                first: CompileRejectionKind::ExecutedFactoryNotSteadyState,
+                error_count: 2,
+            })
+        ));
     }
 
     /// End-to-end guard for the SOLE production scheduled-apply

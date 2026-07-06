@@ -362,6 +362,178 @@ fn listen_mode_local_client_stays_live_across_long_run() {
     );
 }
 
+/// #217 §5.1 — the listen-host decompile-observability arm. A compiled segment
+/// reverts to interpreted when a non-exempt scheduled mutation applies (the
+/// server's coarse decompile hook fires inside `force_tick`, BEFORE
+/// `prepare_sync_bitmaps`), and the reason surfaces as a
+/// `LocalClientEvent::SegmentDecompiled` on the applying tick. This
+/// non-vacuously exercises the ordering-hazard handling: the per-segment
+/// decompile log survives the prepare-clear and is drained after the
+/// authoritative tick. Compiled mode is test-only in P2 (no wire op until P3),
+/// so the compile is driven by reaching into the shared universe directly.
+#[test]
+fn listen_mode_compiled_segment_decompile_surfaces_event() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use factory_client::factory_core::world::DecompileReason;
+    use factory_types::SegmentId;
+
+    const PRODUCT: ItemType = 3;
+    const CYCLE: u16 = 5;
+
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Minimal compile-eligible topology: one unpowered source pushing PRODUCT
+    // to a roomy storage. Build against the HOST's registry (not
+    // `SegmentBuilder::build`'s private one) so `cfg` validates identically at
+    // build time and when the authoritative tick runs the segment.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PRODUCT, 1, CYCLE))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_registry(listen.universe().slot_limit_registry());
+    let segment_id = listen.add_segment(WorldId(0), segment).unwrap();
+
+    // Prime the source to mid-cycle over the authoritative loopback, then
+    // compile by reaching into the shared universe.
+    for _ in 0..17 {
+        listen.tick(vec![]);
+    }
+    {
+        let arc = listen.segment(segment_id).unwrap();
+        let mut seg = arc.lock().unwrap();
+        seg.compile(listen.universe().slot_limit_registry())
+            .unwrap_or_else(|e| panic!("primed source segment should compile: {e:?}"));
+        assert!(seg.is_compiled());
+    }
+
+    // Schedule a non-exempt AddFactory. The server's coarse hook decompiles
+    // the segment when it applies.
+    listen
+        .schedule_server_mutation(
+            WorldId(0),
+            segment_id,
+            vec![SegmentOp::AddFactory {
+                spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
+            }],
+            3,
+        )
+        .unwrap();
+
+    // Tick past the apply window, collecting every event.
+    let mut all_events = Vec::new();
+    for _ in 0..6 {
+        all_events.extend(listen.tick(vec![]));
+    }
+
+    assert!(
+        all_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentDecompiled {
+                segment,
+                reason: DecompileReason::TopologyChanged,
+            } if *segment == segment_id
+        )),
+        "the mutation-triggered decompile must surface as a listen-host \
+         SegmentDecompiled event, got {all_events:?}"
+    );
+
+    // The segment is interpreted again after the decompile.
+    let arc = listen.segment(segment_id).unwrap();
+    assert!(!arc.lock().unwrap().is_compiled());
+}
+
+/// #217 P3 (T7) — the listen-host arm of the lockstep compile trigger. Drives
+/// compile AND decompile through the **wire op** (`SegmentOp::CompileSegment` /
+/// `DecompileSegment`) submitted as a normal client mutation, rather than
+/// reaching into the universe (as the P2 test above had to before the wire op
+/// existed). Asserts the segment compiles at the op's apply tick and that a
+/// wire-driven `DecompileSegment` surfaces as
+/// `LocalClientEvent::SegmentDecompiled { UserRequested }` — the one-shot D2
+/// feedback loop reaching the single-player embedder end-to-end.
+#[test]
+fn listen_mode_compile_and_decompile_via_wire_op() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use factory_client::factory_core::world::DecompileReason;
+    use factory_types::SegmentId;
+
+    const PRODUCT: ItemType = 3;
+    // A long cycle keeps the executed source comfortably mid-cycle across the
+    // whole (~20-tick) window — it never completes, so readiness never lapses
+    // and the storage never fills. Compiled mode needs only mid-cycle, not
+    // completions (conservation across completions is T1's job).
+    const CYCLE: u16 = 200;
+
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PRODUCT, 1, CYCLE))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_registry(listen.universe().slot_limit_registry());
+    let segment_id = listen.add_segment(WorldId(0), segment).unwrap();
+
+    // Prime the source off tick-0 (un-primed factories are ineligible), then
+    // submit the compile as a client wire op. Apply latency is 3, so it lands
+    // 3 ticks after submission — with a 200-tick cycle the source is still
+    // mid-cycle then.
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
+        request_id: 1,
+        segment_id,
+        operations: vec![SegmentOp::CompileSegment],
+    })]);
+    // Tick through the apply window.
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    assert!(
+        listen
+            .segment(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_compiled(),
+        "the CompileSegment wire op must compile the segment at its apply tick"
+    );
+
+    // Now decompile via the wire op and confirm it surfaces UserRequested.
+    listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
+        request_id: 2,
+        segment_id,
+        operations: vec![SegmentOp::DecompileSegment],
+    })]);
+    let mut all_events = Vec::new();
+    for _ in 0..4 {
+        all_events.extend(listen.tick(vec![]));
+    }
+    assert!(
+        all_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentDecompiled {
+                segment,
+                reason: DecompileReason::UserRequested,
+            } if *segment == segment_id
+        )),
+        "the DecompileSegment wire op must surface as a listen-host \
+         SegmentDecompiled(UserRequested) event, got {all_events:?}"
+    );
+    assert!(
+        !listen
+            .segment(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_compiled(),
+        "the segment is interpreted again after the wire-driven decompile"
+    );
+}
+
 /// Regression: `SegmentMutationApplied` events must flow through
 /// `ListenHost::tick`. The server's per-client `SendTick` payload is
 /// translated into `LocalClientEvent::SegmentMutationApplied`, so callers

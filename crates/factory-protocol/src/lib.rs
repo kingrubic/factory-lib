@@ -673,7 +673,18 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION` (40) and
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged
 ///   (no save-state or spatial payload).
-pub const PROTOCOL_VERSION: u32 = 46;
+/// - `47`: GH #217 P3 — compiled mode's user-initiated wire trigger. `SegmentOp`
+///   gains `CompileSegment` / `DecompileSegment` (the replicated compile /
+///   decompile ops — both peers flip at the same apply tick, keeping lockstep),
+///   and `SegmentMutationErrorKind` gains `CompileRejected { first:
+///   CompileRejectionKind, error_count }` (the compact per-op reject a failed
+///   `CompileSegment` produces, carried on `OperationFailureInfo.detail`) — both
+///   reshape the `SegmentMutationRequest` / `AppliedSegmentMutation` /
+///   `SegmentMutationRejected` rkyv archives. Core-only shape change:
+///   `factory_core::world::SAVE_VERSION` (40, compiled state is still Skip until
+///   P4) and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are
+///   unchanged (no save-state or spatial payload).
+pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

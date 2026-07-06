@@ -24,11 +24,11 @@ use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     BeltId, DenseId, EntityKind, FactoryId, FluidNetworkId, ResearchTypeId, RouterId, SegmentId,
-    SlotBankGeneration, SlotBankId, SlotBankRef, SlotId, StorageId, Ticks,
+    SlotBankGeneration, SlotBankId, SlotBankRef, SlotId, StorageId, TICK_NEVER, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tracing::trace_span;
 
 /// A deferred fluid network report collected during segment execution.
@@ -618,6 +618,32 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 
+    /// Depletion horizon (#217 §5.3): the earliest tick at which a finite
+    /// `ExternalInput` storage could deplete and force a `SourceInputDepleted`
+    /// decompile. `TICK_NEVER` when the segment is not compiled or has no
+    /// external inputs. **Determinism-inert derived data** — recomputed at
+    /// compile / restore / storage-mutation, so it is `Skip`ped by rkyv AND
+    /// excluded from `PartialEq`/hash (the #219 precondition: the moment this
+    /// gates execution or triggers decompile it must instead become
+    /// hashed/serialized state). In v1 it is a scheduling/UX projection only:
+    /// the authoritative conservation backstop is `run_compiled`'s per-tick
+    /// pre-checks, which run every tick regardless of this value.
+    #[rkyv(with = rkyv::with::Skip)]
+    compiled_depletion_check_at: Ticks,
+
+    /// Per-tick decompile-event log (#217 §5.1): every `decompile()` that
+    /// actually flips a compiled segment back to interpreted pushes its
+    /// `DecompileReason` here. Both peers compute decompiles identically
+    /// (replicated compile trigger + deterministic runtime/mutation
+    /// decompiles), so this is mirror-reproduced — no wire. Lifecycle mirrors
+    /// the cache-tracking dirty bitmaps: mutation-time reasons (the coarse
+    /// hook / power-topology hook, applied BEFORE `prepare_sync_bitmaps`)
+    /// must survive prepare, so this is NOT cleared there — the consumer
+    /// drains it (`take_decompile_events`) after reading. Transient per-tick
+    /// output: `Skip`ped and excluded from `PartialEq`/hash.
+    #[rkyv(with = rkyv::with::Skip)]
+    sync_decompile_events: Vec<super::compiled_state::DecompileReason>,
+
     // === Compiled-mode scratch (transient, refilled in run_compiled) ===
     /// Per-tick cumulative push demand by `(storage, item_type)`. Held on
     /// `Segment` so the Vec capacity persists across ticks — most ticks
@@ -734,6 +760,9 @@ impl PartialEq for Segment {
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
         // - compiled_state (compilation is deterministic given same input state)
+        // - compiled_depletion_check_at, sync_decompile_events (#217:
+        //   determinism-inert derived/per-tick data — recomputed/reproduced
+        //   on both peers, never hashed or serialized; see their field docs)
     }
 }
 
@@ -920,6 +949,8 @@ impl Segment {
             cache_tracking: CacheTracking::default(),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
+            compiled_depletion_check_at: TICK_NEVER,
+            sync_decompile_events: Vec::new(),
             compiled_push_demand: Vec::new(),
             compiled_drain_demand: Vec::new(),
             compiled_completers: Vec::new(),
@@ -978,6 +1009,12 @@ impl Segment {
         // CacheTracking is reset to default; `prepare_sync_bitmaps` on
         // the next tick grows each bitmap to the right arena size.
         self.cache_tracking = CacheTracking::default();
+        // Compiled-mode sidecars: `compiled_state` is `Skip`ped (until #217
+        // P4 persists it), so a deserialized segment is never compiled — the
+        // horizon resets to `TICK_NEVER` and the decompile log clears. When
+        // P4 restores `compiled_state`, recompute the horizon from it here.
+        self.compiled_depletion_check_at = TICK_NEVER;
+        self.sync_decompile_events.clear();
 
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;
@@ -1528,6 +1565,11 @@ impl Segment {
         };
 
         self.compiled_state = Some(compiled_state);
+        // Seed the depletion horizon (#217 §5.3) from the just-captured
+        // external inputs + current storage contents. Recomputed thereafter
+        // on every storage mutation (the `mark_storage_dirty` poke) and at
+        // the tail of each compiled tick's apply pass.
+        self.recompute_compiled_depletion_horizon();
         Ok(())
     }
 
@@ -1550,6 +1592,19 @@ impl Segment {
             reason = %reason,
             "Decompiling segment"
         );
+
+        // Record the decompile reason for the per-tick observability surface
+        // (#217 §5.1). This is the single funnel every decompile site routes
+        // through (the coarse mutation hook, `run_compiled`'s runtime
+        // triggers, the power-topology hook), so logging here structurally
+        // covers all of them — no per-site plumbing, no missed site. Guarded
+        // by the `take()` above: a no-op decompile of an already-interpreted
+        // segment logs nothing.
+        self.sync_decompile_events.push(reason);
+
+        // The depletion horizon is meaningful only while compiled; clear it
+        // so a stale value can never be surfaced against interpreted state.
+        self.compiled_depletion_check_at = TICK_NEVER;
 
         // Wake every factory that was in the executed set (their next-cycle
         // wake schedule was bypassed by compiled mode) and every intermediate
@@ -1586,6 +1641,117 @@ impl Segment {
 
         // Mark execution order as potentially dirty since we're resuming interpreted mode
         self.order_dirty = true;
+    }
+
+    // =========================================================================
+    // Compiled-mode depletion horizon (#217 §5.3) + decompile observability
+    // =========================================================================
+
+    /// Absolute tick at which a single `ExternalInput` depletes: the
+    /// `(cycles_available + 1)`-th cycle completion after `now`, where the
+    /// completing factory can no longer drain a full `quantity`.
+    ///
+    /// A compiled executed factory completes (and drains) in `remaining`
+    /// ticks, then every `period` ticks after that. `cycles_available =
+    /// contents / quantity` drains succeed; the next completion depletes.
+    /// So the depletion tick is `now + remaining + cycles_available * period`.
+    /// A 0-`quantity` input never depletes (`TICK_NEVER`). Saturating math:
+    /// an over-full reservoir simply reports `TICK_NEVER`.
+    #[inline]
+    fn input_depletion_tick(
+        now: Ticks,
+        remaining: u16,
+        period: u16,
+        contents: u32,
+        quantity: u16,
+    ) -> Ticks {
+        if quantity == 0 {
+            return TICK_NEVER;
+        }
+        let cycles_available = contents / quantity as u32;
+        now.saturating_add(remaining as Ticks)
+            .saturating_add(cycles_available.saturating_mul(period as Ticks))
+    }
+
+    /// Segment depletion horizon = min over every `ExternalInput` of its
+    /// [`Self::input_depletion_tick`]. `TICK_NEVER` when there are no external
+    /// inputs. Static (disjoint refs) so both the `&mut self` recompute and
+    /// `run_compiled` (which already holds `&compiled.external_inputs`) can
+    /// call it without re-borrowing `compiled_state`.
+    ///
+    /// v1 recomputes the full min rather than incrementally patching the
+    /// touched storage (D3 "start simple"; incremental maintenance is parked
+    /// in #219). It is deliberately conservative-but-cheap: `external_inputs`
+    /// is small, and the value is determinism-inert UX/scheduling data.
+    fn compute_depletion_horizon(
+        now: Ticks,
+        external_inputs: &BTreeMap<FactoryId, Vec<super::compiled_state::ExternalInput>>,
+        factory_arrays: &FactoryArrays,
+        storages: &StorageArrays,
+    ) -> Ticks {
+        let mut horizon = TICK_NEVER;
+        for (&fid, inputs) in external_inputs {
+            let remaining = factory_arrays.remaining_ticks_in_cycle(fid);
+            let period = factory_arrays.ticks_per_cycle(fid);
+            for input in inputs {
+                let contents = storages.items()[input.storage.idx()].item_count(input.item_type);
+                horizon = horizon.min(Self::input_depletion_tick(
+                    now,
+                    remaining,
+                    period,
+                    contents,
+                    input.quantity,
+                ));
+            }
+        }
+        horizon
+    }
+
+    /// Recomputes [`Self::compiled_depletion_horizon`] from live storage
+    /// contents + factory cycle phases. `TICK_NEVER` when not compiled.
+    /// Called at compile and from the `mark_storage_dirty` poke (§5.3 update
+    /// points); `run_compiled` updates it inline post-apply from its already
+    /// borrowed `external_inputs`.
+    fn recompute_compiled_depletion_horizon(&mut self) {
+        self.compiled_depletion_check_at = match self.compiled_state.as_ref() {
+            Some(c) => Self::compute_depletion_horizon(
+                self.current_tick,
+                &c.external_inputs,
+                &self.factory_arrays,
+                &self.storages,
+            ),
+            None => TICK_NEVER,
+        };
+    }
+
+    /// The compiled-mode depletion horizon: the earliest tick at which a
+    /// finite external-input storage is projected to deplete and force a
+    /// `SourceInputDepleted` decompile. `None` when the segment is not
+    /// compiled or has no finite external inputs ("projected stable
+    /// indefinitely"). Determinism-inert UX/scheduling projection only (see
+    /// the field doc) — the per-tick pre-checks remain authoritative.
+    pub fn compiled_depletion_horizon(&self) -> Option<Ticks> {
+        match self.compiled_depletion_check_at {
+            TICK_NEVER => None,
+            t => Some(t),
+        }
+    }
+
+    /// This tick's decompile-event log (#217 §5.1): the reasons for every
+    /// compiled→interpreted flip since the last [`Self::take_decompile_events`]
+    /// drain. Read-only; the consumer drains via `take_decompile_events`.
+    pub fn decompile_events(&self) -> &[super::compiled_state::DecompileReason] {
+        &self.sync_decompile_events
+    }
+
+    /// Drains this tick's decompile-event log, returning the accumulated
+    /// reasons and leaving the buffer empty. The per-tick consumer (the
+    /// client's `sync_entities`) calls this after reading so mutation-time +
+    /// run-time reasons for the tick are reported exactly once; the buffer
+    /// then re-accumulates from the next tick's mutations. Capacity is
+    /// retained across the drain.
+    pub fn take_decompile_events(&mut self) -> Vec<super::compiled_state::DecompileReason> {
+        std::mem::take(&mut self.sync_decompile_events)
     }
 
     // =========================================================================
@@ -1992,6 +2158,22 @@ impl Segment {
                 }
             }
         }
+
+        // Refresh the depletion horizon (#217 §5.3) from post-apply storage
+        // contents. Pure drains keep the absolute horizon invariant, but a
+        // completer that PUSHES into a storage another `ExternalInput` drains
+        // (both externally attributed on the same storage) does move it, so
+        // recompute over the just-applied contents. Reuses the already
+        // borrowed `external_inputs` rather than re-borrowing `compiled_state`.
+        // If this tick decompiles (`post_apply_decompile`), `decompile()`
+        // resets the horizon to `TICK_NEVER` right after — this write is then
+        // moot but harmless.
+        self.compiled_depletion_check_at = Self::compute_depletion_horizon(
+            self.current_tick,
+            external_inputs,
+            &self.factory_arrays,
+            &self.storages,
+        );
 
         // Drop scratch contents so a snapshot taken between ticks doesn't
         // capture transient state. The capacity stays around — that's the
@@ -3093,6 +3275,17 @@ impl Segment {
     pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
         self.cache_tracking
             .mark_storage_dirty(self.storages.len(), id);
+        // #217 §5.3 depletion-horizon poke, colocated with the dirty mark:
+        // the set of seams that mutate a storage is exactly the set that
+        // dirty-marks it, so every depositor/withdrawer (the D5-exempt queued
+        // ops, in-place immediate methods, future depositors) refreshes the
+        // horizon for free. Guarded so the interpreted hot path (belt-step
+        // endpoint marks) pays only an `is_some` branch; only a compiled
+        // segment recomputes. `run_compiled`'s own drains use the disjoint
+        // dirty-mark form and refresh the horizon inline instead.
+        if self.compiled_state.is_some() {
+            self.recompute_compiled_depletion_horizon();
+        }
     }
 
     /// Disjoint-borrow form of [`mark_storage_dirty`] for callers that hold

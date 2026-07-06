@@ -2,7 +2,9 @@
 
 **Status: design LOCKED (user, 2026-07-05); constrained design review DONE
 2026-07-05 — GO from both reviewers. P1 LANDED 2026-07-05 (see §11 for the
-as-built notes + decisions). READY FOR P2.** Tracking issue:
+as-built notes + decisions). P2 LANDED 2026-07-05 (see §12). P3 LANDED
+2026-07-06 (see §13). READY FOR P4.**
+Tracking issue:
 [#217](https://github.com/richkcho/factory-lib/issues/217). **Review history
 (per `docs/claude/design-review.md`): Codex 2 rounds** (r1 NO-GO: 2 BLOCKING —
 the §5.2 balance-domain/D3 contradiction + the attach/detach power-topology
@@ -433,10 +435,12 @@ Kickoff: *"Execute P\<n\> of docs/plans/compiled-mode-217.md"*.
   T1–T5. **LANDED 2026-07-05 — see §11 for as-built notes + decisions.**
 - **P2 — Lifecycle plumbing** (factory-core + client read-side, no bumps):
   §5.4 hook narrowing, §5.3 horizon (+ poke colocation), decompile
-  observability surface (§5.1 last bullet) + T6.
+  observability surface (§5.1 last bullet) + T6. **LANDED 2026-07-05 — see
+  §12 for as-built notes + decisions.**
 - **P3 — Wire + facade** (PROTOCOL bump): `CompileSegment`/`DecompileSegment`
   + apply-last categorization + `CompileRejected` + `can_compile` facade
-  validator + T7.
+  validator + T7. **LANDED 2026-07-06 — see §13 for as-built notes +
+  decisions.**
 - **P4 — Persistence + resync** (SAVE + PROTOCOL bumps): §5.5 in full +
   T8/T9 + golden regen.
 - **P5 — Docs**: §6 rewrite, CLAUDE.md reference-table gloss refresh, prune
@@ -578,3 +582,196 @@ frozen-intermediate-does-not-advance assertion, closing F13); T2
 `compile_rejects_{unprimed_executed_factory,emission_pending_executed_factory,
 research_intermediate,dangling_cross_segment_belt}`; T5
 `power_topology_split_decompiles`.
+
+## 12. P2 as-built (landed 2026-07-05, factory-core + client/host, no bumps)
+
+§5.4 hook narrowing + §5.3 horizon + the §5.1 observability surface (both
+arms) + T6. Full gate green (fmt / clippy no-features + all-features
+`-D warnings` / `cargo doc` / `nextest --features sanity-check` 2722/2722 /
+`--all-features` 2747/2747 incl. wake-trace parity goldens **byte-identical** /
+doctests). Compiled mode stays test-only (no wire op until P3), so the two new
+Skip fields never touch a hashed byte in production and the observability arms
+are dormant until a real compile happens.
+
+**Decisions & divergences (raised + confirmed during implementation):**
+
+- **D-H — Observability is a PUSHED event on BOTH arms (user-ratified; §5.1
+  updated in-place).** Networked `ClientOutput::SegmentDecompiled { segment,
+  reason }` (drained in the mirror's `tick_sim_inner`) + a NEW listen-host
+  `LocalClientEvent::SegmentDecompiled` (drained in the host's
+  `tick_sim_inner` after `force_tick`). Chosen over a polled `ClientServices`
+  getter: a decompile is an edge-triggered transition with a reason payload,
+  not state (event-for-transition / getter-for-state). **The user's initial
+  premise — "`CargoDropped` proves the pushed path is symmetric with a
+  `LocalClientEvent` variant" — was corrected against the code:** the entire
+  ambient observational-client-event family (`CargoDropped`, `GhostBuildFailed`,
+  `ConstructionDispatchAborted`) is **networked-only** — no `LocalClientEvent`
+  variant, and the listen-host runs a server-authoritative tick that never
+  builds `ClientOutput`. So the listen-host arm is genuinely NEW surface, not a
+  copy; ratified anyway because `SegmentDecompiled` is the delayed lifecycle
+  completion of a *user-initiated* compile op (the D2 feedback loop), which must
+  reach the single-player embedder. The pre-existing family-wide listen-host
+  gap is filed as **#223**.
+
+- **D-I — Every decompile is logged inside `Segment::decompile()` itself, not
+  at the call sites.** All six decompile sites (the `commit_inner` coarse hook,
+  `run_compiled`'s two `CompiledOutcome` dispatches, the three power-topology
+  hooks) funnel through `decompile(reason)`, so a single `push` after the
+  `compiled_state.take()` guard covers them structurally — no per-site
+  plumbing, no missable site (the review-r1 "fed from every site" requirement,
+  realized as one funnel). The buffer is a Skip `Vec<DecompileReason>` on
+  `Segment` (`sync_decompile_events`); it is NOT cleared in
+  `prepare_sync_bitmaps` (mutation-time reasons land *before* prepare — the
+  cache-tracking-bitmap lifecycle), and is drained by the per-tick consumer via
+  `take_decompile_events`.
+
+- **D-J — Horizon does a FULL recompute per update, not the plan's "only the
+  storages touched".** `compute_depletion_horizon` = min over all
+  `ExternalInput`s of `now + remaining + cycles_available * period` (integer,
+  saturating). Recomputed at compile, inline at the `run_compiled` apply-pass
+  tail, and from the `mark_storage_dirty` poke. Within D3 "start simple"
+  (incremental maintenance parked in #219; `external_inputs` is small). The
+  apply-pass recompute is **not** redundant despite the horizon being invariant
+  under pure drains: a completer that PUSHES into a storage another
+  `ExternalInput` drains (both externally attributed on one storage) does move
+  it. Field `compiled_depletion_check_at: Ticks` is Skip + excluded from
+  `PartialEq` (the #219 determinism-inert precondition — the moment it gates
+  execution or triggers decompile it must become hashed/serialized); reset to
+  `TICK_NEVER` on `decompile()` and in `rebuild_derived_state` (restore).
+
+- **D-K — Horizon poke colocated inside `Segment::mark_storage_dirty` (the
+  `&mut self` form), guarded by `is_compiled()`.** The interpreted hot path
+  (belt-step endpoint marks) pays only an `is_some` branch; only a compiled
+  segment recomputes. `run_compiled`'s own drains use the disjoint dirty-mark
+  form and refresh the horizon inline instead. Confirms the §5.3 colocation
+  premise on the as-built code: the set of seams that mutate a storage is
+  exactly the set that dirty-marks it.
+
+- **D-L — The stale `commit_inner` exemption comment was rewritten.** It named
+  "the Immediate methods on `SegmentMutation` (`storage_set_slot`,
+  `factory_buffer_push`, …) operate outside the queue" — but those are
+  **queued** `PendingOperation`s today (the closed-2026-05-04 queue migration).
+  The D5 exemption is a membership check on `self.pending`: exempt iff *every*
+  op ∈ `{StoragePull, StoragePushStacks, DrainPowerBuffer}` (empty batch
+  vacuously exempt). Any non-exempt op — including a queued in-place storage
+  edit like `StorageSetSlot` — decompiles the whole batch.
+
+- **D-M — Networked-arm test deferred to P3's T7.** The networked
+  `ClientOutput` arm is structurally identical to the listen-host arm (same
+  `take_decompile_events` drain, same mutations-before-prepare ordering). A
+  bespoke standalone-`NetworkedClient` test would need welcome/resync segment
+  plumbing (offline segment-management is stubbed out) — disproportionate for a
+  duplicate mechanism. Covered now by symmetry + the core T6 log tests + the
+  listen-host arm test; exercised E2E when P3's T7 compiles via the wire op on
+  both peers.
+
+**New public surface:** `Segment::{compiled_depletion_horizon() -> Option<Ticks>,
+decompile_events() -> &[DecompileReason], take_decompile_events() -> Vec<…>}`;
+`ClientOutput::SegmentDecompiled`; `LocalClientEvent::SegmentDecompiled`.
+No `ValidationError` / wire / save-format changes.
+
+**Tests:** T6 in `tests/execution/compiled_mode.rs` —
+`exempt_batch_leaves_compiled_and_moves_horizon` (exempt `StoragePull` stays
+compiled + horizon moves earlier; exempt deposit pushes it out — over a
+`storage→proc→storage` pure converter),
+`mixed_batch_decompiles_and_logs_reason` (membership check + `decompile_events`
+surfaces `TopologyChanged` + `take` drains),
+`horizon_reached_forces_source_input_depleted` (the horizon predicts the *exact*
+depletion tick; the pre-check fires `SourceInputDepleted`). Listen-host arm:
+`listen_mode.rs::listen_mode_compiled_segment_decompile_surfaces_event`
+(compile → non-exempt scheduled mutation → coarse hook decompiles inside
+`force_tick` *before* `prepare_sync_bitmaps` → drained after the tick →
+`LocalClientEvent::SegmentDecompiled` — non-vacuously covers the ordering
+hazard).
+
+## 13. P3 as-built (landed 2026-07-06, PROTOCOL 46→47)
+
+§5.1 in full: `SegmentOp::{CompileSegment, DecompileSegment}` (Scheduled lane) +
+apply-last categorization + `MutationError::CompileRejected` compact mirror +
+the `can_compile` facade + T7 (both arms). Full gate green (fmt / clippy
+no-features + all-features `-D warnings` / `cargo doc` / `nextest
+--features sanity-check` 2727/2727 / `--all-features` 2752/2752 incl. wake-trace
+parity goldens **byte-identical** / `-p factory-core --no-default-features`
+1470/1470 / doctests). **SAVE 40 / SPATIAL 40 unchanged** — `compiled_state`
+stays `Skip` until P4, so no save-state byte moved; the PROTOCOL bump is purely
+the `SegmentOp` + `SegmentMutationErrorKind` rkyv-archive reshape (verified with
+parity, not predicted).
+
+**Decisions & divergences (raised + confirmed during implementation):**
+
+- **D-N — `CompileRejectionKind` lives in `factory-core` (`validation.rs`),
+  rkyv-derived, re-exported through `factory-protocol`** — mirroring
+  `WireRefKind`'s home/pattern (a core wire-mirror enum the protocol crate
+  re-exports). `ValidationError::rejection_kind()` is the **exhaustive** mapping,
+  so a new `ValidationError` variant forces a matching `CompileRejectionKind` at
+  compile time. `MutationError::CompileRejected { first, error_count }` (core,
+  non-wire) and `SegmentMutationErrorKind::CompileRejected { first, error_count }`
+  (wire) both carry it; `operation_failure_detail` maps the former to the latter
+  (the second structured-`detail` producer after `EntityCapExceeded`). The heavy
+  `Vec<ValidationError>` never rides the wire (ruling R2).
+
+- **D-O — Compile/decompile apply BEFORE `finalize_commit`, not after.** The
+  trailing `compile_control` category runs after every mutation loop but before
+  `finalize_commit`, so the transition composes with it exactly like the
+  established decompile paths: a `Decompile`'s `order_dirty` + wakes are finalized
+  immediately by `finalize_commit`'s `recompute_execution_order` (matching the
+  coarse-hook decompile path), and a `Compile` freezes a fully-mutated segment
+  that `finalize_commit`'s `sanity_check` then validates (as the per-tick `run()`
+  path already sanity-checks compiled segments). `validate_compilation_eligibility`
+  builds its own `FlowGraph` from the arrays (execution-order-independent), so
+  compile does not need the rebuilt order; `recompute_execution_order` verified
+  safe on a compiled segment (reads topology only, ignores `compiled_state`).
+
+- **D-P — Compile-control ops are exempt from the coarse decompile hook's
+  invalidation decision** (the D5 `all_exempt` membership check now also matches
+  `CompileSegment` / `DecompileSegment`). NOT because they are harmless like the
+  D5 out-of-band set, but because the trailing category owns the
+  compiled↔interpreted transition + its *reason*. Without the exemption a bare
+  `[DecompileSegment]` would have the coarse hook clobber `UserRequested` with
+  `TopologyChanged`, and a bare `[CompileSegment]` on an already-compiled segment
+  would spuriously decompile→recompile. A batch that *also* carries a real
+  mutation still decompiles via that mutation — the §5.1 mutate-then-recompile
+  cosmetic quirk (proven by
+  `compile_op_applies_last_after_the_coarse_decompile_hook`: end-state *compiled*
+  + a `TopologyChanged` logged uniquely proves the compile ran last).
+
+- **D-Q — `can_compile` on the core `WorldRef`, not a client-only facade.**
+  Reached by the client via `ClientWorldRef`'s `Deref` — the exact
+  `segment_entity_counts` pre-submit-validator pattern (a `WorldRef` method
+  delegating to a `Universe::segment_can_compile` helper that locks the segment).
+  Available server-side too (harmless). Returns the FULL `Vec<ValidationError>`
+  (the detail the wire's compact `CompileRejected` omits — R2's client-side half).
+
+- **D-R — `SegmentOp` exhaustive-match consumers swept; compile/decompile ride
+  through as opaque scheduled ops.** They carry no entity refs, so the wire
+  ingress/resolver matches (`validate_op_at_index`, `remap_pending_refs_in_op`,
+  the resolver's collect / cross-batch-detect / rewrite passes) gained no-op arms.
+  Every *other* consumer (the server reconfig accept-gate / conflict matrix, the
+  client render-overlay / pending-construction / pending-removal intent detectors,
+  drone, dimensional) already has a `_ =>` catch-all, into which compile/decompile
+  correctly fall: they are **server-authoritative, applied on broadcast — NOT
+  locally predicted** (no ghost, no overlay projection, no reconfig lock). This
+  realizes §5.1's "no accept-gate/conflict-matrix integration" for free.
+
+**New public surface:** `SegmentOp::{CompileSegment, DecompileSegment}`;
+`MutationError::CompileRejected`; `validation::CompileRejectionKind` +
+`ValidationError::rejection_kind()`; `WorldRef::can_compile` +
+`Universe::segment_can_compile`; `SegmentMutationBatch::{compile_segment,
+decompile_segment}`; `SegmentMutationErrorKind::CompileRejected`.
+
+**Tests:** T7 both arms —
+`client_server_integration.rs::compiled_segment_wire_op_keeps_peers_in_lockstep`
+(compile-eligible source→storage, prime over the lockstep loopback, compile via
+the wire op, `assert_clients_converged` every tick INCLUDING an 8-tick
+compiled stretch — the load-bearing byte-identity-while-compiled proof — then
+decompile via the wire op with the client observing the pushed
+`ClientOutput::SegmentDecompiled(UserRequested)`) +
+`listen_mode.rs::listen_mode_compile_and_decompile_via_wire_op` (both flips
+driven by client wire ops; `LocalClientEvent::SegmentDecompiled(UserRequested)`).
+Plus the rejection/apply-last/facade paths T7's success path doesn't touch:
+`compiled_mode.rs::compile_op_commit_path_rejects_ineligible_and_succeeds_primed`
+(un-primed → `CompileRejected { first: ExecutedFactoryNotSteadyState }`, the
+compact mirror's first kind asserted equal to the facade's first full-error kind)
++ `compile_op_applies_last_after_the_coarse_decompile_hook` +
+`mutation.rs::compile_rejected_detail_conversion_and_roundtrip` (the wire
+`detail` rkyv round-trip).

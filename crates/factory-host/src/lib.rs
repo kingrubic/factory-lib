@@ -174,6 +174,20 @@ pub enum LocalClientEvent {
     /// The server completed a tick. Fires once per [`ListenHost::tick`]
     /// call on the normal path.
     TickCompleted { tick: Ticks },
+    /// A compiled segment reverted to interpreted execution this tick (#217
+    /// §5.1) — the listen-host mirror of networked
+    /// `ClientOutput::SegmentDecompiled`. Drained from the shared universe's
+    /// per-segment decompile logs after the authoritative tick; **no wire**
+    /// (the local core computed it). Deliberately surfaced on the listen host
+    /// even though the ambient observational family (cargo drops etc.) is
+    /// networked-only (that broader gap is #223): a decompile is the delayed
+    /// lifecycle completion of a *user-initiated* compile op, so the D2
+    /// one-shot feedback loop (compile → learn it reverted → re-compile) must
+    /// reach the single-player embedder too.
+    SegmentDecompiled {
+        segment: SegmentId,
+        reason: factory_core::world::DecompileReason,
+    },
     /// The server accepted a previously-submitted
     /// [`LocalClientRequest::Mutation`] and scheduled it for
     /// `apply_at_tick`. Matches networked `ClientOutput::SegmentMutationAccepted`.
@@ -1260,7 +1274,32 @@ pub(crate) fn tick_sim_inner(
         server_out.extend(tick_outputs);
     }
 
-    translate_server_outputs(server_out)
+    let mut events = translate_server_outputs(server_out);
+
+    // Listen-host decompile arm (#217 §5.1): drain the shared universe's
+    // per-segment decompile logs into `LocalClientEvent::SegmentDecompiled`.
+    // The listen host runs the authoritative tick over ONE shared universe
+    // (client == server, co-located), so this is the ONLY decompile drain
+    // site — the networked client-mirror `tick_sim_inner` is NOT reached
+    // here. Both this tick's mutation-time reasons (the coarse hook, fired
+    // during the `ClientMutation` processing + scheduled apply above) and its
+    // run-time reasons (`run_compiled` inside `force_tick`) have landed in the
+    // logs by now. No wire: `force_tick` computed them locally.
+    for segment_id in host.universe().segment_ids() {
+        if let Some(segment_arc) = host.universe().segment(segment_id) {
+            let reasons = segment_arc
+                .lock()
+                .expect("segment lock poisoned")
+                .take_decompile_events();
+            for reason in reasons {
+                events.push(LocalClientEvent::SegmentDecompiled {
+                    segment: segment_id,
+                    reason,
+                });
+            }
+        }
+    }
+    events
 }
 
 /// Translates `ServerOutput`s produced during `ListenHost::tick` into

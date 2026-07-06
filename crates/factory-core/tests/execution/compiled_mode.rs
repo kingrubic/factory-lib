@@ -2025,3 +2025,349 @@ fn power_topology_split_decompiles() {
         "a power-network split must decompile the compiled segment (F12)"
     );
 }
+
+// =============================================================================
+// P2 (#217) lifecycle-plumbing tests: T6.
+//
+// Decompile-hook narrowing (§5.4), the depletion horizon (§5.3), and the
+// per-tick decompile-event observability surface (§5.1). Compiled mode is
+// still test-only (no wire op until P3), so these drive segments directly.
+// =============================================================================
+
+/// Builds a `storage0(RAW) → proc0(RAW→FIN) → storage1` pure converter. `proc0`
+/// touches storage on both sides so it is a storage-touching executed factory
+/// with exactly one `ExternalInput` (storage0) — the compiled segment thus
+/// carries a finite depletion horizon. `raw` seeds storage0's reservoir.
+fn build_converter_segment(
+    id: SegmentId,
+    cfg: factory_types::SlotLimitConfigId,
+    raw: u16,
+) -> factory_core::world::Segment {
+    SegmentBuilder::new()
+        .with_id(id)
+        .factory(FactoryBuilder::processor(
+            vec![(RAW, 1)],
+            vec![(FIN, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage_with_items(cfg, RAW, raw)
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(0, 1)
+        .build()
+}
+
+/// T6a — an exempt-only `StoragePull` batch leaves a compiled segment compiled
+/// (F9/D5) AND moves its depletion horizon earlier; a following exempt
+/// `StoragePushStacks` deposit pushes the horizon back out. (§5.3/§5.4)
+#[test]
+fn exempt_batch_leaves_compiled_and_moves_horizon() {
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::SegmentMutationBatch;
+    use factory_types::StorageId;
+
+    let mut s = make_test_setup();
+    let seg_id = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg_id, build_converter_segment(seg_id, s.cfg, 200))
+        .unwrap();
+
+    // Prime proc0 to mid-cycle, then compile and record the horizon.
+    let h0 = {
+        let arc = s.universe.segment(seg_id).unwrap();
+        let mut seg = arc.lock().unwrap();
+        tick_unpowered(&mut seg, &s.config, &s.registry, 17);
+        seg.compile(&s.registry)
+            .unwrap_or_else(|e| panic!("pure converter should compile: {e:?}"));
+        assert!(seg.is_compiled());
+        seg.compiled_depletion_horizon()
+            .expect("an external input yields a finite horizon")
+    };
+
+    // Exempt-only batch: pull RAW out of storage0. Must stay compiled (F9),
+    // and the reservoir shrinks → the horizon moves EARLIER.
+    let mut pull = SegmentMutationBatch::new();
+    pull.storage_pull(StorageId::new(0), 1, 20);
+    s.universe
+        .commit_segment_batch(seg_id, pull)
+        .expect("segment exists")
+        .expect("exempt pull commits");
+    let h1 = {
+        let arc = s.universe.segment(seg_id).unwrap();
+        let seg = arc.lock().unwrap();
+        assert!(
+            seg.is_compiled(),
+            "an exempt-only StoragePull batch must NOT decompile (F9/D5)"
+        );
+        seg.compiled_depletion_horizon().expect("still finite")
+    };
+    assert!(
+        h1 < h0,
+        "withdrawing from the input reservoir must move the horizon earlier: {h1} < {h0}"
+    );
+
+    // Exempt deposit: push RAW back into storage0 → horizon moves LATER.
+    let mut deposit = SegmentMutationBatch::new();
+    deposit.storage_push_stacks(StorageId::new(0), vec![Stack::new(RAW, 40)]);
+    s.universe
+        .commit_segment_batch(seg_id, deposit)
+        .expect("segment exists")
+        .expect("exempt deposit commits");
+    let h2 = {
+        let arc = s.universe.segment(seg_id).unwrap();
+        let seg = arc.lock().unwrap();
+        assert!(
+            seg.is_compiled(),
+            "an exempt-only deposit must NOT decompile"
+        );
+        seg.compiled_depletion_horizon().expect("still finite")
+    };
+    assert!(
+        h2 > h1,
+        "depositing into the input reservoir must push the horizon out: {h2} > {h1}"
+    );
+}
+
+/// T6b — a mixed batch (one exempt op + one non-exempt structural op)
+/// decompiles the whole segment (F9 membership check), and the reason is
+/// surfaced on the per-tick decompile-event log; `take_decompile_events`
+/// drains it. (§5.4/§5.1)
+#[test]
+fn mixed_batch_decompiles_and_logs_reason() {
+    use factory_core::world::mutation::{SegmentMutationBatch, StorageSpec};
+    use factory_types::StorageId;
+
+    let mut s = make_test_setup();
+    let seg_id = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg_id, build_converter_segment(seg_id, s.cfg, 200))
+        .unwrap();
+    {
+        let arc = s.universe.segment(seg_id).unwrap();
+        let mut seg = arc.lock().unwrap();
+        tick_unpowered(&mut seg, &s.config, &s.registry, 17);
+        seg.compile(&s.registry).unwrap();
+        assert!(seg.is_compiled());
+    }
+
+    // Mixed batch: an exempt pull PLUS a non-exempt add_storage. The single
+    // non-exempt op decompiles the whole batch.
+    let mut mixed = SegmentMutationBatch::new();
+    mixed.storage_pull(StorageId::new(0), 1, 5);
+    mixed.add_storage(StorageSpec::new(100, s.cfg));
+    s.universe
+        .commit_segment_batch(seg_id, mixed)
+        .expect("segment exists")
+        .expect("mixed batch commits");
+
+    let arc = s.universe.segment(seg_id).unwrap();
+    let mut seg = arc.lock().unwrap();
+    assert!(
+        !seg.is_compiled(),
+        "a batch with any non-exempt op must decompile (F9 membership check)"
+    );
+    assert_eq!(
+        seg.decompile_events(),
+        &[DecompileReason::TopologyChanged],
+        "the decompile reason is surfaced on the per-tick observability log"
+    );
+    assert_eq!(
+        seg.compiled_depletion_horizon(),
+        None,
+        "the horizon is None once interpreted"
+    );
+    // The consumer drains via `take`; a second read is empty.
+    let drained = seg.take_decompile_events();
+    assert_eq!(drained, vec![DecompileReason::TopologyChanged]);
+    assert!(
+        seg.decompile_events().is_empty(),
+        "take_decompile_events drains the log"
+    );
+}
+
+/// T6c — reaching the depletion horizon forces the authoritative re-evaluate:
+/// the source input runs dry, `run_compiled`'s per-tick pre-check decompiles
+/// with `SourceInputDepleted`, and the horizon had predicted that exact tick.
+/// (§5.3 — the horizon is a scheduling projection; the pre-check is the
+/// authoritative conservation backstop.)
+#[test]
+fn horizon_reached_forces_source_input_depleted() {
+    let mut s = make_test_setup();
+    let seg_id = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg_id, build_converter_segment(seg_id, s.cfg, 12))
+        .unwrap();
+    let arc = s.universe.segment(seg_id).unwrap();
+    let mut seg = arc.lock().unwrap();
+    tick_unpowered(&mut seg, &s.config, &s.registry, 12);
+    seg.compile(&s.registry).unwrap();
+    assert!(seg.is_compiled());
+
+    // Tick one at a time to depletion, remembering the horizon that was
+    // projected on the last still-compiled tick.
+    let mut last_horizon = seg.compiled_depletion_horizon();
+    let mut depleted_at = None;
+    for _ in 0..200 {
+        if !seg.is_compiled() {
+            break;
+        }
+        last_horizon = seg.compiled_depletion_horizon();
+        tick_unpowered(&mut seg, &s.config, &s.registry, 1);
+        if !seg.is_compiled() {
+            depleted_at = Some(seg.current_tick());
+            break;
+        }
+    }
+
+    let depleted_at = depleted_at.expect("the compiled segment must deplete and decompile");
+    assert!(
+        seg.decompile_events()
+            .iter()
+            .any(|e| matches!(e, DecompileReason::SourceInputDepleted { .. })),
+        "depletion must decompile with SourceInputDepleted, got {:?}",
+        seg.decompile_events()
+    );
+    assert_eq!(
+        last_horizon,
+        Some(depleted_at),
+        "the depletion horizon predicted the exact tick the input ran dry"
+    );
+}
+
+/// #217 P3 — the commit-path compile/decompile ops + the `can_compile` facade.
+/// Un-primed: `Universe::segment_can_compile` reports ineligible and a committed
+/// `CompileSegment` fails per-op with `MutationError::CompileRejected` (the
+/// compact R2 mirror). Primed: both report eligible and the op compiles; a
+/// `DecompileSegment` op reverts it.
+#[test]
+fn compile_op_commit_path_rejects_ineligible_and_succeeds_primed() {
+    use super::super::common::{run_checked, with_segment};
+    use factory_core::logistics::SlotLimitConfig;
+    use factory_core::world::CompileRejectionKind;
+    use factory_core::world::mutation::{MutationError, SegmentMutationBatch};
+
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Unpowered source → roomy storage: compile-eligible once primed mid-cycle.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world);
+    let seg = universe.add_segment(world, segment).unwrap();
+
+    // Un-primed: the facade reports ineligible and a committed compile op
+    // fails per-op with a compact `CompileRejected` (executed source sits at
+    // remaining==0). The segment stays interpreted.
+    let preview = universe
+        .segment_can_compile(seg)
+        .expect("segment is in the universe");
+    let errors = preview.expect_err("an un-primed source is not compile-eligible");
+    assert!(!errors.is_empty());
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment();
+        let failures = universe
+            .commit_segment_batch(seg, batch)
+            .expect("segment is in the universe")
+            .expect_err("un-primed compile must fail");
+        match failures.expect_direct() {
+            MutationError::CompileRejected { first, error_count } => {
+                assert!(*error_count >= 1);
+                // The compact mirror's first kind must equal the first
+                // full-validator error kind the facade returned (the R2
+                // mapping is faithful).
+                assert_eq!(*first, errors[0].rejection_kind());
+                assert_eq!(*first, CompileRejectionKind::ExecutedFactoryNotSteadyState);
+            }
+            other => panic!("expected CompileRejected, got {other:?}"),
+        }
+    }
+    assert!(!with_segment(&universe, seg, |s| s.is_compiled()));
+
+    // Prime to mid-cycle: both the facade and a committed compile op succeed.
+    run_checked(&mut universe, seg, 8);
+    assert!(
+        universe.segment_can_compile(seg).unwrap().is_ok(),
+        "a primed source → storage segment is compile-eligible"
+    );
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment();
+        universe
+            .commit_segment_batch(seg, batch)
+            .unwrap()
+            .expect("primed compile must succeed");
+    }
+    assert!(with_segment(&universe, seg, |s| s.is_compiled()));
+
+    // A committed decompile op reverts to interpreted.
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.decompile_segment();
+        universe
+            .commit_segment_batch(seg, batch)
+            .unwrap()
+            .expect("decompile op never fails");
+    }
+    assert!(!with_segment(&universe, seg, |s| s.is_compiled()));
+}
+
+/// #217 P3 — the compile op applies STRICTLY LAST in its batch, after the
+/// coarse decompile hook and every mutation. On an already-compiled segment, a
+/// `[AddStorage, CompileSegment]` batch must end **compiled** with a
+/// `TopologyChanged` decompile logged: the coarse hook decompiles (before the
+/// batch applies), the add applies, then the trailing compile recompiles
+/// against post-add topology. Were the compile applied anywhere but last, the
+/// coarse hook would fire *after* it and leave the segment decompiled — the
+/// opposite end-state — so "compiled + TopologyChanged logged" uniquely proves
+/// the mutate-then-recompile ordering (§5.1's accepted cosmetic quirk).
+#[test]
+fn compile_op_applies_last_after_the_coarse_decompile_hook() {
+    use super::super::common::{run_checked, with_segment};
+    use factory_core::logistics::SlotLimitConfig;
+    use factory_core::world::StorageSpec;
+    use factory_core::world::mutation::SegmentMutationBatch;
+
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world);
+    let seg = universe.add_segment(world, segment).unwrap();
+    run_checked(&mut universe, seg, 8);
+
+    // Compile it first.
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment();
+        universe.commit_segment_batch(seg, batch).unwrap().unwrap();
+    }
+    assert!(with_segment(&universe, seg, |s| s.is_compiled()));
+
+    // Mutate + recompile in one batch against the already-compiled segment.
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_storage(StorageSpec::new(500, cfg));
+        batch.compile_segment();
+        universe.commit_segment_batch(seg, batch).unwrap().unwrap();
+    }
+    with_segment(&universe, seg, |s| {
+        assert!(
+            s.is_compiled(),
+            "the trailing compile ran last and recompiled against post-add topology"
+        );
+        assert!(
+            s.decompile_events()
+                .iter()
+                .any(|e| matches!(e, DecompileReason::TopologyChanged)),
+            "the coarse hook decompiled (TopologyChanged) before the trailing recompile, got {:?}",
+            s.decompile_events()
+        );
+    });
+}

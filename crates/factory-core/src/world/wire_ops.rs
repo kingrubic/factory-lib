@@ -357,6 +357,25 @@ pub enum SegmentOp {
         buffer: PowerBufferIdRef,
         amount: CompactEnergy,
     },
+    /// Compile the target segment for optimized steady-state execution (#217
+    /// §5.1). Maps to `SegmentMutationBatch::compile_segment`. The
+    /// user-initiated, replicated compile trigger — because it rides the wire
+    /// as a normal scheduled segment op, both peers compile at the same apply
+    /// tick and stay in lockstep. Applies **strictly last** in its batch (a
+    /// mutate-then-compile batch compiles against post-mutation topology); on
+    /// apply-time ineligibility it fails per-op with
+    /// `MutationError::CompileRejected` (best-effort commit, the rest of the
+    /// batch applies). References no entity — the request's `segment_id` is the
+    /// target — so it carries no `*IdRef`. Scheduled lane (not `Immediate`):
+    /// compile is not best-effort consumption and must order cleanly against
+    /// structural mutations. Preview/detail is client-side — see
+    /// `WorldRef::can_compile`.
+    CompileSegment,
+    /// Decompile the target segment back to interpreted execution (#217 §5.1),
+    /// the user-initiated one-shot decompile → `DecompileReason::UserRequested`.
+    /// Maps to `SegmentMutationBatch::decompile_segment`. A no-op on an
+    /// already-interpreted segment. Applies last in its batch; Scheduled lane.
+    DecompileSegment,
 }
 
 /// The connect-time apply-latency lane a scheduled segment mutation rides.
@@ -720,6 +739,12 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
                 };
                 m.drain_power_buffer_claimed((*buffer).into(), claimed, *amount);
             }
+            SegmentOp::CompileSegment => {
+                m.compile_segment();
+            }
+            SegmentOp::DecompileSegment => {
+                m.decompile_segment();
+            }
         }
     }
 }
@@ -903,8 +928,12 @@ fn validate_op_at_index(
         | SegmentOp::AddStorage { .. }
         | SegmentOp::AddRouter { .. }
         | SegmentOp::AddSlotBank { .. }
-        | SegmentOp::AddPowerBuffer { .. } => {
-            // These adds don't reference existing entities.
+        | SegmentOp::AddPowerBuffer { .. }
+        // Compile/decompile carry no `*IdRef` — the request's `segment_id` is
+        // the whole target — so there is nothing to ABA-validate.
+        | SegmentOp::CompileSegment
+        | SegmentOp::DecompileSegment => {
+            // These ops don't reference existing entities.
         }
         SegmentOp::RemovePowerBuffer { buffer } | SegmentOp::DrainPowerBuffer { buffer, .. } => {
             if let PowerBufferIdRef::External { id, generation } = buffer {
@@ -1361,7 +1390,9 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::SlotRemoveItems { .. }
         | SegmentOp::AddPowerBuffer { .. }
         | SegmentOp::RemovePowerBuffer { .. }
-        | SegmentOp::DrainPowerBuffer { .. } => Ok(()),
+        | SegmentOp::DrainPowerBuffer { .. }
+        | SegmentOp::CompileSegment
+        | SegmentOp::DecompileSegment => Ok(()),
     }
 }
 
@@ -1634,7 +1665,9 @@ mod cascade_remap_tests {
                 | SegmentOp::SlotRemoveItems { .. }
                 | SegmentOp::AddPowerBuffer { .. }
                 | SegmentOp::RemovePowerBuffer { .. }
-                | SegmentOp::DrainPowerBuffer { .. } => "no-pending-belt-or-tank",
+                | SegmentOp::DrainPowerBuffer { .. }
+                | SegmentOp::CompileSegment
+                | SegmentOp::DecompileSegment => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test

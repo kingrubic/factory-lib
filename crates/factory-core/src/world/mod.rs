@@ -61,8 +61,8 @@ pub use snapshot::{
     SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseContext, UniverseSnapshot, WorldSnapshot,
 };
 pub use validation::{
-    CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
-    validate_compilation_eligibility,
+    CompilationEligibility, CompileRejectionKind, FlowGraph, ValidationError, ValidationResult,
+    ValidationWarning, validate_compilation_eligibility,
 };
 pub use view::{WorldMut, WorldRef};
 pub use wire_ops::{

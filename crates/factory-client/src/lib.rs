@@ -523,6 +523,20 @@ pub enum ClientOutput {
         item: factory_types::ItemType,
         qty: u16,
     },
+    /// A compiled segment reverted to interpreted execution this tick (#217
+    /// §5.1). **Observational, no wire** — every peer's own core computes its
+    /// decompiles identically (a replicated compile trigger + deterministic
+    /// runtime/mutation decompiles), so this is emitted locally from the
+    /// mirror tick, nothing crosses the wire. Unlike the ambient
+    /// observational family (`CargoDropped` etc.), this is the delayed
+    /// lifecycle completion of a *user-initiated* compile op — the D2 one-shot
+    /// feedback loop (compile → learn it reverted → re-compile) — so the UI
+    /// can surface "your segment decompiled: `<reason>`". `reason` carries the
+    /// attributing factory/storage where relevant.
+    SegmentDecompiled {
+        segment: factory_types::SegmentId,
+        reason: factory_core::world::DecompileReason,
+    },
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
     /// Local per-world hash diverged from an authoritative checksum
@@ -2542,6 +2556,33 @@ pub fn tick_sim_inner(
                 item: drop.item,
                 qty: drop.qty,
             });
+        }
+    }
+
+    // Surface this tick's compiled→interpreted flips (#217 §5.1). NO WIRE:
+    // the mirror's own core computed these decompiles deterministically (a
+    // replicated compile trigger + deterministic runtime/mutation triggers),
+    // so draining each segment's per-tick log here emits exactly what the
+    // server observed. `take_decompile_events` empties each log so the next
+    // tick re-accumulates cleanly. The log holds both this tick's
+    // mutation-time reasons (the coarse hook, applied above before
+    // `CompositionDriver::run`) and its run-time reasons (`run_compiled`) —
+    // the log survives `prepare_sync_bitmaps` for exactly this reason. Full
+    // sweep: compiled (hence decompiling) segments are rare, so most logs are
+    // empty; P3's Universe-level compiled-segment tracking can narrow this if
+    // profiling flags it.
+    for segment_id in host.universe().segment_ids() {
+        if let Some(segment_arc) = host.universe().segment(segment_id) {
+            let reasons = segment_arc
+                .lock()
+                .expect("segment lock poisoned")
+                .take_decompile_events();
+            for reason in reasons {
+                build_failures.push(ClientOutput::SegmentDecompiled {
+                    segment: segment_id,
+                    reason,
+                });
+            }
         }
     }
 

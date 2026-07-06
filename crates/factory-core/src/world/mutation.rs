@@ -1219,6 +1219,22 @@ pub enum MutationError {
     /// multi-mint arm (`AddFactory`, `AddRouter`, `AddEdge`, resize) `kind`
     /// names the **binding** family — the one that ran out of headroom first.
     EntityCapExceeded { kind: EntityKind },
+    /// A user-initiated `CompileSegment` op (#217 §5.1) failed apply-time
+    /// eligibility validation. Surfaced per-op (best-effort commit) via
+    /// `operation_failures` / `OperationFailureInfo.detail`; the rest of the
+    /// batch applies. Carries a **compact mirror** of the failure (ruling R2):
+    /// the [`CompileRejectionKind`](super::validation::CompileRejectionKind) of
+    /// the *first* validation error plus the total error count — the heavy
+    /// `Vec<ValidationError>` payload stays off the wire. The client's
+    /// read-only pre-submit validator (`WorldRef::can_compile`) returns the full
+    /// detail for UI. `DecompileSegment` never fails (decompiling an
+    /// already-interpreted segment is a no-op), so there is no decompile twin.
+    CompileRejected {
+        /// The kind of the first eligibility error.
+        first: super::validation::CompileRejectionKind,
+        /// Total number of eligibility errors the compile produced.
+        error_count: u32,
+    },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1332,6 +1348,12 @@ impl std::fmt::Display for MutationError {
                     f,
                     "segment entity cap ({}) reached for {:?}: no headroom to mint another id",
                     SEGMENT_LOCAL_ID_CAP, kind
+                )
+            }
+            Self::CompileRejected { first, error_count } => {
+                write!(
+                    f,
+                    "compile rejected: {error_count} eligibility error(s), first: {first:?}"
                 )
             }
         }
@@ -2532,6 +2554,22 @@ pub(crate) enum PendingOperation {
         slot: SlotId,
         quantity: u16,
     },
+    /// Compile this segment for optimized steady-state execution (#217 §5.1).
+    /// The user-initiated, replicated compile trigger. Applies **strictly last
+    /// in its batch** (a trailing category in `categorize_operations`) so it
+    /// validates against post-mutation topology; on failure it fails per-op with
+    /// [`MutationError::CompileRejected`] (best-effort commit). References no
+    /// entity — the enclosing batch's segment is the target — so it carries no
+    /// pending-ref and does not participate in the coarse decompile hook's
+    /// invalidation decision.
+    CompileSegment,
+    /// Decompile this segment back to interpreted execution (#217 §5.1), the
+    /// user-initiated one-shot decompile → [`DecompileReason::UserRequested`].
+    /// Applies last in its batch (same trailing category); a no-op on an
+    /// already-interpreted segment. Like `CompileSegment` it is exempt from the
+    /// coarse hook's invalidation decision so its `UserRequested` reason is not
+    /// clobbered by the hook's `TopologyChanged`.
+    DecompileSegment,
 }
 
 // =============================================================================
@@ -3059,28 +3097,55 @@ impl SegmentMutationBatch {
         result.op_results.resize_with(self.pending.len(), || None);
         let mut failures = Vec::new();
 
-        // Coarse decompile hook: any queued mutation on a
-        // compiled segment decompiles before applying. The compiled snapshot
-        // captures the segment's topology and external-I/O attribution;
-        // queued mutations (add/remove factory/belt/router/storage, recipe
-        // changes, edge reconnections, power-graph changes) can invalidate
-        // any of these. We don't try to be precise about which kinds matter
-        // — recompiling on the next compile() call is cheap relative to
-        // running with a stale snapshot.
+        // Coarse decompile hook (#217 §5.4): a queued mutation on a compiled
+        // segment decompiles before applying — the compiled snapshot captures
+        // topology + external-I/O attribution, and add/remove/recipe/edge/
+        // power-graph ops can invalidate any of it; recompiling on the next
+        // compile() is cheap relative to running with a stale snapshot.
         //
-        // NB: this hook does NOT cover the "Immediate ..." methods on
-        // `SegmentMutation` (storage_set_slot, factory_buffer_push,
-        // set_slot_bank_coords, etc.). Those operate outside the queue. They
-        // are *intentionally* exempt — the post-shore-up `run_compiled`
-        // reads storage contents and slot-limit configs fresh every tick
-        // (`can_accept` / `take_items_of_type` see the user's edits
-        // immediately), and never touches factory connection-buffer
-        // contents or slot state at all. So an immediate-op edit
-        // either flows through the next compiled tick correctly, or
-        // triggers a runtime decompile via `SourceInputDepleted` /
-        // `ExitOutputBlocked` if it broke a recipe assumption. Net
-        // inventory is preserved either way.
-        if !self.pending.is_empty() && segment.is_compiled() {
+        // EXEMPTION (D5): skip the decompile when the batch consists
+        // *exclusively* of the out-of-band-consumer ops
+        // `{StoragePull, StoragePushStacks, DrainPowerBuffer}`. These are the
+        // best-effort Immediate-lane ops dimensional storage, combat, and
+        // construction pickups queue. They are sound to apply against a live
+        // compiled segment: `run_compiled` re-reads storage contents +
+        // slot-limit configs fresh every tick with runtime pre-checks (a
+        // storage edit that breaks a recipe assumption decompiles via
+        // `SourceInputDepleted` / `ExitOutputBlocked` with the right reason;
+        // the storage ops also poke the §5.3 depletion horizon through
+        // `mark_storage_dirty`), and `DrainPowerBuffer` targets power-buffer
+        // state compiled execution never reads (F10). This is what stops an
+        // active out-of-band endpoint from thrashing compiled mode (F9).
+        //
+        // Membership check, no per-op cleverness: ANY non-exempt op — a
+        // structural add/remove, a recipe change, or a queued in-place storage
+        // edit (`StorageSetSlot` etc.) — decompiles the whole batch. An empty
+        // batch never decompiles (`all` is vacuously true). Genuinely in-place
+        // methods that never enter `self.pending` bypass this hook entirely
+        // and are covered by the same fresh-read argument.
+        //
+        // The compile-control ops (`CompileSegment` / `DecompileSegment`,
+        // #217 §5.1) are ALSO exempt here — not because they're harmless like
+        // the D5 set, but because they are handled by the trailing compile
+        // category below, which owns the compiled↔interpreted transition and
+        // its reason. Letting this hook fire for them would clobber a
+        // `DecompileSegment`'s `UserRequested` reason with `TopologyChanged`,
+        // and would spuriously decompile→recompile an already-compiled segment
+        // on a bare `CompileSegment`. A batch that *also* carries a real
+        // mutation still decompiles via that mutation — the intended one-shot
+        // semantics (mutate-then-recompile: a decompile→recompile pair within
+        // the tick, §5.1's accepted cosmetic quirk).
+        let all_exempt = self.pending.iter().all(|op| {
+            matches!(
+                op,
+                PendingOperation::StoragePull { .. }
+                    | PendingOperation::StoragePushStacks { .. }
+                    | PendingOperation::DrainPowerBuffer { .. }
+                    | PendingOperation::CompileSegment
+                    | PendingOperation::DecompileSegment
+            )
+        });
+        if !all_exempt && segment.is_compiled() {
             segment.decompile(super::compiled_state::DecompileReason::TopologyChanged);
         }
 
@@ -3898,6 +3963,48 @@ impl SegmentMutationBatch {
                 ));
             }
         }
+
+        // Trailing compiled-mode control category (#217 §5.1). Compile/decompile
+        // apply STRICTLY LAST — after every mutation above — so a
+        // mutate-then-compile batch validates + freezes against post-mutation
+        // topology (the intuitive one-shot semantics). Applied BEFORE
+        // `finalize_commit` so the transition composes with it exactly like the
+        // established decompile paths: a `Decompile`'s `order_dirty` + wakes are
+        // picked up by `finalize_commit`'s immediate `recompute_execution_order`
+        // (matching the coarse hook), and a `Compile` freezes a fully-mutated
+        // segment that `finalize_commit`'s `sanity_check` then validates (as the
+        // per-tick `run()` path already sanity-checks compiled segments). A
+        // batch carries at most one control op in practice, but the loop is
+        // order-preserving regardless.
+        for (op_index, ctl) in ops.compile_control {
+            match ctl {
+                CompileControlOp::Compile => {
+                    // `compile()` is a no-op `Ok` on an already-compiled
+                    // segment; on an ineligible one it returns the full error
+                    // list, which we compact to `CompileRejected` (first kind +
+                    // count; ruling R2) as a per-op failure. The rest of the
+                    // batch has already applied (best-effort commit).
+                    if let Err(errors) = segment.compile(registry) {
+                        let error_count = errors.len() as u32;
+                        let first = errors
+                            .first()
+                            .expect("an ineligible compile yields at least one ValidationError")
+                            .rejection_kind();
+                        push_direct_failure(
+                            &mut failures,
+                            op_index,
+                            MutationError::CompileRejected { first, error_count },
+                        );
+                    }
+                }
+                CompileControlOp::Decompile => {
+                    // No-op on an already-interpreted segment (the `take()`
+                    // guard inside `decompile` returns early and logs nothing).
+                    segment.decompile(super::compiled_state::DecompileReason::UserRequested);
+                }
+            }
+        }
+
         finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
         // The **sequence-order** contract
         // (`docs/claude/closed-core-boundary.md` §7): failures
@@ -4927,6 +5034,31 @@ impl SegmentMutationBatch {
         });
         self
     }
+
+    // =========================================================================
+    // Compiled-mode control (#217 §5.1)
+    // =========================================================================
+
+    /// Queues a request to compile this segment for optimized steady-state
+    /// execution. The user-initiated, replicated compile trigger: it applies
+    /// **strictly last in the batch** (after every mutation, so it validates
+    /// against post-mutation topology) and fails per-op with
+    /// [`MutationError::CompileRejected`] if the segment is ineligible at apply
+    /// time. Compiling an already-compiled segment is a no-op. Preview / detail
+    /// is a client-side concern — use `WorldRef::can_compile` to pre-validate
+    /// before submitting.
+    pub fn compile_segment(&mut self) -> &mut Self {
+        self.pending.push(PendingOperation::CompileSegment);
+        self
+    }
+
+    /// Queues a request to decompile this segment back to interpreted
+    /// execution ([`DecompileReason::UserRequested`](super::compiled_state::DecompileReason::UserRequested)).
+    /// Applies last in the batch; a no-op on an already-interpreted segment.
+    pub fn decompile_segment(&mut self) -> &mut Self {
+        self.pending.push(PendingOperation::DecompileSegment);
+        self
+    }
 }
 
 // =============================================================================
@@ -5090,6 +5222,10 @@ struct CategorizedOps {
         Option<PowerBufferGeneration>,
         CompactEnergy,
     )>,
+    /// Compiled-mode control ops (#217 §5.1). Applied **strictly last**, after
+    /// every mutation category, so a mutate-then-compile batch compiles against
+    /// post-mutation topology.
+    compile_control: Vec<(usize, CompileControlOp)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -5137,6 +5273,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut power_buffer_adds = Vec::new();
     let mut power_buffer_removals = Vec::new();
     let mut power_buffer_drains = Vec::new();
+    let mut compile_control = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -5449,6 +5586,12 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                     },
                 ));
             }
+            PendingOperation::CompileSegment => {
+                compile_control.push((op_index, CompileControlOp::Compile));
+            }
+            PendingOperation::DecompileSegment => {
+                compile_control.push((op_index, CompileControlOp::Decompile));
+            }
         }
     }
 
@@ -5485,6 +5628,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         power_buffer_adds,
         power_buffer_removals,
         power_buffer_drains,
+        compile_control,
     }
 }
 
@@ -9032,6 +9176,15 @@ enum RemovalOp {
     Router(BuilderRouterRef, bool),
     SlotBank(BuilderSlotBankRef, bool),
     Belt(BuilderBeltRef),
+}
+
+/// Internal enum for the trailing compiled-mode control category (#217 §5.1).
+/// Compile/decompile apply strictly last in a batch so a mutate-then-compile
+/// batch compiles against post-mutation topology.
+#[derive(Debug, Clone, Copy)]
+enum CompileControlOp {
+    Compile,
+    Decompile,
 }
 
 /// Internal enum for tracking recipe modification operations.

@@ -375,6 +375,88 @@ pub enum ValidationError {
     },
 }
 
+/// A compact, wire-serializable mirror of a [`ValidationError`]'s *kind*
+/// (discriminant only, no payload). Carried by
+/// [`MutationError::CompileRejected`](crate::world::mutation::MutationError::CompileRejected)
+/// and its wire twin (`SegmentMutationErrorKind::CompileRejected`) so a
+/// user-initiated `CompileSegment` op that fails apply-time eligibility
+/// validation can report *why* in one compact discriminant without shipping the
+/// heavy `ValidationError` payload (node lists, rate pairs, factory vecs) across
+/// the wire (#217 §5.1, ruling R2). The client's read-only `can_compile`
+/// pre-submit validator (`WorldRef::can_compile`) still returns the full
+/// `Vec<ValidationError>` for UI detail; only the on-the-wire per-op failure is
+/// compacted.
+///
+/// One variant per [`ValidationError`] kind. [`ValidationError::rejection_kind`]
+/// is the exhaustive mapping — a new `ValidationError` variant forces a matching
+/// variant here at compile time.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileRejectionKind {
+    NoSourceNodes,
+    NoDestNodes,
+    InsufficientInputConnections,
+    InsufficientOutputConnections,
+    BeltSpeedInsufficient,
+    ProductionDeficit,
+    ProductionSurplus,
+    RouterBottleneck,
+    RouterInputOverflow,
+    MultipleNetworksInCompiledSegment,
+    FluidFactoriesInCompiledSegment,
+    FactoryNotReady,
+    ExecutedFactoryNotSteadyState,
+    ResearchIntermediateInCompiledSegment,
+    CrossSegmentFlowInCompiledSegment,
+    UnsupportedRouterMode,
+    MixedExternalInternalIO,
+    AmbiguousExternalIO,
+    OutOfRangeFactorySlot,
+}
+
+impl ValidationError {
+    /// The compact wire-mirror [`CompileRejectionKind`] of this error
+    /// (discriminant only). Used to build
+    /// [`MutationError::CompileRejected`](crate::world::mutation::MutationError::CompileRejected)
+    /// from the first error a failed compile produced (#217 §5.1).
+    pub fn rejection_kind(&self) -> CompileRejectionKind {
+        match self {
+            Self::NoSourceNodes { .. } => CompileRejectionKind::NoSourceNodes,
+            Self::NoDestNodes { .. } => CompileRejectionKind::NoDestNodes,
+            Self::InsufficientInputConnections { .. } => {
+                CompileRejectionKind::InsufficientInputConnections
+            }
+            Self::InsufficientOutputConnections { .. } => {
+                CompileRejectionKind::InsufficientOutputConnections
+            }
+            Self::BeltSpeedInsufficient { .. } => CompileRejectionKind::BeltSpeedInsufficient,
+            Self::ProductionDeficit { .. } => CompileRejectionKind::ProductionDeficit,
+            Self::ProductionSurplus { .. } => CompileRejectionKind::ProductionSurplus,
+            Self::RouterBottleneck { .. } => CompileRejectionKind::RouterBottleneck,
+            Self::RouterInputOverflow { .. } => CompileRejectionKind::RouterInputOverflow,
+            Self::MultipleNetworksInCompiledSegment { .. } => {
+                CompileRejectionKind::MultipleNetworksInCompiledSegment
+            }
+            Self::FluidFactoriesInCompiledSegment { .. } => {
+                CompileRejectionKind::FluidFactoriesInCompiledSegment
+            }
+            Self::FactoryNotReady { .. } => CompileRejectionKind::FactoryNotReady,
+            Self::ExecutedFactoryNotSteadyState { .. } => {
+                CompileRejectionKind::ExecutedFactoryNotSteadyState
+            }
+            Self::ResearchIntermediateInCompiledSegment { .. } => {
+                CompileRejectionKind::ResearchIntermediateInCompiledSegment
+            }
+            Self::CrossSegmentFlowInCompiledSegment { .. } => {
+                CompileRejectionKind::CrossSegmentFlowInCompiledSegment
+            }
+            Self::UnsupportedRouterMode { .. } => CompileRejectionKind::UnsupportedRouterMode,
+            Self::MixedExternalInternalIO { .. } => CompileRejectionKind::MixedExternalInternalIO,
+            Self::AmbiguousExternalIO { .. } => CompileRejectionKind::AmbiguousExternalIO,
+            Self::OutOfRangeFactorySlot { .. } => CompileRejectionKind::OutOfRangeFactorySlot,
+        }
+    }
+}
+
 /// Warnings that do not prevent compilation but indicate potential issues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationWarning {

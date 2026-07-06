@@ -1152,6 +1152,24 @@ impl Universe {
         )
     }
 
+    /// Read-only compiled-mode eligibility check for `segment` (#217 §5.1):
+    /// `Some(Ok(()))` if the segment could compile right now, `Some(Err(errors))`
+    /// with the full [`ValidationError`](super::validation::ValidationError) list
+    /// if not, `None` if the segment isn't in this universe. The client-side
+    /// pre-submit validator behind `WorldRef::can_compile` — a mirror holds the
+    /// same segment arrays as the server, so this reads identically on both. The
+    /// wire-carried `SegmentOp::CompileSegment` remains the authoritative
+    /// decision (validated at apply); this is the preview an embedder runs to
+    /// gate the compile button / show the reason before submitting.
+    pub fn segment_can_compile(
+        &self,
+        segment: SegmentId,
+    ) -> Option<Result<(), Vec<super::validation::ValidationError>>> {
+        let seg = self.segment(segment)?;
+        let guard = seg.lock().expect("segment lock poisoned");
+        Some(guard.can_compile(self.slot_limit_registry()))
+    }
+
     /// Returns the number of alive belts in a segment.
     pub fn belt_count(&self, segment: SegmentId) -> Option<usize> {
         Some(

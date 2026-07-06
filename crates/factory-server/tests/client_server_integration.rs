@@ -27,6 +27,14 @@ use factory_addon_types::{decode_addon_frame, encode_addon_frame};
 use factory_drone::SPATIAL_ADDON_TAG;
 use factory_drone_protocol::SpatialTick;
 
+/// Item produced by the compile-test source factory (#217 P3 / T7).
+const COMPILE_TEST_PRODUCT: factory_types::ItemType = 3;
+/// Cycle length for the compile-test source. Long enough that the source stays
+/// mid-cycle (never completes, so it never lapses readiness or fills the
+/// storage) across the whole test window — compiled mode needs only mid-cycle,
+/// not completions.
+const COMPILE_TEST_CYCLE: u16 = 200;
+
 /// Test sugar wrapper: forwards to
 /// [`DedicatedServer::register_client_for_test`] so the integration
 /// test crate shares the boot helper with the inline `mod tests` block.
@@ -60,6 +68,49 @@ impl TestHarness {
     /// floor on the server's `min_apply_latency`. Used by tests that
     /// need a multi-tick apply-latency window.
     fn with_min_apply_latency(num_clients: usize, min_apply_latency: factory_types::Ticks) -> Self {
+        Self::build_harness(num_clients, min_apply_latency, |universe, world, cfg| {
+            SegmentBuilder::new()
+                .storage(100, cfg)
+                .build_for_world(universe, world)
+        })
+    }
+
+    /// Like [`Self::with_min_apply_latency`] but seeds a **compile-eligible**
+    /// segment — a mid-cycle-primeable unpowered source → roomy storage — in
+    /// place of the bare storage. Used by the #217 P3 (T7) lockstep-compile
+    /// test, which drives `SegmentOp::CompileSegment` / `DecompileSegment`
+    /// across the wire and asserts both peers stay byte-identical while
+    /// compiled.
+    fn with_compilable_segment(
+        num_clients: usize,
+        min_apply_latency: factory_types::Ticks,
+    ) -> Self {
+        Self::build_harness(num_clients, min_apply_latency, |universe, world, cfg| {
+            SegmentBuilder::new()
+                .factory(FactoryBuilder::source(
+                    COMPILE_TEST_PRODUCT,
+                    1,
+                    COMPILE_TEST_CYCLE,
+                ))
+                .storage(1000, cfg)
+                .connect_factory_to_storage(0, 0)
+                .build_for_world(universe, world)
+        })
+    }
+
+    /// Shared harness builder: sets up the universe (world + power node +
+    /// passive generator + slot-limit config), seeds the segment via
+    /// `make_segment`, resync-joins `num_clients` byte-identical clients, and
+    /// asserts tick-0 convergence.
+    fn build_harness(
+        num_clients: usize,
+        min_apply_latency: factory_types::Ticks,
+        make_segment: impl FnOnce(
+            &Universe,
+            WorldId,
+            SlotLimitConfigId,
+        ) -> factory_core::world::segment::Segment,
+    ) -> Self {
         let mut universe = Universe::new();
         let world = universe.add_world(factory_spatial::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
@@ -78,9 +129,7 @@ impl TestHarness {
             .unwrap();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-        let segment = SegmentBuilder::new()
-            .storage(100, cfg)
-            .build_for_world(&universe, world);
+        let segment = make_segment(&universe, world, cfg);
         let segment_id = universe.add_segment(world, segment).unwrap();
 
         let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
@@ -150,6 +199,46 @@ impl TestHarness {
         // regression that desyncs a client fails here, on the offending tick,
         // instead of silently surviving until the tick-32 checksum interval.
         self.assert_clients_converged("after tick");
+    }
+
+    /// Like [`Self::tick`] but returns every client's per-tick
+    /// [`ClientOutput`] (flattened across clients). The convergence invariant
+    /// still holds. Used by the #217 (T7) test to observe the pushed
+    /// `ClientOutput::SegmentDecompiled` the client emits from its mirror tick.
+    fn tick_returning_client_outputs(&mut self) -> Vec<ClientOutput> {
+        let server_outputs = self.server.force_tick();
+        let client_outputs = self.dispatch_server_outputs(&server_outputs);
+        self.forward_client_acks(&client_outputs);
+        self.assert_clients_converged("after tick");
+        client_outputs
+            .into_iter()
+            .flat_map(|(_, outs)| outs)
+            .collect()
+    }
+
+    /// Whether the server's copy of the harness segment is compiled.
+    fn server_segment_compiled(&self) -> bool {
+        self.server
+            .universe()
+            .segment(self.segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_compiled()
+    }
+
+    /// Whether client `client_index`'s mirror of the harness segment is
+    /// compiled.
+    fn client_segment_compiled(&self, client_index: usize) -> bool {
+        self.clients[client_index]
+            .1
+            .world(factory_types::WorldId(0))
+            .unwrap()
+            .segment(self.segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_compiled()
     }
 
     /// Submit a mutation from a client to the server, dispatch server responses.
@@ -387,6 +476,83 @@ fn mutation_propagates_to_all_clients() {
     // Clients should also have applied the mutation (via scheduled_mutations)
     assert_eq!(h.client_storage_count(0), 2);
     assert_eq!(h.client_storage_count(1), 2);
+}
+
+/// #217 P3 (T7) — the client/server arm of the lockstep compile trigger. This
+/// is *the* reason compiled mode needed a wire op: before it, only one peer
+/// could compile (test-only), silently diverging the hashed frozen SoA. Here
+/// the player-initiated `SegmentOp::CompileSegment` rides the wire as a normal
+/// scheduled op, so server and client flip at the *same* apply tick and stay
+/// byte-identical — the harness's standing `assert_clients_converged`
+/// (state_hash + per-world checksums) fires every tick, including the compiled
+/// ones. A wire `DecompileSegment` then reverts both peers identically, with
+/// the client observing the pushed `ClientOutput::SegmentDecompiled`.
+#[test]
+fn compiled_segment_wire_op_keeps_peers_in_lockstep() {
+    use factory_core::world::DecompileReason;
+
+    let mut h = TestHarness::with_compilable_segment(1, 3);
+    let segment_id = h.segment_id;
+
+    // Prime the source off tick-0 (un-primed factories are ineligible). Each
+    // `tick` asserts server↔client convergence.
+    for _ in 0..4 {
+        h.tick();
+    }
+    assert!(!h.server_segment_compiled());
+    assert!(!h.client_segment_compiled(0));
+
+    // Compile via the wire op. Applies `min_apply_latency` (3) ticks later on
+    // BOTH peers at once. Convergence is asserted every tick through the apply
+    // window and beyond — including the compiled ticks (the load-bearing
+    // assertion: the frozen SoA both peers run stays byte-identical).
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(
+        h.server_segment_compiled(),
+        "server compiled the segment at the wire op's apply tick"
+    );
+    assert!(
+        h.client_segment_compiled(0),
+        "client compiled its mirror at the same apply tick (lockstep)"
+    );
+
+    // Run a stretch of ticks WHILE compiled. Both peers execute `run_compiled`
+    // in lockstep; `assert_clients_converged` (inside `tick`) fires each tick,
+    // so any per-tick compiled-execution divergence between server and client
+    // surfaces immediately.
+    for _ in 0..8 {
+        h.tick();
+        assert!(h.server_segment_compiled() && h.client_segment_compiled(0));
+    }
+
+    // Decompile via the wire op; capture the client's pushed decompile event.
+    h.submit_mutation(0, vec![SegmentOp::DecompileSegment]);
+    let mut saw_client_decompiled = false;
+    for _ in 0..5 {
+        for out in h.tick_returning_client_outputs() {
+            if let ClientOutput::SegmentDecompiled { segment, reason } = out
+                && segment == segment_id
+                && reason == DecompileReason::UserRequested
+            {
+                saw_client_decompiled = true;
+            }
+        }
+    }
+    assert!(
+        saw_client_decompiled,
+        "client must observe the pushed SegmentDecompiled(UserRequested) from its mirror tick"
+    );
+    assert!(
+        !h.server_segment_compiled(),
+        "server decompiled at the wire op's apply tick"
+    );
+    assert!(
+        !h.client_segment_compiled(0),
+        "client decompiled its mirror at the same apply tick (lockstep)"
+    );
 }
 
 #[test]

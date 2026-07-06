@@ -203,6 +203,29 @@ impl<'a> WorldRef<'a> {
         self.universe.segment_entity_counts(segment)
     }
 
+    /// Read-only compiled-mode eligibility preview for `segment` (#217 §5.1):
+    /// `Some(Ok(()))` if the segment could compile right now, `Some(Err(errors))`
+    /// with the full [`ValidationError`](super::validation::ValidationError) list
+    /// otherwise, `None` if the segment isn't in this world. The pre-submit
+    /// validator an embedder runs before sending a
+    /// [`SegmentOp::CompileSegment`](super::wire_ops::SegmentOp::CompileSegment):
+    /// the wire op carries the authoritative decision (validated at apply), and
+    /// this returns the detail the wire's compact
+    /// [`CompileRejected`](super::mutation::MutationError::CompileRejected)
+    /// deliberately omits — same philosophy as the reconfiguration accept-gate
+    /// (preview is a client-side concern; the wire carries the decision). A
+    /// mirror holds the same arrays as the server, so it reads identically on
+    /// both peers.
+    pub fn can_compile(
+        &self,
+        segment: SegmentId,
+    ) -> Option<Result<(), Vec<super::validation::ValidationError>>> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
+        self.universe.segment_can_compile(segment)
+    }
+
     // -------------------------------------------------------------------------
     // Factory queries.
     // -------------------------------------------------------------------------
