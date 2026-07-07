@@ -482,9 +482,17 @@ impl FluidNetwork {
         self.current_tick = now;
         // The predicted regime transition was computed pre-compile and points
         // into the (now-past) frozen window. Clear it; the first post-decompile
-        // `update()` recomputes it via `update_regime`. Drain-rate and
-        // satisfaction snapshots self-heal on that same update (it copies
-        // current→previous before recomputing), so they need no rebase.
+        // `update()` recomputes it — and `current_regime` itself — fresh via
+        // `update_regime`, which reads only pool/rates + the rebased
+        // `current_tick` and never the stale regime, and runs unconditionally
+        // (not `dirty`-gated). Drain-rate and satisfaction snapshots likewise
+        // self-heal on that same update (it copies current→previous before
+        // recomputing). `pool_level`/`pool_remainder`/the rate fields
+        // (`passive_production`, `online_{production,consumption}`) are correctly
+        // frozen — no fluid moved during the window. So `last_delivery_tick`,
+        // `current_tick`, and this field are the only tick-stamped state; every
+        // other field is static-or-self-healing across the gap (#222 D2 field
+        // review, P2).
         self.regime_transition_tick = None;
     }
 

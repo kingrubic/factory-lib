@@ -24,7 +24,16 @@ the full gate (fmt + clippy no/all-features + doc + `nextest --features
 sanity-check` (2786) + `nextest --all-features` (2813, all parity/wake goldens
 byte-identical) + doctests). `PROTOCOL_VERSION` 50→51; SAVE 41 / SPATIAL 40
 untouched. See **§11 P1 as-landed notes** for decisions + two grounding
-divergences surfaced during implementation. P2–P4 remain.
+divergences surfaced during implementation.
+
+**Status: P2 LANDED (2026-07-07).** Invariance audit + backstops (D8 audit +
+guards, compiled-coherence sanity extension, fluid-corrupt restore test, the
+`FluidNetwork` tick-stamped-field review). Green through the full gate (fmt +
+clippy no/all-features + doc + `nextest --features sanity-check` (2788) +
+`nextest --all-features` (2815, all parity/wake goldens byte-identical) +
+doctests). No version bumps (P2 is asserts + docs + tests only). See **§12 P2
+as-landed notes** for the D8 grounding divergence (the hole is mostly closed)
+and decisions. P3–P4 remain.
 
 Issue [#222](https://github.com/richkcho/factory-lib/issues/222) was rescoped
 2026-07-06 to the fluid half only; the cross-segment half split to
@@ -606,3 +615,97 @@ compiled-fluid target (item + fluid production) is unaffected.
 `consumer_level_flushed_with`), `world/segment.rs` (decompile rebase loop),
 `world/segment/fluid.rs` (`flushed_consumer_level` clamp), `factory-protocol`
 (version + changelog). No `CompiledSegmentState` field change; SAVE 41 unchanged.
+
+## 12. P2 as-landed notes (2026-07-07)
+
+**What landed.** All of the §5 P2 scope: the D8 invariance audit + direct-mutator
+guards, the compiled-coherence sanity extension (§11e), the fluid-corrupt restore
+test, and the `FluidNetwork` tick-stamped-field review. No version bumps — P2 is
+`debug_assert!`s + docs + tests, no wire/save/hash change. Gate green (§ status
+header).
+
+**Grounding divergence — the D8 fluid hole is mostly closed already.** The plan
+(grounded at `1324c38`) premised that the direct fluid mutators
+(`connect_fluid_nodes`, `add_tank`, `connect_fluid_input`, node/source
+add/remove/attach/detach — ~14 methods) mutate the segment in place, bypassing
+`commit_inner`. **As of HEAD they do not:** each of those builds a
+`SegmentMutationBatch` and commits via `commit_segment_batch` → `commit_inner` →
+the coarse decompile hook, so they **already decompile** a compiled segment
+(verified by reading each body — e.g. `Universe::connect_fluid_nodes`
+`fluid_api.rs:2006` is a batch shim). An intervening refactor closed the bulk of
+the D8 hole. The residual direct-mutation surface is:
+
+- **2 facade-exposed** (`WorldMut` → `Universe::*`, lock-and-mutate, no batch):
+  `connect_factory_fluid_ports` (node graph + buffer `network_ids`) and
+  `flush_fluid_network` (pool/type/satisfaction).
+- **9 crate-internal test-lane helpers** reachable via `world_mut().universe_mut()`
+  and used by integration tests to build fluid setups directly:
+  `attach_fluid_input_to_network` / `detach_fluid_input` /
+  `attach_fluid_output_to_network` / `detach_fluid_output` (buffer `network_ids`
+  + merge), `add_tank_capacity` / `remove_tank_capacity` (pool capacity),
+  `add_passive_production_to_network` / `remove_passive_production_from_network`
+  (online rates), `add_fluid_to_pool` (pool level).
+
+All 11 got the §9 Q2 **default** posture: a shared
+`debug_assert_fluid_direct_not_compiled(&segment, op)` helper called right after
+the segment lock (`fluid_api.rs`). `Universe::set_fluid_type` is `#[cfg(test)]` →
+skipped. `insert_fluid_network` / `add_fluid_network` / `remove_fluid_network`
+(network CRUD) are **not** guarded — `insert_fluid_network` serves the
+client-sync/restore path (a compiled segment's networks restore through it), and
+minting/removing an *empty* network doesn't falsify eligibility. Api-guide note
+added.
+
+**Item + power topology have no direct hole (nothing to report).** The plan's
+D8 asked to report any *item*-topology direct-mutator exposure before folding a
+fix. There is none: item/storage topology has **no direct `Universe::*` shims** —
+everything routes through `commit_segment_batch` (`view.rs` even documents the
+deliberate absence of storage write shims). The adjacent **power** topology
+mutators (`attach_to_power_node`, `detach_from_power`, `connect_power_nodes`,
+`disconnect_power_nodes`) bypass `commit_inner` **but decompile at source** via
+the shared `sync_factory_network` / `sync_network_merge` /
+`reconcile_node_removal_split` helpers (the #217 `PowerTopologyChanged` hook,
+already documented in `compiled-mode.md`'s decompile-reason table). Verified by
+tracing each mutator into its helper — an initial "power looks exposed" read was
+a false alarm from not following the call into `sync_factory_network`. So the
+#217 direct-mutator coverage is complete on both the item (batch) and power
+(decompile-at-source) sides; the fluid guards close the remaining lane.
+
+**Merge/split callers verified (§5 P2 ask).** `connect_fluid_nodes_in_segment` /
+`disconnect_fluid_nodes_in_segment` (the network merge/split choke points) are
+reached only from (a) the batch apply path (`apply_fluid_node_{connect,
+disconnect}` — behind the coarse hook) and (b) the now-guarded direct methods
+(`connect_factory_fluid_ports`, the `attach_fluid_*` helpers). No unhooked,
+unguarded caller.
+
+**Sanity extension (§11e).** The compiled-coherence block (`segment/sanity.rs`)
+now re-checks, on any compiled segment, that (D1) no *executed* factory carries
+fluid I/O and (D5) every *intermediate* factory's fluid buffer rows are attached
+— cheaper + more localized than the full re-validation the restore assert runs,
+and it also covers the live post-compile window. Its passing path is exercised by
+every compiled-fluid test; the identical D5 predicate's failing path is exercised
+by the new restore test.
+
+**Restore backstop.** Two crate-internal tests in `restore_tests.rs` mirror the
+existing pair: `restored_eligible_fluid_compiled_segment_passes` (a source-funded
+WATER converter, cloned out of a primed universe, passes) and
+`restored_fluid_detached_port_compiled_segment_hard_fails` (detach the consumer
+row → the restore assert hard-fails naming `FluidPortDetached`). The positive
+twin proves the fixture is eligible pre-corruption, so the panic is caused by it.
+
+**Tick-stamped field review (D2 §5 P2 ask).** `FluidNetwork::rebase_across_freeze`
+already handles every tick-stamped field: `last_delivery_tick` and `current_tick`
+are rebased to `now`; `regime_transition_tick` is cleared (recomputed fresh on
+the first post-decompile `update()`). Confirmed the remaining fields are
+static-or-self-healing across the gap and made the rebase doc comment deliberate
+about it: `current_regime` is recomputed fresh by `update_regime` (reads only
+pool/rates + the rebased `current_tick`, never the stale regime; runs
+unconditionally, not `dirty`-gated); the drain-rate / satisfaction snapshots
+self-heal on that same `update()` (current→previous copy); `pool_level` /
+`pool_remainder` / the rate fields are correctly frozen (no fluid moved during
+the window). No code change needed beyond the P1 method.
+
+**Seams touched (P2).** `world/fluid_api.rs` (guard helper + 11 call sites),
+`world/segment/sanity.rs` (§11e), `world/segment/restore_tests.rs` (fixture + 2
+tests), `fluid/network.rs` (`rebase_across_freeze` doc), `docs/claude/api-guide.md`
+(direct-mutator note). No production behavior change (all guards are
+`debug_assert!`; the sanity/restore checks are `sanity-check`-gated).

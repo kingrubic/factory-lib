@@ -43,6 +43,31 @@ fn validate_fluid_port_index(port_index: usize) -> Result<u8, FluidNodeError> {
     u8::try_from(port_index).map_err(|_| FluidNodeError::PortIndexOutOfRange)
 }
 
+/// Debug tripwire (#222 D8) for the direct imperative fluid mutators that lock a
+/// segment and mutate fluid state in place instead of routing through
+/// `SegmentMutationBatch` + `commit_segment_batch`.
+///
+/// The sanctioned batch/wire path fires the coarse decompile hook
+/// (`SegmentMutationBatch::commit_inner`) before applying any non-exempt op, so
+/// a fluid mutation there decompiles a compiled segment first. These direct
+/// mutators skip that hook. A direct call on a *compiled* segment would silently
+/// falsify the frozen compiled eligibility snapshot (network rates, pool
+/// capacity, node graph, or buffer attachment — the inputs the now-fluid-aware
+/// validator reads) and can trip the restore-eligibility assert on a later save.
+/// They are the legacy/test lane per repo policy; decompile first, or route the
+/// mutation through a batch. Compiled segments never reach this in production —
+/// the wire/batch API is the only sanctioned fluid mutation path — so this is a
+/// `debug_assert!` rather than a runtime decompile.
+#[inline]
+fn debug_assert_fluid_direct_not_compiled(segment: &Segment, op: &str) {
+    debug_assert!(
+        !segment.is_compiled(),
+        "{op}: direct fluid mutation on a compiled segment bypasses the \
+         commit_inner decompile hook and would falsify compiled eligibility; \
+         decompile first or route through SegmentMutationBatch"
+    );
+}
+
 /// Unwraps a single-op commit's `CommitFailures` to the inner
 /// `FluidNodeError`. Library fluid shims each queue a single op of a
 /// known error family, so the batch must have exactly one `Direct`
@@ -1904,6 +1929,7 @@ impl Universe {
             .segment_arc(segment_id)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "flush_fluid_network");
         let network = segment
             .fluid_network_mut(id)
             .ok_or(FluidNetworkError::NetworkNotFound(id))?;
@@ -2476,6 +2502,7 @@ impl Universe {
             .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "connect_factory_fluid_ports");
 
         // Entity-cap gate (#211): this convenience wrapper bypasses
         // `commit_inner` and mints TWO implicit nodes + TWO singleton networks
@@ -2717,6 +2744,7 @@ impl Universe {
             .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "add_passive_production_to_network");
         let network = segment
             .fluid_network_mut(network.local)
             .ok_or(FluidNetworkError::NetworkNotFound(network.local))?;
@@ -2737,6 +2765,7 @@ impl Universe {
             .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "remove_passive_production_from_network");
         let network = segment
             .fluid_network_mut(network.local)
             .ok_or(FluidNetworkError::NetworkNotFound(network.local))?;
@@ -2755,6 +2784,7 @@ impl Universe {
             .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "add_tank_capacity");
         let network = segment
             .fluid_network_mut(network.local)
             .ok_or(FluidNetworkError::NetworkNotFound(network.local))?;
@@ -2772,6 +2802,7 @@ impl Universe {
             .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "remove_tank_capacity");
         let network = segment
             .fluid_network_mut(network.local)
             .ok_or(FluidNetworkError::NetworkNotFound(network.local))?;
@@ -2791,6 +2822,7 @@ impl Universe {
             .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "add_fluid_to_pool");
         let network = segment
             .fluid_network_mut(network.local)
             .ok_or(FluidNetworkError::NetworkNotFound(network.local))?;
@@ -2825,6 +2857,7 @@ impl Universe {
     ) -> Result<FluidAttachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "attach_fluid_input_to_network");
         attach_fluid_input_to_network_in_segment(
             &mut segment,
             factory.local,
@@ -2844,6 +2877,7 @@ impl Universe {
     ) -> Result<FluidDetachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "detach_fluid_input");
         detach_fluid_input_from_network_in_segment(&mut segment, factory.local, input_index)
     }
 
@@ -2861,6 +2895,7 @@ impl Universe {
     ) -> Result<FluidAttachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "attach_fluid_output_to_network");
         attach_fluid_output_to_network_in_segment(
             &mut segment,
             factory.local,
@@ -2880,6 +2915,7 @@ impl Universe {
     ) -> Result<FluidDetachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        debug_assert_fluid_direct_not_compiled(&segment, "detach_fluid_output");
         detach_fluid_output_from_network_in_segment(&mut segment, factory.local, output_index)
     }
 }

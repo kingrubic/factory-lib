@@ -249,6 +249,53 @@ impl Segment {
                     );
                 }
             }
+
+            // 11e. Fluid coherence (#222). The fluid-aware eligibility validator
+            //      (`validate_fluid_networks`) enforced at compile that (D1) no
+            //      *executed* factory carries fluid I/O — its fluid flows would
+            //      need real drain/fill machinery `run_compiled` lacks — and
+            //      (D5) every *intermediate* factory's fluid buffer rows are
+            //      attached to a network (a detached row never fills / eventually
+            //      output-blocks in interpreted, diverging from compiled-at-
+            //      nominal). Every mutation that could break either decompiles at
+            //      its source (coarse hook; the D8 direct-mutator debug-asserts),
+            //      so a live compiled snapshot must still honor both. Re-check
+            //      here — cheaper and more localized than the full re-validation
+            //      the restore assert (`debug_assert_restored_compiled_eligibility`)
+            //      runs, and it also covers the post-compile live window.
+            let buffers = self.fluid_buffers();
+            for &fid in &compiled.executed_factories {
+                if let Some(config) = self.factory_arrays.config(fid) {
+                    debug_assert!(
+                        config.fluid_inputs.is_empty() && config.fluid_outputs.is_empty(),
+                        "compiled_state: executed factory {:?} carries fluid I/O \
+                         (inputs={}, outputs={}) — D1 requires it to have decompiled",
+                        fid,
+                        config.fluid_inputs.len(),
+                        config.fluid_outputs.len()
+                    );
+                }
+            }
+            for &fid in &compiled.intermediate_factories {
+                for &cid in self.factory_arrays.fluid_consumer_ids(fid) {
+                    debug_assert!(
+                        buffers.consumer_network_id(cid).is_some(),
+                        "compiled_state: intermediate factory {:?} has a detached \
+                         fluid consumer row {:?} (D5 FluidPortDetached)",
+                        fid,
+                        cid
+                    );
+                }
+                for &pid in self.factory_arrays.fluid_producer_ids(fid) {
+                    debug_assert!(
+                        buffers.producer_network_id(pid).is_some(),
+                        "compiled_state: intermediate factory {:?} has a detached \
+                         fluid producer row {:?} (D5 FluidPortDetached)",
+                        fid,
+                        pid
+                    );
+                }
+            }
         }
     }
 

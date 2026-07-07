@@ -145,6 +145,20 @@ loop {
 
 Mixing the two is allowed but intentional: setup-time mutators are for "build the starting universe," not for "the player placed a factory."
 
+**Direct fluid mutators vs compiled segments.** The sanctioned fluid mutation
+path is a `SegmentMutationBatch` (`connect_fluid_nodes`, `add_tank`,
+`connect_fluid_input`, node/source add/remove, …) committed via
+`commit_segment_batch` — every non-exempt op fires the coarse `commit_inner`
+decompile hook, so mutating a compiled segment's fluid topology decompiles it
+first. A handful of legacy/test-lane **direct** mutators on `Universe`
+(`connect_factory_fluid_ports`, `flush_fluid_network`, and the low-level
+`attach_fluid_input_to_network` / `add_tank_capacity` / `add_fluid_to_pool`
+family reachable via `world_mut().universe_mut()`) lock the segment and mutate in
+place, bypassing that hook. Calling one on a **compiled** segment would silently
+falsify its frozen eligibility snapshot; each is guarded by a
+`debug_assert!(!segment.is_compiled())` (#222 D8). Decompile first, or route the
+mutation through a batch.
+
 ## Rendering Caches
 
 The client provides caches for smooth rendering with sub-tick interpolation:
