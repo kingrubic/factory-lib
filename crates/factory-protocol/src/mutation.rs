@@ -1013,6 +1013,18 @@ pub fn apply_universe_op(
         // identical on every peer. No validation, no wake (nothing cites the
         // new id yet). The minted id is intentionally not echoed on the wire
         // — callers read it back from the registry after `apply_at_tick`.
+        //
+        // Deliberately *no* `has_zero_value` defense here, unlike
+        // `SetSlotLimitConfig`. A silent no-op on a zero config would be
+        // wrong: the append is the read-after-apply mint contract, so
+        // skipping it would leave `registry.len()` unchanged and every peer
+        // (and the caller) would compute the wrong id for this and every
+        // later add. The config is caller-supplied and infallible-by-mint —
+        // garbage-in is the caller's bug (the `SlotLimitConfig` constructors
+        // `debug_assert!(value > 0)`), symmetric with the direct
+        // `Universe::add_slot_limit_config` boot API, which also appends
+        // unchecked. Any release-mode zero guard belongs at schedule time
+        // (before an id is promised), not in this apply arm.
         UniverseOp::AddSlotLimitConfig { config } => {
             let _id = universe.add_slot_limit_config(config);
             UniverseOpOutcome::default()

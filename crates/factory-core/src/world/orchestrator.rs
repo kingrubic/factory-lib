@@ -25,8 +25,8 @@ use factory_types::{
     BeltId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId, EntityKind, FactoryId,
     FactoryRef, FluidEntityId, FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId,
     PowerBufferRef, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole,
-    PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotBankRef, SlotLimitConfigId,
-    StorageId, StorageRef, Ticks, WorldId,
+    PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotBankId, SlotBankRef,
+    SlotLimitConfigId, StorageId, StorageRef, Ticks, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -2001,27 +2001,39 @@ impl Universe {
     }
 
     /// Wakes every factory and belt in each segment that references the
-    /// slot-limit config `id` (via a live storage or a live factory output
-    /// buffer citing it). The single side effect of a
+    /// slot-limit config `id` (via a live storage, a live factory output
+    /// buffer, or a live slot bank citing it). The single side effect of a
     /// `UniverseOp::SetSlotLimitConfig` apply (GH #143 D3).
     ///
     /// A raise that would unblock a **sleeping** producer — a factory
     /// stalled on a full output slot, a belt stalled feeding a
-    /// slot-limit-full storage — otherwise leaves it asleep until an
-    /// unrelated material event: a silent stall, the exact class the
-    /// wake-correctness discipline exists for. The config mutators are
-    /// wake-free and no wake path keys off a config change, so the wake
-    /// rides the apply arm directly (unlike research, which derives its wake
-    /// from the `UpdateResearchBlocked` bitmap diff).
+    /// slot-limit-full storage or slot-bank port buffer — otherwise leaves
+    /// it asleep until an unrelated material event: a silent stall, the
+    /// exact class the wake-correctness discipline exists for. The config
+    /// mutators are wake-free and no wake path keys off a config change, so
+    /// the wake rides the apply arm directly (unlike research, which derives
+    /// its wake from the `UpdateResearchBlocked` bitmap diff).
+    ///
+    /// **All three citers are scanned.** A `SlotLimitConfigId` is cited by
+    /// storages (`Storage::slot_limit_config_id`), factory output buffers
+    /// (the factory-level id), and slot-bank / drone-station ports
+    /// (`SlotBankConfig::slot_limit_config_id`, which gates the port's
+    /// connection-buffer item limits and propagates bank→buffer at
+    /// `SetSlotLimitConfigId`, so the bank config is the citer of record).
+    /// Omitting the slot-bank citer would leave a belt feeding a
+    /// slot-limit-full port buffer silently stalled after a raise — the
+    /// blanket belt wake below re-engages it once the segment is detected.
+    /// The drone-facing side has its own drone-drain wake backstop.
     ///
     /// **Blanket per-affected-segment wake**: computing the exact
-    /// blocked-pusher set (the factory → belt → storage targeting graph)
-    /// buys nothing for a rare one-shot op; a spuriously-woken entity
+    /// blocked-pusher set (the factory → belt → storage/port targeting
+    /// graph) buys nothing for a rare one-shot op; a spuriously-woken entity
     /// re-evaluates once and re-sleeps. Storages carry no wake schedule and
     /// need no wake; routers are relays that re-engage when their belts wake.
     ///
     /// **Determinism**: segments iterate in `all_segment_arcs` order (world
-    /// then segment id — both ordered maps, never a `HashMap`) and entities
+    /// then segment id — world is a `DenseMap` walked in index order, segment
+    /// is a `BTreeMap` walked in key order, never a `HashMap`) and entities
     /// in SoA index order, so server and every client wake the identical set
     /// at the same tick. `wake` is min-wins per entity, so wake order within
     /// the sweep does not affect the resulting schedule either way.
@@ -2034,8 +2046,10 @@ impl Universe {
             // borrows below see a &mut Segment, not a &mut MutexGuard.
             let segment: &mut Segment = &mut segment_guard;
 
-            // Affected iff a live storage or a live factory output buffer
-            // cites `id`. `get(sid)` / `alive_factories` skip tombstones.
+            // Affected iff a live storage, a live factory output buffer, or a
+            // live slot bank cites `id`. `get(sid)` / `alive_factories` /
+            // the is-alive bitmap skip tombstones (a tombstoned bank's config
+            // is `default()`, which must not spuriously match).
             let storage_cites = (0..segment.storages.len()).any(|idx| {
                 segment
                     .storages
@@ -2046,7 +2060,15 @@ impl Universe {
                 .factory_arrays
                 .alive_factories()
                 .any(|fid| segment.factory_arrays.slot_limit_config_id(fid) == id);
-            if !(storage_cites || factory_cites) {
+            let slot_bank_cites = {
+                let banks = segment.port_state.slot_banks();
+                banks.is_alive_bitmap().iter_set_bits().any(|idx| {
+                    banks
+                        .config(SlotBankId::new(idx as u16))
+                        .is_some_and(|c| c.slot_limit_config_id == id)
+                })
+            };
+            if !(storage_cites || factory_cites || slot_bank_cites) {
                 continue;
             }
 
@@ -5295,6 +5317,7 @@ mod slot_limit_config_ops_tests {
     use super::*;
     use crate::logistics::Belt;
     use crate::logistics::storage::Storage;
+    use crate::port::SlotBankConfig;
     use crate::utils::builders::{FactoryBuilder, SegmentBuilder};
     use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, TICK_NEVER};
 
@@ -5418,6 +5441,47 @@ mod slot_limit_config_ops_tests {
 
         // No entity cites config 42 → no wake anywhere.
         universe.wake_slot_limit_config_consumers(SlotLimitConfigId(42));
+        assert_eq!(belt_wake_at(&universe, seg, belt), TICK_NEVER);
+    }
+
+    #[test]
+    fn wake_detects_slot_bank_citing_the_config() {
+        // A slot bank (drone-station port) — no storage, no factory — citing
+        // config 4 makes the segment affected: the bank's slot_limit_config_id
+        // governs its connection-buffer item limits, so a belt feeding a full
+        // port buffer sleeps on it. Without slot-bank detection this segment
+        // would be skipped and the belt left silently stalled after a raise.
+        let (mut universe, world) = universe_with_world();
+        let seg = add_segment(&mut universe, world);
+        {
+            let s = universe.segment(seg).unwrap();
+            let mut guard = s.lock().unwrap();
+            guard.add_slot_bank(SlotBankConfig::new(vec![], SlotLimitConfigId(4)));
+        }
+        let belt = add_sleeping_belt(&universe, seg);
+
+        universe.wake_slot_limit_config_consumers(SlotLimitConfigId(4));
+        assert_eq!(
+            belt_wake_at(&universe, seg, belt),
+            universe.current_tick() + 1,
+            "a slot-bank citation must mark the segment affected",
+        );
+    }
+
+    #[test]
+    fn wake_ignores_slot_bank_citing_a_different_config() {
+        // Negative twin: a slot bank citing config 4 is NOT woken by a raise
+        // of config 5 (the detection keys on the specific id).
+        let (mut universe, world) = universe_with_world();
+        let seg = add_segment(&mut universe, world);
+        {
+            let s = universe.segment(seg).unwrap();
+            let mut guard = s.lock().unwrap();
+            guard.add_slot_bank(SlotBankConfig::new(vec![], SlotLimitConfigId(4)));
+        }
+        let belt = add_sleeping_belt(&universe, seg);
+
+        universe.wake_slot_limit_config_consumers(SlotLimitConfigId(5));
         assert_eq!(belt_wake_at(&universe, seg, belt), TICK_NEVER);
     }
 

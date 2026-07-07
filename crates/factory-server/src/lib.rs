@@ -793,11 +793,13 @@ pub enum ScheduleError {
     /// phase that installs at creator-resolve time may lift this.
     CrossBatchReconfigUnsupported { segment: SegmentId },
     /// A [`UniverseOp::SetSlotLimitConfig`] failed schedule-time validation
-    /// against the *current* registry (GH #143 D2): either the target `id`
-    /// is out of the registry's bounds, or `config` is not a per-item raise
-    /// of the current value (the v1 raise-only contract — a shrink below a
-    /// storage's live occupancy would trip the `sanity-check` occupancy
-    /// assertions).
+    /// against the *current* registry (GH #143 D2). The `reason` distinguishes
+    /// the two causes: the target `id` is out of the registry's bounds
+    /// ([`InvalidSlotLimitConfigReason::IdOutOfBounds`]), or `config` is not a
+    /// per-item raise of the current value
+    /// ([`InvalidSlotLimitConfigReason::NotARaise`] — the v1 raise-only
+    /// contract; a shrink below a storage's live occupancy would trip the
+    /// `sanity-check` occupancy assertions).
     ///
     /// Best-effort UX: a pending earlier `SetSlotLimitConfig` can change the
     /// current value before this op's apply tick, so the shared
@@ -808,7 +810,20 @@ pub enum ScheduleError {
     /// [`UniverseOp::SetSlotLimitConfig`]: factory_protocol::mutation::UniverseOp::SetSlotLimitConfig
     InvalidSlotLimitConfig {
         id: factory_types::SlotLimitConfigId,
+        reason: InvalidSlotLimitConfigReason,
     },
+}
+
+/// Why a schedule-time [`ScheduleError::InvalidSlotLimitConfig`] was raised.
+///
+/// The apply path distinguishes the same causes via `tracing::warn!` reasons;
+/// this gives a schedule-time caller the structured equivalent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidSlotLimitConfigReason {
+    /// The target `id` is not registered (out of the registry's bounds).
+    IdOutOfBounds,
+    /// `config` is not a per-item raise of the current value (raise-only v1).
+    NotARaise,
 }
 
 /// Failures when cancelling a scheduled mutation via
@@ -2203,11 +2218,20 @@ impl ServerSubsystem {
         // apply — the deterministic authority — because a pending earlier
         // SetSlotLimitConfig can move "current" before this op's apply tick.
         if let factory_protocol::mutation::UniverseOp::SetSlotLimitConfig { id, config } = &op {
-            let raises = universe
-                .slot_limit_config(*id)
-                .is_some_and(|current| config.is_raise_of(current));
-            if !raises {
-                return Err(ScheduleError::InvalidSlotLimitConfig { id: *id });
+            match universe.slot_limit_config(*id) {
+                None => {
+                    return Err(ScheduleError::InvalidSlotLimitConfig {
+                        id: *id,
+                        reason: InvalidSlotLimitConfigReason::IdOutOfBounds,
+                    });
+                }
+                Some(current) if !config.is_raise_of(current) => {
+                    return Err(ScheduleError::InvalidSlotLimitConfig {
+                        id: *id,
+                        reason: InvalidSlotLimitConfigReason::NotARaise,
+                    });
+                }
+                Some(_) => {}
             }
         }
 
@@ -7370,7 +7394,13 @@ mod tests {
                 1,
             )
             .unwrap_err();
-        assert!(matches!(err, ScheduleError::InvalidSlotLimitConfig { id } if id == cfg));
+        assert!(matches!(
+            err,
+            ScheduleError::InvalidSlotLimitConfig {
+                id,
+                reason: InvalidSlotLimitConfigReason::NotARaise
+            } if id == cfg
+        ));
 
         // Out-of-bounds id → rejected.
         let view = server.view_mut();
@@ -7385,9 +7415,13 @@ mod tests {
                 1,
             )
             .unwrap_err();
-        assert!(
-            matches!(err, ScheduleError::InvalidSlotLimitConfig { id } if id == SlotLimitConfigId(999))
-        );
+        assert!(matches!(
+            err,
+            ScheduleError::InvalidSlotLimitConfig {
+                id,
+                reason: InvalidSlotLimitConfigReason::IdOutOfBounds
+            } if id == SlotLimitConfigId(999)
+        ));
 
         // Raise (default 30 > current 20) → schedules.
         let view = server.view_mut();
