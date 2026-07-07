@@ -109,7 +109,46 @@ anything the runtime cannot model**. Classification first, then the checks:
   power-consuming factory must be online** (`FactoryOffline` otherwise) —
   see the power contract below. A freshly-built, un-primed segment is not
   eligible; retry after it cycles.
-- **Rejected outright**: fluid I/O anywhere; research-contributing
+- **Fluid (#222) — admitted on intermediates only, behind a per-network
+  sustainability law** (`validate_fluid_networks`). Compiled execution
+  freezes the whole fluid layer for free (`run_compiled` has zero fluid
+  references), which is observationally sound iff every fluid-touching
+  factory is a frozen *intermediate* and every network would have sustained
+  its consumers at nominal forever:
+  - An **executed** factory with fluid I/O rejects
+    (`FluidExecutedFactoriesInCompiledSegment`) — real per-tick stepping
+    would need `ExternalFluid*` attribution, fluid pre-checks, and a fluid
+    horizon term (the v2 follow-up, #230; steam-generator segments live
+    there). **Pure-fluid converters** (fluid I/O, zero item inputs AND
+    outputs) are excluded from the graph-source/dest executed terms — an
+    isolated `FlowGraph` node would otherwise force them executed; the
+    storage-touch and generator terms still apply.
+  - **The per-network law**, over exact `vpc/tpc` rationals (the
+    `ThroughputRate` cross-mult pattern — never the ceiled
+    `fluid_rate_per_tick`), rows enumerated by factory ownership with
+    config↔row coherence debug-asserts: with factory producers (`P > 0`),
+    sources + producers must **exactly** equal consumers
+    (`FluidNetworkUnbalanced` — surplus backs up into producer buffers and
+    stalls their item cycles; deficit means interpreted brownouts that
+    compiled-at-nominal would overdraw); with `P == 0`, `S ≥ C` suffices
+    (source surplus stalls only the infinite source). Tanks are capacity,
+    not contents — they cannot fund a deficit.
+  - **The stored pool-capacity floor** for producer-fed networks:
+    `pool_capacity ≥ ceil(one tick of S + P)`
+    (`FluidPoolCapacityInsufficient`) — the pool is the transfer medium, and
+    the floor validates the **stored** value the decompile rebase consumes.
+    Unreachable via the sanctioned attach path (ports/sources auto-provision
+    their own capacity) but reachable via the #229 staleness class; kept as
+    the validator's independent soundness clause.
+  - **Readiness**: every consumer-bearing network at full satisfaction at
+    compile (`FluidNetworkUnsatisfied` below `FLUID_SCALE` — the fluid
+    mirror of `FactoryOffline`, also catching the ceil-adverse edge where
+    exact rational balance reads as fixed-point deficit), and every live
+    fluid buffer row attached to a network (`FluidPortDetached`).
+  - Multiple fluid networks per segment are fine — compiled execution reads
+    no fluid state, so the single-power-network constraint has no fluid
+    analog.
+- **Rejected outright**: research-contributing
   *intermediates* (frozen research would silently stop accruing — executed
   factories accrue correctly); dangling graph edges (exactly one endpoint —
   the cross-segment / dead-end shape compiled mode cannot model,
@@ -149,6 +188,39 @@ Two passes per tick, split by `CompiledOutcome`:
   double-advance). **Known gap (#225)**: the buffer landing is debug-asserted
   only — if it also overflows, release drops the leftover.
 
+**The fluid layer freezes wholesale (#222).** Pools, satisfaction, buffer
+levels, and passive deposits do not move while compiled — `run_compiled`
+touches no fluid state, and the eligibility chain above guarantees the freeze
+is observationally equivalent to interpreted nominal running. Two boundary
+mechanics make it sound, both values-only (SAVE unchanged) and deterministic
+on both peers:
+
+- **The delivery-counter rebase.** The counter is lazily committed (only
+  `recalculate_satisfaction` advances the commit point, so in the steady
+  state compiled mode targets it lags unboundedly). `Segment::decompile`
+  calls `FluidNetwork::rebase_across_freeze(compile_tick, now)` per owned
+  network: **commit** the un-committed *pre-compile* span at the frozen rate,
+  then **rebase** the commit point to `now` (the frozen window delivered
+  nothing). Skipping the commit strands the counter below consumer cursors
+  and silently swallows post-decompile fill — the design review's round-1
+  BLOCKING; the regression's oracle is exact counter equality at decompile,
+  which fails under both broken variants. The method also rebases
+  `current_tick` and clears `regime_transition_tick`; the remaining fields
+  self-heal on the first post-decompile `update()`.
+- **The observation clamp.** While compiled, `Segment::flushed_consumer_level`
+  derives from the owning network's counter evaluated at `compilation_tick`
+  (via `level_flushed_with`), not the `Skip`'d per-tick cache — which a
+  restore-while-compiled rebuilds empty. `FluidNetwork` stays
+  compiled-agnostic; the clamp lives in the `Segment` helper.
+
+Client render mirrors the freeze (**both** fluid caches): the factory-keyed
+buffer cache zeroes fill/drain rates when the owning segment `is_compiled()`,
+re-synced at compile by a one-shot fluid-factory dirty mark inside
+`Segment::compile` (symmetric with decompile's wake-folds-dirty loop,
+`state_hash`-inert); the network-pool cache has no dirty channel, so its gate
+lives in the per-tick `sync_fluid_network_pools` (rate → 0 while compiled),
+self-healing at decompile.
+
 **The depletion horizon** (`compiled_depletion_check_at`, a Skip'd
 non-serialized sidecar): min over `ExternalInput`s of the drain boundary at
 which contents run out — a scheduling/UX signal ("compiled, projected stable
@@ -186,6 +258,16 @@ an already-compiled segment no-ops the compile and *keeps the prior
 attribution*.) Compile-control ops are exempt for a different reason: the
 trailing category owns the transition and its reason — without it, a bare
 `DecompileSegment` would be clobbered to `TopologyChanged`.
+
+**No fluid decompile reason exists** (#222): nothing fluid can fail at
+runtime while frozen. All 14 fluid `SegmentOp`s are non-exempt (coarse hook
+→ `TopologyChanged`), and the direct imperative fluid mutators — the
+legacy/test lane that bypasses `commit_inner` — are guarded by
+`debug_assert_fluid_direct_not_compiled` (`fluid_api.rs`; 11 sites: the two
+facade-exposed methods + nine crate-internal test-lane helpers). Network CRUD
+(`insert_fluid_network` et al.) stays unguarded: the restore/client-sync path
+inserts a compiled segment's networks through it, and minting or removing an
+*empty* network cannot falsify eligibility.
 
 ## Addon interaction contract
 
@@ -247,9 +329,12 @@ a lockstep concern.
 `Segment::sanity_check`'s compiled block: all recorded factory ids in-bounds;
 `executed ∩ intermediate == ∅` and the two sets partition the live factories;
 `power_network_id` matches every powered factory; every `external_inputs` /
-`external_outputs` storage in-bounds. Plus the restore-only eligibility
-assert above (deliberately *not* per-tick — eligibility is a compile/restore
-boundary invariant, and the check builds a `FlowGraph`).
+`external_outputs` storage in-bounds; and the fluid coherence pair (#222) —
+no *executed* factory carries fluid I/O, every *intermediate*'s fluid buffer
+rows are attached (the D1/D5 predicates as cheap live-window checks). Plus
+the restore-only eligibility assert above (deliberately *not* per-tick —
+eligibility is a compile/restore boundary invariant, and the check builds a
+`FlowGraph`).
 
 ## Known limitations / forward work
 
@@ -258,13 +343,21 @@ boundary invariant, and the check builds a `FlowGraph`).
 - **#219** horizon v2 (output-fill symmetry, pre-check subsumption — hashed-
   state precondition recorded, incremental maintenance).
 - **#220** priority routers; **#221** slot-bank(`Port`)-fed executed
-  factories; **#222** fluid compiled flow (plan:
-  `docs/plans/compiled-fluid-222.md`); **#228** cross-segment compiled flow
-  (split from #222; #210-gated).
+  factories; **#230** executed factories with fluid I/O (`ExternalFluid*`
+  attribution, fluid pre-checks + horizon term — steam-generator segments;
+  the v2 follow-up to the landed #222 fluid coverage); **#228** cross-segment
+  compiled flow (split from #222; #210-gated).
 - **#224** per-edge demand-based belt validation (until then: nominal-rate
   execution on belt-bottlenecked segments is the contract).
 - **#225** StorageOverflow remainder loss in release when the output-buffer
   landing itself overflows.
+- **#229** fluid `pool_capacity` bookkeeping staleness (in-place vpc rewrite /
+  resize-shrink) — the D3 capacity floor above validates the stored value
+  against exactly this class, and stays after the fix.
+- **#231** interpreted fluid can mint when the pool cannot cover accrued
+  fills (pre-existing substrate, surfaced by the #222 review; v1
+  compiled-fluid matches interpreted throughput, so compiled mode is not
+  made unsound by it).
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
@@ -275,12 +368,26 @@ conservation oracle is `deep_chain_conservation_with_frozen_intermediates`
 intermediates asserted non-advancing); balance bidirectionality
 (surplus / disjoint-component rejects, demand-adaptive split accepts);
 per-trigger, exemption + horizon, apply-last, rejection-mirror, and
-`FactoryOffline` bidirectional tests. Lockstep:
+`FactoryOffline` bidirectional tests. Fluid (#222, same file): the
+accept/reject matrix with exoneration twins (balanced loop, source surplus,
+multi-network, ceil-adverse exact balance vs source/producer deficit,
+producer surplus, forced capacity floor, detached port, mid-brownout,
+executed generator), the **two-sided delivery-counter regression** (exact
+counter equality at decompile — fails under both the no-rebase and the
+commit-nothing neuter), and the fluid conservation twins (source-funded
+boiler + producer loop). Render: the two-cache freeze test
+(`factory-client/tests/world_facade.rs`, both gates neuter-verified).
+Lockstep:
 `client_server_integration.rs::compiled_segment_wire_op_keeps_peers_in_lockstep`
-(byte-identity while compiled) + the listen-host twin. Persistence:
-`factory-drone/tests/world/snapshot.rs` round-trip/resync +
-`world::segment::restore_tests` (corruption hard-fail, crate-internal by
-necessity). Parity: `parity/compiled.rs` goldens (seq + par4).
+(byte-identity while compiled) + the listen-host twin, plus the fluid
+lockstep pair (pure-fluid converter fixture; the active-fluid axis is
+carried by the conservation twins, the fluid parity golden, and the
+snapshot roundtrip). Persistence:
+`factory-drone/tests/world/snapshot.rs` round-trip/resync (incl.
+save-while-compiled with fluid) + `world::segment::restore_tests`
+(corruption hard-fail incl. the fluid-detached flavor, crate-internal by
+necessity). Parity: `parity/compiled.rs` goldens (seq + par4) +
+`compiled_fluid_chain_{seq,par4}`.
 
 ## Maintenance clause
 
@@ -297,7 +404,10 @@ Keep this doc current with the seams it names. In particular:
 3. **Eligibility invariance**: any new mutation path that touches a validator
    input on a live segment must decompile at source (coarse hook, power
    hooks, or a new sibling) — otherwise the restore assert can fire on
-   legitimate saves and resyncs.
+   legitimate saves and resyncs. The direct imperative fluid mutators are the
+   guarded exception (`debug_assert_fluid_direct_not_compiled` — the
+   legacy/test lane; production fluid mutations ride batches). A new direct
+   mutator on any eligibility input needs the same treatment.
 4. **The two decompile paths' tick semantics** (`AbortBeforeApply` = same-tick
    interpreted re-run; `DecompileAfterApply` = tick consumed, no re-run) must
    not be merged; conflating them double-advances the tick.
@@ -305,3 +415,10 @@ Keep this doc current with the seams it names. In particular:
    hashed/serialized state (#219's precondition).
 6. A new `ValidationError` variant requires a `CompileRejectionKind` variant
    (compile-enforced; append-only for wire stability) and a PROTOCOL bump.
+7. **The fluid freeze contract** (#222): `run_compiled` stays fluid-free and
+   `FluidNetwork` stays compiled-agnostic (the rebase is a plain two-tick
+   method; clamps live in `Segment` helpers). Any new lazily-committed or
+   tick-stamped fluid field must be handled in `rebase_across_freeze`
+   (commit-then-rebase — never commit-nothing), and both client fluid caches
+   keep their freeze gates (buffer cache = compile-time dirty poke in
+   `Segment::compile`; pool cache = per-tick sync gate).
