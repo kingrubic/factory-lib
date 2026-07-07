@@ -68,11 +68,16 @@ impl TestHarness {
     /// floor on the server's `min_apply_latency`. Used by tests that
     /// need a multi-tick apply-latency window.
     fn with_min_apply_latency(num_clients: usize, min_apply_latency: factory_types::Ticks) -> Self {
-        Self::build_harness(num_clients, min_apply_latency, |universe, world, cfg| {
-            SegmentBuilder::new()
-                .storage(100, cfg)
-                .build_for_world(universe, world)
-        })
+        Self::build_harness(
+            num_clients,
+            min_apply_latency,
+            |universe, world, cfg| {
+                SegmentBuilder::new()
+                    .storage(100, cfg)
+                    .build_for_world(universe, world)
+            },
+            |_, _, _| {},
+        )
     }
 
     /// Like [`Self::with_min_apply_latency`] but seeds a **compile-eligible**
@@ -85,23 +90,78 @@ impl TestHarness {
         num_clients: usize,
         min_apply_latency: factory_types::Ticks,
     ) -> Self {
-        Self::build_harness(num_clients, min_apply_latency, |universe, world, cfg| {
-            SegmentBuilder::new()
-                .factory(FactoryBuilder::source(
-                    COMPILE_TEST_PRODUCT,
-                    1,
-                    COMPILE_TEST_CYCLE,
-                ))
-                .storage(1000, cfg)
-                .connect_factory_to_storage(0, 0)
-                .build_for_world(universe, world)
-        })
+        Self::build_harness(
+            num_clients,
+            min_apply_latency,
+            |universe, world, cfg| {
+                SegmentBuilder::new()
+                    .factory(FactoryBuilder::source(
+                        COMPILE_TEST_PRODUCT,
+                        1,
+                        COMPILE_TEST_CYCLE,
+                    ))
+                    .storage(1000, cfg)
+                    .connect_factory_to_storage(0, 0)
+                    .build_for_world(universe, world)
+            },
+            |_, _, _| {},
+        )
+    }
+
+    /// Like [`Self::with_compilable_segment`] but seeds a **fluid**-touching
+    /// compile-eligible segment: a single source-funded pure-fluid WATER
+    /// converter (fluid in, no item recipe → an isolated graph node that
+    /// classifies *intermediate*). Robust in the powered harness because there
+    /// are no executed factories whose mid-cycle phase must align with the wire
+    /// op's apply tick — the converter compiles on any satisfied, attached
+    /// instant. Used by the #222 P3 lockstep-fluid-compile test to assert both
+    /// peers stay byte-identical (fluid networks + buffers + delivery counter
+    /// ride the `Segment` archive → `state_hash`) while compiled and across the
+    /// wire-driven decompile rebase.
+    fn with_compilable_fluid_segment(
+        num_clients: usize,
+        min_apply_latency: factory_types::Ticks,
+    ) -> Self {
+        const WATER: factory_types::FluidType = 70;
+        Self::build_harness(
+            num_clients,
+            min_apply_latency,
+            |universe, world, _cfg| {
+                SegmentBuilder::new()
+                    .factory(
+                        FactoryBuilder::processor(vec![], vec![], 5)
+                            .with_fluid_input(WATER, 100, 5000), // C = 20 mB/tick
+                    )
+                    .build_for_world(universe, world)
+            },
+            |universe, _world, seg_id| {
+                // Source-funded WATER network at S == C: satisfaction hits 1024
+                // on the first update, so the converter is compile-eligible
+                // after a couple of primed ticks.
+                let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+                universe.add_tank_capacity(net, 10_000).unwrap();
+                universe.add_fluid_to_pool(net, 5_000).unwrap();
+                let src = universe.add_passive_fluid_source(seg_id, 20).unwrap();
+                universe
+                    .attach_passive_fluid_source(seg_id, src, node.local)
+                    .unwrap();
+                universe
+                    .attach_fluid_input_to_network(
+                        factory_types::FactoryRef::new(seg_id, factory_types::FactoryId::new(0)),
+                        0,
+                        net,
+                    )
+                    .unwrap();
+            },
+        )
     }
 
     /// Shared harness builder: sets up the universe (world + power node +
     /// passive generator + slot-limit config), seeds the segment via
-    /// `make_segment`, resync-joins `num_clients` byte-identical clients, and
-    /// asserts tick-0 convergence.
+    /// `make_segment`, runs `after_add` on the universe (post-`add_segment`,
+    /// pre-server — e.g. fluid-network wiring that needs the segment id), then
+    /// resync-joins `num_clients` byte-identical clients and asserts tick-0
+    /// convergence.
     fn build_harness(
         num_clients: usize,
         min_apply_latency: factory_types::Ticks,
@@ -110,6 +170,7 @@ impl TestHarness {
             WorldId,
             SlotLimitConfigId,
         ) -> factory_core::world::segment::Segment,
+        after_add: impl FnOnce(&mut Universe, WorldId, SegmentId),
     ) -> Self {
         let mut universe = Universe::new();
         let world = universe.add_world(factory_spatial::WorldCoords::default());
@@ -131,6 +192,10 @@ impl TestHarness {
 
         let segment = make_segment(&universe, world, cfg);
         let segment_id = universe.add_segment(world, segment).unwrap();
+        // Post-add universe wiring (fluid networks etc.) applied on the
+        // authoritative universe BEFORE clients resync-join, so the full setup
+        // replicates byte-identically through the welcome/full-resync snapshot.
+        after_add(&mut universe, world, segment_id);
 
         let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
 
@@ -553,6 +618,79 @@ fn compiled_segment_wire_op_keeps_peers_in_lockstep() {
         !h.client_segment_compiled(0),
         "client decompiled its mirror at the same apply tick (lockstep)"
     );
+}
+
+/// #222 P3 — the fluid arm of the lockstep compile trigger. A fluid-touching
+/// segment (a source-funded WATER converter) is compiled and decompiled via the
+/// wire ops, exactly like `compiled_segment_wire_op_keeps_peers_in_lockstep`,
+/// but now the frozen SoA that both peers must keep byte-identical includes the
+/// fluid networks, the fluid buffer rows, and the lazily-committed delivery
+/// counter. The load-bearing assertion is the harness's standing
+/// `assert_clients_converged` (state_hash + per-world checksums), which fires
+/// every tick — through the compiled window (fluid frozen on both peers) and
+/// across the wire-driven decompile (the `rebase_across_freeze` runs
+/// identically on server and client, so the counter stays in lockstep).
+#[test]
+fn compiled_fluid_segment_wire_op_keeps_peers_in_lockstep() {
+    use factory_core::world::DecompileReason;
+
+    let mut h = TestHarness::with_compilable_fluid_segment(1, 3);
+    let segment_id = h.segment_id;
+
+    // Prime so the WATER network reaches full satisfaction (the converter is an
+    // attached, source-funded intermediate). Each `tick` asserts convergence.
+    for _ in 0..4 {
+        h.tick();
+    }
+    assert!(!h.server_segment_compiled());
+    assert!(!h.client_segment_compiled(0));
+
+    // Compile via the wire op. Applies `min_apply_latency` (3) ticks later on
+    // BOTH peers at once. Convergence is asserted every tick through the apply
+    // window and beyond — including the compiled ticks (the load-bearing check:
+    // the frozen fluid SoA both peers run stays byte-identical).
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(
+        h.server_segment_compiled() && h.client_segment_compiled(0),
+        "both peers compiled the fluid segment at the wire op's apply tick"
+    );
+
+    // Run a stretch WHILE compiled — the fluid tick is frozen on both peers.
+    for _ in 0..8 {
+        h.tick();
+        assert!(h.server_segment_compiled() && h.client_segment_compiled(0));
+    }
+
+    // Decompile via the wire op; the counter rebase runs identically on both.
+    h.submit_mutation(0, vec![SegmentOp::DecompileSegment]);
+    let mut saw_client_decompiled = false;
+    for _ in 0..5 {
+        for out in h.tick_returning_client_outputs() {
+            if let ClientOutput::SegmentDecompiled { segment, reason } = out
+                && segment == segment_id
+                && reason == DecompileReason::UserRequested
+            {
+                saw_client_decompiled = true;
+            }
+        }
+    }
+    assert!(
+        saw_client_decompiled,
+        "client must observe the pushed SegmentDecompiled(UserRequested) from its mirror tick"
+    );
+    assert!(
+        !h.server_segment_compiled() && !h.client_segment_compiled(0),
+        "both peers decompiled the fluid segment at the wire op's apply tick"
+    );
+
+    // A stretch of post-decompile interpreted ticks — the rebased counter keeps
+    // both peers byte-identical (asserted by `tick`).
+    for _ in 0..6 {
+        h.tick();
+    }
 }
 
 /// Regression (#217 review): a dedicated server must DRAIN its per-segment

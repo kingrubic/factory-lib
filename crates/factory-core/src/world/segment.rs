@@ -1592,6 +1592,26 @@ impl Segment {
         // on every storage mutation (the `mark_storage_dirty` poke) and at
         // the tail of each compiled tick's apply pass.
         self.recompute_compiled_depletion_horizon();
+
+        // Client render-freeze poke (#222 D9): compiled mode skips the fluid
+        // tick, so a fluid-bearing factory's buffer cache must stop
+        // interpolating (fill/drain rate → 0). The buffer cache is
+        // dirty-driven and compile bypasses the wake heap, so mark every
+        // fluid-bearing factory dirty once here — the symmetric counterpart of
+        // decompile's wake loop (`wake` folds in the dirty mark). No-op on
+        // server-only builds (`client-cache-tracking` off). Collect first to
+        // avoid borrowing `factory_arrays` while calling `mark_factory_dirty`.
+        let fluid_factories: Vec<FactoryId> = (0..self.factory_arrays.len())
+            .map(|i| FactoryId::new(i as u16))
+            .filter(|&fid| {
+                self.factory_arrays.is_valid(fid)
+                    && (!self.factory_arrays.fluid_consumer_ids(fid).is_empty()
+                        || !self.factory_arrays.fluid_producer_ids(fid).is_empty())
+            })
+            .collect();
+        for fid in fluid_factories {
+            self.mark_factory_dirty(fid);
+        }
         Ok(())
     }
 

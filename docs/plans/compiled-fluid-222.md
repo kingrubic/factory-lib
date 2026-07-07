@@ -33,7 +33,20 @@ clippy no/all-features + doc + `nextest --features sanity-check` (2788) +
 `nextest --all-features` (2815, all parity/wake goldens byte-identical) +
 doctests). No version bumps (P2 is asserts + docs + tests only). See **§12 P2
 as-landed notes** for the D8 grounding divergence (the hole is mostly closed)
-and decisions. P3–P4 remain.
+and decisions.
+
+**Status: P3 LANDED (2026-07-07).** Oracles + lockstep + parity + render. The
+one code change is D9 (both client fluid render caches freeze while compiled);
+everything else is tests. Green through the full gate (fmt + clippy
+no/all-features + doc + `nextest --features sanity-check` (2794) +
+`nextest --all-features` (2823, all existing parity/wake goldens byte-identical;
+the two new `compiled_fluid_chain_{seq,par4}` goldens are additive and
+seq≡par4) + doctests + the server-only off-feature path (`factory-core`
+`--no-default-features` 1503 green, `factory-server --no-default-features`
+checks)). No version bumps (D9 is client render only; `cache_tracking` is rkyv
+`Skip`ped so the compile-time dirty mark is `state_hash`-inert). See **§13 P3
+as-landed notes** for the two D9 placement decisions and the lockstep-fixture
+choice. P4 (docs + close) remains.
 
 Issue [#222](https://github.com/richkcho/factory-lib/issues/222) was rescoped
 2026-07-06 to the fluid half only; the cross-segment half split to
@@ -709,3 +722,88 @@ the window). No code change needed beyond the P1 method.
 tests), `fluid/network.rs` (`rebase_across_freeze` doc), `docs/claude/api-guide.md`
 (direct-mutator note). No production behavior change (all guards are
 `debug_assert!`; the sanity/restore checks are `sanity-check`-gated).
+
+## 13. P3 as-landed notes (2026-07-07)
+
+**What landed.** All of the §5 P3 scope. The **one** code change is D9 — both
+client fluid render caches freeze while a segment is compiled:
+
+- **Buffer cache** (`factory-client/fluid_buffer_cache.rs`): `sync_from_segment`
+  forces every consumer `fill_rate` and producer `drain_rate` to `0.0` when
+  `segment.is_compiled()`. Levels come from the D2-frozen reads, so they were
+  already correct; only the per-tick rates would drift.
+- **Compile-side dirty poke** (`factory-core/world/segment.rs`, in
+  `Segment::compile`): a one-shot `mark_factory_dirty` over every fluid-bearing
+  factory (the collect-then-mark loop), so the dirty-driven buffer cache
+  re-syncs at compile and picks up the zeroed rates. Symmetric with decompile's
+  wake loop (`wake` folds in the dirty mark). `cache_tracking` is rkyv
+  `Skip`ped, so this is `state_hash`-inert (existing + new parity goldens
+  confirm byte-identity); it is a no-op on server-only builds.
+- **Network-pool cache** (`factory-client/services.rs`,
+  `sync_fluid_network_pools`): zeroes the pool rate when the network's segment
+  `is_compiled()` (read via `universe.segment(net.segment).lock()`), inside the
+  per-tick sync (this cache has no dirty channel), self-healing at decompile.
+
+Tests added (all green, each bidirectionally verified where the plan asked):
+conservation twins + the `tick_until_compiled` helper
+(`compiled_mode.rs`: source-funded boiler `P==0,S==C` + producer-loop `P==C`),
+the two-cache render-freeze test (`world_facade.rs`, both freeze gates
+independently neuter-checked to fail), the two lockstep wire-op tests
+(`client_server_integration.rs` + `listen_mode.rs`), the additive parity
+goldens (`parity/compiled.rs` + `goldens/compiled_fluid_chain_{seq,par4}.txt`,
+seq≡par4), and the save/restore-while-compiled roundtrip
+(`world/snapshot.rs`).
+
+**Decision 1 — the D9 compile-side dirty poke lives INSIDE `Segment::compile`,
+not in the commit path.** The plan (§P3/D9) said "find the site next to where
+`compile()` returns in the commit path." I put it inside `compile()` itself —
+the single funnel every compile path routes through (wire op, direct
+`.compile()`), exactly mirroring how `decompile()` marks dirty via its wake
+loop. This is strictly more robust (one seam covers every caller) and does not
+regress the commit path (the client's post-commit `apply_commit_cache_effects`
+walks the same dirty bitmap the mark sets). Minor divergence, deliberate.
+
+**Decision 2 — the network-pool `is_compiled` check is client-side, no core API
+change.** The plan wanted the gate "in that per-tick sync." It reads
+`is_compiled` by locking the network's segment through `universe.segment(...)`
+— one extra short lock per observed network per tick (render-side, few tanks),
+consistent with the two locks `fluid_network_stats`/`fluid_pool_rate_per_tick`
+already take. No new `World`/`Universe` accessor; the render policy (rate→0)
+stays entirely in the client.
+
+**Decision 3 — lockstep fixtures use a pure-fluid converter; the active-fluid
+byte-identity oracle is carried by parity + conservation + snapshot.** In the
+powered client/server + listen-host harnesses, the compile applies
+`min_apply_latency` ticks after submission, so an item-driven boiler's *executed*
+factories (source/exit) would have to be mid-cycle at an apply tick I don't
+directly control — fragile. A single source-funded pure-fluid WATER converter
+has **no executed factories** (D4: an item-recipe-free fluid factory is an
+isolated graph node → classifies intermediate), so it compiles on any satisfied,
+attached instant — robust regardless of apply timing. Its runtime inertness (a
+pre-existing wake gap, §11) is irrelevant to the lockstep ask: the fluid
+networks/buffers/counter still replicate + freeze + rebase byte-identically
+across peers, which is what the harness's per-tick `state_hash` +
+per-world-checksum convergence asserts. The **active** WATER-consumption path
+(delivery counter accumulating, `rebase_across_freeze` doing real work) is
+exercised by the item-driven boiler in the conservation twins, the parity
+golden, and the snapshot roundtrip, all of which have full tick control and can
+compile at a `tick_until_compiled` mid-cycle instant.
+
+**Test-crate reach.** The client/server integration harness's `build_harness`
+gained an `after_add(&mut Universe, WorldId, SegmentId)` hook (existing callers
+pass a no-op) so the fluid network can be wired on the authoritative universe
+before clients resync-join. The listen-host twin uses the production fluid API
+(`connect_fluid_input`, `add_tank`, `add_passive_fluid_source`) — no pool
+pre-fill needed since a `total_cons == 0` (inert-consumer) network reads
+`satisfaction == FLUID_SCALE` as soon as a passive source is attached.
+
+**Seams touched (P3).** `factory-client/src/fluid_buffer_cache.rs` (freeze gate),
+`factory-client/src/services.rs` (pool-cache freeze gate),
+`factory-core/src/world/segment.rs` (`compile` dirty poke),
+`factory-client/tests/world_facade.rs` (render test),
+`factory-core/tests/execution/compiled_mode.rs` (2 conservation twins + 3
+helpers), `factory-server/tests/client_server_integration.rs` (`after_add` hook
++ fluid harness + lockstep test), `factory-host/tests/listen_mode.rs` (lockstep
+test), `factory-drone/tests/parity/compiled.rs` (+ 2 goldens),
+`factory-drone/tests/world/snapshot.rs` (roundtrip). No version bumps; SAVE
+41 / PROTOCOL 51 / SPATIAL 40 all unchanged.

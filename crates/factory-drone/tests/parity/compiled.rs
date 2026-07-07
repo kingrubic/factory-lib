@@ -149,6 +149,143 @@ fn is_compiled(universe: &Universe, seg_id: SegmentId) -> bool {
         .is_compiled()
 }
 
+// ---------------------------------------------------------------------------
+// Fluid-chain compiled scenario (#222 P3)
+// ---------------------------------------------------------------------------
+//
+// A boiler-style item chain with a WATER-coupled frozen intermediate
+// (`source(RAW) → mid(RAW→MID, WATER in) → exit(MID→FIN) → storage`), funded by
+// a passive WATER source at `S == C`. Locks the per-tick `state_hash`
+// trajectory of the whole compiled-fluid lifecycle — compile via wire op →
+// run compiled (fluid frozen) → save/restore while compiled → decompile (fluid
+// delivery-counter rebase) → resume interpreted. Because `fluid_networks` and
+// the fluid buffer SoA ride the `Segment` rkyv archive (and therefore
+// `state_hash`), any perturbation of the compiled-fluid freeze, the rebase
+// arithmetic, or the fluid archive layout surfaces here as a `state_traj`
+// divergence. Additive golden — existing goldens are byte-identical.
+
+const WATER: factory_types::FluidType = 70;
+
+/// Builds the unpowered fluid boiler chain as the sole segment of a bare world.
+fn build_compiled_fluid_chain(thread_count: usize) -> (Universe, SpatialSim, SegmentId) {
+    use factory_types::{FactoryId, FactoryRef};
+
+    let mut universe = if thread_count == 1 {
+        Universe::new_sequential()
+    } else {
+        Universe::new_with_threads(thread_count)
+    };
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(RAW, 1, CYCLE))
+        .factory(
+            FactoryBuilder::processor(vec![(RAW, 1)], vec![(MID, 1)], CYCLE)
+                .with_fluid_input(WATER, 100, 5000), // C = 20 mB/tick
+        )
+        .factory(FactoryBuilder::processor(
+            vec![(MID, 1)],
+            vec![(FIN, 1)],
+            CYCLE,
+        ))
+        .storage(100_000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .connect_factory_to_storage(2, 0)
+        .build_for_world(&universe, world);
+
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+
+    // Source-funded WATER network on the middle (frozen) intermediate.
+    let mid = FactoryRef::new(seg_id, FactoryId::new(1));
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 50_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe.attach_fluid_input_to_network(mid, 0, net).unwrap();
+
+    (universe, spatial, seg_id)
+}
+
+/// Records the compile → compiled-run → save/restore → run-on → decompile
+/// lifecycle of the fluid chain against the `name` golden. Same lifecycle ticks
+/// as `run_compiled_scenario`; the fluid boiler is depth-3 so it compiles at
+/// the same `COMPILE_TICK`.
+fn run_compiled_fluid_scenario(thread_count: usize, name: &str) {
+    let (universe, spatial, seg_id) = build_compiled_fluid_chain(thread_count);
+
+    let traj = record(universe, spatial, TOTAL_TICKS, |u, s, tick| {
+        if tick == COMPILE_TICK {
+            let mut batch = SegmentMutationBatch::new();
+            batch.compile_segment();
+            s.commit_segment_batch_paired(u, seg_id, batch)
+                .expect("segment exists")
+                .expect("primed fluid boiler must compile");
+            assert!(
+                is_compiled(u, seg_id),
+                "fluid segment must be compiled after the CompileSegment op at tick {tick}"
+            );
+        }
+        if tick == SAVE_TICK {
+            assert!(
+                is_compiled(u, seg_id),
+                "fluid segment must still be compiled at the save tick {tick}"
+            );
+            let snapshot = u.snapshot();
+            let spatial_snap = s.spatial_snapshot(u);
+            let bytes =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).expect("snapshot rkyv serialize");
+            let restored_snapshot =
+                rkyv::from_bytes::<UniverseSnapshot, rkyv::rancor::Error>(&bytes)
+                    .expect("snapshot rkyv deserialize");
+            *u = Universe::from_snapshot(restored_snapshot);
+            let mut restored_spatial = SpatialSim::new();
+            restored_spatial.apply_spatial_snapshot(spatial_snap);
+            *s = restored_spatial;
+            assert!(
+                is_compiled(u, seg_id),
+                "restored fluid segment must remain compiled at tick {tick}"
+            );
+        }
+        if tick == DECOMPILE_TICK {
+            let mut batch = SegmentMutationBatch::new();
+            batch.decompile_segment();
+            s.commit_segment_batch_paired(u, seg_id, batch)
+                .expect("segment exists")
+                .expect("decompile op never fails");
+            assert!(
+                !is_compiled(u, seg_id),
+                "fluid segment must be interpreted after the DecompileSegment op at tick {tick}"
+            );
+        }
+    });
+
+    assert_or_record(name, &traj);
+}
+
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn compiled_fluid_chain_sequential() {
+    run_compiled_fluid_scenario(1, "compiled_fluid_chain_seq");
+}
+
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn compiled_fluid_chain_parallel4() {
+    run_compiled_fluid_scenario(4, "compiled_fluid_chain_par4");
+}
+
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"

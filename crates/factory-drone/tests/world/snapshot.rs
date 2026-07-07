@@ -1753,6 +1753,143 @@ fn compiled_segment_survives_snapshot_roundtrip() {
     );
 }
 
+/// #222 P3 — the FLUID arm of T8. A compiled boiler chain (item source →
+/// WATER-consuming frozen intermediate → item exit → storage, source-funded
+/// WATER network) survives snapshot → rkyv → `from_snapshot` **still compiled**,
+/// with the fluid networks / buffer rows / lazily-committed delivery counter
+/// (all rkyv-archived on `Segment`, hence in `state_hash`) byte-equal to the
+/// live twin. Running both forward stays in lockstep across the wire-driven
+/// decompile (the `rebase_across_freeze` runs identically on the restored
+/// segment). A dropped or mis-serialized fluid field would break the pre-tick
+/// hash equality; a broken restore-time rebase would diverge the twins.
+#[test]
+fn compiled_fluid_segment_survives_snapshot_roundtrip() {
+    use factory_core::world::SegmentMutationBatch;
+
+    const RAW: factory_types::ItemType = 20;
+    const MID: factory_types::ItemType = 21;
+    const FIN: factory_types::ItemType = 23;
+
+    let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let cfg = slot_cfg(&mut universe, u16::MAX);
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(RAW, 1, 5))
+        .factory(
+            FactoryBuilder::processor(vec![(RAW, 1)], vec![(MID, 1)], 5)
+                .with_fluid_input(WATER, 100, 5000),
+        )
+        .factory(FactoryBuilder::processor(vec![(MID, 1)], vec![(FIN, 1)], 5))
+        .storage(100_000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .connect_factory_to_storage(2, 0)
+        .build_for_world(&universe, world);
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+
+    let mid = FactoryRef::new(seg_id, FactoryId::new(1));
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 50_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe.attach_fluid_input_to_network(mid, 0, net).unwrap();
+
+    // Prime the chain + network, then compile at a compilable (mid-cycle)
+    // instant via the wire op (real apply path).
+    for _ in 0..30 {
+        spatial.tick(&mut universe);
+    }
+    let mut compiled = false;
+    for _ in 0..6 {
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.compile_segment();
+            let _ = spatial
+                .commit_segment_batch_paired(&mut universe, seg_id, batch)
+                .expect("segment exists");
+        }
+        if segment_compiled_horizon(&universe, seg_id).0 {
+            compiled = true;
+            break;
+        }
+        spatial.tick(&mut universe);
+    }
+    assert!(
+        compiled,
+        "the primed fluid boiler must compile via the wire op"
+    );
+
+    // Run a few compiled ticks so the frozen fluid SoA is non-trivial at the
+    // snapshot boundary.
+    for _ in 0..8 {
+        spatial.tick(&mut universe);
+    }
+
+    let (pool_before, _cap) = universe.fluid_pool_level(net).unwrap();
+    let hash_before = spatial.state_hash(&universe);
+
+    // Snapshot → rkyv → from_snapshot.
+    let (restored, restored_spatial) = snapshot_roundtrip(&universe, &spatial);
+
+    assert!(
+        segment_compiled_horizon(&restored, seg_id).0,
+        "restored fluid segment must stay compiled — restore trusts compiled_state"
+    );
+    let (pool_after, _) = restored.fluid_pool_level(net).unwrap();
+    assert_eq!(
+        pool_before, pool_after,
+        "the frozen WATER pool level must survive the round-trip"
+    );
+    assert_eq!(
+        restored_spatial.state_hash(&restored),
+        hash_before,
+        "state_hash (covering the archived fluid state + compiled_state) must be \
+         invariant across the round-trip"
+    );
+    assert_worlds_eq(&universe, &restored, "compiled fluid segment round-trip");
+
+    // Lockstep forward through a wire-driven decompile: the counter rebase must
+    // run identically on the live segment and its restored twin.
+    let mut restored = restored;
+    let mut restored_spatial = restored_spatial;
+    for _ in 0..10 {
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
+    }
+    for (u, s) in [
+        (&mut universe, &mut spatial),
+        (&mut restored, &mut restored_spatial),
+    ] {
+        let mut batch = SegmentMutationBatch::new();
+        batch.decompile_segment();
+        s.commit_segment_batch_paired(u, seg_id, batch)
+            .expect("segment exists")
+            .expect("decompile never fails");
+    }
+    for tick in 0..40 {
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
+        assert_eq!(
+            spatial.state_hash(&universe),
+            restored_spatial.state_hash(&restored),
+            "compiled fluid segment diverged from its restored twin at post-decompile tick {}",
+            tick + 1
+        );
+    }
+    assert!(
+        !segment_compiled_horizon(&universe, seg_id).0
+            && !segment_compiled_horizon(&restored, seg_id).0,
+        "both twins are interpreted after the wire decompile"
+    );
+    // The delivery counter was rebased across the freeze on both twins; a stale
+    // or divergent rebase would have surfaced in the per-tick hash above.
+}
+
 /// T8 (resync path) — a late-join resync mirrors a compiled segment. The
 /// per-world resync bundle carries `Segment` values (compiled_state included),
 /// and `Universe::apply_world_snapshot` → `rebuild_derived_state` restores the

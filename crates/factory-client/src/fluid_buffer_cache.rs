@@ -101,6 +101,17 @@ impl SyncFromSegment for FluidBufferCacheEntry {
         let fa = segment.factory_arrays();
         let fb = segment.fluid_buffers();
 
+        // Render freeze while compiled (#222 D9). A compiled segment skips the
+        // whole fluid tick — pools, satisfaction, and buffer levels are frozen
+        // — so interpolation must stop: force every consumer fill-rate and
+        // producer drain-rate to zero. Levels come from the D2-frozen reads
+        // (`flushed_consumer_level` clamps to the compile tick; producer SoA
+        // levels don't move while compiled), so they are already correct; only
+        // the per-tick rates would drift. The compile apply marks fluid-bearing
+        // factories dirty (`Segment::compile`) so this re-sync fires once at
+        // compile; the decompile wake loop re-marks them so live rates return.
+        let compiled = segment.is_compiled();
+
         // Sync consumers
         let consumer_ids = fa.fluid_consumer_ids(factory_id);
         self.consumers.clear();
@@ -118,10 +129,10 @@ impl SyncFromSegment for FluidBufferCacheEntry {
                 .map(|nid| segment.fluid_network_satisfaction(nid))
                 .unwrap_or(0) as f32;
 
-            let fill_rate = if tpc > 0.0 {
-                (satisfaction / 1024.0) * (vpc / tpc)
-            } else {
+            let fill_rate = if compiled || tpc == 0.0 {
                 0.0
+            } else {
+                (satisfaction / 1024.0) * (vpc / tpc)
             };
 
             self.consumers.push(ConsumerSlot {
@@ -150,22 +161,26 @@ impl SyncFromSegment for FluidBufferCacheEntry {
             // The network caches total online_production (sum of all producer rates),
             // so we can compute the share as (this_rate / total_rate) without iterating.
             let network_id = fb.producer_network_id(pid);
-            let drain_rate = network_id
-                .map(|nid| {
-                    let net_drain =
-                        segment.fluid_network_pool_drain_rate(nid) as f32 / FLUID_SCALE as f32;
-                    let total_production = segment
-                        .fluid_network(nid)
-                        .map(|n| n.online_production() as f32)
-                        .unwrap_or(0.0);
-                    let this_rate = if tpc > 0.0 { vpc / tpc } else { 0.0 };
-                    if total_production > 0.0 {
-                        net_drain * (this_rate / total_production)
-                    } else {
-                        0.0
-                    }
-                })
-                .unwrap_or(0.0);
+            let drain_rate = if compiled {
+                0.0
+            } else {
+                network_id
+                    .map(|nid| {
+                        let net_drain =
+                            segment.fluid_network_pool_drain_rate(nid) as f32 / FLUID_SCALE as f32;
+                        let total_production = segment
+                            .fluid_network(nid)
+                            .map(|n| n.online_production() as f32)
+                            .unwrap_or(0.0);
+                        let this_rate = if tpc > 0.0 { vpc / tpc } else { 0.0 };
+                        if total_production > 0.0 {
+                            net_drain * (this_rate / total_production)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0)
+            };
 
             self.producers.push(ProducerSlot {
                 level,

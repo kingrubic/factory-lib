@@ -693,6 +693,24 @@ impl ClientServices {
             ) else {
                 continue;
             };
+            // Render freeze while compiled (#222 D9). Unlike the factory-keyed
+            // buffer cache, this cache is not dirty-driven — it re-syncs every
+            // observed network every tick — so its freeze gate lives here, not
+            // at a one-shot compile mark: zero the pool rate whenever the
+            // owning segment is compiled (the frozen fluid tick moves no pool
+            // fluid). Self-heals at decompile on the first post-decompile sync
+            // (the live rate returns). `pool_level`/`capacity` are already
+            // frozen (nothing mutates them while compiled), so only the rate
+            // would drift the gauge.
+            let rate = if universe
+                .segment(network.segment)
+                .map(|arc| arc.lock().expect("segment lock poisoned").is_compiled())
+                .unwrap_or(false)
+            {
+                0
+            } else {
+                rate
+            };
             retained.insert(network);
             let entry = cache.get_or_create(network);
             entry.sync(

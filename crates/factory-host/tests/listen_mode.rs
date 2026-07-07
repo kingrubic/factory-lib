@@ -579,6 +579,98 @@ fn listen_mode_compile_and_decompile_via_wire_op() {
     );
 }
 
+/// #222 P3 — the listen-host arm of the lockstep FLUID compile trigger. Mirrors
+/// `listen_mode_compile_and_decompile_via_wire_op` but the compiled segment is
+/// a source-funded WATER converter, so the frozen state both peers keep in
+/// lockstep now includes the fluid networks, buffer rows, and the delivery
+/// counter (all rkyv-archived on `Segment`). Drives compile AND decompile
+/// through the wire ops and asserts the decompile surfaces as
+/// `LocalClientEvent::SegmentDecompiled { UserRequested }` — the fluid freeze +
+/// counter rebase reaching the single-player embedder end-to-end.
+#[test]
+fn listen_mode_compile_and_decompile_fluid_via_wire_op() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use factory_client::factory_core::world::DecompileReason;
+    use factory_client::factory_types::{FactoryRef, FluidType};
+
+    const WATER: FluidType = 70;
+
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let _cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // A single source-funded pure-fluid converter (fluid in, no item recipe →
+    // isolated graph node → classifies intermediate). No executed factory whose
+    // mid-cycle phase must align with the apply tick, so it compiles robustly.
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::processor(vec![], vec![], 5).with_fluid_input(WATER, 100, 5000))
+        .build_with_registry(listen.universe().slot_limit_registry());
+    let segment_id = listen.add_segment(WorldId(0), segment).unwrap();
+    let converter = FactoryRef::new(segment_id, FactoryId::new(0));
+
+    // Wire the WATER network through the production fluid API (S == C = 20).
+    let (node, _net) = listen.add_fluid_node(segment_id).unwrap();
+    let _tank = listen.add_tank(node, 10_000).unwrap();
+    let source = listen.add_passive_fluid_source(segment_id, 20).unwrap();
+    listen
+        .attach_passive_fluid_source(segment_id, source, node.local)
+        .unwrap();
+    listen.connect_fluid_input(converter, 0, node).unwrap();
+
+    // Prime so the network reaches full satisfaction, then compile via wire.
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
+        request_id: 1,
+        segment_id,
+        operations: vec![SegmentOp::CompileSegment],
+    })]);
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    assert!(
+        listen
+            .segment(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_compiled(),
+        "the CompileSegment wire op must compile the fluid segment at its apply tick"
+    );
+
+    // Decompile via wire; confirm it surfaces UserRequested and reverts.
+    listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
+        request_id: 2,
+        segment_id,
+        operations: vec![SegmentOp::DecompileSegment],
+    })]);
+    let mut all_events = Vec::new();
+    for _ in 0..4 {
+        all_events.extend(listen.tick(vec![]));
+    }
+    assert!(
+        all_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentDecompiled {
+                segment,
+                reason: DecompileReason::UserRequested,
+            } if *segment == segment_id
+        )),
+        "the DecompileSegment wire op must surface as a listen-host \
+         SegmentDecompiled(UserRequested) event, got {all_events:?}"
+    );
+    assert!(
+        !listen
+            .segment(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_compiled(),
+        "the fluid segment is interpreted again after the wire-driven decompile"
+    );
+}
+
 /// Regression: `SegmentMutationApplied` events must flow through
 /// `ListenHost::tick`. The server's per-client `SendTick` payload is
 /// translated into `LocalClientEvent::SegmentMutationApplied`, so callers

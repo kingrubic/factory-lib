@@ -3196,3 +3196,288 @@ fn compiled_fluid_delivery_counter_rebased_across_freeze() {
         "segment stays interpreted after decompile"
     );
 }
+
+// --- Conservation twins (#222 P3) ------------------------------------------
+//
+// The load-bearing oracle: an item chain whose frozen intermediate is
+// fluid-coupled produces byte-identical NET ITEM INVENTORY whether run
+// compiled or interpreted, across the compile → run → decompile → resume
+// lifecycle — the fluid analog of `deep_chain_conservation_with_frozen_
+// intermediates`. Two topologies exercise both fluid-balance regimes: a
+// source-funded WATER consumer (`P == 0, S == C`) and a factory-producer WATER
+// loop (`P == C`, no source). Both run an interpreted control segment beside
+// the compiled one in the same universe, so identical priming is structural.
+
+/// Total item count across every storage in `seg`.
+fn segment_storage_total(universe: &Universe, seg: SegmentId) -> u32 {
+    let arc = universe.segment(seg).unwrap();
+    let g = arc.lock().unwrap();
+    g.storages().iter().map(|st| st.total_item_count()).sum()
+}
+
+/// Builds a boiler-style chain into `universe`:
+/// `source(ITEM_IN) → mid(item in, WATER in, item out) → exit(item→FIN) →
+/// storage`, with a passive-WATER-source-funded network at `S == C`. `mid`
+/// (factory 1) is a fluid-coupled frozen intermediate; source (0) + exit (2)
+/// are executed. Returns the segment id.
+fn build_fluid_boiler(
+    universe: &mut Universe,
+    world: WorldId,
+    cfg: SlotLimitConfigId,
+) -> SegmentId {
+    const ITEM_IN: ItemType = 80;
+    const ITEM_MID: ItemType = 81;
+    const ITEM_FIN: ItemType = 82;
+
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_IN, 1, CONV_TPC))
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_IN, 1)], vec![(ITEM_MID, 1)], CONV_TPC)
+                .with_fluid_input(WATER, 100, 5000), // C = 20 mB/tick
+        )
+        .factory(FactoryBuilder::processor(
+            vec![(ITEM_MID, 1)],
+            vec![(ITEM_FIN, 1)],
+            CONV_TPC,
+        ))
+        .storage(100_000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .connect_factory_to_storage(2, 0)
+        .build_for_world(universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let mid = FactoryRef::new(seg_id, FactoryId::new(1));
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 50_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe.attach_fluid_input_to_network(mid, 0, net).unwrap();
+    seg_id
+}
+
+/// Builds a producer-loop chain into `universe`:
+/// `source(ITEM_A) → prod(item in, WATER out) → cons(item in, WATER in) →
+/// exit(item→OUT) → storage`, with prod + cons on ONE WATER network at
+/// `P == C` and no passive source. `prod` (1) + `cons` (2) are fluid-coupled
+/// frozen intermediates; source (0) + exit (3) are executed. Returns the id.
+fn build_fluid_producer_loop(
+    universe: &mut Universe,
+    world: WorldId,
+    cfg: SlotLimitConfigId,
+) -> SegmentId {
+    const ITEM_A: ItemType = 83;
+    const ITEM_MID: ItemType = 84;
+    const ITEM_FIN: ItemType = 85;
+    const ITEM_OUT: ItemType = 86;
+
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, CONV_TPC))
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_MID, 1)], CONV_TPC)
+                .with_fluid_output(WATER, 100, 5000), // P = 20 mB/tick
+        )
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_MID, 1)], vec![(ITEM_FIN, 1)], CONV_TPC)
+                .with_fluid_input(WATER, 100, 5000), // C = 20 mB/tick
+        )
+        .factory(FactoryBuilder::processor(
+            vec![(ITEM_FIN, 1)],
+            vec![(ITEM_OUT, 1)],
+            CONV_TPC,
+        ))
+        .storage(100_000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .connect_factories(2, 0, 3, 0)
+        .connect_factory_to_storage(3, 0)
+        .build_for_world(universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 25_000).unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(2)), 0, net)
+        .unwrap();
+    seg_id
+}
+
+/// Locks `seg`, ticks the universe until the segment compiles (mid-cycle
+/// instant), and returns the tick at compile. Panics if it never compiles.
+fn tick_until_compiled(universe: &mut Universe, seg: SegmentId) {
+    for _ in 0..CONV_TPC as usize + 1 {
+        {
+            let arc = universe.segment(seg).unwrap();
+            let mut g = arc.lock().unwrap();
+            if g.compile(universe.slot_limit_registry()).is_ok() {
+                return;
+            }
+        }
+        tick_core(universe);
+    }
+    panic!("segment {seg:?} never reached a compilable instant");
+}
+
+/// Twin 1 — source-funded WATER consumer (`P == 0, S == C`).
+#[test]
+fn compiled_fluid_boiler_conservation() {
+    let (mut universe, world, _pn, cfg) = fluid_universe();
+    let seg_a = build_fluid_boiler(&mut universe, world, cfg); // interpreted control
+    let seg_b = build_fluid_boiler(&mut universe, world, cfg); // compiled
+
+    // Prime both to steady state (chains filled + cycling, networks satisfied).
+    prime(&mut universe, 60);
+
+    // Resolve B's fluid handles for the frozen-state assertions.
+    let (net_b, cid_b) = {
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        let cid = g.factory_arrays().fluid_consumer_ids(FactoryId::new(1))[0];
+        let net = g.fluid_buffers().consumer_network_id(cid).unwrap();
+        (net, cid)
+    };
+
+    // Compile B at a compilable instant; A stays interpreted throughout.
+    tick_until_compiled(&mut universe, seg_b);
+    {
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        let state = g.compiled_state().unwrap();
+        assert!(
+            state.is_intermediate(FactoryId::new(1)),
+            "the WATER-coupled stage must be a frozen intermediate"
+        );
+        assert!(
+            state.is_executed(FactoryId::new(0)) && state.is_executed(FactoryId::new(2)),
+            "source + storage-exit are executed"
+        );
+    }
+
+    // Capture B's frozen fluid state.
+    let (frozen_pool, frozen_consumer) = {
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        (
+            g.fluid_network(net_b).unwrap().pool_level(),
+            g.flushed_consumer_level(cid_b),
+        )
+    };
+
+    // Compiled window: B's fluid pool + consumer buffer stay frozen.
+    for _ in 0..30 {
+        tick_core(&mut universe);
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        assert!(g.is_compiled(), "B must stay compiled through the window");
+        assert_eq!(
+            g.fluid_network(net_b).unwrap().pool_level(),
+            frozen_pool,
+            "compiled pool must stay frozen"
+        );
+        assert_eq!(
+            g.flushed_consumer_level(cid_b),
+            frozen_consumer,
+            "compiled consumer level must stay frozen"
+        );
+    }
+
+    // Decompile B; resume interpreted on both.
+    {
+        let arc = universe.segment(seg_b).unwrap();
+        let mut g = arc.lock().unwrap();
+        g.decompile(DecompileReason::UserRequested);
+    }
+    for _ in 0..30 {
+        tick_core(&mut universe);
+    }
+
+    // Conservation: net item inventory matches across the compile/decompile
+    // boundary. A is the always-interpreted control.
+    let inv_a = segment_storage_total(&universe, seg_a);
+    let inv_b = segment_storage_total(&universe, seg_b);
+    assert!(
+        inv_a > 0,
+        "the chain must have produced ITEM_FIN into storage"
+    );
+    assert_eq!(
+        inv_a, inv_b,
+        "net storage inventory must match compiled-vs-interpreted (source-funded twin)"
+    );
+}
+
+/// Twin 2 — factory-producer WATER loop (`P == C`, no source).
+#[test]
+fn compiled_fluid_producer_loop_conservation() {
+    let (mut universe, world, _pn, cfg) = fluid_universe();
+    let seg_a = build_fluid_producer_loop(&mut universe, world, cfg); // interpreted
+    let seg_b = build_fluid_producer_loop(&mut universe, world, cfg); // compiled
+
+    prime(&mut universe, 60);
+
+    let net_b = {
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        let cid = g.factory_arrays().fluid_consumer_ids(FactoryId::new(2))[0];
+        g.fluid_buffers().consumer_network_id(cid).unwrap()
+    };
+
+    tick_until_compiled(&mut universe, seg_b);
+    {
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        let state = g.compiled_state().unwrap();
+        assert!(
+            state.is_intermediate(FactoryId::new(1)) && state.is_intermediate(FactoryId::new(2)),
+            "the WATER producer + consumer must both be frozen intermediates"
+        );
+        assert!(
+            state.is_executed(FactoryId::new(0)) && state.is_executed(FactoryId::new(3)),
+            "source + storage-exit are executed"
+        );
+    }
+
+    // B's WATER pool is frozen while compiled (no fluid moves).
+    let frozen_pool = {
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        g.fluid_network(net_b).unwrap().pool_level()
+    };
+    for _ in 0..30 {
+        tick_core(&mut universe);
+        let arc = universe.segment(seg_b).unwrap();
+        let g = arc.lock().unwrap();
+        assert!(g.is_compiled());
+        assert_eq!(
+            g.fluid_network(net_b).unwrap().pool_level(),
+            frozen_pool,
+            "compiled WATER pool must stay frozen"
+        );
+    }
+
+    {
+        let arc = universe.segment(seg_b).unwrap();
+        let mut g = arc.lock().unwrap();
+        g.decompile(DecompileReason::UserRequested);
+    }
+    for _ in 0..30 {
+        tick_core(&mut universe);
+    }
+
+    let inv_a = segment_storage_total(&universe, seg_a);
+    let inv_b = segment_storage_total(&universe, seg_b);
+    assert!(
+        inv_a > 0,
+        "the loop chain must have produced ITEM_OUT into storage"
+    );
+    assert_eq!(
+        inv_a, inv_b,
+        "net storage inventory must match compiled-vs-interpreted (producer-loop twin)"
+    );
+}
