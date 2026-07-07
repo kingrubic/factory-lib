@@ -812,6 +812,15 @@ pub enum ScheduleError {
         id: factory_types::SlotLimitConfigId,
         reason: InvalidSlotLimitConfigReason,
     },
+    /// A [`UniverseOp::AddWorld`] can't mint: the world-id space is
+    /// exhausted (65 535 live worlds — the next index would collide with
+    /// `WorldId::NONE`). Schedule-time best-effort UX (GH #144 D3); the
+    /// apply-time authority is `Universe::add_world_checked`, which no-ops
+    /// with a warn on the same condition. Astronomically unlikely (worlds
+    /// are planets/dimensions), but every mint ingress is covered.
+    ///
+    /// [`UniverseOp::AddWorld`]: factory_protocol::mutation::UniverseOp::AddWorld
+    WorldIdSpaceExhausted,
 }
 
 /// Why a schedule-time [`ScheduleError::InvalidSlotLimitConfig`] was raised.
@@ -2233,6 +2242,25 @@ impl ServerSubsystem {
                 }
                 Some(_) => {}
             }
+        }
+        // #144 D3 schedule-time validation (best-effort UX; apply-time is the
+        // deterministic authority that no-op-warns on a raced violation):
+        // - `AddWorldSegment` names a world that must exist. A world could be
+        //   removed between schedule and apply (a `RemoveWorld` in the
+        //   window), so the apply arm re-checks `world_exists` too.
+        // - `AddWorld` mints a fresh `WorldId`; reject at 65 535 live worlds
+        //   before promising an id the mint can't produce.
+        if let factory_protocol::mutation::UniverseOp::AddWorldSegment { world_id } = &op
+            && !universe.world_exists(*world_id)
+        {
+            return Err(ScheduleError::WorldNotFound {
+                world_id: *world_id,
+            });
+        }
+        if matches!(&op, factory_protocol::mutation::UniverseOp::AddWorld { .. })
+            && !universe.can_add_world()
+        {
+            return Err(ScheduleError::WorldIdSpaceExhausted);
         }
 
         let current = universe.current_tick();
@@ -10344,6 +10372,205 @@ mod tests {
         // A client of only the other world receives nothing.
         let other_only = filter_drone_outputs_for_client(&buckets, &[world_b]);
         assert!(other_only.bounced_redeposits.is_empty());
+    }
+
+    // =========================================================================
+    // UniverseOp::{AddWorld, AddWorldSegment}  (#144)
+    // =========================================================================
+
+    #[test]
+    fn add_world_via_wire_read_after_apply_and_lockstep() {
+        // Full cycle: schedule → broadcast → apply. The minted `WorldId` is
+        // read-after-apply (never on the wire); a client mirror applying the
+        // same op through the shared body mints the identical id.
+        use factory_protocol::mutation::UniverseOp;
+        use factory_spatial::WorldCoords;
+
+        let mut universe = Universe::new();
+        let w0 = universe.add_world(WorldCoords::default());
+        let mut server = DedicatedServer::new(universe);
+        register_client(&mut server, ClientHandle(1), &[w0]);
+        let count_before = server.universe().world_count();
+        // Monotonic, no removals → the next mint's index equals the count.
+        let minted = WorldId(count_before as u16);
+
+        let view = server.view_mut();
+        let (_handle, outs) = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(5, 6, 7),
+                },
+                1,
+            )
+            .expect("AddWorld schedules");
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, ServerOutput::BroadcastUniverseMutationScheduled { .. })),
+            "schedule broadcasts to clients"
+        );
+        // Not applied yet.
+        assert_eq!(server.universe().world_count(), count_before);
+
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+
+        // Read-after-apply: the world is present and readable.
+        assert_eq!(server.universe().world_count(), count_before + 1);
+        assert!(
+            server.universe().world(minted).is_some(),
+            "minted world readable after apply"
+        );
+
+        // Client mirror: matching pre-state, apply the same op → same mint.
+        let mut client = Universe::new_client();
+        let cw0 = client.add_world(WorldCoords::default());
+        assert_eq!(cw0, w0, "peers mint identically pre-op");
+        let mut client_spatial = SpatialSim::new_client_mirror();
+        factory_protocol::mutation::apply_universe_op(
+            &mut client,
+            &mut client_spatial,
+            UniverseOp::AddWorld {
+                coords: WorldCoords::new(5, 6, 7),
+            },
+        );
+        assert_eq!(client.world_count(), server.universe().world_count());
+        assert!(
+            client.world(minted).is_some(),
+            "client mint == server mint (deterministic, no wire mapping)"
+        );
+    }
+
+    #[test]
+    fn add_world_segment_via_wire_read_after_apply_and_lockstep() {
+        // The payload-free topology op: apply constructs an empty shell, mints
+        // the monotonic SegmentId (read-after-apply), and seeds the paired
+        // spatial state on both peers via `on_segment_added`.
+        use factory_protocol::mutation::UniverseOp;
+        use factory_spatial::WorldCoords;
+
+        let mut universe = Universe::new();
+        let w = universe.add_world(WorldCoords::default());
+        let mut server = DedicatedServer::new(universe);
+        register_client(&mut server, ClientHandle(1), &[w]);
+        let seg_count_before = server.universe().segment_count();
+        let next_seg_before = server.universe().next_segment();
+        let minted = SegmentId::new(next_seg_before as u16, 0);
+
+        let view = server.view_mut();
+        view.server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::AddWorldSegment { world_id: w },
+                1,
+            )
+            .expect("AddWorldSegment schedules");
+
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+
+        // Read-after-apply: one new (empty) segment in w; cursor advanced.
+        assert_eq!(server.universe().segment_count(), seg_count_before + 1);
+        assert_eq!(server.universe().world_for_segment(minted), Some(w));
+        assert_eq!(server.universe().next_segment(), next_seg_before + 1);
+
+        // Client mirror applies the same op → same SegmentId + spatial seeded.
+        let mut client = Universe::new_client();
+        let cw = client.add_world(WorldCoords::default());
+        assert_eq!(cw, w);
+        let mut client_spatial = SpatialSim::new_client_mirror();
+        factory_protocol::mutation::apply_universe_op(
+            &mut client,
+            &mut client_spatial,
+            UniverseOp::AddWorldSegment { world_id: w },
+        );
+        assert_eq!(
+            client.world_for_segment(minted),
+            Some(w),
+            "client mint == server mint"
+        );
+        assert!(
+            client_spatial.has_segment_spatial(minted),
+            "on_segment_added seeded the mirror's paired spatial state"
+        );
+    }
+
+    #[test]
+    fn add_world_segment_schedule_rejects_unknown_world() {
+        // D3 schedule-time best-effort: a world that doesn't exist is a loud
+        // typed error at schedule (the apply arm re-checks for the raced case).
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut server = DedicatedServer::empty(); // zero worlds
+        register_client(&mut server, ClientHandle(1), &[]);
+        let view = server.view_mut();
+        let err = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::AddWorldSegment {
+                    world_id: WorldId(0),
+                },
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ScheduleError::WorldNotFound {
+                world_id: WorldId(0)
+            }
+        );
+    }
+
+    #[test]
+    fn add_world_segment_apply_noops_when_world_removed_in_window() {
+        // The raced case D3(a) guards: `AddWorldSegment(W)` schedules while W
+        // exists, then a `RemoveWorld(W)` scheduled FIRST (lower handle →
+        // applies first in the same tick bucket) removes W before the segment
+        // op applies. The segment arm re-checks existence and no-ops — the
+        // cursor must NOT advance (non-vacuous: a mint would bump it).
+        use factory_protocol::mutation::UniverseOp;
+        use factory_spatial::WorldCoords;
+
+        let mut universe = Universe::new();
+        let wa = universe.add_world(WorldCoords::default()); // survivor
+        let wb = universe.add_world(WorldCoords::new(1, 0, 0)); // removed in-window
+        let mut server = DedicatedServer::new(universe);
+        register_client(&mut server, ClientHandle(1), &[wa, wb]);
+        let next_seg_before = server.universe().next_segment();
+
+        // RemoveWorld first (lower handle), then AddWorldSegment — both clamp
+        // to the same apply tick; within the tick, handle order = schedule
+        // order, so the removal lands before the segment op.
+        {
+            let view = server.view_mut();
+            view.server
+                .schedule_server_universe_mutation(
+                    view.universe,
+                    UniverseOp::RemoveWorld { world_id: wb },
+                    1,
+                )
+                .expect("RemoveWorld schedules");
+        }
+        {
+            let view = server.view_mut();
+            view.server
+                .schedule_server_universe_mutation(
+                    view.universe,
+                    UniverseOp::AddWorldSegment { world_id: wb },
+                    1,
+                )
+                .expect("AddWorldSegment schedules — wb still exists at schedule time");
+        }
+
+        drive_ticks(&mut server, DEFAULT_MIN_APPLY_LATENCY);
+
+        assert!(server.universe().world(wb).is_none(), "wb removed at apply");
+        assert!(server.universe().world(wa).is_some(), "wa survives");
+        assert_eq!(
+            server.universe().next_segment(),
+            next_seg_before,
+            "AddWorldSegment no-op'd: no segment minted into the removed world"
+        );
     }
 
     // =========================================================================

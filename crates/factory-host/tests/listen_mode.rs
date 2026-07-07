@@ -330,6 +330,78 @@ fn listen_mode_schedule_server_universe_mutation_config_op_applies() {
     );
 }
 
+/// #144 listen-mode smoke: the payload-free `AddWorldSegment` topology op
+/// through the `schedule_server_universe_mutation` forwarder applies in
+/// shared memory, mints a read-after-apply `SegmentId`, and the local client
+/// (subscribed to the world) can then submit a gameplay mutation against the
+/// new segment — ownership passes.
+#[test]
+fn listen_mode_add_world_segment_wire_op_applies_and_local_client_can_mutate() {
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Boot: a direct segment subscribes the local client to WorldId(0).
+    let _boot_seg = listen.add_segment(WorldId(0), empty_segment()).unwrap();
+    let seg_count_before = listen.universe().segment_count();
+    // Monotonic cursor → the AddWorldSegment mint's index is `next_segment`.
+    let minted = SegmentId::new(listen.universe().next_segment() as u16, 0);
+
+    // Schedule the topology op through the #143 forwarder (the #144 path).
+    let (_handle, _events) = listen
+        .schedule_server_universe_mutation(
+            UniverseOp::AddWorldSegment {
+                world_id: WorldId(0),
+            },
+            3,
+        )
+        .unwrap();
+
+    // Lead-in ticks: not applied yet.
+    listen.tick(vec![]);
+    listen.tick(vec![]);
+    assert_eq!(
+        listen.universe().segment_count(),
+        seg_count_before,
+        "segment not minted during the lead-in"
+    );
+
+    // Apply tick: the empty segment shell is minted, id readable after apply.
+    listen.tick(vec![]);
+    assert_eq!(listen.universe().segment_count(), seg_count_before + 1);
+    assert_eq!(
+        listen.universe().world_for_segment(minted),
+        Some(WorldId(0)),
+        "minted segment lives in WorldId(0)"
+    );
+
+    // The local client (subscribed to WorldId(0) via the boot segment) can
+    // mutate the wire-minted segment: ownership passes → the request is
+    // ACCEPTED rather than rejected.
+    let request = SegmentMutationRequest {
+        request_id: 7,
+        segment_id: minted,
+        operations: vec![SegmentOp::AddFactory {
+            spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
+        }],
+    };
+    let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationAccepted { request_id: 7, .. }
+        )),
+        "gameplay mutation against the wire-minted segment must pass ownership \
+         (accepted), got {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationRejected { request_id: 7, .. }
+        )),
+        "the mutation must not be ownership-rejected, got {events:?}"
+    );
+}
+
 /// Server-origin schedule then cancel before apply: the pending entry is
 /// removed from the server queue, a `Cancelled` event fires, and
 /// ticking past the original `apply_at_tick` does NOT emit `SegmentMutationApplied`.

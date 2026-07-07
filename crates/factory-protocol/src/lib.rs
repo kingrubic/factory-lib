@@ -732,7 +732,23 @@ pub struct UnsubscribeWorld {
 ///   the fluid delivery counter) mutates existing field *values* only, so
 ///   `factory_core::world::SAVE_VERSION` (41) and
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged.
-pub const PROTOCOL_VERSION: u32 = 51;
+/// - `52`: GH #144 — world/segment lifecycle reaches the add-side wire, making
+///   the op stream the steady-state topology channel. `UniverseOp` gains two
+///   appended variants: `AddWorld { coords }` (deterministic
+///   `DenseMap`-allocate mint, read-after-apply) and the payload-free
+///   `AddWorldSegment { world_id }` (the apply arm constructs the empty
+///   `Segment` shell; content rides the segment tier) — reshaping the
+///   `UniverseMutationScheduled` rkyv archive (the wire bump). Server-origin
+///   only; the shared `apply_universe_op` body applies both uniformly on every
+///   peer (reads only universe-universal state — the worlds map + `next_segment`
+///   cursor), seeding the paired spatial state via the new defaulted
+///   `ScheduledApplyHook::on_segment_added`. No save-state or spatial payload:
+///   the two touched resync seams (`apply_universe_context` becomes
+///   world-set-authoritative; the `ResyncComplete { Full }` retained-universe
+///   queue clears) change existing-field *behavior* only, so
+///   `factory_core::world::SAVE_VERSION` (41) and
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged.
+pub const PROTOCOL_VERSION: u32 = 52;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

@@ -370,13 +370,16 @@ impl ConcurrentNetworkedClient {
                 // pre-apply universe.
                 let mut sim = self.sim.lock();
                 let SimSlot {
-                    host, sim_state, ..
+                    host,
+                    sim_state,
+                    spatial,
                 } = &mut *sim;
                 let mut services = self.services.write();
                 handle_universe_context_inner(
                     host.universe_mut(),
                     sim_state,
                     &mut services,
+                    spatial,
                     *context,
                 )
             }

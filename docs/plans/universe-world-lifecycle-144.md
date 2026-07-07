@@ -1,7 +1,14 @@
 # Universe world-lifecycle wire ops (#144) — implementation plan
 
-**Status: GO (2026-07-07), Wave 2 — design-reviewed (5 rounds, converged,
-no open findings), user implementation GO given 2026-07-07.** Unlike #143
+**Status: P1 LANDED (2026-07-07) — mechanism + unit tests, full gate green,
+`PROTOCOL` 51→52. P2 (integration + docs) PENDING.** See the **P1 as-built
+notes** at the end of §5 for decisions + the one divergence raised for
+review (`add_world` kept infallible; a `add_world_checked` sibling carries
+the guard).
+
+**Design status: GO (2026-07-07), Wave 2 — design-reviewed (5 rounds,
+converged, no open findings), user implementation GO given 2026-07-07.**
+Unlike #143
 (pattern-following; decisions challenged at landing review), this wave
 warrants the constrained **design-review round**
 ([`design-review.md`](../claude/design-review.md)): it decides mid-session
@@ -616,6 +623,68 @@ hash-covered contract — their pre-existing value-op refire wart is
   facade layer); listen-mode smoke: op through the forwarder → applied in
   shared memory → id readable; local client subscribes → mutations against
   the new segment pass ownership.
+
+#### P1 as-built notes (landed 2026-07-07 — decisions + one divergence)
+
+Full gate green: fmt, clippy (all-features + no-default-features), doc
+(intra-doc links), nextest sanity-check (2814) + `--all-features` (2843,
+wake-trace parity oracle — goldens byte-identical), doctests, core
+`--no-default-features` (1510). `PROTOCOL_VERSION` 51→52; SAVE 41 / SPATIAL
+40 untouched.
+
+- **DIVERGENCE (raise for review) — `add_world` kept infallible.** D3
+  delegated "typed error or Option — executor grounds the minimal shape."
+  `add_world` has **617 call sites**, all boot fixtures using it infallibly;
+  making it `Result` would mean 617 `.unwrap()`s for a defensive-only guard
+  (65 535 live worlds is unreachable — worlds are planets/dimensions). As
+  built: `add_world(coords) -> WorldId` stays a thin wrapper that `.expect()`s
+  on the (unreachable) exhaustion, delegating to a **new**
+  `add_world_checked(coords) -> Result<WorldId, AddWorldError>` (the guarded
+  primitive the wire apply arm calls) + `can_add_world() -> bool` (the
+  non-mutating predicate the server's schedule-time validator reads). The
+  invariant "no ingress silently mints the sentinel" holds — the direct path
+  panics loudly rather than corrupting; the wire path returns the typed error
+  → no-op-warn. New `AddWorldError` enum (single `IdSpaceExhausted` variant,
+  mirrors `AddSegmentError`); new `DenseMap::peek_next_index()` implements the
+  guard without mutating.
+- **D9 return-type change is non-breaking at call sites.**
+  `apply_universe_context` now returns `Vec<RemovedWorldCache>` (was `()`).
+  `Vec` isn't `#[must_use]`, so the 10 existing callers that use it as a
+  statement compile unchanged; only the client's `handle_universe_context_inner`
+  consumes the return. Behavioral break (absent worlds now removed) hit **zero**
+  existing tests — the drone `universe_context` suite feeds full-or-additive
+  contexts. The stale "worlds absent are NOT removed" doc paragraph above the
+  method was rewritten (it contradicted D9).
+- **D9 client pairing.** Threaded `spatial: &mut SpatialSim` into
+  `handle_universe_context_inner` (2 call sites: the bare method + the
+  concurrent wrapper's `SimSlot` destructure). Extracted
+  `SpatialSim::scrub_removed_world_addon_state(world_id, &cache)` — the
+  addon-half of `remove_world_cache` **without** the `core.remove_world_cache`
+  call — so the D9 flow (core already dropped the world) doesn't re-drop-and-
+  early-`None` (the §7 pitfall). `remove_world_cache` now delegates to it.
+- **Apply-arm building blocks.** `Segment::empty()` (the payload-free shell)
+  + `Universe::world_exists()` (the mandatory pre-`add_segment` existence
+  re-check — `add_segment` *panics* on a missing world, so this is a
+  correctness gate, not just UX).
+- **`add_segment` id-space gate already test-backed** (orchestrator
+  `add_segment_rejects_at_id_space_cap`, verified) — no new test added there,
+  per the plan's "extend if not pinned." The `AddWorld` 65 535-world
+  schedule-reject is impractical to drive at the server level; covered by the
+  `DenseMap::peek_next_index` full-fill unit test (`()` values, cheap) +
+  `can_add_world` + `add_world_checked` core tests.
+- **Server schedule-validation shape.** `AddWorldSegment` reuses the existing
+  `ScheduleError::WorldNotFound`; `AddWorld` adds `WorldIdSpaceExhausted`
+  (payload-free). Written as two `if`/`if let`-chain guards (not a `match`) to
+  satisfy `clippy::collapsible_match`.
+- Tests added: core `world_lifecycle_144_tests` (5) + `DenseMap` peek (2);
+  protocol roundtrips (2); client `world_lifecycle_144_tests` (6: D10 clear /
+  Full-only / rebuild / cancel-leak / kept-cancel-survives / D9 drop-omitted);
+  server (4: AddWorld+AddWorldSegment full-cycle+lockstep, schedule-reject,
+  apply-noop-when-removed); host listen-mode smoke (1). The client "kept cancel
+  survives the clear" case is realized as: the buffered `Cancelled` defers to
+  `pending_cancellations` (NOT the scheduled queue the clear touches), and a
+  direct `drain_pending_cancellations_sim_inner` at its tick removes the
+  rebuilt entry — pinning that the clear is scheduled-queue-only.
 
 ### P2 — integration + docs
 

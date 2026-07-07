@@ -116,6 +116,26 @@ impl<K: DenseId, V> DenseMap<K, V> {
         self.allocate_with(|_| value)
     }
 
+    /// Returns the index that the next [`allocate`](Self::allocate) /
+    /// [`allocate_with`](Self::allocate_with) would assign, **without
+    /// mutating**: the lowest freed index if the free list is non-empty,
+    /// else the current `entries` length (the growth slot).
+    ///
+    /// Callers that must gate against the `K::NONE` sentinel (`inner::MAX`)
+    /// before minting a fresh key use this to reject an allocation that
+    /// would name the sentinel — the `DenseMap` cannot store `K::NONE`
+    /// (it would demand a `usize::MAX`-length Vec). A reused free-list slot
+    /// is always `< entries.len()`, so exhaustion can only arrive via the
+    /// growth path once `entries.len()` reaches the sentinel index.
+    #[inline]
+    pub fn peek_next_index(&self) -> usize {
+        self.free_list
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or(self.entries.len())
+    }
+
     /// Like [`allocate`](Self::allocate), but builds the value from the key it
     /// will be stored under. Use when the stored type needs to know its own
     /// key at construction time (e.g. `World::new(id)`).
@@ -532,6 +552,38 @@ mod tests {
         assert_eq!(map.remove(c), Some(102));
         assert_eq!(map.allocate(300), PowerNetworkId(0));
         assert_eq!(map.allocate(301), PowerNetworkId(2));
+    }
+
+    #[test]
+    fn peek_next_index_tracks_growth_and_reuse() {
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        // Empty: the next mint grows into slot 0.
+        assert_eq!(map.peek_next_index(), 0);
+        let a = map.allocate(10);
+        let b = map.allocate(11);
+        // Both slots occupied, free list empty → next mint is the growth slot.
+        assert_eq!(map.peek_next_index(), 2);
+        // Free the lower slot → next mint reuses it (lowest-free first).
+        map.remove(a);
+        assert_eq!(map.peek_next_index(), a.to_index());
+        // Reallocating consumes the freed slot; peek returns the growth slot.
+        assert_eq!(map.allocate(12), a);
+        assert_eq!(map.peek_next_index(), 2);
+        let _ = b;
+    }
+
+    #[test]
+    fn peek_next_index_reports_the_none_sentinel_when_full() {
+        // WorldId is `u16`; `WorldId::NONE == u16::MAX`. Fill every usable
+        // slot (indices 0..u16::MAX-1) and confirm `peek_next_index` reports
+        // the sentinel index — exactly the boundary `Universe::can_add_world`
+        // rejects (#144). Zero-size values keep this cheap.
+        let mut map: DenseMap<factory_types::WorldId, ()> = DenseMap::new();
+        for _ in 0..(u16::MAX as usize) {
+            map.allocate(());
+        }
+        assert_eq!(map.len(), u16::MAX as usize);
+        assert_eq!(map.peek_next_index(), u16::MAX as usize);
     }
 
     #[test]

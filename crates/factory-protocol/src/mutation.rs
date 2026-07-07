@@ -800,6 +800,75 @@ pub enum UniverseOp {
     SetStackSizeConfig {
         config: factory_core::logistics::StackSizeConfig,
     },
+    /// Add a new **empty** world to the universe, minting a fresh
+    /// [`factory_types::WorldId`] (GH #144). Makes the op stream the
+    /// steady-state topology channel: welcome-time `UniverseContext` is the
+    /// boot snapshot; ops announce everything after — so a mid-session new
+    /// world (a planet/dimension unlock, procedural expansion) reaches
+    /// connected clients instead of being reachable only via reconnect.
+    ///
+    /// **Deterministic mint, read-after-apply** (#143 D4 contract): the id
+    /// is [`factory_core::world::Universe::add_world_checked`]'s allocation —
+    /// `DenseMap`'s lowest-free index, else `worlds.len()` — identical on
+    /// every peer because each applies the same ordered op stream against a
+    /// world set seeded in lockstep from `UniverseContext` (and reconciled
+    /// at full resync, D9). The minted id is **readable after
+    /// `apply_at_tick`** (query the universe), *not* at schedule time:
+    /// [`AppliedUniverseMutation`] stays payload-free. A caller needing the
+    /// id to schedule follow-on ops (an `AddWorldSegment` into the new
+    /// world) submits **after** this add applies.
+    ///
+    /// **No auto-subscription**: clients drive subscription via the existing
+    /// `SubscribeWorld` flow (`WorldNotFound` before apply, success after);
+    /// no welcome-shape or `UniverseContext` re-ship changes.
+    ///
+    /// **Failure**: world-id-space exhaustion (65 535 live worlds — the next
+    /// mint would collide with `WorldId::NONE`) no-ops with a `tracing::warn!`
+    /// identically on both peers (the universe-tier taxonomy has no
+    /// `Cancelled` escalation). A buggy caller gets the loud typed
+    /// `ScheduleError` at schedule time.
+    AddWorld {
+        coords: factory_spatial::WorldCoords,
+    },
+    /// Add a new **empty** segment (topology shell) to `world_id`, minting a
+    /// fresh [`factory_types::SegmentId`] (GH #144).
+    ///
+    /// **Payload-free by design (round-1 review revision)**: the op creates
+    /// only *topology* — the apply arm constructs the empty
+    /// [`factory_core::world::Segment`] itself
+    /// ([`factory_core::world::Segment::empty`]). *Content* rides the
+    /// existing subscription-filtered, projected-state-validated segment-tier
+    /// channel (`SegmentOp::Add*` batches), as mid-session entity creation
+    /// always has. A populated payload citing power nodes would be validated
+    /// against the target world's `power_node_graph` — which is skeletal
+    /// (empty) on mirrors not subscribed to that world — so the same op would
+    /// succeed on the server + subscribed clients and no-op on unsubscribed
+    /// ones: non-uniform verdicts in a shared lockstep body. The empty shell
+    /// reads only **universe-universal** state (worlds-map membership + the
+    /// `next_segment` cursor, both context-shipped unfiltered), so verdicts
+    /// are uniform by construction. Populated payloads are forward work.
+    ///
+    /// **Deterministic mint, read-after-apply**: the id is
+    /// `SegmentId::new(next_segment, 0)` — the monotonic universe-wide cursor,
+    /// never reused. Read it back after `apply_at_tick`; a segment op citing
+    /// the new segment must be submitted **after** this applies (a same-tick
+    /// citation is not a supported contract).
+    ///
+    /// **Uniform apply under partial subscription** (D4): every peer applies
+    /// this unconditionally (universe ops are unfiltered by subscription).
+    /// A subscriber folds the identical empty segment into `World::state_hash`
+    /// → hash lockstep holds. An **unsubscribed** client materializes the
+    /// new segment then goes stale (segment-tier traffic is filtered) — the
+    /// established `RemoveWorld`-class harmless staleness; a later subscribe
+    /// wholesale REPLACE-installs the world bundle, dropping accumulated stale
+    /// segments.
+    ///
+    /// **Failure** (no-op-warn identically on both peers): the world was
+    /// removed in the schedule→apply window (existence re-checked before
+    /// `add_segment`), or segment-id-space exhaustion. Nothing else can fail
+    /// — the empty shell makes the entity-cap, bank, and power-node gates
+    /// vacuous.
+    AddWorldSegment { world_id: factory_types::WorldId },
 }
 
 /// A universe-mutation scheduled for future application. Universally
@@ -1041,6 +1110,58 @@ pub fn apply_universe_op(
                 );
             } else {
                 universe.set_stack_size_config(config);
+            }
+            UniverseOpOutcome::default()
+        }
+        // Add an empty world (#144 D1/D2). Deterministic read-after-apply
+        // mint via `add_world_checked` (the id-space-guarded primitive). The
+        // apply reads only universe-universal state (the worlds map), so the
+        // verdict is uniform on every peer (the D3 uniformity rule). The only
+        // failure is world-id-space exhaustion → no-op-warn identically on
+        // both peers (#143 D5; no `Cancelled` escalation). No spatial hook:
+        // the world-position datum lives in core `World.geometry`, installed
+        // by `add_world_checked` on every peer (D7).
+        UniverseOp::AddWorld { coords } => {
+            match universe.add_world_checked(coords) {
+                Ok(_id) => {
+                    // Minted; the id is read back from the universe after
+                    // `apply_at_tick` (never echoed on the wire).
+                }
+                Err(e) => {
+                    tracing::warn!(reason = %e, "AddWorld rejected at apply; no-op");
+                }
+            }
+            UniverseOpOutcome::default()
+        }
+        // Add an empty segment shell to `world_id` (#144 D1/D3/D7). Step
+        // order is load-bearing (see the §7 executor pitfall): (1) re-check
+        // world existence — the world may have been removed in the
+        // schedule→apply window, and `add_segment` panics on a missing world;
+        // (2) construct the empty shell; (3) `add_segment` (its monotonic
+        // cursor mints the id and its id-space gate is the only other failure
+        // — vacuous entity-cap/bank/power gates on an empty segment);
+        // (4) `on_segment_added(id)` so the paired addon seeds the
+        // post-registration id. Every read is universe-universal (worlds-map
+        // membership + the `next_segment` cursor), so the verdict + mint are
+        // uniform on every peer (D3/D4).
+        UniverseOp::AddWorldSegment { world_id } => {
+            if !universe.world_exists(world_id) {
+                tracing::warn!(
+                    world_id = ?world_id,
+                    "AddWorldSegment rejected at apply: world absent (removed in the \
+                     schedule→apply window); no-op"
+                );
+                return UniverseOpOutcome::default();
+            }
+            match universe.add_segment(world_id, factory_core::world::Segment::empty()) {
+                Ok(id) => hook.on_segment_added(universe, id),
+                Err(e) => {
+                    tracing::warn!(
+                        world_id = ?world_id,
+                        reason = ?e,
+                        "AddWorldSegment rejected at apply; no-op"
+                    );
+                }
             }
             UniverseOpOutcome::default()
         }
@@ -1630,6 +1751,36 @@ mod tests {
             UniverseOp::SetStackSizeConfig { config } => {
                 assert_eq!(config.get(7), 16);
                 assert_eq!(config.get(1), 4);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn universe_op_add_world_roundtrip() {
+        let op = UniverseOp::AddWorld {
+            coords: factory_spatial::WorldCoords::new(11, 22, 33),
+        };
+        let rt = roundtrip!(op, UniverseOp);
+        assert_eq!(rt, op);
+        match rt {
+            UniverseOp::AddWorld { coords } => {
+                assert_eq!(coords, factory_spatial::WorldCoords::new(11, 22, 33));
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn universe_op_add_world_segment_roundtrip() {
+        let op = UniverseOp::AddWorldSegment {
+            world_id: factory_types::WorldId(7),
+        };
+        let rt = roundtrip!(op, UniverseOp);
+        assert_eq!(rt, op);
+        match rt {
+            UniverseOp::AddWorldSegment { world_id } => {
+                assert_eq!(world_id, factory_types::WorldId(7));
             }
             _ => panic!("wrong variant"),
         }

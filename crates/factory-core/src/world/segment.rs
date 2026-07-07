@@ -1007,6 +1007,28 @@ impl Segment {
         )
     }
 
+    /// Creates an empty, entity-free segment (default ID of 0).
+    ///
+    /// The topology shell the `AddWorldSegment` apply arm inserts (#144, the
+    /// payload-free topology op in `factory-protocol`): no belts / factories /
+    /// routers / storages / connection buffers / graph edges — and,
+    /// critically, no slot banks (banks carry spatial-owned state only the
+    /// paired spatial commit can seed, so the empty shell keeps the
+    /// `insert_segment_internal` bank-empty precondition + power-node gate
+    /// vacuous, which is why the wire op is payload-free and applies uniformly
+    /// on skeletal mirrors). Content arrives afterwards via the segment-tier
+    /// op channel.
+    pub fn empty() -> Self {
+        Self::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            ConnectionBufferArrays::new(),
+            vec![],
+        )
+    }
+
     /// Rebuilds all derived/cached state after deserialization.
     ///
     /// Skipped fields (execution order, batch schedule, topology caches, sync bitmaps,

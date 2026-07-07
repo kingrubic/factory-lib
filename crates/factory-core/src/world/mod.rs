@@ -44,7 +44,8 @@ pub use mutation::{
 // `factory_drone::{ActiveFlight, FlightStatus}` with the `SpatialSim`
 // driver.
 pub use orchestrator::{
-    AddSegmentError, InsertError, RemovedWorldCache, SegmentEntityError, Universe, World,
+    AddSegmentError, AddWorldError, InsertError, RemovedWorldCache, SegmentEntityError, Universe,
+    World,
 };
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{

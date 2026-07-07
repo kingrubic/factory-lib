@@ -7776,6 +7776,18 @@ impl crate::composition::ScheduledApplyHook for SpatialSim {
         }
         self.remove_world_cache(core, world)
     }
+
+    fn on_segment_added(&mut self, _core: &Universe, segment_id: SegmentId) {
+        // #144: the `AddWorldSegment` apply arm inserted an empty core
+        // segment; seed the paired per-segment `SegmentSpatialState` with
+        // the registered id — the same owner-boundary seed every other
+        // creation path uses (`add_segment` / `ListenHost::add_segment` /
+        // resync install). Runs on both peers via the shared apply body, so
+        // the mirror's `segment_spatial` stays in lockstep with the
+        // server's; the reconcile net stays defense-in-depth for bare
+        // paths.
+        self.seed_segment_spatial(segment_id);
+    }
 }
 
 // =============================================================================
@@ -8619,21 +8631,51 @@ impl SpatialSim {
         core: &mut Universe,
         world_id: WorldId,
     ) -> Option<factory_core::world::RemovedWorldCache> {
-        // Between-tick ingress: the scrub below locks DroneNetwork
-        // state the scheduler worker owns while a job is in flight
-        // (see the panic-poisoning contract on [`Self::tick`]).
-        assert!(
-            !self.scheduler_job_in_flight,
-            "remove_world_cache with a scheduler job in flight — a panic escaped tick() and \
-             the pipeline is poisoned; drop the SpatialSim instead of continuing (see \
-             SpatialSim::tick's panic contract)"
-        );
         // Get the world's segment list from `core` BEFORE delegating
         // (post-remove the world is gone). `remove_world_cache`
         // returns exactly this segment set in `BTreeSet`-sorted
         // order, so dropping `segment_spatial` for those ids covers
         // exactly the removed world's segments.
         let removed = core.remove_world_cache(world_id)?;
+        // Addon-side scrub over the returned segment set (the between-tick
+        // scheduler-in-flight assert + the network/cache scrubs live in the
+        // shared helper).
+        self.scrub_removed_world_addon_state(world_id, &removed);
+        Some(removed)
+    }
+
+    /// Addon-side scrub for a world whose **core** cache has ALREADY been
+    /// dropped (the caller holds the returned [`RemovedWorldCache`]). Does
+    /// everything [`Self::remove_world_cache`] does *except* the
+    /// `core.remove_world_cache` call itself: drops the world's construction
+    /// buckets + flight-render entries, the removed segments'
+    /// `SegmentSpatialState` + ghost render cursors, and scrubs the
+    /// drone-network + surviving-segment demand-gen caches for the removed
+    /// segments.
+    ///
+    /// The #144 D9 full-resync world-set reconcile uses this: core's
+    /// `apply_universe_context` is authoritative for the world set and
+    /// already removed the absent worlds (returning their caches), so
+    /// re-calling `core.remove_world_cache` would return `None` and skip the
+    /// entire addon scrub — the "must not re-drop core" pitfall. This is the
+    /// mirror-side scrub only; server callers reach the same code through
+    /// [`Self::remove_world_cache`] after the station cascade.
+    ///
+    /// [`RemovedWorldCache`]: factory_core::world::RemovedWorldCache
+    pub fn scrub_removed_world_addon_state(
+        &mut self,
+        world_id: WorldId,
+        removed: &factory_core::world::RemovedWorldCache,
+    ) {
+        // Between-tick ingress: the scrub below locks DroneNetwork
+        // state the scheduler worker owns while a job is in flight
+        // (see the panic-poisoning contract on [`Self::tick`]).
+        assert!(
+            !self.scheduler_job_in_flight,
+            "scrub_removed_world_addon_state with a scheduler job in flight — a panic escaped \
+             tick() and the pipeline is poisoned; drop the SpatialSim instead of continuing (see \
+             SpatialSim::tick's panic contract)"
+        );
         // Drop this world's construction buckets (build queue / drone pool /
         // in-flight flights / build time). Lives here — the shared mirror
         // bookkeeping scrub — so BOTH the world-removal path
@@ -8667,7 +8709,6 @@ impl SpatialSim {
         // need this — the cascade / network scrub above only touch the
         // network caches.
         self.scrub_segment_caches_for_removed_segments(&removed_set);
-        Some(removed)
     }
 }
 

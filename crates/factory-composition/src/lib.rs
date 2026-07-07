@@ -334,6 +334,24 @@ pub trait ScheduledApplyHook {
         core: &mut Universe,
         world: factory_core::factory_types::WorldId,
     ) -> Option<factory_core::world::RemovedWorldCache>;
+
+    /// A segment was just added to `core` by the `AddWorldSegment` apply
+    /// arm (#144, the payload-free topology op in `factory-protocol`), with
+    /// its post-registration `SegmentId`. The addon seeds its paired
+    /// per-segment state here — the owner-boundary seed every other
+    /// segment-creation path already performs (the `on_world_removed`
+    /// precedent, same trait, same apply-time seam).
+    ///
+    /// Default no-op: an addon with no per-segment state need not
+    /// implement it. Called **after** the core insert succeeds, so
+    /// `core` reflects the new segment and the id is final (the
+    /// placeholder-id collision hazard the eager-seed convention avoids).
+    fn on_segment_added(
+        &mut self,
+        _core: &Universe,
+        _segment_id: factory_core::factory_types::SegmentId,
+    ) {
+    }
 }
 
 /// The generic, addon-agnostic composition orchestrator. Stateless —

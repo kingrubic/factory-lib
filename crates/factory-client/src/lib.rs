@@ -1629,6 +1629,39 @@ impl NetworkedClient {
                 self.sim_state.pending_cargo_dropped = None;
                 self.sim_state.ghost_add_handles.clear();
                 self.sim_state.pending_ghost_mapping_crosscheck.clear();
+                // #144 D10: clear the retained universe-mutation queue, then
+                // let the buffered-input drain below rebuild it from the
+                // server's 2N pending replay (REPLACE posture — like every
+                // other slice at this seam). A universe op ingested BEFORE
+                // AwaitingResync sits in `scheduled_universe_mutations` and
+                // nothing else clears it (the world-bundle scrub leaves it
+                // alone; `drain_due_scheduled` is range-based); post-resync it
+                // would refire against post-snapshot state — an `AddWorld`
+                // refire mints a phantom `WorldId` (the context already
+                // reflects the server's mint), a cancelled-in-window op fires
+                // one the server never applies. Coverage, case by case: ops
+                // applied/cancelled ≤ `at_tick` are not replayed and die with
+                // the clear; ops pending at `at_tick` are replayed, buffered
+                // (kept by `is_stale_buffered_input`, since the server
+                // exact-drains every bucket ≤ current before snapshotting so
+                // `apply_at_tick > at_tick` holds), and re-ingested into the
+                // now-empty queue (handle-dedupe vacuous). Ordering is
+                // structural: this Full branch runs BEFORE the buffered
+                // take/drain (the `std::mem::take` below), so
+                // clear-before-rebuild holds by construction. **Only the
+                // scheduled queue is cleared** — the pending-cancel bookkeeping
+                // is deliberately kept, because a `cancel_at_tick > at_tick`
+                // cancel (buffered or pre-ingested) is load-bearing for killing
+                // a replayed (rebuilt) entry at the same tick the server drops
+                // its own. Full-only (required, not chosen): a subscribe-driven
+                // resync leaves the cursor behind `at_tick`, so retained
+                // universe entries are *future* ops both peers still apply —
+                // clearing them would itself desync (mirrors
+                // `is_stale_buffered_input`'s `SubscribeDriven => false` arm).
+                // Other scheduled tiers keep today's warn-documented,
+                // hash-covered contract (their value-op refire wart is filed
+                // forward, #144 §9).
+                self.sim_state.requests.scheduled_universe_mutations.clear();
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -1983,6 +2016,7 @@ impl NetworkedClient {
             self.host.universe_mut(),
             &mut self.sim_state,
             &mut self.services,
+            &mut self.spatial,
             context,
         )
     }
@@ -4074,6 +4108,7 @@ pub fn handle_universe_context_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    spatial: &mut SpatialSim,
     context: UniverseContext,
 ) -> Vec<ClientOutput> {
     // `assigned_worlds` /
@@ -4084,7 +4119,16 @@ pub fn handle_universe_context_inner(
     // `SendUniverseContext`, so it ran first) already stamped
     // `sim_state.assigned_worlds` / `last_drone_apply_tick`. This
     // applier just consumes the core context.
-    universe.apply_universe_context(context);
+    //
+    // #144 D9: `apply_universe_context` is now authoritative for the world
+    // set — it drops every locally-present world the context omits and
+    // returns their `RemovedWorldCache`s. A full resync that straddles a
+    // `RemoveWorld` apply would otherwise keep a ghost world (the context
+    // never used to remove worlds), which — once `AddWorld` lands — silently
+    // diverges the deterministic mint from the server. The removed caches
+    // are paired below with the addon-side spatial scrub + per-world
+    // bookkeeping cleanup.
+    let removed_worlds = universe.apply_universe_context(context);
     // Drop any stashed drone bundle — the context apply
     // rebuilt the universe from scratch, so a pre-resync bundle must not
     // ingest into it (same rationale as the overlay/pending clear below
@@ -4120,12 +4164,29 @@ pub fn handle_universe_context_inner(
     pending_removals.clear();
     // Wholesale-clear ghost-placement placeholders too.
     pending_ghost_constructions.clear();
+
+    // #144 D9 pairing: per world dropped by the world-set reconcile above,
+    // scrub the addon-side spatial state + the per-world client bookkeeping.
+    // Core already dropped each world's half in `apply_universe_context`, so
+    // call the addon-side-only scrub — NOT `spatial.remove_world_cache`,
+    // which would re-call `core.remove_world_cache`, get `None`, and skip the
+    // entire scrub (the "must not re-drop core" pitfall). `on_world_removed_inner`
+    // then scrubs the scheduled queues / handle mappings / per-segment caches
+    // the wholesale overlay/pending clear above doesn't reach (those are
+    // segment-keyed, not covered by the blanket clears). Idempotent w.r.t. the
+    // overlay/pending it re-touches.
+    let mut outputs: Vec<ClientOutput> = Vec::new();
+    for removed in removed_worlds {
+        spatial.scrub_removed_world_addon_state(removed.world_id, &removed);
+        outputs.extend(on_world_removed_inner(sim_state, services, removed));
+    }
+
     info!(
         "Applied UniverseContext (tick={}, assigned_worlds={})",
         universe.current_tick(),
         sim_state.assigned_worlds.len()
     );
-    vec![]
+    outputs
 }
 
 /// Free-fn body for
@@ -5347,5 +5408,259 @@ mod world_removal_tests {
         );
         assert!(at.contains_key(&other_world_handle));
         assert!(at.contains_key(&segment_handle));
+    }
+}
+
+#[cfg(test)]
+mod world_lifecycle_144_tests {
+    //! #144 client mechanism: the D9 world-set reconcile pairing at the
+    //! full-resync context-apply seam + the D10 retained-universe-queue
+    //! clear-and-rebuild at `ResyncComplete { Full }`.
+    use super::*;
+    use factory_core::world::Universe;
+    use factory_protocol::mutation::{UniverseMutationScheduled, UniverseOp};
+    use factory_protocol::{CancellationReason, Cancelled, ResyncKind, ScheduledMutationHandle};
+    use factory_spatial::WorldCoords;
+
+    fn h(seq: u32) -> ScheduledMutationHandle {
+        ScheduledMutationHandle::new(1, seq)
+    }
+
+    fn add_world_op() -> UniverseOp {
+        UniverseOp::AddWorld {
+            coords: WorldCoords::default(),
+        }
+    }
+
+    /// The handles currently sitting in the retained universe-mutation queue,
+    /// flattened in (tick, insertion) order.
+    fn universe_queue_handles(client: &NetworkedClient) -> Vec<ScheduledMutationHandle> {
+        client
+            .sim_state
+            .requests
+            .scheduled_universe_mutations
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.handle))
+            .collect()
+    }
+
+    fn push_retained(
+        client: &mut NetworkedClient,
+        handle: ScheduledMutationHandle,
+        apply_at_tick: Ticks,
+    ) {
+        client
+            .sim_state
+            .requests
+            .scheduled_universe_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(UniverseMutationScheduled {
+                handle,
+                apply_at_tick,
+                op: add_world_op(),
+            });
+    }
+
+    fn resync_complete_full(at_tick: Ticks) -> ClientInput {
+        ClientInput::ReceiveResyncComplete {
+            at_tick,
+            worlds: vec![],
+            assigned_worlds: vec![],
+            kind: ResyncKind::Full,
+        }
+    }
+
+    // ---- D10 ----------------------------------------------------------------
+
+    #[test]
+    fn full_resync_clears_retained_universe_queue() {
+        // A universe op ingested before AwaitingResync sits in the retained
+        // queue; a full resync clears it (D10). Non-vacuous: without the clear
+        // it would refire post-install and mint a phantom world.
+        let mut client = NetworkedClient::new();
+        push_retained(&mut client, h(200), 5);
+        assert_eq!(universe_queue_handles(&client), vec![h(200)]);
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            universe_queue_handles(&client).is_empty(),
+            "D10: the retained universe queue is cleared at full resync"
+        );
+    }
+
+    #[test]
+    fn subscribe_driven_resync_keeps_retained_universe_queue() {
+        // D10 is Full-only (required, not chosen): under a subscribe-driven
+        // resync the cursor stays behind `at_tick`, so retained universe
+        // entries are FUTURE ops both peers still apply — clearing would
+        // itself desync.
+        let mut client = NetworkedClient::new();
+        push_retained(&mut client, h(200), 5);
+
+        let _ = client.process(ClientInput::ReceiveResyncComplete {
+            at_tick: 10,
+            worlds: vec![],
+            assigned_worlds: vec![],
+            kind: ResyncKind::SubscribeDriven,
+        });
+
+        assert_eq!(
+            universe_queue_handles(&client),
+            vec![h(200)],
+            "subscribe-driven keeps the retained queue (Full-only clear)"
+        );
+    }
+
+    #[test]
+    fn full_resync_rebuilds_universe_queue_from_replay() {
+        // Clear-then-rebuild: a stale retained entry (apply ≤ at_tick) dies
+        // with the clear; a server-replayed still-pending entry (apply >
+        // at_tick), buffered during AwaitingResync, re-ingests into the empty
+        // queue. Non-vacuous: without the clear the queue would hold BOTH.
+        let mut client = NetworkedClient::new();
+        push_retained(&mut client, h(200), 5); // stale retained
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveUniverseMutationScheduled(
+                UniverseMutationScheduled {
+                    handle: h(201),
+                    apply_at_tick: 15, // > at_tick → kept by is_stale_buffered_input
+                    op: add_world_op(),
+                },
+            ));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert_eq!(
+            universe_queue_handles(&client),
+            vec![h(201)],
+            "cleared then rebuilt from the replay only"
+        );
+    }
+
+    #[test]
+    fn full_resync_cancel_leak_entry_dies_with_clear() {
+        // The round-4b cancel-leak: an op ingested pre-resync (apply >
+        // at_tick) cancelled in the `cancel_at_tick <= T_snap < apply` window.
+        // The client's buffered `Cancelled` is stale-discarded and the op is
+        // absent from the replay (server dropped it) — nothing rebuilds it, so
+        // the clear must be what kills it. Non-vacuous: without the clear the
+        // retained entry survives (the stale cancel is discarded before it can
+        // remove it) and refires.
+        let mut client = NetworkedClient::new();
+        push_retained(&mut client, h(200), 15); // pre-ingested, apply > at_tick
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveCancelled(Cancelled {
+                handle: h(200),
+                reason: CancellationReason::ServerRequested,
+                cancel_at_tick: 8, // <= at_tick → stale-discarded
+            }));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            universe_queue_handles(&client).is_empty(),
+            "D10: the cancel-leak entry dies with the clear and is not rebuilt"
+        );
+    }
+
+    #[test]
+    fn full_resync_kept_cancel_survives_clear_and_kills_rebuilt_entry() {
+        // The round-5 pin: the clear is the SCHEDULED queue only — the
+        // pending-cancel bookkeeping (`pending_cancellations`) is deliberately
+        // kept. A kept (`cancel_at_tick > at_tick`) cancel therefore survives
+        // the clear and, once the rebuilt (replayed) entry re-ingests, kills it
+        // at its apply tick. (Client cancels are deferred to
+        // `pending_cancellations` and applied by the sim-phase drain, not
+        // immediately.)
+        let mut client = NetworkedClient::new();
+        push_retained(&mut client, h(200), 15); // cleared by D10
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveUniverseMutationScheduled(
+                UniverseMutationScheduled {
+                    handle: h(200),
+                    apply_at_tick: 15,
+                    op: add_world_op(),
+                },
+            ));
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveCancelled(Cancelled {
+                handle: h(200),
+                reason: CancellationReason::ServerRequested,
+                cancel_at_tick: 12, // > at_tick → kept, deferred to pending_cancellations
+            }));
+
+        let _ = client.process(resync_complete_full(10));
+
+        // The replay rebuilt the entry; the kept cancel survived the
+        // scheduled-only clear (it lives in `pending_cancellations`).
+        assert_eq!(
+            universe_queue_handles(&client),
+            vec![h(200)],
+            "replay rebuilt the entry into the cleared queue"
+        );
+        let kept = client
+            .sim_state
+            .pending_cancellations
+            .get(&12)
+            .map(|v| v.iter().any(|(hd, _)| *hd == h(200)))
+            .unwrap_or(false);
+        assert!(
+            kept,
+            "the kept cancel survived the scheduled-only clear (pending_cancellations intact)"
+        );
+
+        // Draining the cancel at its tick kills the rebuilt entry.
+        let _ = drain_pending_cancellations_sim_inner(&mut client.sim_state, 12);
+        assert!(
+            universe_queue_handles(&client).is_empty(),
+            "the kept cancel killed the rebuilt entry at its apply tick"
+        );
+    }
+
+    // ---- D9 -----------------------------------------------------------------
+
+    #[test]
+    fn full_resync_context_apply_drops_omitted_world() {
+        // The D9 client pairing: a full-resync context that omits a
+        // locally-held world drops it from the mirror (the straddle-ghost
+        // fix). Empty worlds exercise the reconcile + the addon-side scrub
+        // (segment list empty → a clean no-op) without segment fixtures.
+        let mut client = NetworkedClient::new();
+
+        // Install a 2-world universe via a context.
+        let mut src = Universe::new_sequential();
+        let wa = src.add_world(WorldCoords::default());
+        let wb = src.add_world(WorldCoords::new(1, 0, 0));
+        let _ = client.process(ClientInput::ReceiveUniverseContext {
+            context: Box::new(src.universe_context_snapshot()),
+        });
+        assert!(client.universe().world(wa).is_some());
+        assert!(client.universe().world(wb).is_some());
+
+        // A later context omits wb (as if the server removed it in-window).
+        let mut src2 = Universe::new_sequential();
+        let _wa2 = src2.add_world(WorldCoords::default()); // only wa
+        let _ = client.process(ClientInput::ReceiveUniverseContext {
+            context: Box::new(src2.universe_context_snapshot()),
+        });
+
+        assert!(client.universe().world(wa).is_some(), "wa kept");
+        assert!(
+            client.universe().world(wb).is_none(),
+            "D9: the omitted world is dropped from the client mirror (no ghost)"
+        );
     }
 }

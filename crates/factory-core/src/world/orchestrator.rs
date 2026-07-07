@@ -149,6 +149,36 @@ impl std::fmt::Display for AddSegmentError {
 
 impl std::error::Error for AddSegmentError {}
 
+/// Error returned when adding a world fails (#144).
+///
+/// The sole failure is world-id-space exhaustion — the mirror of the
+/// [`AddSegmentError::IdSpaceExhausted`] segment-mint guard (#211).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddWorldError {
+    /// The world-id space is exhausted: the next auto-minted index would
+    /// be `>= u16::MAX` (the [`WorldId::NONE`](factory_types::WorldId)
+    /// sentinel). The top `u16` slot is reserved as the `NONE` sentinel and
+    /// can never name a live world; at 65 535 live worlds the next mint is
+    /// rejected rather than corrupting the id space.
+    IdSpaceExhausted,
+}
+
+impl std::fmt::Display for AddWorldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddWorldError::IdSpaceExhausted => {
+                write!(
+                    f,
+                    "world-id space exhausted: index would collide with the \
+                     WorldId::NONE sentinel (u16::MAX)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AddWorldError {}
+
 /// Error returned when [`Universe::apply_world_snapshot`] cannot apply
 /// the bundle.
 #[derive(Debug, Clone)]
@@ -689,9 +719,44 @@ impl Universe {
 
     /// Creates a new world at the given position and returns its ID.
     /// Worlds cannot move once created.
+    ///
+    /// Infallible boot/setup convenience: **panics** on world-id-space
+    /// exhaustion (65 535 live worlds — see [`Self::add_world_checked`]),
+    /// which no realistic boot fixture reaches. Mid-session, networked-mode
+    /// topology growth must ride `UniverseOp::AddWorld` (in `factory-protocol`)
+    /// on the lockstep wire — a direct `add_world` desyncs every connected
+    /// client (no channel announces the new `WorldId`, so clients cannot
+    /// subscribe; reconnect is the only path).
     pub fn add_world(&mut self, coords: WorldCoords) -> WorldId {
-        self.worlds
-            .allocate_with(|id| World::new_with_coords(id, coords))
+        self.add_world_checked(coords)
+            .expect("world-id space exhausted (65 535 live worlds)")
+    }
+
+    /// Fallible mint (#144): the id-space-guarded primitive
+    /// [`Self::add_world`] delegates to, and the apply-time authority for
+    /// `UniverseOp::AddWorld` (in `factory-protocol`).
+    ///
+    /// Mirrors the #211 segment-mint guard ([`Self::add_segment`]'s
+    /// `IdSpaceExhausted` arm): rejects an allocation whose index would
+    /// collide with the [`WorldId::NONE`](factory_types::WorldId) sentinel
+    /// (`u16::MAX`) rather than corrupting the id space. Every mint ingress
+    /// funnels through here, so no path can silently name the sentinel.
+    pub fn add_world_checked(&mut self, coords: WorldCoords) -> Result<WorldId, AddWorldError> {
+        if !self.can_add_world() {
+            return Err(AddWorldError::IdSpaceExhausted);
+        }
+        Ok(self
+            .worlds
+            .allocate_with(|id| World::new_with_coords(id, coords)))
+    }
+
+    /// Whether a fresh [`Self::add_world`] / [`Self::add_world_checked`] can
+    /// mint without colliding with the `WorldId::NONE` sentinel (#144).
+    /// `false` at 65 535 live worlds. The server's schedule-time `AddWorld`
+    /// validation reads this for a loud early error; the apply-time
+    /// deterministic authority is [`Self::add_world_checked`].
+    pub fn can_add_world(&self) -> bool {
+        self.worlds.peek_next_index() < u16::MAX as usize
     }
 
     /// Ensures a world exists at the given `WorldId`, creating an empty
@@ -790,12 +855,30 @@ impl Universe {
         self.segment_to_world.get(&id).copied()
     }
 
+    /// Whether a world with `world_id` is present in the universe.
+    ///
+    /// The `UniverseOp::AddWorldSegment` apply arm (in `factory-protocol`)
+    /// re-checks this **before** `add_segment` (#144 D3): the target world
+    /// may have been removed in the schedule→apply window, and `add_segment`
+    /// panics on a missing world. A miss maps to a deterministic no-op-warn
+    /// on every peer.
+    pub fn world_exists(&self, world_id: WorldId) -> bool {
+        self.worlds.contains_key(world_id)
+    }
+
     /// Adds a segment to the specified world with an auto-generated ID.
     ///
     /// Pass a **bank-empty**
     /// `Segment` — slot banks carry spatial-owned state and must be added
     /// via `factory_drone::SpatialSim::commit_segment_batch_paired`
     /// after attachment.
+    ///
+    /// Boot/setup API: mid-session use in networked mode silently desyncs
+    /// clients (no channel announces the new `SegmentId`). Mid-session
+    /// segment creation rides `UniverseOp::AddWorldSegment` (in
+    /// `factory-protocol`; topology) + the segment-tier op channel (content);
+    /// the shared apply body pairs the spatial seed via
+    /// `ScheduledApplyHook::on_segment_added` (#144).
     pub fn add_segment(
         &mut self,
         world_id: WorldId,
@@ -3000,41 +3083,57 @@ impl Universe {
         }
     }
 
-    /// REPLACE-semantics apply for a [`UniverseContext`].
-    /// Overwrites every universe-tier field — including the coords
-    /// of every world named in `ctx.worlds`, which differs from
-    /// [`Self::ensure_world`] (which preserves existing coords). Worlds
-    /// present locally but absent from `ctx.worlds` are *not* removed:
-    /// world removal rides the explicit `UniverseOp::RemoveWorld` path
-    /// ([`Self::remove_world_cache`]), never this apply.
+    /// REPLACE-installs the universe-tier state (cursor, configs,
+    /// research, the world *set* + coords) from a resync/welcome context.
     ///
-    /// Re-applying the same context is idempotent: the resulting state
-    /// matches what was applied, byte-for-byte.
-    ///
-    /// `research_accumulator` is intentionally left untouched — see the
-    /// type-level rustdoc on [`UniverseContext`].
-    ///
-    /// Per-world simulation state (segments, power networks) is *not*
-    /// here; apply it via the per-world bundle path
-    /// ([`Self::apply_world_snapshot`]).
+    /// Overwrites every universe-tier field — including the coords of every
+    /// world named in `ctx.worlds`, which differs from [`Self::ensure_world`]
+    /// (which preserves existing coords). Re-applying the same context is
+    /// idempotent: the resulting state matches what was applied,
+    /// byte-for-byte. `research_accumulator` is intentionally left untouched
+    /// — see the type-level rustdoc on [`UniverseContext`]. Per-world
+    /// simulation state (segments, power networks) is *not* here; apply it
+    /// via the per-world bundle path ([`Self::apply_world_snapshot`]).
     ///
     /// The consumer/spatial half (`transport_cost_registry`, the consumer
-    /// networks, the pipeline-delay config,
-    /// `pending_demand_expired_applies`, `active_flights`) ships
-    /// alongside this context as a
-    /// `SpatialUniverseContext`
-    /// and is applied via `SpatialSim::apply_spatial_universe_context`.
-    /// The two appliers touch disjoint
-    /// state, so apply order between them is immaterial.
+    /// networks, the pipeline-delay config, `pending_demand_expired_applies`,
+    /// `active_flights`) ships alongside this context as a
+    /// `SpatialUniverseContext` and is applied via
+    /// `SpatialSim::apply_spatial_universe_context`. The two appliers touch
+    /// disjoint state, so apply order between them is immaterial.
+    ///
+    /// **#144 D9 — authoritative world set**: the context's world list is
+    /// the authoritative membership, not merely a per-world coords update.
+    /// Any locally-present world the context omits is **removed** (via the
+    /// pure [`Self::remove_world_cache`] primitive — no station cascade;
+    /// that rode the server's `UniverseOp::RemoveWorld` apply, and a client
+    /// converges flight state through the per-flight cancel wire), and the
+    /// removed caches are returned so the client caller can pair the
+    /// addon-side spatial scrub + per-world bookkeeping cleanup. This closes
+    /// the full-resync straddle race: a client whose resync spans a
+    /// `RemoveWorld` apply would otherwise keep a ghost world (the applier
+    /// never used to drop worlds), which — once `AddWorld` lands — silently
+    /// diverges the deterministic mint (`DenseMap`'s lowest-free / mex index)
+    /// from the server. Welcome-time apply returns an empty vec (the universe
+    /// is fresh — nothing local to remove).
     ///
     /// [`UniverseContext`]: super::snapshot::UniverseContext
-    pub fn apply_universe_context(&mut self, ctx: super::snapshot::UniverseContext) {
+    pub fn apply_universe_context(
+        &mut self,
+        ctx: super::snapshot::UniverseContext,
+    ) -> Vec<RemovedWorldCache> {
         self.current_tick = ctx.current_tick;
         self.stack_size_config = ctx.stack_size_config;
         self.slot_limit_registry = ctx.slot_limit_registry;
         self.research_caps = ctx.research_caps;
         self.research_blocked_bitmap = ctx.research_blocked_bitmap;
         self.next_segment = ctx.next_segment;
+
+        // Capture the authoritative world-id set before consuming
+        // `ctx.worlds`, so the removal pass below can drop every
+        // locally-present world the context omits (#144 D9).
+        let ctx_world_ids: std::collections::BTreeSet<WorldId> =
+            ctx.worlds.iter().map(|(id, _)| *id).collect();
 
         // Worlds: REPLACE coords for each world in ctx; create a new
         // World with empty per-world state if it's missing locally. The
@@ -3050,13 +3149,30 @@ impl Universe {
             }
         }
 
-        // Re-route `segment_to_world` for any segment whose owning
-        // world disappeared. With REPLACE semantics on coords (not
-        // world removal) this is currently a no-op — worlds are never
-        // dropped here — but the cleanup keeps the contract honest if
-        // context-driven world removal ever lands.
+        // #144 D9: remove every locally-present world absent from the
+        // context. `remove_world_cache` is the cache-drop primitive (no
+        // station cascade — the server already ran it; a client converges
+        // flight state through the per-flight cancel wire) and scrubs the
+        // removed world's `segment_to_world` entries. Snapshot the local
+        // ids first to avoid aliasing the `&mut self` remove call.
+        let mut removed = Vec::new();
+        let local_world_ids: Vec<WorldId> = self.worlds.iter().map(|(id, _)| id).collect();
+        for world_id in local_world_ids {
+            if !ctx_world_ids.contains(&world_id)
+                && let Some(cache) = self.remove_world_cache(world_id)
+            {
+                removed.push(cache);
+            }
+        }
+
+        // Belt-and-suspenders: `remove_world_cache` already scrubbed the
+        // removed worlds' `segment_to_world` entries, so this retain now
+        // only catches a segment whose owning world vanished by some other
+        // route. Kept for defense-in-depth.
         self.segment_to_world
             .retain(|_, world_id| self.worlds.contains_key(*world_id));
+
+        removed
     }
 
     /// Public setter for [`Self::current_tick`]. Used by the client
@@ -5516,5 +5632,120 @@ mod slot_limit_config_ops_tests {
         let mut universe = Universe::new();
         universe.set_stack_size_config(StackSizeConfig::new(8));
         assert_eq!(universe.stack_size_config().default_size(), 8);
+    }
+}
+
+#[cfg(test)]
+mod world_lifecycle_144_tests {
+    //! #144 core mechanism: the `add_world` id-space guard (D3) + the D9
+    //! world-set reconcile in `apply_universe_context`.
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use factory_spatial::WorldCoords;
+
+    #[test]
+    fn add_world_checked_mints_reuses_and_reports_capacity() {
+        let mut u = Universe::new();
+        assert!(u.can_add_world());
+        let w0 = u.add_world_checked(WorldCoords::default()).unwrap();
+        let w1 = u.add_world_checked(WorldCoords::default()).unwrap();
+        assert_ne!(w0, w1);
+        // Removing w0 frees its slot; the next mint reuses it (DenseMap
+        // lowest-free), so a RemoveWorld→AddWorld cycle re-mints the same id
+        // (D2 / D6 latest-binding).
+        u.remove_world_cache(w0);
+        let w2 = u.add_world_checked(WorldCoords::default()).unwrap();
+        assert_eq!(w2, w0, "freed slot reused lowest-first");
+        assert!(u.can_add_world());
+    }
+
+    #[test]
+    fn apply_universe_context_removes_absent_worlds_and_scrubs_segments() {
+        // A 2-world universe with a segment in each.
+        let mut u = Universe::new();
+        let wa = u.add_world(WorldCoords::default());
+        let wb = u.add_world(WorldCoords::new(1, 0, 0));
+        let sa = u
+            .add_segment(wa, SegmentBuilder::new().build_for_world(&u, wa))
+            .unwrap();
+        let sb = u
+            .add_segment(wb, SegmentBuilder::new().build_for_world(&u, wb))
+            .unwrap();
+        assert_eq!(u.world_for_segment(sa), Some(wa));
+        assert_eq!(u.world_for_segment(sb), Some(wb));
+
+        // A context that omits wb (as if the server removed it before the
+        // snapshot). D9: apply must drop wb and scrub its segment.
+        let mut ctx = u.universe_context_snapshot();
+        ctx.worlds.retain(|(id, _)| *id != wb);
+
+        let removed = u.apply_universe_context(ctx);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].world_id, wb);
+        assert!(removed[0].segments.contains(&sb));
+        assert!(!u.world_exists(wb), "absent world dropped");
+        assert!(u.world_exists(wa), "surviving world kept");
+        assert_eq!(
+            u.world_for_segment(sb),
+            None,
+            "removed world's segment scrubbed from segment_to_world"
+        );
+        assert_eq!(u.world_for_segment(sa), Some(wa), "surviving segment kept");
+    }
+
+    #[test]
+    fn apply_universe_context_reconcile_yields_server_matching_mint() {
+        // The straddle premise (D2/D9): after a RemoveWorld the server's next
+        // AddWorld re-mints the freed slot; a client that kept a ghost world
+        // would diverge. The reconcile drops the ghost so both mint alike.
+        let mut server = Universe::new();
+        let wa = server.add_world(WorldCoords::default());
+        let _wb = server.add_world(WorldCoords::new(1, 0, 0));
+        server.remove_world_cache(wa); // server drops wa
+        let ctx = server.universe_context_snapshot(); // holds only wb
+
+        // Client held BOTH worlds pre-straddle.
+        let mut client = Universe::new();
+        let cwa = client.add_world(WorldCoords::default());
+        let _cwb = client.add_world(WorldCoords::new(1, 0, 0));
+        assert_eq!(cwa, wa, "peers mint identically pre-straddle");
+
+        let removed = client.apply_universe_context(ctx);
+        assert_eq!(removed.len(), 1, "the ghost world is reconciled away");
+        assert_eq!(removed[0].world_id, wa);
+
+        // Both peers now mint: identical WorldId (the reconciled mex / freed
+        // slot). Neuter check: without the D9 removal the client would keep
+        // wa occupied and mint the next-higher index, diverging here.
+        let server_next = server.add_world(WorldCoords::default());
+        let client_next = client.add_world(WorldCoords::default());
+        assert_eq!(server_next, client_next, "mint parity after reconcile");
+        assert_eq!(server_next, wa, "freed slot reused");
+    }
+
+    #[test]
+    fn apply_universe_context_welcome_path_removes_nothing() {
+        // Welcome-time apply: a fresh universe receiving a populated context
+        // has nothing locally present to remove (D9 boundary).
+        let mut source = Universe::new();
+        let _wa = source.add_world(WorldCoords::default());
+        let _wb = source.add_world(WorldCoords::new(1, 0, 0));
+        let ctx = source.universe_context_snapshot();
+
+        let mut fresh = Universe::new();
+        let removed = fresh.apply_universe_context(ctx);
+        assert!(removed.is_empty(), "welcome apply removes nothing");
+        assert_eq!(fresh.world_count(), 2);
+    }
+
+    #[test]
+    fn add_world_segment_shell_inserts_into_valid_world() {
+        // The AddWorldSegment apply arm inserts a `Segment::empty()` shell.
+        // Pin that an empty shell attaches with no power/bank/cap failure.
+        let mut u = Universe::new();
+        let w = u.add_world(WorldCoords::default());
+        let id = u.add_segment(w, Segment::empty()).unwrap();
+        assert_eq!(u.world_for_segment(id), Some(w));
+        assert!(u.world_exists(w));
     }
 }

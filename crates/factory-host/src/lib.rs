@@ -697,6 +697,18 @@ impl ListenHost {
     /// `set_slot_limit_config` / `set_stack_size_config` setters) or the
     /// local client's registry diverges from the authoritative server.
     ///
+    /// The same applies to mid-session **topology** growth (GH #144):
+    /// `UniverseOp::{AddWorld, AddWorldSegment}` ride this forwarder rather
+    /// than the direct `Universe::add_world` / `ListenHost::add_segment`
+    /// boot APIs. Both minted ids are **read-after-apply** — query the
+    /// universe *after* `apply_at_tick` (an `AddWorld`'s `WorldId` /
+    /// `AddWorldSegment`'s `SegmentId` are never echoed on the wire). The
+    /// forwarder does **not** auto-subscribe the local client to a new
+    /// `AddWorld` world — parity with dedicated-server semantics (clients
+    /// drive subscription). A listen-host embedder that wants the new world
+    /// locally-owned subscribes exactly like a networked client would, after
+    /// the add applies.
+    ///
     /// [`UniverseOp`]: factory_protocol::mutation::UniverseOp
     pub fn schedule_server_universe_mutation(
         &mut self,
@@ -920,11 +932,27 @@ impl ListenHost {
     // setup (the segment/network doesn't exist yet, so there's no client
     // ownership to gate gameplay mutations on). Gameplay mutations should
     // go through `server_view().process(ClientMutation { ... })` instead.
+    //
+    // **Boot/setup only (GH #144 D8)**: these mutate the shared universe
+    // in-process, which is fine at boot (before the pipeline models a
+    // networked peer). They are NOT the mid-session topology path — the
+    // direct `Universe::add_world` and these `add_segment`/`insert_segment`
+    // mutators bypass the op stream that announces topology to clients, so a
+    // dedicated-server embedder using the analogous direct APIs mid-session
+    // would silently desync. Mid-session topology growth rides
+    // `UniverseOp::{AddWorld, AddWorldSegment}` through
+    // [`Self::schedule_server_universe_mutation`] (in shared memory the
+    // listen host applies through the server's shared body; the local client
+    // stays in lockstep for free).
 
     /// Adds a segment to the specified world with an auto-generated id.
     /// Idempotently subscribes the in-process local client to `world_id`
     /// so that `LocalClientRequest::Mutation` submissions targeting any
     /// segment in this world pass the server's ownership check.
+    ///
+    /// Boot/setup convenience — see the module-section note above: mid-session
+    /// topology growth rides `UniverseOp::AddWorldSegment` via
+    /// [`Self::schedule_server_universe_mutation`], not this direct mutator.
     pub fn add_segment(
         &mut self,
         world_id: WorldId,
@@ -948,6 +976,11 @@ impl ListenHost {
     /// Inserts a segment with a caller-chosen id into the specified world.
     /// Idempotently subscribes the local client to `world_id` (see
     /// [`add_segment`](Self::add_segment)).
+    ///
+    /// Boot/setup convenience — see the module-section note above: mid-session
+    /// topology growth rides `UniverseOp::AddWorldSegment` (auto-mint) via
+    /// [`Self::schedule_server_universe_mutation`], not this explicit-id
+    /// direct mutator.
     pub fn insert_segment(
         &mut self,
         world_id: WorldId,
