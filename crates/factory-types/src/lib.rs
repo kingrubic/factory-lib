@@ -892,11 +892,19 @@ define_simple_id!(
     /// sidecar** today. Stale wire references to a reused id therefore
     /// silently resolve to the new world, without runtime detection.
     /// This is **currently unexposed** because no wire op cites a
-    /// `WorldId` via a cross-batch ref — `UniverseOp::RemoveWorld` is
-    /// the only wire op that consumes a `WorldId`, and it's a leaf
-    /// consumer at apply time, not a cross-batch citation. Until a wire
-    /// op references a world by id across batches, there is no
-    /// ABA-confusable observer.
+    /// `WorldId` via a cross-batch ref. Two wire ops consume a `WorldId`
+    /// — `UniverseOp::RemoveWorld` and `UniverseOp::AddWorldSegment`
+    /// (#144) — and **both are leaf consumers at apply time** (each
+    /// reads the id against the live worlds map in its own apply arm,
+    /// no cross-batch citation). Both are server-origin (single sequential
+    /// author) with read-after-apply mint contracts, so a stale-reuse
+    /// window requires the single author to remove-and-re-add a world it
+    /// just targeted — a self-inflicted sequencing bug, not a
+    /// wire-integrity hole. Until a wire op references a world by id
+    /// **across batches** (an op naming a still-pending mint — needs
+    /// `UniverseIdMappings` anyway) **or a client-origin world-ref op**
+    /// lands (untrusted author ⇒ the single-author premise collapses),
+    /// there is no ABA-confusable observer.
     ///
     /// If such an op lands, add a `world_generations: Vec<u16>` sidecar
     /// on `Universe` plus a `ValidatedWorldRef` ingress type first,

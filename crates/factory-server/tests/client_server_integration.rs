@@ -8446,9 +8446,10 @@ mod multi_world_state_hash_tests {
     use factory_core::CHECKSUM_INTERVAL_TICKS;
     use factory_core::logistics::StackSizeConfig;
     use factory_core::production::FactoryStatus;
+    use factory_protocol::SubscribeWorld;
     use factory_protocol::mutation::{SegmentOp, UniverseOp};
     use factory_spatial::WorldCoords;
-    use factory_types::{FactoryId, FactoryRef, ResearchTypeId};
+    use factory_types::{ClientRequestId, FactoryId, FactoryRef, ResearchTypeId};
 
     /// Build a 3-world universe with one storage segment in each
     /// world. Returns `(universe, worlds, segments)` aligned by index.
@@ -9326,6 +9327,1024 @@ mod multi_world_state_hash_tests {
             client.universe().storage_item_count(storage_ref),
             server.universe().storage_item_count(storage_ref),
             "client did not mirror the resumed production",
+        );
+    }
+
+    // =========================================================================
+    // GH #144 P2 — world/segment lifecycle wire ops end-to-end.
+    //
+    // `UniverseOp::{AddWorld, AddWorldSegment}` ride the same server-origin
+    // universe-mutation lifecycle the #143 config ops (above) and `RemoveWorld`
+    // already exercise. These integration tests cover what the P1 unit +
+    // server-lockstep tests do not: the ops interleaved with real multi-world
+    // segment traffic + mid-session subscription to a freshly-minted world (a);
+    // in-flight replay to a late-joiner (b); uniform apply on an unsubscribed
+    // mirror + REPLACE re-install (c); `WorldId` reuse / latest-binding (D6,
+    // d/d′); the round-1 uniformity-under-partial-subscription rule (D3, e);
+    // and the two full-resync straddle regressions (D9 ghost drop + D10
+    // retained-queue clear, f).
+    // =========================================================================
+
+    /// Advance `n` server ticks, acking + dispatching each to the client, so a
+    /// scheduled op reaches its (floor-clamped) apply tick with the client
+    /// tracking the server.
+    fn drive_ticks_dispatch(
+        server: &mut DedicatedServer,
+        client: &mut NetworkedClient,
+        handle: ClientHandle,
+        n: usize,
+    ) {
+        for _ in 0..n {
+            server.process(ServerInput::ClientTickAck {
+                client: handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(client, handle, &outs);
+        }
+    }
+
+    /// Drive just past the `min_apply_latency` floor so the last-scheduled op
+    /// has applied on both peers.
+    fn drive_to_apply(
+        server: &mut DedicatedServer,
+        client: &mut NetworkedClient,
+        handle: ClientHandle,
+    ) {
+        drive_ticks_dispatch(
+            server,
+            client,
+            handle,
+            factory_server::DEFAULT_MIN_APPLY_LATENCY as usize + 2,
+        );
+    }
+
+    /// Drive the real client into a **full** resync (`awaiting_resync = true`)
+    /// via the documented checksum-mismatch trigger: feed a `ReceiveTick`
+    /// carrying a deliberately-wrong `world_checksums` entry for a subscribed
+    /// world. Asserts the client emitted a full `RequestResync`. Used by the
+    /// straddle regressions to open the AwaitingResync window without poking the
+    /// client's `pub(crate)` internals (integration tests see the public API
+    /// only). `world_a` is storage-only, so an empty tick doesn't change its
+    /// hash — the XOR guarantees a mismatch.
+    fn force_full_resync(client: &mut NetworkedClient, subscribed_world: WorldId) {
+        let real = client
+            .universe()
+            .world_state_hash(subscribed_world)
+            .expect("subscribed world has a local hash");
+        let next_tick = client.universe().current_tick() + 1;
+        let outs = client.process(ClientInput::ReceiveTick {
+            tick: next_tick,
+            segment_mutations_applied: Arc::from(Vec::new()),
+            world_mutations_applied: Arc::from(Vec::new()),
+            world_checksums: Arc::from(vec![(subscribed_world, real ^ 0xDEAD_BEEF)]),
+        });
+        assert!(
+            outs.iter().any(|o| matches!(
+                o,
+                ClientOutput::RequestResync {
+                    world_subset: None,
+                    ..
+                }
+            )),
+            "bogus checksum must trigger a full RequestResync, got {outs:?}",
+        );
+    }
+
+    /// Two storage-only worlds (`A`, `B`), one segment each. Local to this
+    /// module (the sibling in `subscribe_protocol_tests` isn't visible here).
+    fn build_two_world_universe() -> (Universe, WorldId, WorldId, SegmentId, SegmentId) {
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+        let seg_b = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_b);
+        let seg_b_id = universe.add_segment(world_b, seg_b).unwrap();
+        (universe, world_a, world_b, seg_a_id, seg_b_id)
+    }
+
+    /// (a) End-to-end topology expansion: a mid-session `AddWorld` mints a new
+    /// world (read-after-apply), an `AddWorldSegment` mints an empty shell in
+    /// it, the server populates the shell via a normal segment-tier batch (the
+    /// content channel, D1), the client subscribes to the new world and the
+    /// bundle REPLACE-installs the populated segment, then a *client-origin*
+    /// segment op against the new segment proves ownership — all while the new
+    /// world's per-world `state_hash` stays in lockstep at every checksum
+    /// boundary through the window.
+    #[test]
+    fn add_world_and_segment_topology_expansion_end_to_end() {
+        let (universe, worlds, _segments) = build_three_world_universe();
+        let cfg = SlotLimitConfigId(0);
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        // The client subscribes to world A only; it still mirrors every world's
+        // metadata (welcome ships the full `UniverseContext`), just not their
+        // content.
+        let connect_outputs = register_client(&mut server, client_handle, &[worlds[0]]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![worlds[0]]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // --- Mint the new world. Monotonic universe (no removals) → the next
+        // `WorldId` index equals the current count. Read-after-apply (D2).
+        let new_world = WorldId(server.universe().world_count() as u16);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(9, 9, 9),
+                },
+                1,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        assert!(
+            server.universe().world(new_world).is_some(),
+            "AddWorld minted the world on the server",
+        );
+        // Uniform apply (D4): the (still-unsubscribed) client mirrors the new
+        // world's metadata via the broadcast op even before subscribing.
+        assert!(
+            client.universe().world(new_world).is_some(),
+            "client mirrored the new world via the universe-op broadcast",
+        );
+
+        // --- Mint the empty segment shell in the new world (payload-free, D1).
+        let new_seg = SegmentId::new(server.universe().next_segment() as u16, 0);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorldSegment {
+                    world_id: new_world,
+                },
+                1,
+            )
+            .expect("schedule AddWorldSegment");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        assert_eq!(
+            server.universe().world_for_segment(new_seg),
+            Some(new_world),
+            "AddWorldSegment minted the shell in the new world on the server",
+        );
+        assert_eq!(
+            client.universe().world_for_segment(new_seg),
+            Some(new_world),
+            "client mirrored the segment shell via uniform apply (D4)",
+        );
+
+        // --- Populate the shell via the content channel (D1): a normal
+        // server-origin segment-tier batch. The client is NOT subscribed to the
+        // new world yet, so this broadcast is filtered — the content arrives
+        // when the client subscribes.
+        let (_h, sched) = server
+            .schedule_server_mutation(
+                new_world,
+                new_seg,
+                vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(64, cfg),
+                }],
+                1,
+            )
+            .expect("populate the new segment");
+        dispatch(&mut client, client_handle, &sched);
+        drive_to_apply(&mut server, &mut client, client_handle);
+
+        // --- Subscribe the client to the new world; the bundle REPLACE-installs
+        // the populated segment.
+        let sub_outs = server.process(ServerInput::ClientSubscribeWorld {
+            client: client_handle,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(1),
+                world_id: new_world,
+            },
+        });
+        dispatch(&mut client, client_handle, &sub_outs);
+        let resync_outs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![new_world]),
+        });
+        dispatch(&mut client, client_handle, &resync_outs);
+        // Ack the resync tick so the server clears the subscribe-driven
+        // AwaitingResync (else the client-origin mutation below is rejected).
+        server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: server.current_tick(),
+        });
+        assert_eq!(
+            client.universe().world_state_hash(new_world),
+            server.universe().world_state_hash(new_world),
+            "post-subscribe: new-world hash matches (bundle installed the content)",
+        );
+
+        // --- Client-origin segment op against the new segment proves ownership
+        // after subscribing.
+        let mut_outs = server.process(ServerInput::ClientMutation {
+            client: client_handle,
+            request: SegmentMutationRequest {
+                request_id: 555,
+                segment_id: new_seg,
+                operations: vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(128, cfg),
+                }],
+            },
+        });
+        let accepted = mut_outs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. }
+                    if scheduled.request_id == 555
+            )
+        });
+        assert!(
+            accepted,
+            "client-origin mutation on the new segment must be accepted (ownership), got {mut_outs:?}",
+        );
+        dispatch(&mut client, client_handle, &mut_outs);
+
+        // --- Drive the window; assert per-world hash lockstep on the new world
+        // at every checksum boundary.
+        for _ in 0..(CHECKSUM_INTERVAL_TICKS * 2 + 5) {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+            let current = server.current_tick();
+            if current > 0 && current.is_multiple_of(CHECKSUM_INTERVAL_TICKS) {
+                assert_eq!(
+                    client.universe().world_state_hash(new_world),
+                    server.universe().world_state_hash(new_world),
+                    "new-world hash diverged at tick {current}",
+                );
+            }
+        }
+        // The client-origin op applied on both peers.
+        assert_eq!(
+            client.universe().world_state_hash(new_world),
+            server.universe().world_state_hash(new_world),
+            "final new-world hash matches after the client-origin mutation",
+        );
+    }
+
+    /// (b) A late-joiner connecting while an `AddWorld` **and** an
+    /// `AddWorldSegment` are both in flight receives them through the
+    /// connect-time in-flight replay and applies each at the same tick as the
+    /// server — the minted `WorldId`/`SegmentId` match, and the boot world's
+    /// hash never diverges across the applies. Mirrors the #143 (b) shape.
+    /// (`AddWorldSegment` targets the existing boot world, since D3 rejects a
+    /// segment op naming a still-pending world at schedule time — D2
+    /// read-after-apply.)
+    #[test]
+    fn late_joiner_applies_in_flight_world_ops_via_replay() {
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let boot_world = universe.add_world(WorldCoords::default());
+        let seg = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, boot_world);
+        let _boot_seg = universe.add_segment(boot_world, seg).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+        let world_count_before = server.universe().world_count();
+        let next_seg_before = server.universe().next_segment();
+        let minted_world = WorldId(world_count_before as u16);
+        let minted_seg = SegmentId::new(next_seg_before as u16, 0);
+
+        // Schedule both ops BEFORE any client connects, with a delay large
+        // enough to still be pending after the connect + resync handshake.
+        server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(3, 4, 5),
+                },
+                6,
+            )
+            .expect("schedule AddWorld");
+        server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorldSegment {
+                    world_id: boot_world,
+                },
+                6,
+            )
+            .expect("schedule AddWorldSegment");
+
+        // Connect the late-joiner. The connect stream must replay both pending
+        // universe ops addressed to just this client.
+        let client_handle = ClientHandle(1);
+        let mut client = NetworkedClient::new();
+        let connect_outputs = register_client(&mut server, client_handle, &[boot_world]);
+        let replayed = connect_outputs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    ServerOutput::BroadcastUniverseMutationScheduled { recipients, .. }
+                        if recipients.contains(&client_handle)
+                )
+            })
+            .count();
+        assert_eq!(
+            replayed, 2,
+            "connect must replay both in-flight universe ops to the late-joiner",
+        );
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![boot_world]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // Still pending — neither peer has minted yet.
+        assert_eq!(server.universe().world_count(), world_count_before);
+        assert!(client.universe().world(minted_world).is_none());
+
+        // Drive past the apply tick, asserting the boot world's hash never
+        // diverges across the in-flight applies.
+        for _ in 0..10 {
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+            assert_eq!(
+                client.universe().world_state_hash(boot_world),
+                server.universe().world_state_hash(boot_world),
+                "boot-world hash diverged across the in-flight world-op applies",
+            );
+        }
+
+        // Both peers applied both ops → identical mints (read-after-apply, no
+        // wire mapping, D2).
+        assert!(
+            server.universe().world(minted_world).is_some(),
+            "server minted the new world",
+        );
+        assert!(
+            client.universe().world(minted_world).is_some(),
+            "late-joiner minted the same new world",
+        );
+        assert_eq!(
+            server.universe().world_for_segment(minted_seg),
+            Some(boot_world),
+        );
+        assert_eq!(
+            client.universe().world_for_segment(minted_seg),
+            Some(boot_world),
+            "late-joiner minted the same segment id in the boot world",
+        );
+    }
+
+    /// (c) Uniform apply on an unsubscribed mirror (D4): a client never
+    /// subscribed to the new world still materializes it + the empty segment
+    /// shell via the broadcast op (universe ops are unfiltered), its
+    /// universe-level bookkeeping (`world_for_segment`, next-mint parity)
+    /// matches the server, and a later subscribe REPLACE-installs the world with
+    /// no duplicate segment. The unsubscribed copy going stale (segment-tier
+    /// traffic is filtered) is the documented `RemoveWorld`-class limitation.
+    #[test]
+    fn unsubscribed_client_uniform_apply_and_replace_reinstall() {
+        let (universe, worlds, _segments) = build_three_world_universe();
+        let cfg = SlotLimitConfigId(0);
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[worlds[0]]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![worlds[0]]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // AddWorld + AddWorldSegment; the client is subscribed to A only.
+        let new_world = WorldId(server.universe().world_count() as u16);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(7, 0, 0),
+                },
+                1,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        let new_seg = SegmentId::new(server.universe().next_segment() as u16, 0);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorldSegment {
+                    world_id: new_world,
+                },
+                1,
+            )
+            .expect("schedule AddWorldSegment");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+
+        // Uniform bookkeeping on the unsubscribed mirror.
+        assert_eq!(
+            client.universe().world_for_segment(new_seg),
+            Some(new_world),
+            "unsubscribed client knows the new segment's world (uniform apply)",
+        );
+        assert_eq!(
+            client.universe().world_for_segment(new_seg),
+            server.universe().world_for_segment(new_seg),
+        );
+
+        // Populate the shell (server-origin, filtered from the unsubscribed
+        // client → its copy goes stale).
+        let (_h, sched) = server
+            .schedule_server_mutation(
+                new_world,
+                new_seg,
+                vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(80, cfg),
+                }],
+                1,
+            )
+            .expect("populate");
+        dispatch(&mut client, client_handle, &sched);
+        drive_to_apply(&mut server, &mut client, client_handle);
+
+        // Next-mint parity via a subsequent universe op: both peers mint the
+        // same next `WorldId` (D4 — the determinism-bearing cursor stays in
+        // lockstep even though the client never subscribed).
+        let next_world = WorldId(server.universe().world_count() as u16);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(8, 0, 0),
+                },
+                1,
+            )
+            .expect("schedule second AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        assert!(server.universe().world(next_world).is_some());
+        assert!(
+            client.universe().world(next_world).is_some(),
+            "unsubscribed client minted the same next WorldId (cursor parity)",
+        );
+
+        // Now subscribe to the new world → REPLACE-install. The accumulated
+        // stale shell is dropped, not merged: the world's hash converges and the
+        // segment is present exactly once.
+        let sub_outs = server.process(ServerInput::ClientSubscribeWorld {
+            client: client_handle,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(2),
+                world_id: new_world,
+            },
+        });
+        dispatch(&mut client, client_handle, &sub_outs);
+        let resync_outs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![new_world]),
+        });
+        dispatch(&mut client, client_handle, &resync_outs);
+
+        assert_eq!(
+            client.universe().world_state_hash(new_world),
+            server.universe().world_state_hash(new_world),
+            "REPLACE-install converged the new world (no duplicate/merged segment)",
+        );
+        assert_eq!(
+            client.universe().world_for_segment(new_seg),
+            Some(new_world),
+            "the single installed segment maps to the new world",
+        );
+    }
+
+    /// (d) `WorldId` reuse pinning D6 latest-binding: `RemoveWorld(B)` frees
+    /// `B`'s slot, a following `AddWorld` re-mints the **same** `WorldId(B)`
+    /// (lowest freed index first), and a `AddWorldSegment(B)` scheduled last
+    /// applies into the *re-minted* world — the op literally names `B`, and the
+    /// deterministic latest-binding holds on both peers. All three clamp to the
+    /// same apply tick; handle order == schedule order within the bucket.
+    #[test]
+    fn world_id_reuse_latest_binding_d6() {
+        let (universe, world_a, world_b, _seg_a, _seg_b) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a, world_b]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a, world_b]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        let next_seg_before = server.universe().next_segment();
+        let reminted_seg = SegmentId::new(next_seg_before as u16, 0);
+
+        // Schedule order = handle order: RemoveWorld(B) → AddWorld (re-mints B)
+        // → AddWorldSegment(B). Same delay → same apply bucket → applied in
+        // handle order. Every schedule broadcast is dispatched so the client
+        // queues + applies all three in lockstep.
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
+            .expect("schedule RemoveWorld");
+        dispatch(&mut client, client_handle, &outs);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(42, 0, 0),
+                },
+                1,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(UniverseOp::AddWorldSegment { world_id: world_b }, 1)
+            .expect("schedule AddWorldSegment — B still exists at schedule time");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+
+        // B re-minted and the segment landed in it (latest-binding).
+        assert!(
+            server.universe().world(world_b).is_some(),
+            "AddWorld re-minted the freed WorldId(B)",
+        );
+        assert_eq!(
+            server.universe().world_for_segment(reminted_seg),
+            Some(world_b),
+            "the segment landed in the re-minted B (D6 latest-binding)",
+        );
+        assert_eq!(
+            client.universe().world_for_segment(reminted_seg),
+            Some(world_b),
+            "client agrees on the latest-binding into the re-minted B",
+        );
+    }
+
+    /// (d′) The pre-re-add window D3(a) guards, at the client level: a
+    /// `RemoveWorld(B)` with no following `AddWorld`, then an
+    /// `AddWorldSegment(B)` — the apply-time existence re-check no-ops
+    /// uniformly on both peers (no segment minted, cursor unmoved). The reverse
+    /// order isn't expressible (handles are monotonic). Sibling of the P1
+    /// server-unit test, adding the real-client parity leg.
+    #[test]
+    fn add_world_segment_noops_into_removed_world_on_client() {
+        let (universe, world_a, world_b, _seg_a, _seg_b) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a, world_b]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a, world_b]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        let next_seg_before = server.universe().next_segment();
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
+            .expect("schedule RemoveWorld");
+        dispatch(&mut client, client_handle, &outs);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(UniverseOp::AddWorldSegment { world_id: world_b }, 1)
+            .expect("schedule AddWorldSegment — B still exists at schedule time");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+
+        assert!(server.universe().world(world_b).is_none(), "B removed");
+        assert!(
+            client.universe().world(world_b).is_none(),
+            "client dropped B via the RemoveWorld op",
+        );
+        assert_eq!(
+            server.universe().next_segment(),
+            next_seg_before,
+            "AddWorldSegment no-op'd into the removed world — cursor unmoved (server)",
+        );
+        assert_eq!(
+            client.universe().next_segment(),
+            next_seg_before,
+            "client no-op'd identically — cursor unmoved (uniform apply, D4)",
+        );
+    }
+
+    /// (e) The round-1 uniformity rule (D3): a server world `W` carrying **live
+    /// power topology**, a client deliberately NOT subscribed to `W` (so its
+    /// `W` is skeletal — empty power graph). `AddWorldSegment(W)` installs the
+    /// empty shell identically on the unsubscribed mirror, because the
+    /// payload-free op reads only universe-universal state (worlds map +
+    /// cursor), never `W`'s per-world power graph. This reconstructs the exact
+    /// scenario the round-1 BLOCKING found: the rejected populated-payload
+    /// design validated the segment against `W`'s `power_node_graph` and so
+    /// diverged on the skeletal mirror.
+    #[test]
+    fn add_world_segment_uniform_under_partial_subscription_e() {
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // World A — plain storage; the client subscribes HERE.
+        let world_a = universe.add_world(WorldCoords::new(0, 0, 0));
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let _seg_a = universe.add_segment(world_a, seg_a).unwrap();
+
+        // World W — a powered segment with live power topology. The client is
+        // NOT subscribed here, so its mirror of W has an empty power graph.
+        let world_w = universe.add_world(WorldCoords::new(1, 0, 0));
+        let power_node = factory_types::PowerNodeRef::new(
+            world_w,
+            universe.world_mut(world_w).unwrap().add_power_node(),
+        );
+        let _net = universe.network_for_node(power_node).unwrap();
+        let generator = universe
+            .world_mut(world_w)
+            .unwrap()
+            .add_passive_generator(100_000);
+        universe
+            .world_mut(world_w)
+            .unwrap()
+            .attach_passive_generator(generator, power_node)
+            .unwrap();
+        let seg_w = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world_w);
+        let _seg_w = universe.add_segment(world_w, seg_w).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // The client mirrors W's metadata but has no segments/power for it.
+        assert!(client.universe().world(world_w).is_some());
+
+        // AddWorldSegment(W): uniform install on the unsubscribed mirror.
+        let new_seg = SegmentId::new(server.universe().next_segment() as u16, 0);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(UniverseOp::AddWorldSegment { world_id: world_w }, 1)
+            .expect("schedule AddWorldSegment(W)");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+
+        assert_eq!(server.universe().world_for_segment(new_seg), Some(world_w),);
+        assert_eq!(
+            client.universe().world_for_segment(new_seg),
+            Some(world_w),
+            "unsubscribed client installed the shell identically (D3 uniformity — \
+             the payload-free op never read W's skeletal power graph)",
+        );
+
+        // A subsequent universe-tier mint agrees on both peers.
+        let next_world = WorldId(server.universe().world_count() as u16);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(2, 0, 0),
+                },
+                1,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        assert!(server.universe().world(next_world).is_some());
+        assert!(
+            client.universe().world(next_world).is_some(),
+            "subsequent mint agrees on the unsubscribed mirror (cursor parity)",
+        );
+    }
+
+    /// (f1) Full-resync straddle — the D9 world-set reconcile drops the ghost.
+    /// An established client holds `W`'s metadata (the welcome ships the full
+    /// context) but subscribes to `A` only. A `RemoveWorld(W)` applies on the
+    /// server while the client is mid-full-resync: the schedule broadcast is
+    /// **buffered** during AwaitingResync and stale-discarded at
+    /// `ResyncComplete` (`apply_at_tick <= at_tick`), so the buffered op never
+    /// removes `W` — ONLY the D9 reconcile in the full-resync context does.
+    /// Non-vacuity (verified by hand): neuter the `apply_universe_context`
+    /// remove-absent loop and the ghost `W` survives, inflating the client's
+    /// world count so the re-mint parity assert below fails.
+    #[test]
+    fn full_resync_straddle_drops_ghost_world_d9() {
+        let (universe, world_a, world_w, _sa, _sw) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+        server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: server.current_tick(),
+        });
+        assert!(
+            client.universe().world(world_w).is_some(),
+            "client holds W's metadata via the full welcome context",
+        );
+
+        // Schedule RemoveWorld(W); hold the schedule broadcast for the buffered
+        // delivery during the resync window.
+        let (_h, sched_remove) = server
+            .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_w }, 1)
+            .expect("schedule RemoveWorld");
+
+        // Advance the server past the apply tick WITHOUT ticking the client (it
+        // stays behind, still holding the W ghost). `force_tick` bypasses the
+        // ack gate.
+        for _ in 0..(factory_server::DEFAULT_MIN_APPLY_LATENCY as usize + 2) {
+            let _ = server.force_tick();
+        }
+        assert!(
+            server.universe().world(world_w).is_none(),
+            "server removed W"
+        );
+
+        // Client enters a full resync; the buffered RemoveWorld arrives DURING
+        // AwaitingResync (apply_at_tick <= the coming snapshot tick).
+        force_full_resync(&mut client, world_a);
+        dispatch(&mut client, client_handle, &sched_remove);
+
+        // Full resync: context omits W; RemoveWorld already applied (not
+        // replayed). The buffered op is stale-discarded; D9's context reconcile
+        // is the sole remover.
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        dispatch(&mut client, client_handle, &resync);
+        assert!(
+            client.universe().world(world_w).is_none(),
+            "D9: the full-resync context dropped the ghost W",
+        );
+
+        // AddWorld re-mints W's freed slot in parity — a persisted ghost would
+        // have pushed the client's mint to a fresh index (count divergence).
+        server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: server.current_tick(),
+        });
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(9, 9, 9),
+                },
+                1,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        assert!(
+            server.universe().world(world_w).is_some(),
+            "server re-minted the freed WorldId(W)",
+        );
+        assert_eq!(
+            client.universe().world_count(),
+            server.universe().world_count(),
+            "world-count parity after re-mint (a persisted ghost would inflate the client)",
+        );
+        assert!(
+            client.universe().world(world_w).is_some(),
+            "client re-minted the same WorldId(W) — mint parity, no ghost skew",
+        );
+    }
+
+    /// (f2) Full-resync straddle — the D10 retained-queue clear kills a stale
+    /// `AddWorld`. The client ingests an `AddWorld` schedule broadcast into the
+    /// retained `scheduled_universe_mutations` queue, then (never ticking, so
+    /// never draining it) enters a full resync while the server applies that
+    /// `AddWorld` ≤ the snapshot tick. The op is in the context (not the
+    /// replay); D10 clears the retained entry that would otherwise refire and
+    /// mint a phantom world. Non-vacuity (verified by hand): neuter the
+    /// `ResyncComplete { Full }` `scheduled_universe_mutations.clear()` and the
+    /// retained `AddWorld` refires post-install, inflating the client's world
+    /// count.
+    #[test]
+    fn full_resync_straddle_clears_retained_add_world_d10() {
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let world_a = universe.add_world(WorldCoords::default());
+        let seg = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let _seg = universe.add_segment(world_a, seg).unwrap();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+        server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: server.current_tick(),
+        });
+
+        // Ingest an AddWorld schedule broadcast into the RETAINED queue (client
+        // is Running, not yet AwaitingResync).
+        let (_h, sched_add) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(5, 5, 5),
+                },
+                1,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &sched_add);
+
+        // Server applies the AddWorld (force_tick, no client ticks → the client
+        // never drains its retained copy).
+        for _ in 0..(factory_server::DEFAULT_MIN_APPLY_LATENCY as usize + 2) {
+            let _ = server.force_tick();
+        }
+        let server_world_count = server.universe().world_count();
+        assert_eq!(server_world_count, 2, "server minted the new world");
+
+        // Full resync straddles: context reflects the minted world; the applied
+        // AddWorld is not in the replay. D10 clears the retained entry.
+        force_full_resync(&mut client, world_a);
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        dispatch(&mut client, client_handle, &resync);
+
+        // Drive both peers forward past the retained op's apply tick; under D10
+        // nothing refires.
+        drive_ticks_dispatch(&mut server, &mut client, client_handle, 8);
+        assert_eq!(
+            client.universe().world_count(),
+            server.universe().world_count(),
+            "D10: no phantom world — the retained AddWorld was cleared, not refired",
+        );
+
+        // A subsequent AddWorld mints in parity on both peers.
+        let next_world = WorldId(server.universe().world_count() as u16);
+        let (_h, outs) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(6, 6, 6),
+                },
+                1,
+            )
+            .expect("schedule second AddWorld");
+        dispatch(&mut client, client_handle, &outs);
+        drive_to_apply(&mut server, &mut client, client_handle);
+        assert!(server.universe().world(next_world).is_some());
+        assert!(
+            client.universe().world(next_world).is_some(),
+            "post-clear mint parity — the cursor was never skewed by a phantom",
+        );
+    }
+
+    /// (f3) Full-resync straddle — the D10 clear closes the round-4b cancel
+    /// leak. A retained `AddWorld` (`apply_at_tick > at_tick`) is cancelled
+    /// server-side in the `cancel_at_tick <= T_snap < apply_at_tick` window: the
+    /// server drops it (absent from the replay), and the client's buffered
+    /// `Cancelled` is stale-discarded — so nothing but the D10 clear kills the
+    /// retained entry. Without the clear it refires the op the server cancelled,
+    /// minting a phantom. Non-vacuity (verified by hand): neuter the clear and
+    /// the retained `AddWorld` refires at its apply tick.
+    #[test]
+    fn full_resync_straddle_clears_cancelled_retained_add_world_d10() {
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let world_a = universe.add_world(WorldCoords::default());
+        let seg = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let _seg = universe.add_segment(world_a, seg).unwrap();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let connect_outputs = register_client(&mut server, client_handle, &[world_a]);
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![world_a]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+        server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: server.current_tick(),
+        });
+
+        // Retain an AddWorld with a far-future apply tick (apply_at_tick=10 >
+        // the snapshot tick below).
+        let (handle, sched_add) = server
+            .schedule_server_universe_mutation(
+                UniverseOp::AddWorld {
+                    coords: WorldCoords::new(5, 5, 5),
+                },
+                10,
+            )
+            .expect("schedule AddWorld");
+        dispatch(&mut client, client_handle, &sched_add);
+
+        // Cancel it server-side (cancel_at_tick = min(current+floor, apply-1) =
+        // 3). The server drops it from pending → absent from the 2N replay.
+        let cancel_outs = server
+            .cancel_scheduled(handle)
+            .expect("cancel the pending AddWorld");
+        let cancelled = cancel_outs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::BroadcastCancelled {
+                    recipients,
+                    cancelled,
+                } if recipients.contains(&client_handle) => Some(cancelled.clone()),
+                _ => None,
+            })
+            .expect("cancel broadcasts a Cancelled to the client");
+
+        // Advance the server into the leak window: cancel_at_tick(3) <=
+        // T_snap(5) < apply_at_tick(10).
+        for _ in 0..5 {
+            let _ = server.force_tick();
+        }
+        assert_eq!(
+            server.current_tick(),
+            5,
+            "snapshot straddles the leak window"
+        );
+
+        // Client enters the full resync; the buffered Cancelled arrives DURING
+        // AwaitingResync (cancel_at_tick <= at_tick → stale-discarded, so it
+        // never removes the retained entry).
+        force_full_resync(&mut client, world_a);
+        let _ = client.process(ClientInput::ReceiveCancelled(cancelled));
+
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        dispatch(&mut client, client_handle, &resync);
+
+        // Drive both peers well past apply_at_tick=10; under D10 the cleared
+        // entry cannot refire.
+        drive_ticks_dispatch(&mut server, &mut client, client_handle, 12);
+        assert_eq!(
+            client.universe().world_count(),
+            server.universe().world_count(),
+            "D10: the cancelled retained AddWorld died with the clear — no phantom refire",
+        );
+        assert_eq!(
+            server.universe().world_count(),
+            1,
+            "server never minted the cancelled world",
         );
     }
 }

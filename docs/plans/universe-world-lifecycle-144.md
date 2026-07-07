@@ -1,10 +1,13 @@
 # Universe world-lifecycle wire ops (#144) — implementation plan
 
-**Status: P1 LANDED (2026-07-07) — mechanism + unit tests, full gate green,
-`PROTOCOL` 51→52. P2 (integration + docs) PENDING.** See the **P1 as-built
-notes** at the end of §5 for decisions + the one divergence raised for
-review (`add_world` kept infallible; a `add_world_checked` sibling carries
-the guard).
+**Status: P1 + P2 LANDED (2026-07-07) — mechanism + unit tests (P1) and
+integration tests + docs (P2), full gate green, `PROTOCOL` 51→52. Close-out
+(prune this plan + tick #144 off #138 + close #144/#140) is Fable's, not the
+executor's — NOT yet done.** See the **P1 as-built notes** and the **P2
+as-built notes** at the end of §5 for decisions + divergences raised for
+review (P1: `add_world` kept infallible with an `add_world_checked` sibling;
+P2: the `force_full_resync` checksum-mismatch trigger for the straddle
+tests, since integration tests see only the public client API).
 
 **Design status: GO (2026-07-07), Wave 2 — design-reviewed (5 rounds,
 converged, no open findings), user implementation GO given 2026-07-07.**
@@ -749,6 +752,82 @@ wake-trace parity oracle — goldens byte-identical), doctests, core
 - Close-out (Fable, not the executor): prune this plan, distill into
   `universe-mutation-audit.md` + `server-roadmap.md`, tick #144 off #138,
   close #144 (and confirm #140 stays closed-as-folded).
+
+#### P2 as-built notes (landed 2026-07-07 — decisions + one divergence)
+
+Full gate green: fmt, clippy (all-features + no-default-features), doc
+(intra-doc links), nextest sanity-check (**2823**, +9 from P1's 2814) +
+`--all-features` (**2852**, wake-trace parity oracle — goldens
+byte-identical) + doctests, plus `factory-server --no-default-features`
+check + `factory-core --no-default-features` (1510). `PROTOCOL_VERSION`
+untouched (52 from P1); SAVE 41 / SPATIAL 40 untouched. No production-code
+changes in P2 — tests + docs only (the P1 mechanism was complete).
+
+- **DIVERGENCE (raise for review) — the `force_full_resync` straddle
+  trigger.** The (f) tests need the real client in AwaitingResync so the
+  straddling op buffers, but the `tests/` crate sees only the **public**
+  `NetworkedClient` API (the P1 client unit tests poke `pub(crate)`
+  `sim_state` directly; an integration test cannot). So the straddle tests
+  open the window via the **documented checksum-mismatch full-resync
+  trigger** — a `force_full_resync` helper feeds a `ReceiveTick` carrying a
+  deliberately-wrong `world_checksums` entry for the (storage-only, so
+  hash-stable) subscribed world, and asserts the client emitted a full
+  `RequestResync`. The resync itself is benign (world A re-installs
+  identical). The server side is advanced with `force_tick` (no client
+  acks) to apply the straddling op *ahead* of the client without ticking
+  it, so the client keeps the ghost / never drains its retained entry. This
+  is a test-harness mechanism, not a design change; the exercised seam
+  (context-omits-removed-world + 2N replay ⊗ client D9/D10) is the real one.
+- **Test inventory: 9 integration tests** (plan (a)–(f), with (d) split
+  into (d)/(d′) and (f) into f1/f2/f3). All in
+  `mod multi_world_state_hash_tests` (reusing `build_three_world_universe`
+  / `dispatch`; a local `build_two_world_universe` + `drive_ticks_dispatch`
+  / `drive_to_apply` / `force_full_resync` helpers added):
+  `add_world_and_segment_topology_expansion_end_to_end` (a),
+  `late_joiner_applies_in_flight_world_ops_via_replay` (b),
+  `unsubscribed_client_uniform_apply_and_replace_reinstall` (c),
+  `world_id_reuse_latest_binding_d6` (d),
+  `add_world_segment_noops_into_removed_world_on_client` (d′),
+  `add_world_segment_uniform_under_partial_subscription_e` (e),
+  `full_resync_straddle_drops_ghost_world_d9` (f1),
+  `full_resync_straddle_clears_retained_add_world_d10` (f2),
+  `full_resync_straddle_clears_cancelled_retained_add_world_d10` (f3).
+- **f1 tests D9; f2 + f3 test D10.** The plan's (f) prose folds the ghost
+  (D9) and phantom (D10) cases together; as built, (f1) is the buffered
+  RemoveWorld → D9-context-drop case, (f2) the retained applied-AddWorld →
+  D10-clear case, (f3) the round-4b cancel-leak. **Non-vacuity was verified
+  by hand** (recorded in each test's rustdoc): neuter the D9 remove-absent
+  loop → f1 fails (ghost survives → count divergence); neuter the D10
+  `ResyncComplete { Full }` `scheduled_universe_mutations.clear()` → f2 + f3
+  fail (retained AddWorld refires → phantom world). Confirmed and restored.
+- **(d′) vs the P1 server-unit test.** The apply-time no-op-into-a-removed-
+  world is already pinned by the P1 `add_world_segment_apply_noops_when_
+  world_removed_in_window`; (d′) adds the **real-client parity leg** (the
+  client no-ops identically under uniform apply, D4) — kept as a distinct
+  compact test rather than duplicated.
+- **(a) client-origin mutation needs an ack-to-clear-resync.** A mid-session
+  subscribe drives a subscribe-driven resync that leaves the *server-side*
+  client `AwaitingResync`; a client-origin `ClientMutation` submitted before
+  acking the resync tick is rejected `AwaitingResync`. The test acks the
+  resync tick first (same pattern as the `join_client_via_snapshot` helper)
+  — then the client-origin op on the new segment is accepted, proving
+  ownership.
+- **Stale doc-comment fix (drive-by).** The plan's target
+  (`handle_universe_context_inner`'s doc naming a field `UniverseContext`
+  lacks) resolved to an **orphaned + stale** doc block — the "Free-fn body
+  for `ClientInput::ReceiveUniverseContext`" comment describing
+  `context.assigned_worlds` / `context.last_drone_apply_tick` (both live on
+  the `SpatialUniverseContext` sibling, not the core context), stranded
+  above `is_bufferable_during_resync` after P1's refactor. Deleted it — the
+  real handler (now at `lib.rs:4106`) already carries a correct in-body
+  explanation.
+- **Docs updated:** `universe-mutation-audit.md` (Worlds row → ✅ both
+  directions, Segment row → ✅ payload-free, new "World/segment lifecycle
+  ops — ✅ landed (#144)" section, config-section parenthetical);
+  `server-roadmap.md` (§6.4 heading + op-variant list + remaining-slices
+  lines + §9 landed entry + table row + the `world_generations` sharpened
+  D6 trigger); `networking.md` + `multiplayer.md` op-variant lists;
+  `WorldId` rustdoc (two leaf consumers + the sharpened trigger, D6).
 
 ## 6. Versions / parity / gates
 

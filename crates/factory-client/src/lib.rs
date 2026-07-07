@@ -3430,25 +3430,6 @@ pub fn handle_welcome_inner(
     vec![ClientOutput::Ready]
 }
 
-/// Free-fn body for [`ClientInput::ReceiveUniverseContext`].
-///
-/// Applies the universe-tier payload via REPLACE semantics on the local
-/// universe, then mirrors the two client-side fields the type carries
-/// but doesn't apply itself:
-///
-/// - `sim_state.assigned_worlds` is overwritten with
-///   `context.assigned_worlds`. This is the sole subscription
-///   delivery channel — `ServerWelcome.assigned_worlds`
-///   stays empty in perpetuity (see the server-side comment in
-///   `handle_client_connected_impl` for the rationale).
-/// - `sim_state.last_drone_apply_tick` is set to
-///   `context.last_drone_apply_tick` so any subsequent buffered
-///   `ServerTick` whose `tick <= last_drone_apply_tick` is dropped as a
-///   replay.
-///
-/// Does *not* flip `awaiting_resync`. At welcome time the flag is
-/// already `false`; the resync-driven version of this
-/// pathway is wired separately.
 #[doc(hidden)]
 /// Classifier: returns `true` for state-mutating
 /// [`ClientInput`] variants that must be buffered while
