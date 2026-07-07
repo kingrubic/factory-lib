@@ -439,6 +439,55 @@ impl FluidNetwork {
         self.fluid_delivered + self.current_satisfaction * elapsed as u64
     }
 
+    /// Rebases the lazily-committed delivery counter across a compiled freeze
+    /// window `[compile_tick, now]` (#222 D2).
+    ///
+    /// The delivery counter is committed only inside `recalculate_satisfaction`
+    /// (at rate changes), so in the steady state compiled mode targets — nothing
+    /// dirties the network — the commit point (`last_delivery_tick`) lags the
+    /// live tick unboundedly. While the segment was compiled the whole fluid
+    /// tick was skipped, so no fluid was actually delivered during
+    /// `[compile_tick, now]`. But consumer cursors (`last_observed_delivery`) can
+    /// sit the entire pre-compile lag ahead of the counter. This method, called
+    /// from `Segment::decompile`, restores the invariant "counter >= every
+    /// cursor" so the first post-decompile flush computes the correct delta:
+    ///
+    /// 1. **Commit** the legitimate un-committed *pre-compile* span at the frozen
+    ///    rate: `fluid_delivered += satisfaction × (compile_tick −
+    ///    last_delivery_tick)`. Skipping this strands the counter below the
+    ///    cursors, and post-decompile flushes compute `delivered − last_observed
+    ///    = 0` — real fill silently swallowed until the destroyed span is repaid.
+    /// 2. **Rebase** the commit point forward to `now`: the frozen window
+    ///    `[compile_tick, now]` contributes zero delivery, which is the truth, so
+    ///    the first post-decompile flush delta is exactly
+    ///    `satisfaction × elapsed-since-decompile`.
+    ///
+    /// Both `compile_tick` (persisted on `CompiledSegmentState`) and the current
+    /// state are archived, so save-while-compiled → restore → decompile-later
+    /// works from stored fields alone. Deterministic sim-internal logic → both
+    /// lockstep peers rebase identically (no wire payload, no hash divergence).
+    ///
+    /// `FluidNetwork` stays compiled-agnostic: this is a plain method over two
+    /// ticks; the Segment owns the compile/decompile lifecycle.
+    pub fn rebase_across_freeze(&mut self, compile_tick: Ticks, now: Ticks) {
+        // Step 1: commit the un-committed pre-compile span at the frozen rate.
+        let pre_compile_elapsed = compile_tick.saturating_sub(self.last_delivery_tick);
+        self.fluid_delivered += self.current_satisfaction * pre_compile_elapsed as u64;
+        // Step 2: rebase the commit point to now — the frozen window is zero.
+        self.last_delivery_tick = now;
+        // Keep the live-tick pointer coherent so a same-tick recalculation sees
+        // `elapsed == 0` (it would otherwise be `compile_tick`, i.e. in the past
+        // relative to `last_delivery_tick == now`, which saturates to 0 anyway —
+        // set it explicitly to be deliberate).
+        self.current_tick = now;
+        // The predicted regime transition was computed pre-compile and points
+        // into the (now-past) frozen window. Clear it; the first post-decompile
+        // `update()` recomputes it via `update_regime`. Drain-rate and
+        // satisfaction snapshots self-heal on that same update (it copies
+        // current→previous before recomputing), so they need no rebase.
+        self.regime_transition_tick = None;
+    }
+
     // === Production Rate Queries ===
 
     /// Returns the total production rate (passive + online factory production).

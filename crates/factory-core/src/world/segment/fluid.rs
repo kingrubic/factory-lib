@@ -21,7 +21,29 @@ impl Segment {
     /// level (stale for idle factories), this computes the level as if
     /// [`FluidBuffers::flush_consumers`] had just run — without mutating
     /// any state. Use this for observation/display.
+    ///
+    /// **Compiled clamp (#222).** While the segment is compiled the whole fluid
+    /// layer is frozen. The per-tick `fluid_delivered` cache holds the
+    /// pre-compile value on a live peer, but it is `#[rkyv(with = Skip)]`, so a
+    /// segment restored *while compiled* rebuilds it empty (the cache is only
+    /// rebuilt inside interpreted `run_batched`) — reading it there would report
+    /// an under-filled level. Derive the counter from the owning network
+    /// evaluated at the compile tick instead (the frozen delivered value), so
+    /// the observation is freeze-correct on both the live and the restored peer.
     pub fn flushed_consumer_level(&self, id: FluidConsumerId) -> CompactFluidVolume {
+        if let Some(compile_tick) = self.compiled_state().map(|cs| cs.compilation_tick) {
+            let Some(network_id) = self.fluid_buffers.consumer_network_id(id) else {
+                return self.fluid_buffers.consumer_level(id);
+            };
+            let delivered = self
+                .fluid_networks
+                .get(network_id)
+                .map(|n| n.fluid_delivered(compile_tick))
+                .unwrap_or(0);
+            return self
+                .fluid_buffers
+                .consumer_level_flushed_with(id, delivered);
+        }
         self.fluid_buffers
             .consumer_level_flushed(id, &self.fluid_delivered)
     }

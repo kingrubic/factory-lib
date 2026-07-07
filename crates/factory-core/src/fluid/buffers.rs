@@ -290,11 +290,23 @@ impl FluidConsumerBufferArrays {
         if network_id.is_none() {
             return self.levels[i];
         }
-
         let delivered = fluid_delivered
             .get(network_id.0 as usize)
             .copied()
             .unwrap_or(0);
+        self.level_flushed_with(id, delivered)
+    }
+
+    /// Returns what the consumer level would be after flushing against an
+    /// explicit network `delivered` counter value, without mutating any state.
+    ///
+    /// The single-value companion to [`level_flushed`](Self::level_flushed): the
+    /// caller supplies the owning network's cumulative delivered counter
+    /// directly instead of a whole segment-wide array. Used by the compiled
+    /// observation clamp (#222), which evaluates the counter at the compile tick
+    /// rather than reading the per-tick cache.
+    pub fn level_flushed_with(&self, id: FluidConsumerId, delivered: u64) -> CompactFluidVolume {
+        let i = id.idx();
         let last_observed = self.last_observed_delivery[i];
         let delta = delivered.saturating_sub(last_observed);
         if delta == 0 {
@@ -1126,6 +1138,17 @@ impl FluidBuffers {
         fluid_delivered: &[u64],
     ) -> CompactFluidVolume {
         self.consumers.level_flushed(id, fluid_delivered)
+    }
+
+    /// Flushed consumer level against an explicit network `delivered` value.
+    /// Companion to [`consumer_level_flushed`](Self::consumer_level_flushed);
+    /// used by the compiled observation clamp (#222).
+    pub fn consumer_level_flushed_with(
+        &self,
+        id: FluidConsumerId,
+        delivered: u64,
+    ) -> CompactFluidVolume {
+        self.consumers.level_flushed_with(id, delivered)
     }
 
     pub fn consumer_capacity(&self, id: FluidConsumerId) -> CompactFluidVolume {

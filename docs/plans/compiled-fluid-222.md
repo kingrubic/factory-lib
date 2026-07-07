@@ -18,6 +18,14 @@ executor-precision NITs — the over-strict no-phantom oracle wording and the
 pool cache's per-tick non-dirty sync trigger — are folded into D2/D9/§5/§6).
 **Ready for P1.**
 
+**Status: P1 LANDED (2026-07-07).** The sound core — validator (D1/D3/D4/D5),
+counter-freeze fix (D2), wire surface (D6) — is implemented and green through
+the full gate (fmt + clippy no/all-features + doc + `nextest --features
+sanity-check` (2786) + `nextest --all-features` (2813, all parity/wake goldens
+byte-identical) + doctests). `PROTOCOL_VERSION` 50→51; SAVE 41 / SPATIAL 40
+untouched. See **§11 P1 as-landed notes** for decisions + two grounding
+divergences surfaced during implementation. P2–P4 remain.
+
 Issue [#222](https://github.com/richkcho/factory-lib/issues/222) was rescoped
 2026-07-06 to the fluid half only; the cross-segment half split to
 [#228](https://github.com/richkcho/factory-lib/issues/228) (gated on the #210
@@ -529,3 +537,72 @@ lesson: render projections have their own disposition matrix).
   network sustains consumers on minted fluid. v1 compiled-fluid is not made
   unsound by it (throughput matches interpreted); file as a core-fluid issue.
 - Anything the D8 audit surfaces on the item side.
+
+## 11. P1 as-landed notes (2026-07-07)
+
+**What landed.** All of the §5 P1 scope: the D1/D3/D4/D5 fluid guards in
+`validate_compilation_eligibility` (new `validate_fluid_networks` +
+`is_pure_fluid_converter` helpers in `world/validation.rs`), the D2 counter
+freeze (`FluidNetwork::rebase_across_freeze` + the `Segment::decompile`
+rebase loop + the `flushed_consumer_level` compile-tick clamp + the
+`FluidConsumerBufferArrays::level_flushed_with` single-value companion), and the
+D6 wire surface (variant rename + 4 new `ValidationError` variants + their
+`CompileRejectionKind` mirror + `rejection_kind`/`Display` arms; `PROTOCOL`
+50→51). Tests: 13 new in `tests/execution/compiled_mode.rs` + the renamed
+assertion in `tests/world/fluid.rs`.
+
+**Locked-default outcomes (§9).** Q1/D4: **accepted** the pure-fluid
+classification refinement (item-recipe-free fluid factories classify
+intermediate). Q3/D6: **rename-and-reshape** taken (breaking OK). Q4/D5: **no
+pool-level floor** — `satisfaction ≥ FLUID_SCALE` is the readiness bar. Q2/D8
+(direct-mutator posture) and Q5 (executed-fluid follow-up issue) are **P2/P4
+scope**, untouched here.
+
+**Grounding divergence 1 — the D3 pool-capacity floor is unreachable via the
+sanctioned attach path, but kept by decision.** Attaching a fluid producer adds
+its `vpc` as pool capacity (`fluid_api.rs:1150`) and attaching a passive source
+adds its `rate` (`fluid_api.rs:957`), so `pool_capacity = Σvpc_p + Σsource_rate
++ tanks ≥ P + S ≥ ceil(S+P)` — the floor `pool_capacity ≥ ceil(one tick of
+inflow)` can never fail through the public API (the plan's and both reviewers'
+"tankless `pool_capacity == 0`" premise is architecturally impossible; a
+producer's own output buffer IS its one-cycle tank). **Decision (user, this
+session): keep the floor + `FluidPoolCapacityInsufficient` variant as designed.**
+Rationale: the floor validates the *stored* `pool_capacity` — the value the
+compiled rebase/deposit math actually consumes — and it IS reachable via the
+substrate-staleness class where in-place `vpc`-rewrite / ResizeFluid-shrink leave
+the stored value stale (filed **#229**, which confirms the reachability with a
+wire-API counterexample). The floor stays even once #229 is fixed (cheap
+belt-and-suspenders in a fixed world). The P1 test forces the condition directly
+with `remove_tank_capacity` to keep coverage substrate-bug-independent —
+converting the variant from assumed-unreachable to **tested-reachable**.
+Substrate bookkeeping is **not** fixed here (outside the #222 validator-relaxation
+mandate); #229 carries the fix sketch.
+
+**Grounding divergence 2 — the D2 "resume" arm is masked; exact counter
+equality is the reliable two-sided oracle.** The plan's arm (b) ("no stall — fill
+resumes at nominal") is not a reliable discriminator: when a fluid-starved
+consumer goes offline, `sync_consumer_delivery` (`scalar_exec.rs:407`) re-syncs
+its cursor down to the stranded counter, self-healing a visible multi-tick stall
+— so a raw-buffer-level "resumes" observation passes even under the broken
+commit-nothing rebase. The P1 D2 regression therefore centers on the **exact
+counter equality** at decompile (`fluid_delivered(now) == counter_at_compile`),
+which IS genuinely two-sided: verified to fail under *no-rebase* (counter too
+high by the frozen-window span — phantom) AND under *commit-nothing* (counter too
+low by the dropped pre-compile span — the conservation loss that the offline
+resync cannot repair). Both neuters were run and confirmed to fail this
+assertion.
+
+**Implementation note — pure-fluid converters are inert at runtime.** An
+item-recipe-free fluid factory never wakes (a pre-existing wake-scheduling gap,
+NOT introduced by #222), so the converter-based eligibility fixtures exercise the
+validator's reading of *static* config/network state only. The D2 counter test
+therefore uses a real, item-driven boiler chain (source → intermediate-with-WATER
+→ sink) so the consumer actively cycles and drains fluid. The realistic
+compiled-fluid target (item + fluid production) is unaffected.
+
+**Seams touched (P2 invariance-audit inputs).** `world/validation.rs`
+(validator + 2 helpers + 4 variants), `fluid/network.rs`
+(`rebase_across_freeze`), `fluid/buffers.rs` (`level_flushed_with` +
+`consumer_level_flushed_with`), `world/segment.rs` (decompile rebase loop),
+`world/segment/fluid.rs` (`flushed_consumer_level` clamp), `factory-protocol`
+(version + changelog). No `CompiledSegmentState` field change; SAVE 41 unchanged.

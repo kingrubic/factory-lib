@@ -7,9 +7,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use factory_types::{
-    BeltId, FactoryId, ItemType, PowerNetworkId, PowerRole, RouterId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNetworkId, ItemType, PowerNetworkId, PowerRole, RouterId, StorageId,
+    Ticks,
 };
 
+use crate::fluid::FLUID_SCALE;
 use crate::utils::TombstonedArrays;
 
 use super::graph::{GraphConnectionKind, GraphNode};
@@ -285,10 +287,66 @@ pub enum ValidationError {
         /// The distinct network IDs found in the segment.
         network_ids: Vec<PowerNetworkId>,
     },
-    /// Compiled segment contains factories with fluid requirements.
-    /// Fluid factories are not yet supported in compiled mode.
-    FluidFactoriesInCompiledSegment {
-        /// Factories that have fluid inputs or outputs.
+    /// Compiled segment contains an *executed* factory with fluid I/O.
+    ///
+    /// v1 compiled-mode freezes the whole fluid layer (pools, satisfaction,
+    /// buffers), which is observationally sound only for **intermediate**
+    /// (frozen) fluid factories — their item flows are already virtualized by
+    /// the item balance law, so their fluid flows can be virtual too. An
+    /// *executed* factory (storage-touching, graph source/dest, or a
+    /// power-generator term) really steps every tick; its fluid I/O would need
+    /// real drain/fill machinery (`ExternalFluid*` carriers, fluid pre-checks,
+    /// a fluid horizon term) — the v2 follow-up. Reject in v1.
+    FluidExecutedFactoriesInCompiledSegment {
+        /// Executed factories that have fluid inputs or outputs.
+        factories: Vec<FactoryId>,
+    },
+    /// A fluid network in the segment is not rate-sustainable, so freezing it
+    /// at compile-instant satisfaction would diverge from interpreted mode.
+    ///
+    /// For a network with factory producers (`P > 0`), sources + producers must
+    /// exactly equal consumers (`S + P == C`): surplus backs up into producer
+    /// buffers → those factories output-block and stall (interpreted throughput
+    /// sinks below nominal while compiled runs at nominal forever), and deficit
+    /// brownouts consumers below nominal. Rates are exact rationals (`vpc/tpc`),
+    /// not the ceiled `fluid_rate_per_tick`.
+    FluidNetworkUnbalanced {
+        /// The unbalanced networks.
+        networks: Vec<FluidNetworkId>,
+    },
+    /// A fluid network with attached consumers is not currently sustaining them
+    /// at nominal (`current_satisfaction < FLUID_SCALE`) at compile time.
+    ///
+    /// The fluid mirror of `FactoryOffline`: satisfaction is exactly 1024 in the
+    /// pool-covered regime and uncapped above in surplus, so `< 1024` means
+    /// consumers are mid-brownout — compiled-at-nominal would overdraw. Also
+    /// catches the ceil-adverse edge (exact rational balance whose ceiled
+    /// fixed-point rates read as deficit while the pool is empty). Transient:
+    /// re-compile once the network reaches full satisfaction.
+    FluidNetworkUnsatisfied {
+        /// The under-satisfied networks.
+        networks: Vec<FluidNetworkId>,
+    },
+    /// A fluid network with factory producers (`P > 0`) has insufficient pool
+    /// capacity to carry one tick of total inflow.
+    ///
+    /// The pool is the transfer medium between producer buffers and consumers;
+    /// a tankless (`pool_capacity == 0`) `P > 0` network can never drain a
+    /// producer buffer, so producers output-block permanently in interpreted
+    /// while compiled runs nominal. Rate balance alone does not catch this, so
+    /// require `pool_capacity >= ceil(one tick of S + P)`.
+    FluidPoolCapacityInsufficient {
+        /// The networks with insufficient pool capacity.
+        networks: Vec<FluidNetworkId>,
+    },
+    /// A live factory fluid buffer row (consumer or producer) is not attached to
+    /// any fluid network (`network_ids[i] == FluidNetworkId::NONE`).
+    ///
+    /// A detached consumer never fills → the factory never cycles in
+    /// interpreted; a detached producer eventually output-blocks. Both diverge
+    /// from compiled-at-nominal.
+    FluidPortDetached {
+        /// Factories with at least one detached fluid buffer row.
         factories: Vec<FactoryId>,
     },
     /// A factory (executed or intermediate) is not ready for compilation: it
@@ -417,7 +475,11 @@ pub enum CompileRejectionKind {
     RouterBottleneck,
     RouterInputOverflow,
     MultipleNetworksInCompiledSegment,
-    FluidFactoriesInCompiledSegment,
+    FluidExecutedFactoriesInCompiledSegment,
+    FluidNetworkUnbalanced,
+    FluidNetworkUnsatisfied,
+    FluidPoolCapacityInsufficient,
+    FluidPortDetached,
     FactoryNotReady,
     ExecutedFactoryNotSteadyState,
     ResearchIntermediateInCompiledSegment,
@@ -452,9 +514,15 @@ impl ValidationError {
             Self::MultipleNetworksInCompiledSegment { .. } => {
                 CompileRejectionKind::MultipleNetworksInCompiledSegment
             }
-            Self::FluidFactoriesInCompiledSegment { .. } => {
-                CompileRejectionKind::FluidFactoriesInCompiledSegment
+            Self::FluidExecutedFactoriesInCompiledSegment { .. } => {
+                CompileRejectionKind::FluidExecutedFactoriesInCompiledSegment
             }
+            Self::FluidNetworkUnbalanced { .. } => CompileRejectionKind::FluidNetworkUnbalanced,
+            Self::FluidNetworkUnsatisfied { .. } => CompileRejectionKind::FluidNetworkUnsatisfied,
+            Self::FluidPoolCapacityInsufficient { .. } => {
+                CompileRejectionKind::FluidPoolCapacityInsufficient
+            }
+            Self::FluidPortDetached { .. } => CompileRejectionKind::FluidPortDetached,
             Self::FactoryNotReady { .. } => CompileRejectionKind::FactoryNotReady,
             Self::ExecutedFactoryNotSteadyState { .. } => {
                 CompileRejectionKind::ExecutedFactoryNotSteadyState
@@ -582,10 +650,43 @@ impl std::fmt::Display for ValidationError {
                     network_ids.len()
                 )
             }
-            Self::FluidFactoriesInCompiledSegment { factories } => {
+            Self::FluidExecutedFactoriesInCompiledSegment { factories } => {
                 write!(
                     f,
-                    "compiled segment contains {} fluid factory(ies); fluid is not yet supported in compiled mode",
+                    "compiled segment contains {} executed fluid factory(ies); executed factories \
+                     with fluid I/O are not yet supported in compiled mode",
+                    factories.len()
+                )
+            }
+            Self::FluidNetworkUnbalanced { networks } => {
+                write!(
+                    f,
+                    "{} fluid network(s) are rate-unbalanced (sources + producers != consumers); \
+                     compiled-at-nominal would diverge from interpreted",
+                    networks.len()
+                )
+            }
+            Self::FluidNetworkUnsatisfied { networks } => {
+                write!(
+                    f,
+                    "{} fluid network(s) are below full satisfaction at compile time (mid-brownout); \
+                     re-compile once consumers are sustained at nominal",
+                    networks.len()
+                )
+            }
+            Self::FluidPoolCapacityInsufficient { networks } => {
+                write!(
+                    f,
+                    "{} fluid network(s) with producers have insufficient pool capacity to carry \
+                     one tick of inflow; add tank capacity",
+                    networks.len()
+                )
+            }
+            Self::FluidPortDetached { factories } => {
+                write!(
+                    f,
+                    "{} factory(ies) have a fluid buffer with no attached network; \
+                     attach every fluid port before compiling",
                     factories.len()
                 )
             }
@@ -1603,24 +1704,6 @@ pub fn validate_compilation_eligibility(
         });
     }
 
-    // 1b. Reject fluid factories (not yet supported in compiled mode)
-    {
-        let mut fluid_factories = Vec::new();
-        for fid_idx in 0..segment.factory_arrays().len() {
-            let fid = FactoryId::new(fid_idx as u16);
-            if let Some(config) = segment.factory_arrays().config(fid)
-                && (!config.fluid_inputs.is_empty() || !config.fluid_outputs.is_empty())
-            {
-                fluid_factories.push(fid);
-            }
-        }
-        if !fluid_factories.is_empty() {
-            errors.push(ValidationError::FluidFactoriesInCompiledSegment {
-                factories: fluid_factories,
-            });
-        }
-    }
-
     // 2. Identify factory classifications.
     //
     //    executed = graph-sources ∪ graph-dests ∪ power generators ∪
@@ -1636,11 +1719,21 @@ pub fn validate_compilation_eligibility(
     let source_nodes = flow_graph.source_nodes();
     let dest_nodes = flow_graph.dest_nodes();
 
-    // Extract factory IDs from NodeIds
+    // Extract factory IDs from NodeIds.
+    //
+    // D4 (pure-fluid classification refinement): a factory whose recipe has
+    // fluid I/O but zero item inputs AND zero item outputs (a fluid-to-fluid
+    // converter) has no belt edges, so `FlowGraph` sees an isolated node —
+    // which classifies as *both* a graph source and a graph dest, forcing it
+    // executed (→ D1 reject). But such a factory has nothing to externally
+    // attribute (no item side at all), so exclude it from the source/dest
+    // executed terms and let it classify intermediate. The storage-touch and
+    // generator terms below still apply and still force D1 rejection for a
+    // fluid factory that genuinely does external work.
     let source_factories: Vec<FactoryId> = source_nodes
         .iter()
         .filter_map(|node| match node {
-            NodeId::Factory(fid) => Some(*fid),
+            NodeId::Factory(fid) if !is_pure_fluid_converter(segment, *fid) => Some(*fid),
             _ => None,
         })
         .collect();
@@ -1648,7 +1741,7 @@ pub fn validate_compilation_eligibility(
     let exit_factories: Vec<FactoryId> = dest_nodes
         .iter()
         .filter_map(|node| match node {
-            NodeId::Factory(fid) => Some(*fid),
+            NodeId::Factory(fid) if !is_pure_fluid_converter(segment, *fid) => Some(*fid),
             _ => None,
         })
         .collect();
@@ -1734,6 +1827,17 @@ pub fn validate_compilation_eligibility(
     // 6. Research guard: an intermediate (frozen) factory with research
     //    contributions would silently stop accruing.
     errors.extend(validate_no_research_intermediates(segment, &executed_set));
+
+    // 7. Fluid guards (#222): v1 freezes the whole fluid layer, which is
+    //    observationally sound only for intermediate fluid factories on
+    //    rate-sustainable, fully-satisfied, adequately-buffered networks.
+    //      - D1: an executed factory with fluid I/O rejects (its fluid flows
+    //        would need real drain/fill machinery — the v2 follow-up).
+    //      - D3: per-network sustainability law (exact `vpc/tpc` rationals) +
+    //        static pool-capacity floor for producer-fed networks.
+    //      - D5: every consumer-bearing network must be at full satisfaction,
+    //        and every live fluid buffer row must be attached to a network.
+    errors.extend(validate_fluid_networks(segment, &executed_set));
 
     if !errors.is_empty() {
         return CompilationEligibility::ineligible(errors);
@@ -2093,6 +2197,220 @@ fn storage_touching_factories(segment: &Segment) -> Vec<FactoryId> {
     let mut out: Vec<FactoryId> = set.into_iter().collect();
     out.sort_by_key(|f| f.idx());
     out
+}
+
+/// Returns `true` if the factory has fluid I/O but zero item inputs AND zero
+/// item outputs — a fluid-to-fluid converter.
+///
+/// Such a factory has no belt edges, so `FlowGraph` sees it as an isolated node
+/// that classifies as *both* a graph source and a graph dest (→ executed → D1
+/// reject). D4 excludes it from those executed terms so it classifies
+/// intermediate. Scoped to fluid-bearing factories only — a degenerate
+/// no-item-no-fluid factory keeps today's (executed) behavior.
+fn is_pure_fluid_converter(segment: &Segment, fid: FactoryId) -> bool {
+    let Some(config) = segment.factory_arrays().config(fid) else {
+        return false;
+    };
+    if config.fluid_inputs.is_empty() && config.fluid_outputs.is_empty() {
+        return false;
+    }
+    // Item-recipe-free: no item inputs and no item outputs. A fluid-bearing
+    // factory always carries a recipe (fluid I/O is set from the recipe), so a
+    // `None` recipe here is unreachable — treat it as not-a-converter.
+    match &config.recipe {
+        Some(recipe) => recipe.input_requirements.is_empty() && recipe.output_products.is_empty(),
+        None => false,
+    }
+}
+
+/// Fluid-layer compilation guards (#222): the D1 executed-fluid reject, the D3
+/// per-network sustainability law + pool-capacity floor, and the D5
+/// satisfaction + detached-port readiness checks.
+///
+/// v1 compiled mode freezes the entire fluid layer (pools, satisfaction,
+/// buffers) for free — `run_compiled` never touches fluid state. That freeze is
+/// observationally sound only when every fluid-touching factory is a frozen
+/// *intermediate* on a network whose rates would have sustained every consumer
+/// at nominal forever. These guards enforce exactly that.
+///
+/// Rates are **exact rationals** (`vpc/tpc` accumulated by cross-multiplication,
+/// the `ThroughputRate` pattern from the item balance) — never the ceiled
+/// fixed-point `fluid_rate_per_tick`, whose rounding breaks exactness. Rows are
+/// enumerated via factory ownership (`fluid_consumer_ids`/`fluid_producer_ids`)
+/// with a `debug_assert!` that each row's vpc matches the config, so the
+/// row-basis (law) and config-basis (D1 classification) cannot silently diverge.
+fn validate_fluid_networks(
+    segment: &Segment,
+    executed_set: &HashSet<FactoryId>,
+) -> Vec<ValidationError> {
+    let factory_arrays = segment.factory_arrays();
+    let buffers = segment.fluid_buffers();
+
+    // Per-network exact-rational rate accumulators over live attached rows.
+    // `BTreeMap`/`BTreeSet` keep error ordering deterministic across processes.
+    let mut cons_rate: BTreeMap<FluidNetworkId, ThroughputRate> = BTreeMap::new();
+    let mut prod_rate: BTreeMap<FluidNetworkId, ThroughputRate> = BTreeMap::new();
+    let mut networks_with_consumers: std::collections::BTreeSet<FluidNetworkId> =
+        std::collections::BTreeSet::new();
+
+    let mut executed_fluid: Vec<FactoryId> = Vec::new();
+    let mut detached: Vec<FactoryId> = Vec::new();
+
+    for fid_idx in 0..factory_arrays.len() {
+        let fid = FactoryId::new(fid_idx as u16);
+        if !factory_arrays.is_valid(fid) {
+            continue;
+        }
+        let Some(config) = factory_arrays.config(fid) else {
+            continue;
+        };
+        if config.fluid_inputs.is_empty() && config.fluid_outputs.is_empty() {
+            continue;
+        }
+
+        // D1: an executed factory with fluid I/O rejects.
+        if executed_set.contains(&fid) {
+            executed_fluid.push(fid);
+        }
+
+        let tpc = factory_arrays.ticks_per_cycle(fid) as u64;
+        let mut factory_detached = false;
+
+        // Consumers. `vpc` comes from the row basis; assert config coherence.
+        for (i, &cid) in factory_arrays.fluid_consumer_ids(fid).iter().enumerate() {
+            let vpc = buffers.consumer_volume_per_cycle(cid) as u64;
+            debug_assert_eq!(
+                config
+                    .fluid_inputs
+                    .get(i)
+                    .map(|b| b.volume_per_cycle as u64),
+                Some(vpc),
+                "fluid consumer row vpc diverges from config: factory {fid:?} slot {i}"
+            );
+            match buffers.consumer_network_id(cid) {
+                Some(nid) => {
+                    networks_with_consumers.insert(nid);
+                    let entry = cons_rate.entry(nid).or_insert_with(ThroughputRate::zero);
+                    *entry = entry.add(&ThroughputRate::new(vpc, tpc));
+                }
+                None => factory_detached = true,
+            }
+        }
+
+        // Producers. The producer row stores no tpc; use the factory cycle,
+        // matching the runtime rate reporter (`collect_fluid_production_online`).
+        for (i, &pid) in factory_arrays.fluid_producer_ids(fid).iter().enumerate() {
+            let vpc = buffers.producer_volume_per_cycle(pid) as u64;
+            debug_assert_eq!(
+                config
+                    .fluid_outputs
+                    .get(i)
+                    .map(|b| b.volume_per_cycle as u64),
+                Some(vpc),
+                "fluid producer row vpc diverges from config: factory {fid:?} slot {i}"
+            );
+            match buffers.producer_network_id(pid) {
+                Some(nid) => {
+                    let entry = prod_rate.entry(nid).or_insert_with(ThroughputRate::zero);
+                    *entry = entry.add(&ThroughputRate::new(vpc, tpc));
+                }
+                None => factory_detached = true,
+            }
+        }
+
+        if factory_detached {
+            detached.push(fid);
+        }
+    }
+
+    let mut errors = Vec::new();
+
+    if !executed_fluid.is_empty() {
+        executed_fluid.sort_by_key(|f| f.idx());
+        errors.push(ValidationError::FluidExecutedFactoriesInCompiledSegment {
+            factories: executed_fluid,
+        });
+    }
+    if !detached.is_empty() {
+        // Already in FactoryId order (0..n loop).
+        errors.push(ValidationError::FluidPortDetached {
+            factories: detached,
+        });
+    }
+
+    // Per-network sustainability law + pool-capacity floor + satisfaction.
+    let mut unbalanced: Vec<FluidNetworkId> = Vec::new();
+    let mut low_capacity: Vec<FluidNetworkId> = Vec::new();
+    let mut unsatisfied: Vec<FluidNetworkId> = Vec::new();
+
+    for nid in segment.fluid_network_ids() {
+        let Some(network) = segment.fluid_network(nid) else {
+            continue;
+        };
+        let c = cons_rate
+            .get(&nid)
+            .copied()
+            .unwrap_or_else(ThroughputRate::zero);
+        let p = prod_rate
+            .get(&nid)
+            .copied()
+            .unwrap_or_else(ThroughputRate::zero);
+        // S = Σ passive-source rates (mB/tick, exact integer → rate/1).
+        let s = ThroughputRate::items_per_tick(network.passive_production() as u64);
+
+        if p.items > 0 {
+            // P > 0: sources + producers must EXACTLY equal consumers. Surplus
+            // backs up into producer buffers (output-block → stall); deficit
+            // brownouts consumers. Both diverge from compiled-at-nominal.
+            let inflow = s.add(&p);
+            let balanced = inflow.can_satisfy(&c) && c.can_satisfy(&inflow);
+            if !balanced {
+                unbalanced.push(nid);
+            }
+            // Static pool-capacity floor: the pool is the transfer medium; a
+            // tankless producer-fed network can never drain a producer buffer.
+            // Require capacity >= ceil(one tick of total inflow).
+            let inflow_per_tick = if inflow.per_ticks == 0 {
+                0
+            } else {
+                inflow.items.div_ceil(inflow.per_ticks)
+            };
+            if (network.pool_capacity() as u64) < inflow_per_tick {
+                low_capacity.push(nid);
+            }
+        } else if c.items > 0 {
+            // P == 0: require S >= C. Deficit brownouts consumers; source
+            // surplus is benign (the source stalls against pool capacity).
+            if !s.can_satisfy(&c) {
+                unbalanced.push(nid);
+            }
+        }
+
+        // D5 satisfaction: a network with >= 1 attached consumer row must be
+        // sustaining consumers at nominal at compile time (the fluid mirror of
+        // `FactoryOffline`). Frozen while compiled → restore-assert invariant.
+        if networks_with_consumers.contains(&nid) && network.satisfaction() < FLUID_SCALE {
+            unsatisfied.push(nid);
+        }
+    }
+
+    if !unbalanced.is_empty() {
+        errors.push(ValidationError::FluidNetworkUnbalanced {
+            networks: unbalanced,
+        });
+    }
+    if !low_capacity.is_empty() {
+        errors.push(ValidationError::FluidPoolCapacityInsufficient {
+            networks: low_capacity,
+        });
+    }
+    if !unsatisfied.is_empty() {
+        errors.push(ValidationError::FluidNetworkUnsatisfied {
+            networks: unsatisfied,
+        });
+    }
+
+    errors
 }
 
 /// Rejects a segment that routes through any non-round-robin (priority) router

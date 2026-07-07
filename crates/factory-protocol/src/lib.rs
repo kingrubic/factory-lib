@@ -717,7 +717,22 @@ pub struct UnsubscribeWorld {
 ///   affected segments on both peers. No save-state or spatial payload:
 ///   `factory_core::world::SAVE_VERSION` (41) and
 ///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged.
-pub const PROTOCOL_VERSION: u32 = 50;
+/// - `51`: GH #222 P1 — compiled-mode fluid coverage. The eligibility validator
+///   now admits fluid-touching segments: the blanket
+///   `FluidFactoriesInCompiledSegment` reject is renamed to
+///   `FluidExecutedFactoriesInCompiledSegment` (narrowed — only *executed*
+///   fluid factories reject in v1), and four new `ValidationError` variants
+///   guard intermediate fluid factories on frozen networks
+///   (`FluidNetworkUnbalanced`, `FluidNetworkUnsatisfied`,
+///   `FluidPoolCapacityInsufficient`, `FluidPortDetached`). Each mirrors into
+///   `CompileRejectionKind` (reshaped: one rename + four appended variants),
+///   which rides `SegmentMutationErrorKind::CompileRejected` on
+///   `OperationFailureInfo.detail` — the enum-shape change is the wire bump. No
+///   save-state or spatial payload: the counter-freeze fix (`decompile` rebases
+///   the fluid delivery counter) mutates existing field *values* only, so
+///   `factory_core::world::SAVE_VERSION` (41) and
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` (40) are unchanged.
+pub const PROTOCOL_VERSION: u32 = 51;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake, binding `core_version` to

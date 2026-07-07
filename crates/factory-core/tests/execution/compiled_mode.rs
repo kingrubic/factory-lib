@@ -4,13 +4,16 @@
 //! external outputs to interpreted mode, handles decompilation correctly,
 //! and properly responds to power changes.
 
-use super::super::common::BeltOrderChecker;
-use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
+use super::super::common::{BeltOrderChecker, tick_core};
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::FactorySpec;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
 use factory_core::world::{DecompileReason, Universe};
-use factory_types::{FactoryId, ItemBatch, ItemType, SegmentId};
+use factory_types::{
+    FactoryId, FactoryRef, FluidType, ItemBatch, ItemType, PowerNodeRef, SegmentId,
+    SlotLimitConfigId, WorldId,
+};
 
 // Item type constants
 const PRODUCT: ItemType = 3;
@@ -2562,4 +2565,634 @@ fn compile_op_applies_last_after_the_coarse_decompile_hook() {
             s.decompile_events()
         );
     });
+}
+
+// ============================================================================
+// Fluid compilation eligibility (#222)
+// ============================================================================
+//
+// v1 admits *intermediate* fluid factories on rate-sustainable, fully-satisfied,
+// adequately-buffered networks and rejects *executed* fluid factories. Most
+// eligibility fixtures below lean on the D4 refinement: a "pure-fluid converter"
+// — a factory with fluid I/O but no item recipe — is an isolated graph node that
+// classifies intermediate, so a single converter + its fluid network is the
+// minimal intermediate-fluid segment (no item chain, no power). These validate
+// the validator's reading of static config/network state; they do not exercise
+// runtime consumption (an item-recipe-free factory never wakes — a pre-existing
+// wake gap, out of #222 scope). The D2 counter-freeze test uses a real,
+// item-driven consumer chain (the realistic boiler case). Every reject test has
+// an exoneration twin (a paired accept), per the non-vacuous-test discipline.
+
+const WATER: FluidType = 70;
+const STEAM: FluidType = 71;
+const CONV_TPC: u16 = 5;
+
+/// A minimal universe for fluid-compilation tests: one world with a healthy
+/// power network (a passive generator makes the tick's power phase well-formed)
+/// even though the fluid converters below are power-free intermediates.
+fn fluid_universe() -> (Universe, WorldId, PowerNodeRef, SlotLimitConfigId) {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let power_node = PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
+    let generator = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(1_000_000);
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_passive_generator(generator, power_node)
+        .unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    (universe, world, power_node, cfg)
+}
+
+/// A power-free factory that consumes `vpc` mB of `fluid` per `CONV_TPC`-tick
+/// cycle and has no item I/O — a pure-fluid converter (classifies intermediate).
+fn fluid_consumer(fluid: FluidType, vpc: u16, capacity: u16) -> FactoryBuilder {
+    FactoryBuilder::processor(vec![], vec![], CONV_TPC).with_fluid_input(fluid, vpc, capacity)
+}
+
+/// A power-free factory that produces `vpc` mB of `fluid` per `CONV_TPC`-tick
+/// cycle from nothing and has no item I/O — a pure-fluid converter.
+fn fluid_producer(fluid: FluidType, vpc: u16, capacity: u16) -> FactoryBuilder {
+    FactoryBuilder::processor(vec![], vec![], CONV_TPC).with_fluid_output(fluid, vpc, capacity)
+}
+
+/// Ticks the whole universe `n` times (interpreted), priming fluid networks.
+fn prime(universe: &mut Universe, n: usize) {
+    for _ in 0..n {
+        tick_core(universe);
+    }
+}
+
+/// Locks segment `seg` and runs the compile-eligibility validator, returning
+/// `(is_eligible, errors)`.
+fn eligibility(universe: &Universe, seg: SegmentId) -> (bool, Vec<ValidationError>) {
+    let seg_arc = universe.segment(seg).unwrap();
+    let guard = seg_arc.lock().unwrap();
+    let result = validate_compilation_eligibility(&guard, universe.slot_limit_registry());
+    (result.is_eligible, result.errors)
+}
+
+// --- Accepts ---------------------------------------------------------------
+
+/// D4 + `P == 0 ∧ S == C`: a single pure-fluid converter funded by a passive
+/// source at exactly its demand compiles, and the converter — an isolated graph
+/// node — classifies *intermediate*, not executed.
+#[test]
+fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    // 100 mB WATER / 5 ticks = 20 mB/tick demand.
+    let seg = SegmentBuilder::new()
+        .factory(fluid_consumer(WATER, 100, 5000))
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    universe.add_fluid_to_pool(net, 5_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 40);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        eligible,
+        "source-funded pure-fluid converter should compile: {errors:?}"
+    );
+
+    let seg_arc = universe.segment(seg_id).unwrap();
+    let mut guard = seg_arc.lock().unwrap();
+    assert!(guard.compile(universe.slot_limit_registry()).is_ok());
+    let state = guard.compiled_state().unwrap();
+    assert!(
+        state.is_intermediate(FactoryId::new(0)),
+        "pure-fluid converter must classify intermediate (D4), not executed"
+    );
+}
+
+/// `P == 0 ∧ S > C`: passive-source surplus is benign (the source stalls against
+/// pool capacity; no factory is affected), so the segment compiles.
+#[test]
+fn compiled_fluid_source_surplus_compiles() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    universe.add_fluid_to_pool(net, 5_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 30).unwrap(); // S > C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 40);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(eligible, "source surplus should compile: {errors:?}");
+}
+
+/// `P == C` factory-producer loop with adequate pool capacity compiles. Two
+/// pure-fluid converters (a producer and a consumer at equal rates) on one
+/// network, tank present.
+#[test]
+fn compiled_fluid_producer_loop_balanced_compiles() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_producer(WATER, 100, 5000)) // P = 20 mB/tick
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    universe.add_fluid_to_pool(net, 5_000).unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 60);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        eligible,
+        "balanced producer loop with a tank should compile: {errors:?}"
+    );
+}
+
+/// Two independent balanced fluid networks in one segment compile — fluid
+/// balance is per-network (no analog of `MultipleNetworksInCompiledSegment`).
+#[test]
+fn compiled_fluid_multi_network_independent_compiles() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_consumer(WATER, 100, 5000))
+        .factory(fluid_consumer(STEAM, 100, 5000))
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (node_a, net_a) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net_a, 10_000).unwrap();
+    universe.add_fluid_to_pool(net_a, 5_000).unwrap();
+    let src_a = universe.add_passive_fluid_source(seg_id, 20).unwrap();
+    universe
+        .attach_passive_fluid_source(seg_id, src_a, node_a.local)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net_a)
+        .unwrap();
+
+    let (node_b, net_b) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net_b, 10_000).unwrap();
+    universe.add_fluid_to_pool(net_b, 5_000).unwrap();
+    let src_b = universe.add_passive_fluid_source(seg_id, 20).unwrap();
+    universe
+        .attach_passive_fluid_source(seg_id, src_b, node_b.local)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net_b)
+        .unwrap();
+
+    prime(&mut universe, 40);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        eligible,
+        "two independent balanced fluid networks should compile: {errors:?}"
+    );
+}
+
+/// The law uses **exact rationals**, so an exactly-balanced network with awkward
+/// cycle times compiles even though a ceiled `fluid_rate_per_tick`
+/// implementation would read it as a deficit and reject.
+///
+/// Three consumers at 1 mB / 3 ticks = exact 1/3 each → C = 1 mB/tick. One
+/// producer at 1 mB / 1 tick → P = 1 mB/tick. Exact `S + P == C` (0 + 1 == 1).
+/// Ceiled: each consumer `ceil(1·1024/3) = 342` → cons sum 1026 > prod 1024, a
+/// false deficit.
+#[test]
+fn compiled_fluid_ceil_adverse_exact_balance_compiles() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::processor(vec![], vec![], 1).with_fluid_output(WATER, 1, 5000))
+        .factory(FactoryBuilder::processor(vec![], vec![], 3).with_fluid_input(WATER, 1, 5000))
+        .factory(FactoryBuilder::processor(vec![], vec![], 3).with_fluid_input(WATER, 1, 5000))
+        .factory(FactoryBuilder::processor(vec![], vec![], 3).with_fluid_input(WATER, 1, 5000))
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    universe.add_fluid_to_pool(net, 5_000).unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+    for fid in 1..=3 {
+        universe
+            .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(fid)), 0, net)
+            .unwrap();
+    }
+
+    prime(&mut universe, 60);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        eligible,
+        "exact-rational balance (3×1/3 == 1) should compile — a ceiled impl \
+         would falsely reject: {errors:?}"
+    );
+}
+
+// --- Rejects (each with an exoneration twin above) -------------------------
+
+/// `P == 0 ∧ S < C`: passive source cannot sustain the consumer → the network is
+/// unbalanced (deficit). Twin: `compiled_fluid_source_funded_converter_*`.
+#[test]
+fn compiled_fluid_source_deficit_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 50_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 10).unwrap(); // S < C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 20);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(!eligible, "source deficit must not compile");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "expected FluidNetworkUnbalanced, got: {errors:?}"
+    );
+}
+
+/// `P > C` (producer surplus): net inflow backs up into producer buffers →
+/// output-block/stall. Rejects. Twin: `compiled_fluid_producer_loop_balanced_*`.
+#[test]
+fn compiled_fluid_producer_surplus_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_producer(WATER, 120, 5000)) // P = 24 mB/tick
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    universe.add_fluid_to_pool(net, 5_000).unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 30);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(!eligible, "producer surplus must not compile");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "expected FluidNetworkUnbalanced, got: {errors:?}"
+    );
+}
+
+/// `P < C` with no source (`S + P < C`): deficit brownouts the consumer.
+/// Rejects. Twin: `compiled_fluid_producer_loop_balanced_*`.
+#[test]
+fn compiled_fluid_producer_deficit_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_producer(WATER, 80, 5000)) // P = 16 mB/tick
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 50_000).unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 30);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(!eligible, "producer deficit must not compile");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "expected FluidNetworkUnbalanced, got: {errors:?}"
+    );
+}
+
+/// A producer-fed (`P > 0`) network whose **stored** pool capacity is below one
+/// tick of total inflow rejects on the pool-capacity floor even though the rates
+/// balance.
+///
+/// The floor validates the *stored* `pool_capacity` — the value the runtime
+/// deposit / delivery-counter path actually consumes — not a recomputed `Σvpc`.
+/// Attaching a producer/source auto-provisions capacity (a producer's own output
+/// buffer is its one-cycle tank; a source contributes its rate — fluid_api.rs),
+/// so the stored value normally meets the floor. But it can drift below: an
+/// in-place recipe `vpc`-grow does not restamp the port's capacity contribution
+/// (the substrate-staleness class filed as #229). Here we force the stored value
+/// below the floor directly with `remove_tank_capacity`, keeping the coverage
+/// substrate-bug-independent — the point is that the floor rejects a network
+/// whose stored buffering cannot carry its inflow. Twin:
+/// `compiled_fluid_producer_loop_balanced_compiles` (adequately buffered).
+#[test]
+fn compiled_fluid_undersized_producer_network_rejects_on_capacity_floor() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_producer(WATER, 100, 5000)) // P = 20 mB/tick, +100 stored cap
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick (balanced)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .unwrap();
+    // The producer port provisioned 100 mB of stored capacity; strip it to 10,
+    // below the floor `ceil(S + P) = ceil(20) = 20`.
+    universe.remove_tank_capacity(net, 90).unwrap();
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        !eligible,
+        "under-capacity producer network must not compile"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidPoolCapacityInsufficient { .. })),
+        "expected FluidPoolCapacityInsufficient, got: {errors:?}"
+    );
+    // NOT rejected as unbalanced — the rates DO balance (P == C); the capacity
+    // floor is the operative check.
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "the fixture is rate-balanced; the capacity floor should fire, not unbalanced: {errors:?}"
+    );
+}
+
+/// A live fluid buffer row not attached to any network rejects. Twin:
+/// `compiled_fluid_source_funded_converter_*` (attached).
+#[test]
+fn compiled_fluid_detached_port_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_consumer(WATER, 100, 5000))
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+    // Deliberately do NOT attach the fluid input to any network.
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(!eligible, "detached fluid port must not compile");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidPortDetached { .. })),
+        "expected FluidPortDetached, got: {errors:?}"
+    );
+}
+
+/// A balanced producer loop that is not yet at full satisfaction at the compile
+/// instant (the producer has not warmed up / the pool is empty) rejects on the
+/// readiness satisfaction check — even though the rates balance. The exoneration
+/// twin is `compiled_fluid_producer_loop_balanced_compiles` (same fixture,
+/// primed + pre-filled to steady state).
+#[test]
+fn compiled_fluid_unsatisfied_at_compile_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(fluid_producer(WATER, 100, 5000)) // P = 20 mB/tick
+        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick (balanced)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    // No pre-fill: the pool starts empty and (with the converters inert) no
+    // production ever reaches it, so satisfaction stays 0.
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 3);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(!eligible, "under-satisfied network must not compile");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnsatisfied { .. })),
+        "expected FluidNetworkUnsatisfied, got: {errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "the fixture is rate-balanced; only the satisfaction check should fire: {errors:?}"
+    );
+}
+
+/// D1 (generator arm): an *executed* factory with fluid I/O rejects. Here a
+/// mid-chain power **producer** (generator) — executed via the generator term,
+/// not the source/dest/storage terms — carries a fluid input. The storage-touch
+/// arm is covered by `world::fluid::compiled_mode_rejects_fluid_factories`.
+#[test]
+fn compiled_fluid_executed_generator_rejects() {
+    let (mut universe, world, power_node, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(FOO, 1, PROCESSOR_CYCLE_TICKS))
+        .factory(
+            // Mid-chain (belt in + belt out) so it is NOT a graph source/dest,
+            // yet a power producer → executed via the generator term. Fluid
+            // input makes it executed-with-fluid → D1 reject.
+            FactoryBuilder::processor(vec![(FOO, 1)], vec![(BAR, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(power_node, GENERATOR_POWER_OUTPUT)
+                .with_fluid_input(WATER, 100, 5000),
+        )
+        .factory(FactoryBuilder::sink(vec![(BAR, 1)], PROCESSOR_CYCLE_TICKS))
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(!eligible, "executed generator with fluid must not compile");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::FluidExecutedFactoriesInCompiledSegment { .. }
+        )),
+        "expected FluidExecutedFactoriesInCompiledSegment (generator arm), got: {errors:?}"
+    );
+}
+
+// --- D2: delivery-counter freeze (two-sided) -------------------------------
+
+/// The lazily-committed fluid delivery counter must be rebased across a compiled
+/// freeze window (#222 D2). Uses a realistic item-driven boiler chain so the
+/// intermediate actively consumes WATER.
+///
+/// The load-bearing oracle is the **exact counter equality** at decompile:
+/// `fluid_network.fluid_delivered(now) == counter_at_compile`. It is genuinely
+/// two-sided — verified to fail under BOTH neuters. Under a *no-rebase* impl the
+/// counter folds in the whole frozen window (`+ satisfaction × window`) → too
+/// *high* (phantom catch-up); under a *commit-nothing* rebase the un-committed
+/// pre-compile span is dropped → too *low* (strands below the consumer cursor,
+/// swallowing owed fill / breaking conservation).
+///
+/// A raw-buffer-level "resume" observation is deliberately NOT the discriminator:
+/// the going-offline `sync_consumer_delivery` re-syncs a starved consumer's
+/// cursor down to the stranded counter, self-healing a visible multi-tick stall,
+/// so the level would resume even under the broken rebase. The counter value,
+/// which that resync cannot repair, is the reliable signal.
+#[test]
+fn compiled_fluid_delivery_counter_rebased_across_freeze() {
+    const ITEM_IN: ItemType = 72;
+    const ITEM_OUT: ItemType = 73;
+
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    // A realistic boiler-style chain: source → intermediate (item in, WATER in,
+    // item out) → sink. The intermediate is item-driven, so it actively cycles
+    // and drains its WATER consumer buffer — exercising the delivery counter.
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_IN, 1, CONV_TPC))
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_IN, 1)], vec![(ITEM_OUT, 1)], CONV_TPC)
+                .with_fluid_input(WATER, 100, 5000), // C = 20 mB/tick
+        )
+        .factory(FactoryBuilder::sink(vec![(ITEM_OUT, 1)], CONV_TPC))
+        .connect_factories(0, 0, 1, 0)
+        .connect_factories(1, 0, 2, 0)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let mid = FactoryRef::new(seg_id, FactoryId::new(1));
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    let net_id = net.local;
+    universe.add_tank_capacity(net, 100_000).unwrap();
+    universe.add_fluid_to_pool(net, 50_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe.attach_fluid_input_to_network(mid, 0, net).unwrap();
+
+    let cid = {
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let g = seg_arc.lock().unwrap();
+        g.factory_arrays().fluid_consumer_ids(mid.local)[0]
+    };
+
+    // Prime a LONG steady-state run so the counter's commit point lags far
+    // behind the live tick — this is exactly the pre-compile span a
+    // commit-nothing rebase would destroy.
+    prime(&mut universe, 100);
+
+    // Tick until a compilable (mid-cycle) instant, recording the compile-instant
+    // counter and frozen observed level at the tick we actually compile.
+    let (compile_tick, counter_at_compile, frozen_level) = loop {
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let mut g = seg_arc.lock().unwrap();
+        let ct = g.current_tick();
+        let counter = g.fluid_network(net_id).unwrap().fluid_delivered(ct);
+        let level = g.flushed_consumer_level(cid);
+        if g.compile(universe.slot_limit_registry()).is_ok() {
+            break (ct, counter, level);
+        }
+        drop(g);
+        tick_core(&mut universe);
+    };
+
+    // Run the freeze window. The observed level must be static throughout.
+    for _ in 0..25 {
+        tick_core(&mut universe);
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let g = seg_arc.lock().unwrap();
+        assert!(g.is_compiled(), "must stay compiled through the window");
+        assert_eq!(
+            g.flushed_consumer_level(cid),
+            frozen_level,
+            "observed consumer level must be frozen while compiled"
+        );
+    }
+
+    // Decompile. The two-sided oracle: the counter carries NO window-span
+    // contribution (fails 'no rebase') AND is not stranded below its
+    // compile-instant value (fails 'commit-nothing').
+    let now = {
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let mut g = seg_arc.lock().unwrap();
+        g.decompile(DecompileReason::UserRequested);
+        let now = g.current_tick();
+        assert_eq!(
+            g.fluid_network(net_id).unwrap().fluid_delivered(now),
+            counter_at_compile,
+            "post-decompile counter must equal its compile-instant value: the frozen \
+             window ({} ticks) delivered nothing, and the un-committed pre-compile span \
+             must have been committed first",
+            now - compile_tick
+        );
+        now
+    };
+    assert!(now > compile_tick, "the freeze window must be non-empty");
+
+    // Liveness: interpreted execution resumes cleanly (the segment keeps
+    // stepping without decompile-loop / stall panics).
+    for _ in 0..10 {
+        tick_core(&mut universe);
+    }
+    let seg_arc = universe.segment(seg_id).unwrap();
+    let g = seg_arc.lock().unwrap();
+    assert!(
+        !g.is_compiled(),
+        "segment stays interpreted after decompile"
+    );
 }

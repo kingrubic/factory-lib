@@ -1628,6 +1628,19 @@ impl Segment {
         // so a stale value can never be surfaced against interpreted state.
         self.compiled_depletion_check_at = TICK_NEVER;
 
+        // Rebase every owned fluid network's lazily-committed delivery counter
+        // across the frozen window `[compilation_tick, now]` (#222). Compiled
+        // mode skipped the whole fluid tick, so nothing was delivered during the
+        // window — but the counter must be committed up to the compile tick
+        // first (the un-committed pre-compile span is real fill owed to
+        // consumers) and then rebased to `now`, or post-decompile flushes
+        // swallow legitimate fill. See `FluidNetwork::rebase_across_freeze`.
+        let compile_tick = compiled.compilation_tick;
+        let now = self.current_tick;
+        for network in self.fluid_networks.values_mut() {
+            network.rebase_across_freeze(compile_tick, now);
+        }
+
         // Wake every factory that was in the executed set (their next-cycle
         // wake schedule was bypassed by compiled mode) and every intermediate
         // factory (whose pending wake schedule may be stale relative to the

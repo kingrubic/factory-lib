@@ -397,7 +397,11 @@ fn remove_online_fluid_factory_decrements_rates() {
 // Compiled Mode Rejects Fluid Factories
 // =========================================================================
 
-/// Segment validation should reject compilation when fluid factories exist.
+/// Segment validation should reject compilation when an *executed* factory has
+/// fluid I/O. Here the factory is both a graph source and storage-touching, so
+/// it classifies executed — its fluid I/O would need real drain/fill machinery
+/// that v1 does not model (#222 D1). Intermediate fluid factories are admitted;
+/// see the compiled_mode fluid-eligibility tests.
 #[test]
 fn compiled_mode_rejects_fluid_factories() {
     let mut universe = Universe::new_sequential();
@@ -444,16 +448,18 @@ fn compiled_mode_rejects_fluid_factories() {
     let result = validate_compilation_eligibility(&seg, universe.slot_limit_registry());
     assert!(
         !result.is_eligible,
-        "Segment with fluid factories should not be eligible for compilation"
+        "Segment with an executed fluid factory should not be eligible for compilation"
     );
 
-    let has_fluid_error = result
-        .errors
-        .iter()
-        .any(|e| matches!(e, ValidationError::FluidFactoriesInCompiledSegment { .. }));
+    let has_fluid_error = result.errors.iter().any(|e| {
+        matches!(
+            e,
+            ValidationError::FluidExecutedFactoriesInCompiledSegment { .. }
+        )
+    });
     assert!(
         has_fluid_error,
-        "Should contain FluidFactoriesInCompiledSegment error, got: {:?}",
+        "Should contain FluidExecutedFactoriesInCompiledSegment error, got: {:?}",
         result.errors
     );
 }
