@@ -509,8 +509,9 @@ pub enum ClientOutput {
     },
     /// In-flight drone cargo left the simulation deterministically —
     /// **observational**. A PULL delivery bounced (the demander/home slot was
-    /// retyped mid-flight) or a PUSH carry-home redirect re-bounced (the owner
-    /// slot was also retyped); the addon drops the cargo rather than scheduling a new
+    /// retyped mid-flight), a PUSH carry-home redirect re-bounced (the owner
+    /// slot was also retyped), or a station was removed with cargo aboard; the
+    /// addon drops the cargo rather than scheduling a new
     /// return flight. The drop itself is on the deterministic path (omission of
     /// re-issue on every peer); this only notifies the embedder, which decides
     /// drop-vs-disappear (e.g. spawn a ground pickup). Never a hashed effect.
@@ -518,7 +519,8 @@ pub enum ClientOutput {
         correlation: factory_types::RequestId,
         /// The station the drop is attributed to: the flight's owner/home for
         /// a PULL bounce or a PUSH re-bounce; the demander where the original
-        /// deposit bounced when a PUSH carry-home redirect could not complete.
+        /// deposit bounced when a PUSH carry-home redirect could not complete;
+        /// the removed owner/home for a station-removal drop.
         station: factory_types::SlotBankRef,
         item: factory_types::ItemType,
         qty: u16,

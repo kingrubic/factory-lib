@@ -276,7 +276,7 @@ impl From<PowerTopologyOp> for WorldOp {
 /// record the generation alongside the id so later wire ops that
 /// reference the entity as `External { id, generation }` carry the
 /// claim needed by wire-ABA validation.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default)]
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorldIdMappings {
     /// Power node allocations. Third element is the per-slot generation
     /// from `Universe::power_node_generations`.

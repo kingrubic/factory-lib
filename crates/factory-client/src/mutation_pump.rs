@@ -176,7 +176,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
     // mappings past the moment their referrer could plausibly apply.
     gc_handle_mappings(handle_mappings, apply_ticks, apply_tick);
 
-    let mutations = drain_due_scheduled(scheduled, apply_tick, "mutations");
+    let mutations = drain_due_scheduled(scheduled, apply_tick, "segment mutation");
     if mutations.is_empty() {
         return;
     }
@@ -277,7 +277,7 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
-    let mutations = drain_due_scheduled(scheduled, apply_tick, "spatial mutations");
+    let mutations = drain_due_scheduled(scheduled, apply_tick, "spatial-segment mutation");
     if mutations.is_empty() {
         return;
     }
@@ -370,7 +370,7 @@ pub(crate) fn apply_scheduled_ghost_mutations_impl(
     ghost_handle_mapping_apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
 ) {
     let apply_tick = universe.current_tick() + 1;
-    let mutations = drain_due_scheduled(scheduled, apply_tick, "ghost mutations");
+    let mutations = drain_due_scheduled(scheduled, apply_tick, "ghost mutation");
     if mutations.is_empty() {
         return;
     }
@@ -475,13 +475,23 @@ pub(crate) fn apply_scheduled_power_topology_impl(
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
-    let requests = drain_due_scheduled(scheduled, apply_tick, "power-topology requests");
+    let requests = drain_due_scheduled(scheduled, apply_tick, "power-topology mutation");
     if requests.is_empty() {
         return;
     }
 
     for req in &requests {
-        request_to_handle.remove(&req.request_id);
+        // Drop the request_id → handle mapping — the scheduled entry has
+        // terminally transitioned. Guard by handle (same as the segment /
+        // spatial / ghost pumps): `request_id` is client-local and collides
+        // across originators (this client drains every originator's
+        // power-topology mutations for lockstep), so an unconditional remove
+        // could delete THIS client's still-live mapping for a different
+        // request — silently breaking `WorldMutator::cancel(request_id)` for
+        // the victim's own in-flight mutation.
+        if request_to_handle.get(&req.request_id) == Some(&req.handle) {
+            request_to_handle.remove(&req.request_id);
+        }
         let Some(mut world_mut) = universe.world_mut(req.world_id) else {
             tracing::warn!(
                 "Client power-topology request_id={}: world {:?} not found at tick {}",
@@ -558,7 +568,7 @@ pub(crate) fn apply_scheduled_universe_mutations_impl(
     let entries = drain_due_scheduled(
         &mut sim_state.requests.scheduled_universe_mutations,
         apply_tick,
-        "universe mutations",
+        "universe mutation",
     );
     for entry in entries {
         let outcome = factory_protocol::mutation::apply_universe_op(universe, spatial, entry.op);
@@ -757,26 +767,83 @@ mod tests {
                 mappings,
             }) => {
                 assert_eq!(*wid, world_id);
-                // `WorldIdMappings` lacks `PartialEq`; compare its four
-                // allocation vecs (all `Vec<(u16, Id, u16)>`) against the
-                // twin apply's output.
-                assert_eq!(mappings.power_nodes, expected.id_mappings.power_nodes);
-                assert_eq!(
-                    mappings.passive_generators,
-                    expected.id_mappings.passive_generators
-                );
-                assert_eq!(mappings.energy_buffers, expected.id_mappings.energy_buffers);
-                assert_eq!(
-                    mappings.passive_consumers,
-                    expected.id_mappings.passive_consumers
-                );
+                // `WorldIdMappings: PartialEq` — compare the whole mapping
+                // against the twin apply's output (robust to field growth).
+                assert_eq!(*mappings, expected.id_mappings);
             }
             other => panic!("expected AppliedMappings::World, got {other:?}"),
         }
         assert_eq!(apply_ticks.get(&handle), Some(&apply_tick));
         // The scheduled bin drained and the forward request→handle index
-        // was consumed (the pump removes it unconditionally).
+        // was consumed (this entry's handle matched the tracked mapping).
         assert!(scheduled_map.is_empty());
         assert!(!request_to_handle.contains_key(&42));
+    }
+
+    /// Regression for the [`apply_scheduled_power_topology_impl`] handle
+    /// guard: draining a power-topology request whose client-local
+    /// `request_id` collides with a *different* tracked entry must NOT evict
+    /// that entry — only a genuine handle match is consumed. Without the
+    /// guard (a bare `request_to_handle.remove(&req.request_id)`), a foreign
+    /// power request silently deletes this client's own binding for the same
+    /// `request_id`, breaking `WorldMutator::cancel` for the victim's own
+    /// in-flight mutation. Sibling of the segment/spatial/ghost pumps' guard.
+    #[test]
+    fn power_topology_pump_guards_request_to_handle_removal() {
+        use factory_protocol::ScheduledMutationOrigin;
+        use factory_protocol::power_topology::{PowerTopologyOp, WorldOp};
+
+        let mut universe = Universe::new();
+        let world_id = universe.add_world(factory_spatial::WorldCoords::default());
+        let apply_tick = universe.current_tick() + 1;
+
+        // request_id=5 is tracked under THIS client's own (segment-family)
+        // handle; the drained power request shares request_id=5 under a
+        // DIFFERENT handle — the collision the guard must survive.
+        let victim_handle = ScheduledMutationHandle::new(1, 500);
+        let foreign_power_handle = ScheduledMutationHandle::new(2, 900);
+        // request_id=7 is tracked under the power request's own handle — the
+        // positive control: a genuine match IS removed.
+        let owned_power_handle = ScheduledMutationHandle::new(2, 901);
+
+        let mk = |request_id: u64, handle: ScheduledMutationHandle| WorldMutationScheduled {
+            request_id,
+            handle,
+            origin: ScheduledMutationOrigin::Server,
+            world_id,
+            ops: vec![WorldOp::PowerTopology(PowerTopologyOp::AddPowerNode)],
+            accepted_at_tick: universe.current_tick(),
+            apply_at_tick: apply_tick,
+        };
+        let mut scheduled_map: BTreeMap<Ticks, Vec<WorldMutationScheduled>> = BTreeMap::new();
+        scheduled_map
+            .entry(apply_tick)
+            .or_default()
+            .extend([mk(5, foreign_power_handle), mk(7, owned_power_handle)]);
+
+        let mut handle_mappings: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        let mut apply_ticks: HashMap<ScheduledMutationHandle, Ticks> = HashMap::new();
+        let mut request_to_handle: HashMap<u64, ScheduledMutationHandle> = HashMap::new();
+        request_to_handle.insert(5, victim_handle);
+        request_to_handle.insert(7, owned_power_handle);
+
+        apply_scheduled_power_topology_impl(
+            &mut universe,
+            &mut scheduled_map,
+            &mut handle_mappings,
+            &mut apply_ticks,
+            &mut request_to_handle,
+        );
+
+        assert_eq!(
+            request_to_handle.get(&5),
+            Some(&victim_handle),
+            "the guard must preserve this client's own request_id=5 binding \
+             when a foreign power request with the same request_id drains",
+        );
+        assert!(
+            !request_to_handle.contains_key(&7),
+            "a genuine handle match (request_id=7) is still consumed",
+        );
     }
 }

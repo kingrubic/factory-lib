@@ -151,7 +151,9 @@ pub enum LocalClientRequest {
     /// `request_ghost_mutations` ships. Provided for loopback symmetry with
     /// the networked surface; the listen-host's local
     /// `pending_ghost_constructions` placeholder lifecycle is not driven
-    /// (no `LocalClientEvent::Ghost*` family).
+    /// (no ghost placement-lifecycle ack/apply/reject events — the only
+    /// ghost-prefixed variant, the observational `LocalClientEvent::GhostBuildFailed`,
+    /// is surfaced from the `SpatialTick` frame, not this placeholder registry).
     GhostMutation(factory_drone::mutation::GhostMutationRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
@@ -1737,8 +1739,10 @@ pub fn dispatch_overlay_events(
         pending_constructions,
         pending_removals,
         // The listen-host ghost-placeholder lifecycle is not driven here
-        // (no `LocalClientEvent::Ghost*` family). Bound ignored so the
-        // destructure stays exhaustive.
+        // (no ghost placement-lifecycle events — the observational
+        // `GhostBuildFailed` is surfaced from the `SpatialTick` frame, not
+        // this placeholder registry). Bound ignored so the destructure stays
+        // exhaustive.
         pending_ghost_constructions: _,
     } = registries;
 
