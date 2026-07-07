@@ -8411,6 +8411,11 @@ impl SpatialSim {
     /// `Segment` — `core.add_segment`'s insertion-boundary
     /// `debug_assert` enforces it. Add stations via
     /// [`Self::commit_segment_batch_paired`] after attachment.
+    ///
+    /// Boot/setup API (#144 D8): mid-session use in networked mode silently
+    /// desyncs every connected client — topology growth rides
+    /// `UniverseOp::AddWorldSegment` on the lockstep wire (whose apply arm
+    /// seeds the same spatial state via `on_segment_added`).
     pub fn add_segment(
         &mut self,
         core: &mut Universe,
@@ -8428,7 +8433,8 @@ impl SpatialSim {
     /// seed (using the registered `id`, as in [`Self::add_segment`]).
     ///
     /// Pass a **station-empty** `Segment` — see
-    /// [`Self::add_segment`].
+    /// [`Self::add_segment`], including its #144 D8 boot-fixture contract
+    /// (mid-session networked use desyncs; ride `UniverseOp::AddWorldSegment`).
     pub fn insert_segment(
         &mut self,
         core: &mut Universe,

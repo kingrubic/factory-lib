@@ -9976,6 +9976,10 @@ mod multi_world_state_hash_tests {
 
         // World W — a powered segment with live power topology. The client is
         // NOT subscribed here, so its mirror of W has an empty power graph.
+        // That skeletal premise is what gives this test its round-1
+        // discrimination (a populated payload citing `power_node` would
+        // have failed only on this mirror); if `UniverseContext` ever ships
+        // per-world power topology, re-establish the premise another way.
         let world_w = universe.add_world(WorldCoords::new(1, 0, 0));
         let power_node = factory_types::PowerNodeRef::new(
             world_w,

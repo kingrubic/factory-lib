@@ -703,10 +703,15 @@ impl<'a> WorldMut<'a> {
     // Segment lifecycle.
     // -------------------------------------------------------------------------
 
+    /// Boot/setup API — see [`Universe::add_segment`] (#144 D8): mid-session
+    /// use in networked mode silently desyncs clients; topology growth rides
+    /// `UniverseOp::AddWorldSegment` on the lockstep wire.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
         self.universe.add_segment(self.world_id, segment)
     }
 
+    /// Explicit-id sibling of [`Self::add_segment`] — same boot-fixture
+    /// contract (#144 D8).
     pub fn insert_segment(
         &mut self,
         id: SegmentId,

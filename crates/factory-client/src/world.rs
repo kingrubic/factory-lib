@@ -289,11 +289,19 @@ impl<'a> ClientWorldMut<'a> {
     // Segment lifecycle.
     // -------------------------------------------------------------------------
 
+    /// Client-mirror direct insert — boot/fixture API (#144 D8). In
+    /// networked mode the mirror's topology arrives on the lockstep wire
+    /// (`UniverseOp::AddWorldSegment`, applied by the mutation pump); a
+    /// direct mid-session insert exists only on this client and silently
+    /// diverges it from the server.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
         self.assert_not_resyncing("add_segment");
         self.core.add_segment(segment)
     }
 
+    /// Explicit-id sibling of [`Self::add_segment`] — same boot-fixture
+    /// contract (#144 D8): mid-session networked use silently diverges this
+    /// mirror; topology rides `UniverseOp::AddWorldSegment`.
     pub fn insert_segment(
         &mut self,
         id: SegmentId,
