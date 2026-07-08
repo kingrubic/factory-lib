@@ -360,6 +360,13 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   fills (pre-existing substrate, surfaced by the #222 review; v1
   compiled-fluid matches interpreted throughput, so compiled mode is not
   made unsound by it).
+- **#233** a recipe-less fluid *sink* (fluid input, no outputs) never cycles,
+  so its config demand is fictional — the balance law counts it, but a passive
+  source fills the pool unopposed while compiled freezes it (an unbounded
+  pool-fill divergence, sibling of the fixed `S>C` case). The fix excludes
+  *inert* consumers (no outputs) from the effective drain; low practical risk
+  (degenerate entity), and it cascades to rewriting the inert-sink unit
+  fixtures to item-driven chains. Tied to the #231 wake gap.
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests

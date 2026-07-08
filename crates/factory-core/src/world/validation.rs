@@ -2362,6 +2362,12 @@ fn validate_fluid_networks(
         // S = Σ passive-source rates (mB/tick, exact integer → rate/1).
         let s = ThroughputRate::items_per_tick(network.passive_production() as u64);
 
+        // NOTE (#233): `c`/`p` are *config* rates, assumed to be the runtime
+        // effective rates. That holds for cycling factories, but a recipe-less
+        // fluid *sink* (fluid input, no outputs) never cycles → effective drain
+        // 0, so a passive source fills the pool unopposed while compiled freezes
+        // it. The fix excludes inert (no-output) consumers from `c`; not yet done
+        // (cascades to the fluid fixtures — see #233).
         if p.items > 0 {
             // P > 0: sources + producers must EXACTLY equal consumers. Surplus
             // backs up into producer buffers (output-block → stall); deficit
