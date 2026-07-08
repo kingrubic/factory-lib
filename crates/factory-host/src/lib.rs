@@ -1516,23 +1516,45 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 tag,
                 payload,
             } if tag == factory_drone::SPATIAL_ADDON_TAG => {
-                // Decode the generic addon-scheduled frame to the
-                // typed spatial scheduled-mutation to surface a local-client
-                // ack.
-                if let Ok(scheduled) = decode_addon_frame::<
-                    factory_drone::mutation::SpatialSegmentMutationScheduled,
-                >(&payload)
-                    && recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
-                    && matches!(
-                        scheduled.origin,
-                        factory_protocol::ScheduledMutationOrigin::Client(_)
-                    )
-                {
-                    events.push(LocalClientEvent::SpatialMutationAccepted {
-                        request_id: scheduled.request_id,
-                        apply_at_tick: scheduled.apply_at_tick,
-                        handle: scheduled.handle,
-                    });
+                // Decode the discriminated tag-0 WRAPPER, never a bare
+                // family struct: rkyv roots archived values at the buffer
+                // tail, so a bare-struct decode can "succeed" against a
+                // size-identical sibling variant's payload (a 0-op Ghost
+                // frame validates as a garbage Segment ack). The exhaustive
+                // match also forces a new family arm to decide its
+                // local-ack story here at compile time.
+                match decode_addon_frame::<factory_drone::mutation::SpatialAddonScheduled>(
+                    &payload,
+                ) {
+                    Ok(factory_drone::mutation::SpatialAddonScheduled::Segment(scheduled)) => {
+                        if recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
+                            && matches!(
+                                scheduled.origin,
+                                factory_protocol::ScheduledMutationOrigin::Client(_)
+                            )
+                        {
+                            events.push(LocalClientEvent::SpatialMutationAccepted {
+                                request_id: scheduled.request_id,
+                                apply_at_tick: scheduled.apply_at_tick,
+                                handle: scheduled.handle,
+                            });
+                        }
+                    }
+                    // No listen-host ghost-accepted event exists (the
+                    // networked `ClientOutput::GhostMutationAccepted` has no
+                    // `LocalClientEvent` sibling); the schedule already took
+                    // effect in shared memory.
+                    Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(_)) => {}
+                    Err(e) => {
+                        // In-process frame encoded by this same binary — a
+                        // decode failure is a programmer error, not wire skew
+                        // (no local event to surface; remote clients get the
+                        // raw ServerOutput stream, not this translation).
+                        debug_assert!(
+                            false,
+                            "undecodable spatial addon scheduled frame: {e}"
+                        );
+                    }
                 }
             }
             ServerOutput::BroadcastCancelled {

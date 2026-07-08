@@ -2101,3 +2101,83 @@ fn listen_mode_cargo_dropped_surfaces_event() {
     assert_eq!(drop_item, IRON, "the dropped item is the kit line");
     assert_eq!(drop_qty, QTY, "the whole debited kit line dropped");
 }
+
+/// Regression: a ghost-family scheduled broadcast must NOT surface a
+/// spatial-segment `SpatialMutationAccepted` on the listen-host.
+///
+/// The local-ack translator arm used to decode the tag-0 addon-scheduled
+/// frame as the BARE `SpatialSegmentMutationScheduled` instead of the
+/// `SpatialAddonScheduled` wrapper. rkyv roots archived values at the buffer
+/// tail and the two family payloads are size-identical, so a ghost frame
+/// with an empty op vec "successfully" validated as a segment scheduled —
+/// `world_id` reinterpreted as a `SegmentId`, the ghost's `request_id`
+/// echoed — and fired a spurious ack. (An op-carrying ghost frame usually
+/// trips an op-discriminant check instead; the 0-op shape is the proven
+/// garbage-validating trigger, and the server's ghost accept path has no
+/// empty-batch rejection.)
+///
+/// The 1-op `PlaceGhost` twin is the acceptance positive control: ghost
+/// schedule-time rejection reasons are payload-independent, so its ghost
+/// landing proves the 0-op twin was accepted + broadcast too (guarding this
+/// test against passing vacuously via a rejected request).
+#[test]
+fn listen_mode_ghost_schedule_fires_no_spatial_accepted() {
+    use factory_client::factory_core::world::ConstructionSpec;
+    use factory_drone::GhostSpec;
+    use factory_drone::mutation::{GhostMutationRequest, GhostOp};
+
+    let world = WorldId(0);
+    let mut listen = ListenHost::new();
+    let segment_id = listen.add_segment(world, empty_segment()).unwrap();
+
+    // The proven trigger: a 0-op ghost mutation (accepted; applies as a no-op).
+    let mut events = listen.tick(vec![LocalClientRequest::GhostMutation(
+        GhostMutationRequest {
+            request_id: 501,
+            world_id: world,
+            operations: vec![],
+        },
+    )]);
+    // The positive control: a real placement through the same pipeline.
+    events.extend(listen.tick(vec![LocalClientRequest::GhostMutation(
+        GhostMutationRequest {
+            request_id: 502,
+            world_id: world,
+            operations: vec![GhostOp::PlaceGhost {
+                spec: Box::new(GhostSpec::new(ConstructionSpec::FluidNode)),
+                segment: segment_id,
+                coords: GlobalPosition::at_origin(1, 1),
+            }],
+        },
+    )]));
+    // Drive both applies (apply_at_tick = accept + min_apply_latency).
+    for _ in 0..6 {
+        events.extend(listen.tick(vec![]));
+    }
+
+    // Control landed ⇒ both requests were accepted + broadcast.
+    let control_ghost_live = listen
+        .spatial()
+        .segment_spatial(segment_id)
+        .expect("segment spatial present")
+        .lock()
+        .expect("spatial lock")
+        .ghosts()
+        .generation(0)
+        .is_some();
+    assert!(
+        control_ghost_live,
+        "the PlaceGhost control must land — proves the ghost requests were \
+         accepted and their scheduled broadcasts fired, got {events:?}"
+    );
+
+    // The invariant under regression: no ghost-family broadcast may surface
+    // a spatial-segment ack.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::SpatialMutationAccepted { .. })),
+        "ghost-family scheduled broadcasts must not surface \
+         SpatialMutationAccepted, got {events:?}"
+    );
+}
