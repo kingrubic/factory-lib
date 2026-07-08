@@ -9340,7 +9340,7 @@ mod multi_world_state_hash_tests {
     // segment traffic + mid-session subscription to a freshly-minted world (a);
     // in-flight replay to a late-joiner (b); uniform apply on an unsubscribed
     // mirror + REPLACE re-install (c); `WorldId` reuse / latest-binding (D6,
-    // d/d′); the round-1 uniformity-under-partial-subscription rule (D3, e);
+    // d/d′); the uniformity-under-partial-subscription rule (D3, e);
     // and the two full-resync straddle regressions (D9 ghost drop + D10
     // retained-queue clear, f).
     // =========================================================================
@@ -9953,14 +9953,14 @@ mod multi_world_state_hash_tests {
         );
     }
 
-    /// (e) The round-1 uniformity rule (D3): a server world `W` carrying **live
+    /// (e) The uniformity rule (D3): a server world `W` carrying **live
     /// power topology**, a client deliberately NOT subscribed to `W` (so its
     /// `W` is skeletal — empty power graph). `AddWorldSegment(W)` installs the
     /// empty shell identically on the unsubscribed mirror, because the
     /// payload-free op reads only universe-universal state (worlds map +
     /// cursor), never `W`'s per-world power graph. This reconstructs the exact
-    /// scenario the round-1 BLOCKING found: the rejected populated-payload
-    /// design validated the segment against `W`'s `power_node_graph` and so
+    /// scenario the rejected populated-payload design would have broken: it
+    /// validated the segment against `W`'s `power_node_graph` and so
     /// diverged on the skeletal mirror.
     #[test]
     fn add_world_segment_uniform_under_partial_subscription_e() {
@@ -9976,7 +9976,7 @@ mod multi_world_state_hash_tests {
 
         // World W — a powered segment with live power topology. The client is
         // NOT subscribed here, so its mirror of W has an empty power graph.
-        // That skeletal premise is what gives this test its round-1
+        // That skeletal premise is what gives this test its
         // discrimination (a populated payload citing `power_node` would
         // have failed only on this mirror); if `UniverseContext` ever ships
         // per-world power topology, re-establish the premise another way.
@@ -10250,8 +10250,8 @@ mod multi_world_state_hash_tests {
         );
     }
 
-    /// (f3) Full-resync straddle — the D10 clear closes the round-4b cancel
-    /// leak. A retained `AddWorld` (`apply_at_tick > at_tick`) is cancelled
+    /// (f3) Full-resync straddle — the D10 clear closes the cancel-leak
+    /// case. A retained `AddWorld` (`apply_at_tick > at_tick`) is cancelled
     /// server-side in the `cancel_at_tick <= T_snap < apply_at_tick` window: the
     /// server drops it (absent from the replay), and the client's buffered
     /// `Cancelled` is stale-discarded — so nothing but the D10 clear kills the

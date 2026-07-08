@@ -107,7 +107,7 @@ fn universe_context_round_trip() {
 
     let mut client = Universe::new_client();
     let mut s_client = SpatialSim::new_client_mirror();
-    client.apply_universe_context(rt);
+    let _ = client.apply_universe_context(rt);
     // The universe-context REPLACE is one of the two resync sites that must
     // bump the render-only flight publish cursor so a late-joining client's
     // render projection rebuilds from the rehydrated registry (D3).
@@ -184,12 +184,12 @@ fn universe_context_idempotent_double_apply() {
     // count / flight count assertions are an empty-vs-empty
     // idempotence check.
     let s_client = SpatialSim::new_client_mirror();
-    client.apply_universe_context(ctx.clone());
+    let _ = client.apply_universe_context(ctx.clone());
     let tick_after_first = client.current_tick();
     let networks_after_first = s_client.drone_network_count();
     let flights_after_first = s_client.active_flights().count();
 
-    client.apply_universe_context(ctx);
+    let _ = client.apply_universe_context(ctx);
     assert_eq!(client.current_tick(), tick_after_first);
     assert_eq!(s_client.drone_network_count(), networks_after_first);
     assert_eq!(s_client.active_flights().count(), flights_after_first);
@@ -213,7 +213,7 @@ fn universe_context_apply_replaces_world_coords() {
         }
     }
 
-    client.apply_universe_context(ctx);
+    let _ = client.apply_universe_context(ctx);
     let (_, client_world) = client
         .worlds_iter()
         .find(|(wid, _)| *wid == w)
@@ -237,7 +237,7 @@ fn universe_context_apply_creates_missing_world() {
 
     let mut client = Universe::new_client();
     assert_eq!(client.world_count(), 0);
-    client.apply_universe_context(ctx);
+    let _ = client.apply_universe_context(ctx);
     assert_eq!(client.world_count(), server.world_count());
     for (id, server_world) in server.worlds_iter() {
         let (_, client_world) = client

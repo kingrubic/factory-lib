@@ -892,19 +892,27 @@ define_simple_id!(
     /// sidecar** today. Stale wire references to a reused id therefore
     /// silently resolve to the new world, without runtime detection.
     /// This is **currently unexposed** because no wire op cites a
-    /// `WorldId` via a cross-batch ref. Two wire ops consume a `WorldId`
-    /// — `UniverseOp::RemoveWorld` and `UniverseOp::AddWorldSegment`
-    /// (#144) — and **both are leaf consumers at apply time** (each
-    /// reads the id against the live worlds map in its own apply arm,
-    /// no cross-batch citation). Both are server-origin (single sequential
-    /// author) with read-after-apply mint contracts, so a stale-reuse
-    /// window requires the single author to remove-and-re-add a world it
-    /// just targeted — a self-inflicted sequencing bug, not a
-    /// wire-integrity hole. Until a wire op references a world by id
-    /// **across batches** (an op naming a still-pending mint — needs
-    /// `UniverseIdMappings` anyway) **or a client-origin world-ref op**
-    /// lands (untrusted author ⇒ the single-author premise collapses),
-    /// there is no ABA-confusable observer.
+    /// `WorldId` via a *cross-batch* ref. Three wire families consume a
+    /// `WorldId` — `UniverseOp::RemoveWorld` and
+    /// `UniverseOp::AddWorldSegment` (#144, both server-origin) and the
+    /// client-origin power-topology world-mutation family
+    /// (`WorldMutationRequest` / `WorldOp`, via
+    /// `ServerInput::ClientPowerTopology`) — and **all are leaf consumers
+    /// at apply time**: each resolves the id against the *live* worlds map
+    /// in its own apply arm (a missing world no-op-fails; a reused slot
+    /// resolves to whatever world currently holds it), and every ref
+    /// inside the op is re-validated against that world. So a
+    /// `RemoveWorld`→`AddWorld` slot-reuse inside a scheduled op's window
+    /// yields a deterministic per-op validation failure on *every* peer —
+    /// never a silent cross-world write, never a lockstep divergence —
+    /// including for the client-origin family. There is no
+    /// ABA-confusable observer.
+    ///
+    /// What *would* expose the hazard is a **cross-batch citation**: an op
+    /// carrying a `WorldId` resolved in an earlier batch (naming a
+    /// still-pending mint) and applying it without re-checking the live
+    /// map. None exists today — such an op needs `UniverseIdMappings`
+    /// regardless.
     ///
     /// If such an op lands, add a `world_generations: Vec<u16>` sidecar
     /// on `Universe` plus a `ValidatedWorldRef` ingress type first,

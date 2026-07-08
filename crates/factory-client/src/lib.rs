@@ -1659,8 +1659,8 @@ impl NetworkedClient {
                 // clearing them would itself desync (mirrors
                 // `is_stale_buffered_input`'s `SubscribeDriven => false` arm).
                 // Other scheduled tiers keep today's warn-documented,
-                // hash-covered contract (their value-op refire wart is filed
-                // forward, #144 §9).
+                // hash-covered contract (their value-op refire wart is tracked
+                // as forward work, not addressed here).
                 self.sim_state.requests.scheduled_universe_mutations.clear();
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
@@ -5525,7 +5525,7 @@ mod world_lifecycle_144_tests {
 
     #[test]
     fn full_resync_cancel_leak_entry_dies_with_clear() {
-        // The round-4b cancel-leak: an op ingested pre-resync (apply >
+        // The cancel-leak case: an op ingested pre-resync (apply >
         // at_tick) cancelled in the `cancel_at_tick <= T_snap < apply` window.
         // The client's buffered `Cancelled` is stale-discarded and the op is
         // absent from the replay (server dropped it) — nothing rebuilds it, so
@@ -5554,7 +5554,7 @@ mod world_lifecycle_144_tests {
 
     #[test]
     fn full_resync_kept_cancel_survives_clear_and_kills_rebuilt_entry() {
-        // The round-5 pin: the clear is the SCHEDULED queue only — the
+        // Scheduled-only-clear pin: the clear is the SCHEDULED queue only — the
         // pending-cancel bookkeeping (`pending_cancellations`) is deliberately
         // kept. A kept (`cancel_at_tick > at_tick`) cancel therefore survives
         // the clear and, once the rebuilt (replayed) entry re-ingests, kills it

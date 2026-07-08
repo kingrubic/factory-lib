@@ -833,7 +833,7 @@ pub enum UniverseOp {
     /// Add a new **empty** segment (topology shell) to `world_id`, minting a
     /// fresh [`factory_types::SegmentId`] (GH #144).
     ///
-    /// **Payload-free by design (round-1 review revision)**: the op creates
+    /// **Payload-free by design**: the op creates
     /// only *topology* — the apply arm constructs the empty
     /// [`factory_core::world::Segment`] itself
     /// ([`factory_core::world::Segment::empty`]). *Content* rides the

@@ -7005,7 +7005,7 @@ mod tests {
         // fields landed.
         let mut client_universe = Universe::new_client();
         let mut client_spatial = SpatialSim::new_client_mirror();
-        client_universe.apply_universe_context(context);
+        let _ = client_universe.apply_universe_context(context);
         client_spatial.apply_spatial_universe_context(spatial_context);
         assert_eq!(
             client_universe.research_cap(factory_types::ResearchTypeId(3)),
@@ -8562,7 +8562,7 @@ mod tests {
         // bundle (consumes that list to drop stale scheduler entries).
         let mut client_universe = Universe::new_client();
         let mut client_spatial = SpatialSim::new_client_mirror();
-        client_universe.apply_universe_context(ctx);
+        let _ = client_universe.apply_universe_context(ctx);
         let existing = client_universe
             .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
@@ -8613,7 +8613,7 @@ mod tests {
         // add a placeholder world and a dummy segment routed to it.
         let mut client_universe = Universe::new_client();
         let mut client_spatial = SpatialSim::new_client_mirror();
-        client_universe.apply_universe_context(ctx);
+        let _ = client_universe.apply_universe_context(ctx);
         // Now client_universe has the same world set as the server.
         // Pre-existing segments in this world (from the universe-context
         // apply): zero — apply_universe_context doesn't install

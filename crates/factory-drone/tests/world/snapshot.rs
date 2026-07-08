@@ -1928,7 +1928,7 @@ fn compiled_segment_mirrors_through_resync_bundle() {
 
     // "Late-joining client": rebuild purely from the resync stream.
     let mut client = Universe::new_client();
-    client.apply_universe_context(ctx);
+    let _ = client.apply_universe_context(ctx);
     client
         .apply_world_snapshot(world, world_snapshot, segments)
         .expect("apply_world_snapshot succeeds for the context-minted world");

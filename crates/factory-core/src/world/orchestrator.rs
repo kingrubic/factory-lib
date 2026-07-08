@@ -3118,6 +3118,10 @@ impl Universe {
     /// is fresh — nothing local to remove).
     ///
     /// [`UniverseContext`]: super::snapshot::UniverseContext
+    #[must_use = "the returned worlds were dropped from the core; a client caller \
+                  must pair each with the addon-side scrub \
+                  (SpatialSim::scrub_removed_world_addon_state) + per-world bookkeeping \
+                  cleanup or leak that state"]
     pub fn apply_universe_context(
         &mut self,
         ctx: super::snapshot::UniverseContext,
