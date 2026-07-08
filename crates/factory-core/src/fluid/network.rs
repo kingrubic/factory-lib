@@ -86,7 +86,7 @@ pub enum FluidRegime {
 ///
 /// The network only recalculates satisfaction when production or consumption
 /// changes (dirty flag), making steady-state operation zero-cost.
-#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FluidNetwork {
     /// The fluid type this network carries, or `None` if untyped.
     /// Set on first attach, cleared on flush.
@@ -491,8 +491,7 @@ impl FluidNetwork {
         // (`passive_production`, `online_{production,consumption}`) are correctly
         // frozen — no fluid moved during the window. So `last_delivery_tick`,
         // `current_tick`, and this field are the only tick-stamped state; every
-        // other field is static-or-self-healing across the gap (#222 D2 field
-        // review, P2).
+        // other field is static-or-self-healing across the gap.
         self.regime_transition_tick = None;
     }
 

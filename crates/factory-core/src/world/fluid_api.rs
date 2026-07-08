@@ -2647,6 +2647,15 @@ impl Universe {
         let segment_arc = self.segment_arc(network.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let net = segment.fluid_network(network.local)?;
+        // Render freeze while compiled (#222 D9): the frozen fluid tick moves no
+        // pool fluid, so the interpolation rate is 0. Both render callers (this
+        // and `fluid_network_stats`) already lock the segment, so gating here —
+        // under the same lock — spares the client pool-cache sync a redundant
+        // per-tick `is_compiled()` lock. Self-heals at decompile (live rate
+        // returns on the first post-decompile read).
+        if segment.is_compiled() {
+            return Some(0);
+        }
         Some(net.pool_rate_per_tick())
     }
 
@@ -2709,6 +2718,11 @@ impl Universe {
             .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        // Uniform with the other direct fluid mutators. Fluid *type* is not an
+        // eligibility input today, but the guard keeps the "decompile first"
+        // policy consistent across every direct mutator (and safe if type ever
+        // becomes one).
+        debug_assert_fluid_direct_not_compiled(&segment, "set_fluid_type");
         let network = segment
             .fluid_network_mut(network.local)
             .ok_or(FluidNetworkError::NetworkNotFound(network.local))?;

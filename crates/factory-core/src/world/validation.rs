@@ -4,7 +4,7 @@
 //! compilation - replacing per-tick component execution with aggregated
 //! "mega-factory" execution.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use factory_types::{
     BeltId, FactoryId, FluidNetworkId, ItemType, PowerNetworkId, PowerRole, RouterId, StorageId,
@@ -304,12 +304,15 @@ pub enum ValidationError {
     /// A fluid network in the segment is not rate-sustainable, so freezing it
     /// at compile-instant satisfaction would diverge from interpreted mode.
     ///
-    /// For a network with factory producers (`P > 0`), sources + producers must
-    /// exactly equal consumers (`S + P == C`): surplus backs up into producer
-    /// buffers → those factories output-block and stall (interpreted throughput
-    /// sinks below nominal while compiled runs at nominal forever), and deficit
-    /// brownouts consumers below nominal. Rates are exact rationals (`vpc/tpc`),
-    /// not the ceiled `fluid_rate_per_tick`.
+    /// Sources + producers must exactly equal consumers (`S + P == C`) for every
+    /// consumer-bearing network. Surplus diverges: with `P > 0` it backs up into
+    /// producer buffers → those factories output-block and stall (interpreted
+    /// throughput sinks below nominal while compiled runs at nominal forever);
+    /// with `P == 0` a passive source keeps filling the pool (`update_pool` fills
+    /// until it clamps at capacity) while compiled freezes `pool_level`, so the
+    /// frozen pool diverges without bound. Deficit brownouts consumers below
+    /// nominal in either case. Rates are exact rationals (`vpc/tpc`), not the
+    /// ceiled `fluid_rate_per_tick`.
     FluidNetworkUnbalanced {
         /// The unbalanced networks.
         networks: Vec<FluidNetworkId>,
@@ -2246,12 +2249,13 @@ fn validate_fluid_networks(
     let factory_arrays = segment.factory_arrays();
     let buffers = segment.fluid_buffers();
 
-    // Per-network exact-rational rate accumulators over live attached rows.
-    // `BTreeMap`/`BTreeSet` keep error ordering deterministic across processes.
+    // Per-network exact-rational rate accumulators over live attached rows,
+    // keyed by network id (lookup/membership only — never iterated for output).
+    // The error-list ordering is fixed by the `fluid_network_ids()` and
+    // `0..factory_arrays.len()` loops below, not by these containers.
     let mut cons_rate: BTreeMap<FluidNetworkId, ThroughputRate> = BTreeMap::new();
     let mut prod_rate: BTreeMap<FluidNetworkId, ThroughputRate> = BTreeMap::new();
-    let mut networks_with_consumers: std::collections::BTreeSet<FluidNetworkId> =
-        std::collections::BTreeSet::new();
+    let mut networks_with_consumers: BTreeSet<FluidNetworkId> = BTreeSet::new();
 
     let mut executed_fluid: Vec<FactoryId> = Vec::new();
     let mut detached: Vec<FactoryId> = Vec::new();
@@ -2379,9 +2383,15 @@ fn validate_fluid_networks(
                 low_capacity.push(nid);
             }
         } else if c.items > 0 {
-            // P == 0: require S >= C. Deficit brownouts consumers; source
-            // surplus is benign (the source stalls against pool capacity).
-            if !s.can_satisfy(&c) {
+            // P == 0: require S == C exactly (the same law as the P>0 branch,
+            // with P == 0). A deficit brownouts consumers; a *surplus* is NOT
+            // benign — `update_pool` fills the pool from a passive source
+            // unconditionally until it clamps at capacity, while compiled mode
+            // freezes `pool_level`, so an `S > C` network diverges without
+            // bound (interpreted fills to cap; compiled stays frozen). Only the
+            // net-zero `S == C` steady state is freeze-sound.
+            let balanced = s.can_satisfy(&c) && c.can_satisfy(&s);
+            if !balanced {
                 unbalanced.push(nid);
             }
         }

@@ -714,6 +714,9 @@ impl Segment {
         if self.fluid_buffers != other.fluid_buffers {
             diffs.push("fluid_buffers");
         }
+        if self.fluid_networks != other.fluid_networks {
+            diffs.push("fluid_networks");
+        }
         if self.port_state != other.port_state {
             diffs.push("port_state");
         }
@@ -751,8 +754,13 @@ impl PartialEq for Segment {
             && self.network_satisfactions == other.network_satisfactions
             && self.network_power_delivered == other.network_power_delivered
 
-            // Fluid state
+            // Fluid state — buffers AND networks. `fluid_networks` carries
+            // conserved pool stock + the lazily-committed, tick-stamped delivery
+            // counter (rebased at decompile, #222); it rides the rkyv archive
+            // and therefore `state_hash`, so structural equality must cover it
+            // too (else `assert_worlds_eq` is vacuous for the freeze/rebase).
             && self.fluid_buffers == other.fluid_buffers
+            && self.fluid_networks == other.fluid_networks
 
             // Consumer logistics state (port endpoint only; the
             // scheduler-facing `SegmentSpatialState` lives on

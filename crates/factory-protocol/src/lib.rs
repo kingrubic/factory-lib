@@ -725,7 +725,10 @@ pub struct UnsubscribeWorld {
 ///   guard intermediate fluid factories on frozen networks
 ///   (`FluidNetworkUnbalanced`, `FluidNetworkUnsatisfied`,
 ///   `FluidPoolCapacityInsufficient`, `FluidPortDetached`). Each mirrors into
-///   `CompileRejectionKind` (reshaped: one rename + four appended variants),
+///   `CompileRejectionKind` (reshaped: one rename + four new variants inserted
+///   before `FactoryNotReady` — this renumbers the trailing discriminants, but
+///   `CompileRejectionKind` is a never-persisted, `BuildCompat`-gated wire type,
+///   so the reshape is safe under the PROTOCOL bump),
 ///   which rides `SegmentMutationErrorKind::CompileRejected` on
 ///   `OperationFailureInfo.detail` — the enum-shape change is the wire bump. No
 ///   save-state or spatial payload: the counter-freeze fix (`decompile` rebases

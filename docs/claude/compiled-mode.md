@@ -126,13 +126,15 @@ anything the runtime cannot model**. Classification first, then the checks:
   - **The per-network law**, over exact `vpc/tpc` rationals (the
     `ThroughputRate` cross-mult pattern — never the ceiled
     `fluid_rate_per_tick`), rows enumerated by factory ownership with
-    config↔row coherence debug-asserts: with factory producers (`P > 0`),
-    sources + producers must **exactly** equal consumers
-    (`FluidNetworkUnbalanced` — surplus backs up into producer buffers and
-    stalls their item cycles; deficit means interpreted brownouts that
-    compiled-at-nominal would overdraw); with `P == 0`, `S ≥ C` suffices
-    (source surplus stalls only the infinite source). Tanks are capacity,
-    not contents — they cannot fund a deficit.
+    config↔row coherence debug-asserts: sources + producers must **exactly**
+    equal consumers (`FluidNetworkUnbalanced`) for every consumer-bearing
+    network — with `P > 0` a surplus backs up into producer buffers and stalls
+    their item cycles; with `P == 0` a surplus keeps filling the pool
+    (`update_pool` fills from a passive source until it clamps at capacity)
+    while compiled freezes `pool_level`, so the frozen pool diverges without
+    bound; a deficit means interpreted brownouts that compiled-at-nominal would
+    overdraw. So the law is uniformly `S + P == C` (`P == 0 ⇒ S == C`). Tanks
+    are capacity, not contents — they cannot fund a deficit.
   - **The stored pool-capacity floor** for producer-fed networks:
     `pool_capacity ≥ ceil(one tick of S + P)`
     (`FluidPoolCapacityInsufficient`) — the pool is the transfer medium, and
@@ -414,7 +416,12 @@ Keep this doc current with the seams it names. In particular:
 5. The **horizon stays determinism-inert** unless it is first promoted to
    hashed/serialized state (#219's precondition).
 6. A new `ValidationError` variant requires a `CompileRejectionKind` variant
-   (compile-enforced; append-only for wire stability) and a PROTOCOL bump.
+   (compile-enforced) and a PROTOCOL bump. Prefer appending, but
+   `CompileRejectionKind` is a **never-persisted, `BuildCompat`-gated** wire type
+   (transient `CompileRejected` error detail — it never enters a save), so a
+   mid-enum insert that renumbers trailing discriminants is safe under the bump
+   (both connected peers share a version). #222 inserted its four variants
+   before `FactoryNotReady`; that is fine, unlike a *persisted* discriminant.
 7. **The fluid freeze contract** (#222): `run_compiled` stays fluid-free and
    `FluidNetwork` stays compiled-agnostic (the rebase is a plain two-tick
    method; clamps live in `Segment` helpers). Any new lazily-committed or

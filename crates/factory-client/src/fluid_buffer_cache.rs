@@ -109,7 +109,10 @@ impl SyncFromSegment for FluidBufferCacheEntry {
         // levels don't move while compiled), so they are already correct; only
         // the per-tick rates would drift. The compile apply marks fluid-bearing
         // factories dirty (`Segment::compile`) so this re-sync fires once at
-        // compile; the decompile wake loop re-marks them so live rates return.
+        // compile; at decompile the wake loop re-marks the asleep / still-future
+        // intermediates, while any past-due-wake intermediate self-heals on its
+        // next execution (`sync_entities` re-syncs it) — either way live rates
+        // return.
         let compiled = segment.is_compiled();
 
         // Sync consumers

@@ -2678,10 +2678,15 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
     );
 }
 
-/// `P == 0 ∧ S > C`: passive-source surplus is benign (the source stalls against
-/// pool capacity; no factory is affected), so the segment compiles.
+/// `P == 0 ∧ S > C`: passive-source surplus is NOT freeze-sound and must reject.
+/// `update_pool` fills the pool from the surplus source until it clamps at
+/// capacity, while compiled mode freezes `pool_level` — so an `S > C` network
+/// diverges without bound (interpreted fills to cap; compiled stays frozen). An
+/// empirical probe on this exact shape measured a >13k mB compiled-vs-interpreted
+/// pool gap and climbing; the `P == 0` law is `S == C`, matching the `P > 0`
+/// `S + P == C` rule.
 #[test]
-fn compiled_fluid_source_surplus_compiles() {
+fn compiled_fluid_source_surplus_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
     let seg = SegmentBuilder::new()
         .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
@@ -2702,7 +2707,13 @@ fn compiled_fluid_source_surplus_compiles() {
     prime(&mut universe, 40);
 
     let (eligible, errors) = eligibility(&universe, seg_id);
-    assert!(eligible, "source surplus should compile: {errors:?}");
+    assert!(!eligible, "source surplus (S > C) must reject");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "expected FluidNetworkUnbalanced for S > C, got: {errors:?}"
+    );
 }
 
 /// `P == C` factory-producer loop with adequate pool capacity compiles. Two

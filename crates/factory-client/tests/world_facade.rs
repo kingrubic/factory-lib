@@ -1302,23 +1302,28 @@ fn fluid_network_pool_interpolates_fill() {
     );
 }
 
-/// #222 D9 — a compiled segment must freeze BOTH client fluid render caches:
-/// the factory-keyed `FluidBufferCacheEntry` (consumer fill / producer drain)
-/// and the per-world `FluidNetworkPoolCacheEntry` (tank/pool gauge). Compiled
-/// mode skips the whole fluid tick, so any residual interpolation rate renders
-/// phantom motion. The two caches have different sync triggers (D9): the buffer
-/// cache is dirty-driven (the compile apply marks fluid-bearing factories dirty
-/// in `Segment::compile`), the pool cache re-syncs every tick (its gate lives
-/// in `sync_fluid_network_pools`). This is bidirectional per the `b441133`
-/// lesson: it first proves both caches interpolate while interpreted (so the
-/// fixture has genuinely non-zero rates), then that both freeze while compiled,
-/// then that both resume after decompile — so neutering EITHER rate-zero gate
-/// breaks the frozen arm.
+/// #222 D9 — a compiled segment must freeze the factory-keyed
+/// `FluidBufferCacheEntry` (consumer fill / producer drain): compiled mode skips
+/// the whole fluid tick, so any residual interpolation rate renders phantom
+/// motion. The compile apply marks fluid-bearing factories dirty in
+/// `Segment::compile`, so the dirty-driven buffer cache re-syncs once with
+/// `fill_rate = 0`. This is bidirectional per the `b441133` lesson: it proves
+/// the cache interpolates while interpreted (non-zero fill), freezes while
+/// compiled, and resumes after decompile — so neutering the freeze gate breaks
+/// the frozen arm.
+///
+/// The per-world `FluidNetworkPoolCacheEntry` gauge is deliberately NOT asserted
+/// here: after #222's balance-law fix a compile-eligible network is rate-steady
+/// (`S + P == C` ⇒ `pool_rate_per_tick == 0`), so its gauge is flat in every
+/// mode and its "freeze" is a no-op; the only moving-pool eligible fixture is a
+/// recipe-less fluid sink whose runtime consumption flips across decompile (the
+/// pre-existing wake gap), an unstable substrate. The pool freeze lives in
+/// `fluid_pool_rate_per_tick` (returns 0 while compiled) as defensive cover for
+/// that degenerate case.
 #[test]
-fn compiled_segment_freezes_both_fluid_render_caches() {
+fn compiled_segment_freezes_fluid_buffer_render_cache() {
     use factory_client::RenderTick;
     use factory_client::factory_core::utils::builders::FactoryBuilder;
-    use factory_types::FluidTankRef;
 
     const WATER: factory_types::FluidType = 70;
 
@@ -1327,12 +1332,11 @@ fn compiled_segment_freezes_both_fluid_render_caches() {
 
     // A single source-funded pure-fluid converter (fluid in, no item recipe →
     // an isolated graph node that classifies *intermediate*, so a one-factory
-    // segment is compile-eligible). C = 100/5 = 20 mB/tick; a passive source at
-    // 100 mB/tick keeps it fully satisfied and the (big) pool filling — so the
-    // pool gauge has a live +rate to freeze. The converter never wakes at
-    // runtime (a pre-existing wake gap), but the buffer cache still derives a
-    // non-zero fill rate from `satisfaction × vpc/tpc`, so its interpolation is
-    // exercised regardless.
+    // segment is compile-eligible). Its declared demand is C = 100/5 = 20
+    // mB/tick and the passive source runs at exactly 20 mB/tick (`S == C`, as
+    // the #222 balance law requires). The buffer cache derives a non-zero fill
+    // rate from `satisfaction × vpc/tpc` (independent of whether the factory
+    // itself cycles), so its interpolation is exercised.
     let seg = SegmentBuilder::new()
         .factory(FactoryBuilder::processor(vec![], vec![], 5).with_fluid_input(WATER, 100, 5000))
         .build_for_world(client.universe(), world);
@@ -1344,18 +1348,17 @@ fn compiled_segment_freezes_both_fluid_render_caches() {
         .unwrap()
         .add_fluid_node(seg_id)
         .unwrap();
-    // A big tank so the pool never fills across the test window: the passive
-    // source keeps the gauge rising at +100/tick (a live rate to freeze).
-    let tank = client
+    // A tank gives the network pool capacity so the source can keep the
+    // converter satisfied.
+    let _tank = client
         .world_mut(world)
         .unwrap()
         .add_tank(node, 1_000_000)
         .unwrap();
-    let tank_ref = FluidTankRef::new(seg_id, tank);
     let source = client
         .world_mut(world)
         .unwrap()
-        .add_passive_fluid_source(seg_id, 100)
+        .add_passive_fluid_source(seg_id, 20)
         .unwrap();
     client
         .world_mut(world)
@@ -1374,53 +1377,30 @@ fn compiled_segment_freezes_both_fluid_render_caches() {
     }
 
     // Observe AFTER priming so the eager buffer-cache sync captures the live
-    // (satisfaction = 1024) fill rate, and the pool cache captures the live
-    // +100 fill rate.
+    // (satisfaction = 1024) fill rate.
     {
         let mut obs = client.observation_mut(world).unwrap();
         obs.observe_factory(seg_id, converter.local);
-        obs.observe_fluid_tank(tank_ref);
     }
-    client.tick(); // sync the pool cache (not dirty-driven)
+    client.tick(); // let the eager buffer-cache sync settle
 
-    // Reads the projected consumer level at (sync, sync+10) and the projected
-    // pool level at (sync, sync+10); returns both deltas.
-    let deltas = |client: &NetworkedClient| -> (f32, f32) {
+    // Reads the projected consumer level at (sync, sync+10); returns the delta.
+    let buf_delta = |client: &NetworkedClient| -> f32 {
         let world_ref = client.world(world).unwrap();
         let buf = world_ref.fluid_buffer_cache(seg_id).unwrap();
         let entry = buf.get(converter.local).expect("converter buffer cached");
         let bt = entry.sync_tick();
-        let buf_delta = entry
+        entry
             .consumer_level(0, RenderTick::at_tick(bt + 10))
             .unwrap()
-            - entry.consumer_level(0, RenderTick::at_tick(bt)).unwrap();
-
-        let obs = client.observation(world).unwrap();
-        let network = client
-            .world(world)
-            .unwrap()
-            .fluid_tank_network(tank_ref)
-            .unwrap();
-        let pool = obs
-            .fluid_network_pool_cache()
-            .unwrap()
-            .get(network)
-            .expect("pool cached");
-        let pt = pool.sync_tick();
-        let pool_delta = pool.interpolated_level(RenderTick::at_tick(pt + 10))
-            - pool.interpolated_level(RenderTick::at_tick(pt));
-        (buf_delta, pool_delta)
+            - entry.consumer_level(0, RenderTick::at_tick(bt)).unwrap()
     };
 
-    // Interpreted baseline: both caches interpolate (non-zero deltas).
-    let (buf0, pool0) = deltas(&client);
+    // Interpreted baseline: the buffer cache interpolates the consumer fill.
+    let buf0 = buf_delta(&client);
     assert!(
         buf0 > 0.0,
         "interpreted buffer cache must interpolate consumer fill (got delta {buf0})"
-    );
-    assert!(
-        pool0 > 0.0,
-        "interpreted pool cache must interpolate the filling gauge (got delta {pool0})"
     );
 
     // Compile via the wire op. The compile apply marks the converter dirty →
@@ -1443,21 +1423,17 @@ fn compiled_segment_freezes_both_fluid_render_caches() {
             .is_compiled(),
         "segment must be compiled after the CompileSegment op"
     );
-    client.tick(); // re-sync the (non-dirty-driven) pool cache while compiled
+    client.tick(); // let the post-commit cache pump settle
 
-    // Frozen while compiled: BOTH deltas collapse to zero.
-    let (buf1, pool1) = deltas(&client);
+    // Frozen while compiled: the buffer fill-rate collapses to zero.
+    let buf1 = buf_delta(&client);
     assert_eq!(
         buf1, 0.0,
         "compiled buffer cache must freeze consumer fill (fill_rate → 0), got {buf1}"
     );
-    assert_eq!(
-        pool1, 0.0,
-        "compiled pool cache must freeze the gauge (pool_rate → 0), got {pool1}"
-    );
 
     // Decompile: the wake loop marks the converter dirty → buffer cache
-    // re-syncs live; the pool cache self-heals on the first post-decompile sync.
+    // re-syncs live.
     let mut batch = SegmentMutationBatch::new();
     batch.decompile_segment();
     client
@@ -1468,14 +1444,10 @@ fn compiled_segment_freezes_both_fluid_render_caches() {
         .expect("decompile op commits");
     client.tick();
 
-    let (buf2, pool2) = deltas(&client);
+    let buf2 = buf_delta(&client);
     assert!(
         buf2 > 0.0,
         "buffer cache must resume interpolation after decompile (got delta {buf2})"
-    );
-    assert!(
-        pool2 > 0.0,
-        "pool cache must resume interpolation after decompile (got delta {pool2})"
     );
 }
 
