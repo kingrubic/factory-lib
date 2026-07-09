@@ -156,8 +156,13 @@ anything the runtime cannot model**. Classification first, then the checks:
   the cross-segment / dead-end shape compiled mode cannot model,
   `CrossSegmentFlowInCompiledSegment`); mixed external+internal edges on one
   side of an executed factory (`MixedExternalInternalIO`) or two storages
-  feeding one slot (`AmbiguousExternalIO`); multiple power networks among the
-  segment's powered factories.
+  feeding one slot (`AmbiguousExternalIO`); an unwired recipe slot on an
+  externally-attributed side (`InsufficientInput/OutputConnections`, #226:
+  the slot has no edge, so it escapes both the mixed check and the balance
+  domain — the runtime would silently drop the output / conjure the input;
+  all-internal sides need no gate, an unwired slot there is a balance
+  surplus/deficit); multiple power networks among the segment's powered
+  factories.
 
 ## Runtime (`run_compiled`) and the conservation contract
 

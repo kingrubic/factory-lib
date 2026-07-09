@@ -6,7 +6,7 @@
 
 use super::super::common::{BeltOrderChecker, tick_core};
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
-use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::FactorySpec;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
 use factory_core::world::{DecompileReason, Universe};
@@ -1523,6 +1523,122 @@ fn ambiguous_external_io_rejected() {
             }
         )),
         "expected AmbiguousExternalIO on input slot 0, got {:?}",
+        errors
+    );
+}
+
+/// An executed factory with an externally-attributed output side must have
+/// EVERY recipe output slot storage-wired (GH #226): an unwired sibling slot
+/// has no internal edge (so `MixedExternalInternalIO` stays silent) and the
+/// external attribution excludes the whole production side from the balance
+/// domain (so `ProductionSurplus` stays silent) — yet `run_compiled` pushes
+/// only attributed slots, silently dropping the unwired product every cycle.
+#[test]
+fn unwired_sibling_output_slot_rejected() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    // FOO (slot 0) → storage; BAR (slot 1) left with no edge at all.
+    let unwired = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::processor(
+            vec![],
+            vec![(FOO, 1), (BAR, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build();
+    let errors = validate_compilation_eligibility(&unwired, &registry).errors;
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InsufficientOutputConnections { products, available, .. }
+                if products.as_slice() == [(BAR, 1)] && available.as_slice() == [(FOO, 1)]
+        )),
+        "unwired sibling output slot must reject with InsufficientOutputConnections \
+         naming BAR as unwired and FOO as attributed, got {:?}",
+        errors
+    );
+
+    // Control: the SAME factory with both outputs storage-wired must not
+    // trip the completeness check — proving the gate doesn't over-fire.
+    let wired = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::processor(
+            vec![],
+            vec![(FOO, 1), (BAR, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage(1000, cfg)
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .edge(EdgeSpec::new(
+            Endpoint::factory_port(0, 1),
+            Endpoint::storage(1),
+        ))
+        .build();
+    let errors = validate_compilation_eligibility(&wired, &registry).errors;
+    assert!(
+        !errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InsufficientOutputConnections { .. }
+                | ValidationError::InsufficientInputConnections { .. }
+        )),
+        "fully-wired two-output factory must pass the completeness check, got {:?}",
+        errors
+    );
+}
+
+/// The input-side twin of `unwired_sibling_output_slot_rejected` (GH #226):
+/// an unwired input slot on a storage-fed factory escapes the balance domain
+/// the same way, and `run_compiled` drains only attributed slots — the
+/// missing input would be conjured from nothing every completed cycle.
+#[test]
+fn unwired_sibling_input_slot_rejected() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    // Storage → FOO (slot 0); BAR (slot 1) left with no edge at all.
+    let unwired = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::sink(
+            vec![(FOO, 1), (BAR, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .build();
+    let errors = validate_compilation_eligibility(&unwired, &registry).errors;
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InsufficientInputConnections { required, available, .. }
+                if required.as_slice() == [(BAR, 1)] && available.as_slice() == [(FOO, 1)]
+        )),
+        "unwired sibling input slot must reject with InsufficientInputConnections \
+         naming BAR as unwired and FOO as attributed, got {:?}",
+        errors
+    );
+
+    // Control: both inputs storage-fed must not trip the completeness check.
+    let wired = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::sink(
+            vec![(FOO, 1), (BAR, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .storage(1000, cfg)
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_storage_to_factory(1, 0, 1)
+        .build();
+    let errors = validate_compilation_eligibility(&wired, &registry).errors;
+    assert!(
+        !errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InsufficientOutputConnections { .. }
+                | ValidationError::InsufficientInputConnections { .. }
+        )),
+        "fully-fed two-input factory must pass the completeness check, got {:?}",
         errors
     );
 }

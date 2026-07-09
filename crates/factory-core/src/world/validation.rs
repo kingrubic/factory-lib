@@ -209,20 +209,29 @@ pub enum ValidationError {
         /// SCCs that form pure cycles.
         cycle_sccs: Vec<Vec<NodeId>>,
     },
-    /// Factory has insufficient input connections for its requirements.
+    /// An executed factory with an externally-attributed input side has a
+    /// recipe input slot with no edge at all (#226). Such a slot escapes the
+    /// mixed-I/O check (no internal edge) and the balance domain (the whole
+    /// side is excluded once any slot is externally attributed), yet
+    /// `run_compiled` drains only attributed slots — the unwired input would
+    /// be conjured from nothing every completed cycle.
     InsufficientInputConnections {
         factory: FactoryId,
-        /// Required inputs by item type.
+        /// Recipe inputs with no storage attribution (the unwired slots).
         required: Vec<(ItemType, u32)>,
-        /// Available inputs by item type.
+        /// Recipe inputs that do have a storage attribution.
         available: Vec<(ItemType, u32)>,
     },
-    /// Factory has insufficient output connections for its products.
+    /// An executed factory with an externally-attributed output side has a
+    /// recipe output slot with no edge at all (#226) — the mirror of
+    /// [`Self::InsufficientInputConnections`]: `run_compiled` pushes only
+    /// attributed slots, so the unwired output would be silently dropped
+    /// every completed cycle.
     InsufficientOutputConnections {
         factory: FactoryId,
-        /// Products that need output paths.
+        /// Recipe outputs with no storage attribution (the unwired slots).
         products: Vec<(ItemType, u32)>,
-        /// Available output capacity by item type.
+        /// Recipe outputs that do have a storage attribution.
         available: Vec<(ItemType, u32)>,
     },
     /// Belt speed is insufficient for required throughput.
@@ -1789,12 +1798,15 @@ pub fn validate_compilation_eligibility(
         .collect();
 
     // 3. Validate external/internal I/O classification + build the I/O maps
-    //    in one pass. Detects two structural problems before they can violate
-    //    conservation in `run_compiled`:
+    //    in one pass. Detects three structural problems before they can
+    //    violate conservation in `run_compiled`:
     //      - mixed external+internal edges on the same side of an executed
     //        factory (under-determined recipe-quantity attribution);
     //      - multiple external storage edges feeding the same factory slot
-    //        (ambiguous storage→recipe-item mapping).
+    //        (ambiguous storage→recipe-item mapping);
+    //      - an unwired recipe slot on an externally-attributed side (#226:
+    //        the runtime would drop the output / conjure the input, and the
+    //        balance check below excludes the whole attributed side).
     //    `Port` edges are treated as internal here: compiled mode does
     //    not yet drain/fill slots, so a slot-fed executed
     //    factory must be all-internal on that side or the segment is rejected.
@@ -1868,6 +1880,11 @@ pub fn validate_compilation_eligibility(
 ///     on the same side;
 ///   - emits `AmbiguousExternalIO` if two or more external storage edges
 ///     feed the same factory slot;
+///   - emits `InsufficientInputConnections` / `InsufficientOutputConnections`
+///     if an externally-attributed side leaves a sibling recipe slot with no
+///     edge at all (#226) — the runtime materializes external I/O only for
+///     attributed slots, and external attribution excludes the whole side
+///     from the balance domain, so nothing else would catch the unwired slot;
 ///   - otherwise records each external storage edge in the I/O map keyed by
 ///     factory and recipe slot index, so each recipe input/output gets
 ///     exactly one storage attribution.
@@ -2037,6 +2054,64 @@ fn validate_and_build_external_io(
                     quantity: product.quantity,
                     output_index: slot_index,
                 });
+        }
+
+        // Connection-completeness (#226): once a side is *externally*
+        // attributed, every recipe slot on that side must carry its own
+        // storage edge. An unwired sibling slot escapes every other gate —
+        // it has no internal edge (that would have been
+        // MixedExternalInternalIO above), and external attribution excludes
+        // the whole side from the internal-flow balance domain — yet
+        // `run_compiled` materializes I/O only for attributed slots, so an
+        // unwired output is silently dropped (and an unwired input conjured
+        // from nothing) every completed cycle. All-internal sides need no
+        // check here: they stay in the balance domain, where an unwired slot
+        // surfaces as ProductionSurplus / ProductionDeficit.
+        if !mapping.input_external.is_empty() && !mapping.has_internal_inputs {
+            let unwired: Vec<(ItemType, u32)> = config
+                .input_requirements()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !mapping.input_external.contains_key(i))
+                .map(|(_, batch)| (batch.item_type, u32::from(batch.quantity)))
+                .collect();
+            if !unwired.is_empty() {
+                let attributed: Vec<(ItemType, u32)> = config
+                    .input_requirements()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mapping.input_external.contains_key(i))
+                    .map(|(_, batch)| (batch.item_type, u32::from(batch.quantity)))
+                    .collect();
+                errors.push(ValidationError::InsufficientInputConnections {
+                    factory: fid,
+                    required: unwired,
+                    available: attributed,
+                });
+            }
+        }
+        if !mapping.output_external.is_empty() && !mapping.has_internal_outputs {
+            let unwired: Vec<(ItemType, u32)> = config
+                .output_products()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !mapping.output_external.contains_key(i))
+                .map(|(_, batch)| (batch.item_type, u32::from(batch.quantity)))
+                .collect();
+            if !unwired.is_empty() {
+                let attributed: Vec<(ItemType, u32)> = config
+                    .output_products()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mapping.output_external.contains_key(i))
+                    .map(|(_, batch)| (batch.item_type, u32::from(batch.quantity)))
+                    .collect();
+                errors.push(ValidationError::InsufficientOutputConnections {
+                    factory: fid,
+                    products: unwired,
+                    available: attributed,
+                });
+            }
         }
     }
 
