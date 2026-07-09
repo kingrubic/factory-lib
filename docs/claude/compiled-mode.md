@@ -127,14 +127,19 @@ anything the runtime cannot model**. Classification first, then the checks:
     `ThroughputRate` cross-mult pattern — never the ceiled
     `fluid_rate_per_tick`), rows enumerated by factory ownership with
     config↔row coherence debug-asserts: sources + producers must **exactly**
-    equal consumers (`FluidNetworkUnbalanced`) for every consumer-bearing
-    network — with `P > 0` a surplus backs up into producer buffers and stalls
+    equal consumers (`FluidNetworkUnbalanced`) for every network with any
+    activity — with `P > 0` a surplus backs up into producer buffers and stalls
     their item cycles; with `P == 0` a surplus keeps filling the pool
     (`update_pool` fills from a passive source until it clamps at capacity)
     while compiled freezes `pool_level`, so the frozen pool diverges without
     bound; a deficit means interpreted brownouts that compiled-at-nominal would
-    overdraw. So the law is uniformly `S + P == C` (`P == 0 ⇒ S == C`). Tanks
-    are capacity, not contents — they cannot fund a deficit.
+    overdraw. So the law is uniformly `S + P == C` over **effective** demand
+    (#233): an *inert* consumer — fluid input, no item I/O, no fluid outputs —
+    never cycles at runtime (nothing drives its cycle), so its config demand
+    counts as zero, and the activity gate (`S + P > 0 ∨ C > 0`) also rejects
+    the degenerate source-only pool-fill network. Item-driven fluid
+    intermediates and fluid-out converters cycle, so their demand is real.
+    Tanks are capacity, not contents — they cannot fund a deficit.
   - **The stored pool-capacity floor** for producer-fed networks:
     `pool_capacity ≥ ceil(one tick of S + P)`
     (`FluidPoolCapacityInsufficient`) — the pool is the transfer medium, and
@@ -365,13 +370,6 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   fills (pre-existing substrate, surfaced by the #222 review; v1
   compiled-fluid matches interpreted throughput, so compiled mode is not
   made unsound by it).
-- **#233** a recipe-less fluid *sink* (fluid input, no outputs) never cycles,
-  so its config demand is fictional — the balance law counts it, but a passive
-  source fills the pool unopposed while compiled freezes it (an unbounded
-  pool-fill divergence, sibling of the fixed `S>C` case). The fix excludes
-  *inert* consumers (no outputs) from the effective drain; low practical risk
-  (degenerate entity), and it cascades to rewriting the inert-sink unit
-  fixtures to item-driven chains. Tied to the #231 wake gap.
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests

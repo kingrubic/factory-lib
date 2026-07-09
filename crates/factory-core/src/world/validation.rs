@@ -1848,8 +1848,10 @@ pub fn validate_compilation_eligibility(
     //    rate-sustainable, fully-satisfied, adequately-buffered networks.
     //      - D1: an executed factory with fluid I/O rejects (its fluid flows
     //        would need real drain/fill machinery — the v2 follow-up).
-    //      - D3: per-network sustainability law (exact `vpc/tpc` rationals) +
-    //        static pool-capacity floor for producer-fed networks.
+    //      - D3: per-network sustainability law (exact `vpc/tpc` rationals,
+    //        against *effective* demand — inert no-output consumers count
+    //        zero, #233) + static pool-capacity floor for producer-fed
+    //        networks.
     //      - D5: every consumer-bearing network must be at full satisfaction,
     //        and every live fluid buffer row must be attached to a network.
     errors.extend(validate_fluid_networks(segment, &executed_set));
@@ -2311,6 +2313,11 @@ fn is_pure_fluid_converter(segment: &Segment, fid: FactoryId) -> bool {
 /// *intermediate* on a network whose rates would have sustained every consumer
 /// at nominal forever. These guards enforce exactly that.
 ///
+/// The law compares inflow against **effective** demand (#233): an inert
+/// consumer (fluid input, no item I/O, no fluid outputs) never cycles at
+/// runtime, so its config demand is excluded — and any network with net flow
+/// (`S + P != effective C`, including source-only pool-fill) rejects.
+///
 /// Rates are **exact rationals** (`vpc/tpc` accumulated by cross-multiplication,
 /// the `ThroughputRate` pattern from the item balance) — never the ceiled
 /// fixed-point `fluid_rate_per_tick`, whose rounding breaks exactness. Rows are
@@ -2355,6 +2362,20 @@ fn validate_fluid_networks(
         let tpc = factory_arrays.ticks_per_cycle(fid) as u64;
         let mut factory_detached = false;
 
+        // Effective demand (#233): a consumer row on an *inert* factory — a
+        // pure-fluid converter with no fluid outputs, i.e. a fluid input and
+        // nothing else — contributes ZERO drain. Nothing ever drives such a
+        // factory's cycle (item arrivals wake item-recipe factories; fluid-out
+        // converters cycle to fill their output buffers), so its config `vpc`
+        // is fictional demand: counting it toward the law would let a passive
+        // source fill the pool unopposed in interpreted mode while compiled
+        // freezes `pool_level` — the same unbounded divergence class as the
+        // fixed `P==0 ∧ S>C` false-accept, via a config that *looks* balanced.
+        // Factories with item inputs DO cycle (belt-driven, at the nominal
+        // rate the item balance guarantees) — their fluid demand is real.
+        let inert_consumer =
+            is_pure_fluid_converter(segment, fid) && config.fluid_outputs.is_empty();
+
         // Consumers. `vpc` comes from the row basis; assert config coherence.
         for (i, &cid) in factory_arrays.fluid_consumer_ids(fid).iter().enumerate() {
             let vpc = buffers.consumer_volume_per_cycle(cid) as u64;
@@ -2368,9 +2389,13 @@ fn validate_fluid_networks(
             );
             match buffers.consumer_network_id(cid) {
                 Some(nid) => {
+                    // The attached-row fact (D5 satisfaction scope) and the
+                    // detached check below stay demand-independent.
                     networks_with_consumers.insert(nid);
-                    let entry = cons_rate.entry(nid).or_insert_with(ThroughputRate::zero);
-                    *entry = entry.add(&ThroughputRate::new(vpc, tpc));
+                    if !inert_consumer {
+                        let entry = cons_rate.entry(nid).or_insert_with(ThroughputRate::zero);
+                        *entry = entry.add(&ThroughputRate::new(vpc, tpc));
+                    }
                 }
                 None => factory_detached = true,
             }
@@ -2437,21 +2462,28 @@ fn validate_fluid_networks(
         // S = Σ passive-source rates (mB/tick, exact integer → rate/1).
         let s = ThroughputRate::items_per_tick(network.passive_production() as u64);
 
-        // NOTE (#233): `c`/`p` are *config* rates, assumed to be the runtime
-        // effective rates. That holds for cycling factories, but a recipe-less
-        // fluid *sink* (fluid input, no outputs) never cycles → effective drain
-        // 0, so a passive source fills the pool unopposed while compiled freezes
-        // it. The fix excludes inert (no-output) consumers from `c`; not yet done
-        // (cascades to the fluid fixtures — see #233).
-        if p.items > 0 {
-            // P > 0: sources + producers must EXACTLY equal consumers. Surplus
-            // backs up into producer buffers (output-block → stall); deficit
-            // brownouts consumers. Both diverge from compiled-at-nominal.
-            let inflow = s.add(&p);
+        // Unified sustainability law (#233): ANY fluid activity on the
+        // network — inflow (passive sources + producers) or *effective*
+        // consumer demand (`c` excludes inert consumers, see the accumulation
+        // loop) — must balance EXACTLY: `S + P == C`. Surplus is not benign —
+        // `update_pool` fills the pool from sources/producers unconditionally
+        // until it clamps at capacity (producer surplus additionally backs up
+        // into producer buffers → output-block → stall), while compiled mode
+        // freezes `pool_level`, so any net-flow network diverges without
+        // bound (interpreted fills to cap; compiled stays frozen). Deficit
+        // brownouts consumers. Only the net-zero steady state is freeze-sound.
+        // The activity gate (vs. the old `P > 0` / `C > 0` branches) also
+        // rejects the degenerate source-only network — S > 0 with no
+        // effective drain fills a tank interpreted-side while compiled
+        // freezes it.
+        let inflow = s.add(&p);
+        if inflow.items > 0 || c.items > 0 {
             let balanced = inflow.can_satisfy(&c) && c.can_satisfy(&inflow);
             if !balanced {
                 unbalanced.push(nid);
             }
+        }
+        if p.items > 0 {
             // Static pool-capacity floor: the pool is the transfer medium; a
             // tankless producer-fed network can never drain a producer buffer.
             // Require capacity >= ceil(one tick of total inflow).
@@ -2462,18 +2494,6 @@ fn validate_fluid_networks(
             };
             if (network.pool_capacity() as u64) < inflow_per_tick {
                 low_capacity.push(nid);
-            }
-        } else if c.items > 0 {
-            // P == 0: require S == C exactly (the same law as the P>0 branch,
-            // with P == 0). A deficit brownouts consumers; a *surplus* is NOT
-            // benign — `update_pool` fills the pool from a passive source
-            // unconditionally until it clamps at capacity, while compiled mode
-            // freezes `pool_level`, so an `S > C` network diverges without
-            // bound (interpreted fills to cap; compiled stays frozen). Only the
-            // net-zero `S == C` steady state is freeze-sound.
-            let balanced = s.can_satisfy(&c) && c.can_satisfy(&s);
-            if !balanced {
-                unbalanced.push(nid);
             }
         }
 

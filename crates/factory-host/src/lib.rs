@@ -1321,6 +1321,22 @@ impl ListenHost {
             .connect_fluid_input(factory, input_index, junction)
     }
 
+    /// Connects a factory fluid output to a junction.
+    pub fn connect_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        junction: FluidNodeRef,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(factory.segment)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
+        self.world_mut_unchecked(world)
+            .connect_fluid_output(factory, output_index, junction)
+    }
+
     // --- Storage & factory buffer reads ------------------------------------
 
     /// Returns the number of alive storages in a segment.

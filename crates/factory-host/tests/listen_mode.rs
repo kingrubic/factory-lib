@@ -820,28 +820,58 @@ fn listen_mode_compile_and_decompile_fluid_via_wire_op() {
     use factory_client::factory_types::{FactoryRef, FluidType};
 
     const WATER: FluidType = 70;
+    const STEAM: FluidType = 71;
 
     let mut listen = ListenHost::with_min_apply_latency(3);
     let _cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    // A single source-funded pure-fluid converter (fluid in, no item recipe →
-    // isolated graph node → classifies intermediate). No executed factory whose
-    // mid-cycle phase must align with the apply tick, so it compiles robustly.
+    // A closed loop of two pure-fluid converters (WATER → STEAM and
+    // STEAM → WATER, `P == C == 20` on both networks). Both converters cycle
+    // — a fluid-out converter drives its own cycle — so the demand the #233
+    // effective-demand law counts is real, and both classify intermediate
+    // (isolated graph nodes, D4). No executed factory whose mid-cycle phase
+    // must align with the apply tick, so it compiles robustly.
     let segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
-        .factory(FactoryBuilder::processor(vec![], vec![], 5).with_fluid_input(WATER, 100, 5000))
+        .factory(
+            FactoryBuilder::processor(vec![], vec![], 5)
+                .with_fluid_input(WATER, 100, 5000)
+                .with_fluid_output(STEAM, 100, 5000),
+        )
+        .factory(
+            FactoryBuilder::processor(vec![], vec![], 5)
+                .with_fluid_input(STEAM, 100, 5000)
+                .with_fluid_output(WATER, 100, 5000),
+        )
         .build_with_registry(listen.universe().slot_limit_registry());
     let segment_id = listen.add_segment(WorldId(0), segment).unwrap();
     let converter = FactoryRef::new(segment_id, FactoryId::new(0));
+    let back_converter = FactoryRef::new(segment_id, FactoryId::new(1));
 
-    // Wire the WATER network through the production fluid API (S == C = 20).
-    let (node, _net) = listen.add_fluid_node(segment_id).unwrap();
-    let _tank = listen.add_tank(node, 10_000).unwrap();
-    let source = listen.add_passive_fluid_source(segment_id, 20).unwrap();
+    // Wire both networks through the production fluid API, then pre-fill the
+    // pools so the loop bootstraps (each converter needs a full `vpc` in its
+    // buffer before its first cycle).
+    let (water_node, water_net) = listen.add_fluid_node(segment_id).unwrap();
+    let _tank = listen.add_tank(water_node, 10_000).unwrap();
     listen
-        .attach_passive_fluid_source(segment_id, source, node.local)
+        .connect_fluid_input(converter, 0, water_node)
         .unwrap();
-    listen.connect_fluid_input(converter, 0, node).unwrap();
+    listen
+        .connect_fluid_output(back_converter, 0, water_node)
+        .unwrap();
+
+    let (steam_node, steam_net) = listen.add_fluid_node(segment_id).unwrap();
+    let _steam_tank = listen.add_tank(steam_node, 10_000).unwrap();
+    listen
+        .connect_fluid_input(back_converter, 0, steam_node)
+        .unwrap();
+    listen
+        .connect_fluid_output(converter, 0, steam_node)
+        .unwrap();
+
+    let universe = listen.client_mut().host_mut().universe_mut();
+    universe.add_fluid_to_pool(water_net, 5_000).unwrap();
+    universe.add_fluid_to_pool(steam_net, 5_000).unwrap();
 
     // Prime so the network reaches full satisfaction, then compile via wire.
     for _ in 0..4 {

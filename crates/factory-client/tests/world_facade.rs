@@ -1315,60 +1315,98 @@ fn fluid_network_pool_interpolates_fill() {
 /// The per-world `FluidNetworkPoolCacheEntry` gauge is deliberately NOT asserted
 /// here: after #222's balance-law fix a compile-eligible network is rate-steady
 /// (`S + P == C` ⇒ `pool_rate_per_tick == 0`), so its gauge is flat in every
-/// mode and its "freeze" is a no-op; the only moving-pool eligible fixture is a
-/// recipe-less fluid sink whose runtime consumption flips across decompile (the
-/// pre-existing wake gap), an unstable substrate. The pool freeze lives in
-/// `fluid_pool_rate_per_tick` (returns 0 while compiled) as defensive cover for
-/// that degenerate case.
+/// mode and its "freeze" is a no-op — and since #233 (effective-demand law) the
+/// old moving-pool fixture (a recipe-less fluid sink whose demand never
+/// materializes) does not compile at all. The pool freeze lives in
+/// `fluid_pool_rate_per_tick` (returns 0 while compiled) as defensive cover.
 #[test]
 fn compiled_segment_freezes_fluid_buffer_render_cache() {
     use factory_client::RenderTick;
     use factory_client::factory_core::utils::builders::FactoryBuilder;
 
     const WATER: factory_types::FluidType = 70;
+    const STEAM: factory_types::FluidType = 71;
 
     let mut client = NetworkedClient::new_standalone();
     let world = WorldId(0);
 
-    // A single source-funded pure-fluid converter (fluid in, no item recipe →
-    // an isolated graph node that classifies *intermediate*, so a one-factory
-    // segment is compile-eligible). Its declared demand is C = 100/5 = 20
-    // mB/tick and the passive source runs at exactly 20 mB/tick (`S == C`, as
-    // the #222 balance law requires). The buffer cache derives a non-zero fill
-    // rate from `satisfaction × vpc/tpc` (independent of whether the factory
-    // itself cycles), so its interpolation is exercised.
+    // A closed loop of two pure-fluid converters (WATER → STEAM and
+    // STEAM → WATER, `P == C == 20` on both networks — the #233
+    // effective-demand law needs consumers that actually cycle, and a
+    // fluid-out converter drives its own cycle). Both are isolated graph
+    // nodes that classify *intermediate*, so the two-factory segment is
+    // compile-eligible. The observed converter's WATER demand is
+    // C = 100/5 = 20 mB/tick; the buffer cache derives a non-zero fill rate
+    // from `satisfaction × vpc/tpc`, so its interpolation is exercised.
     let seg = SegmentBuilder::new()
-        .factory(FactoryBuilder::processor(vec![], vec![], 5).with_fluid_input(WATER, 100, 5000))
+        .factory(
+            FactoryBuilder::processor(vec![], vec![], 5)
+                .with_fluid_input(WATER, 100, 5000)
+                .with_fluid_output(STEAM, 100, 5000),
+        )
+        .factory(
+            FactoryBuilder::processor(vec![], vec![], 5)
+                .with_fluid_input(STEAM, 100, 5000)
+                .with_fluid_output(WATER, 100, 5000),
+        )
         .build_for_world(client.universe(), world);
     let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
     let converter = FactoryRef::new(seg_id, FactoryId::new(0));
+    let back_converter = FactoryRef::new(seg_id, FactoryId::new(1));
 
-    let (node, _net) = client
+    let (water_node, water_net) = client
         .world_mut(world)
         .unwrap()
         .add_fluid_node(seg_id)
         .unwrap();
-    // A tank gives the network pool capacity so the source can keep the
-    // converter satisfied.
     let _tank = client
         .world_mut(world)
         .unwrap()
-        .add_tank(node, 1_000_000)
-        .unwrap();
-    let source = client
-        .world_mut(world)
-        .unwrap()
-        .add_passive_fluid_source(seg_id, 20)
+        .add_tank(water_node, 1_000_000)
         .unwrap();
     client
         .world_mut(world)
         .unwrap()
-        .attach_passive_fluid_source(seg_id, source, node.local)
+        .connect_fluid_input(converter, 0, water_node)
         .unwrap();
     client
         .world_mut(world)
         .unwrap()
-        .connect_fluid_input(converter, 0, node)
+        .connect_fluid_output(back_converter, 0, water_node)
+        .unwrap();
+
+    let (steam_node, steam_net) = client
+        .world_mut(world)
+        .unwrap()
+        .add_fluid_node(seg_id)
+        .unwrap();
+    let _steam_tank = client
+        .world_mut(world)
+        .unwrap()
+        .add_tank(steam_node, 1_000_000)
+        .unwrap();
+    client
+        .world_mut(world)
+        .unwrap()
+        .connect_fluid_input(back_converter, 0, steam_node)
+        .unwrap();
+    client
+        .world_mut(world)
+        .unwrap()
+        .connect_fluid_output(converter, 0, steam_node)
+        .unwrap();
+
+    // Pre-fill both pools so the loop bootstraps (each converter needs a full
+    // `vpc` in its buffer before its first cycle).
+    client
+        .host_mut()
+        .universe_mut()
+        .add_fluid_to_pool(water_net, 5_000)
+        .unwrap();
+    client
+        .host_mut()
+        .universe_mut()
+        .add_fluid_to_pool(steam_net, 5_000)
         .unwrap();
 
     // Prime so the network reaches full satisfaction and the pool is mid-fill.

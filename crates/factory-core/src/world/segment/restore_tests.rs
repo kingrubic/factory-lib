@@ -20,6 +20,7 @@ use factory_types::{FactoryId, FactoryRef, FluidType, ItemType, PowerNodeRef, Se
 const PRODUCT: ItemType = 3;
 const CYCLE: u16 = 5;
 const WATER: FluidType = 70;
+const STEAM: FluidType = 71;
 
 /// Build + prime + compile an unpowered `source → storage` segment (the source
 /// is both a graph-source and storage-touching, hence an executed factory).
@@ -71,15 +72,18 @@ fn restored_ineligible_compiled_segment_hard_fails() {
     segment.debug_assert_restored_compiled_eligibility(&registry);
 }
 
-/// Build + prime + compile a source-funded WATER converter segment (#222): a
-/// single power-free `fluid_input` factory (no item I/O → classifies
-/// *intermediate*, D4) on a network funded by a passive source at exactly its
-/// demand (`S == C`, D3 balanced). The compiled `Segment` is cloned out of the
-/// universe so the corruption tests own it, mirroring `compiled_source_segment`.
+/// Build + prime + compile a closed-loop fluid converter segment (#222): two
+/// power-free pure-fluid converters (WATER → STEAM and STEAM → WATER; no item
+/// I/O → both classify *intermediate*, D4) on two networks each balanced at
+/// exactly `P == C` (D3). Both converters *cycle* (a fluid-out converter
+/// drives its own cycle), so the demand the #233 effective-demand law counts
+/// is real — the pre-#233 single inert-sink fixture no longer compiles. The
+/// compiled `Segment` is cloned out of the universe so the corruption tests
+/// own it, mirroring `compiled_source_segment`.
 fn compiled_fluid_segment() -> (Segment, SlotLimitConfigRegistry) {
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
-    // The converter is power-free, but the tick's power phase must be
+    // The converters are power-free, but the tick's power phase must be
     // well-formed — a passive generator keeps it so (mirrors the P1 fluid
     // fixtures in `tests/execution/compiled_mode.rs`).
     let power_node = PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
@@ -93,21 +97,39 @@ fn compiled_fluid_segment() -> (Segment, SlotLimitConfigRegistry) {
         .attach_passive_generator(generator, power_node)
         .unwrap();
 
-    // 100 mB WATER / 5 ticks = 20 mB/tick demand, no item recipe.
+    // 100 mB / 5 ticks = 20 mB/tick on both networks (`P == C`).
     let seg = SegmentBuilder::new()
-        .factory(FactoryBuilder::processor(vec![], vec![], 5).with_fluid_input(WATER, 100, 5000))
+        .factory(
+            FactoryBuilder::processor(vec![], vec![], 5)
+                .with_fluid_input(WATER, 100, 5000)
+                .with_fluid_output(STEAM, 100, 5000),
+        )
+        .factory(
+            FactoryBuilder::processor(vec![], vec![], 5)
+                .with_fluid_input(STEAM, 100, 5000)
+                .with_fluid_output(WATER, 100, 5000),
+        )
         .build_for_world(&universe, world);
     let seg_id = universe.add_segment(world, seg).unwrap();
 
-    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
-    universe.add_tank_capacity(net, 10_000).unwrap();
-    universe.add_fluid_to_pool(net, 5_000).unwrap();
-    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == C
+    let (_water_node, water_net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(water_net, 10_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 5_000).unwrap();
     universe
-        .attach_passive_fluid_source(seg_id, src, node.local)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, water_net)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, water_net)
+        .unwrap();
+
+    let (_steam_node, steam_net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(steam_net, 10_000).unwrap();
+    universe.add_fluid_to_pool(steam_net, 5_000).unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, steam_net)
+        .unwrap();
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, steam_net)
         .unwrap();
 
     // Prime the interpreted fluid network to a steady satisfaction ≥ FLUID_SCALE.

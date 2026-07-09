@@ -109,48 +109,68 @@ impl TestHarness {
     }
 
     /// Like [`Self::with_compilable_segment`] but seeds a **fluid**-touching
-    /// compile-eligible segment: a single source-funded pure-fluid WATER
-    /// converter (fluid in, no item recipe → an isolated graph node that
-    /// classifies *intermediate*). Robust in the powered harness because there
-    /// are no executed factories whose mid-cycle phase must align with the wire
-    /// op's apply tick — the converter compiles on any satisfied, attached
-    /// instant. Used by the #222 P3 lockstep-fluid-compile test to assert both
-    /// peers stay byte-identical (fluid networks + buffers + delivery counter
-    /// ride the `Segment` archive → `state_hash`) while compiled and across the
-    /// wire-driven decompile rebase.
+    /// compile-eligible segment: a closed loop of two pure-fluid converters
+    /// (WATER → STEAM and STEAM → WATER, `P == C == 20` on both networks).
+    /// Both converters *cycle* — a fluid-out converter drives its own cycle —
+    /// so the demand the sustainability law counts is real (#233 rejects the
+    /// old single inert-sink shape whose demand never materialized). Both are
+    /// isolated graph nodes that classify *intermediate* (D4), so the harness
+    /// keeps its robustness property: no executed factories whose mid-cycle
+    /// phase must align with the wire op's apply tick. Used by the #222 P3
+    /// lockstep-fluid-compile test to assert both peers stay byte-identical
+    /// (fluid networks + buffers + delivery counter ride the `Segment`
+    /// archive → `state_hash`) while compiled and across the wire-driven
+    /// decompile rebase.
     fn with_compilable_fluid_segment(
         num_clients: usize,
         min_apply_latency: factory_types::Ticks,
     ) -> Self {
         const WATER: factory_types::FluidType = 70;
+        const STEAM: factory_types::FluidType = 71;
         Self::build_harness(
             num_clients,
             min_apply_latency,
             |universe, world, _cfg| {
                 SegmentBuilder::new()
                     .factory(
+                        // fid 0: WATER → STEAM at 100 mB / 5 ticks = 20 mB/tick.
                         FactoryBuilder::processor(vec![], vec![], 5)
-                            .with_fluid_input(WATER, 100, 5000), // C = 20 mB/tick
+                            .with_fluid_input(WATER, 100, 5000)
+                            .with_fluid_output(STEAM, 100, 5000),
+                    )
+                    .factory(
+                        // fid 1: STEAM → WATER, closing the loop at equal rate.
+                        FactoryBuilder::processor(vec![], vec![], 5)
+                            .with_fluid_input(STEAM, 100, 5000)
+                            .with_fluid_output(WATER, 100, 5000),
                     )
                     .build_for_world(universe, world)
             },
             |universe, _world, seg_id| {
-                // Source-funded WATER network at S == C: satisfaction hits 1024
-                // on the first update, so the converter is compile-eligible
-                // after a couple of primed ticks.
-                let (node, net) = universe.add_fluid_node(seg_id).unwrap();
-                universe.add_tank_capacity(net, 10_000).unwrap();
-                universe.add_fluid_to_pool(net, 5_000).unwrap();
-                let src = universe.add_passive_fluid_source(seg_id, 20).unwrap();
+                // Both networks pre-filled to steady state: satisfaction hits
+                // 1024 within the primed ticks, so the loop is compile-eligible
+                // on any attached instant.
+                let fid = |idx: u16| {
+                    factory_types::FactoryRef::new(seg_id, factory_types::FactoryId::new(idx))
+                };
+                let (_water_node, water_net) = universe.add_fluid_node(seg_id).unwrap();
+                universe.add_tank_capacity(water_net, 10_000).unwrap();
+                universe.add_fluid_to_pool(water_net, 5_000).unwrap();
                 universe
-                    .attach_passive_fluid_source(seg_id, src, node.local)
+                    .attach_fluid_input_to_network(fid(0), 0, water_net)
                     .unwrap();
                 universe
-                    .attach_fluid_input_to_network(
-                        factory_types::FactoryRef::new(seg_id, factory_types::FactoryId::new(0)),
-                        0,
-                        net,
-                    )
+                    .attach_fluid_output_to_network(fid(1), 0, water_net)
+                    .unwrap();
+
+                let (_steam_node, steam_net) = universe.add_fluid_node(seg_id).unwrap();
+                universe.add_tank_capacity(steam_net, 10_000).unwrap();
+                universe.add_fluid_to_pool(steam_net, 5_000).unwrap();
+                universe
+                    .attach_fluid_input_to_network(fid(1), 0, steam_net)
+                    .unwrap();
+                universe
+                    .attach_fluid_output_to_network(fid(0), 0, steam_net)
                     .unwrap();
             },
         )

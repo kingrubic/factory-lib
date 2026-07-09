@@ -2723,10 +2723,40 @@ fn fluid_universe() -> (Universe, WorldId, PowerNodeRef, SlotLimitConfigId) {
     (universe, world, power_node, cfg)
 }
 
-/// A power-free factory that consumes `vpc` mB of `fluid` per `CONV_TPC`-tick
-/// cycle and has no item I/O — a pure-fluid converter (classifies intermediate).
-fn fluid_consumer(fluid: FluidType, vpc: u16, capacity: u16) -> FactoryBuilder {
+/// A factory with a fluid input and *nothing else* — no item I/O, no fluid
+/// output. Such a factory never cycles at runtime (nothing drives its cycle),
+/// so its config demand is fictional and the eligibility law counts it as
+/// ZERO effective drain (#233). Kept only for the tests that pin exactly that
+/// rejection (and the detached-port test, where cycling is irrelevant).
+fn inert_fluid_sink(fluid: FluidType, vpc: u16, capacity: u16) -> FactoryBuilder {
     FactoryBuilder::processor(vec![], vec![], CONV_TPC).with_fluid_input(fluid, vpc, capacity)
+}
+
+/// Appends a *cycling* fluid consumer to `builder`: an item-driven
+/// intermediate (`item_base` → `item_base + 1`, plus the fluid input) fed by
+/// an item source and drained by an item sink, so the declared fluid demand
+/// is real at runtime — the shape the #233 effective-demand law requires of a
+/// compile-eligible fluid consumer. Appends three factories starting at
+/// `first_idx` (which the caller must supply as the number of factories
+/// already added); the fluid-consuming intermediate is `first_idx + 1`.
+fn cycling_fluid_consumer(
+    builder: SegmentBuilder,
+    first_idx: usize,
+    fluid: FluidType,
+    vpc: u16,
+    capacity: u16,
+    tpc: u16,
+    item_base: ItemType,
+) -> SegmentBuilder {
+    builder
+        .factory(FactoryBuilder::source(item_base, 1, tpc))
+        .factory(
+            FactoryBuilder::processor(vec![(item_base, 1)], vec![(item_base + 1, 1)], tpc)
+                .with_fluid_input(fluid, vpc, capacity),
+        )
+        .factory(FactoryBuilder::sink(vec![(item_base + 1, 1)], tpc))
+        .connect_factories(first_idx, 0, first_idx + 1, 0)
+        .connect_factories(first_idx + 1, 0, first_idx + 2, 0)
 }
 
 /// A power-free factory that produces `vpc` mB of `fluid` per `CONV_TPC`-tick
@@ -2753,15 +2783,15 @@ fn eligibility(universe: &Universe, seg: SegmentId) -> (bool, Vec<ValidationErro
 
 // --- Accepts ---------------------------------------------------------------
 
-/// D4 + `P == 0 ∧ S == C`: a single pure-fluid converter funded by a passive
-/// source at exactly its demand compiles, and the converter — an isolated graph
-/// node — classifies *intermediate*, not executed.
+/// `P == 0 ∧ S == C` with a *cycling* consumer: an item-driven fluid
+/// intermediate funded by a passive source at exactly its demand compiles,
+/// and the fluid-consuming mid classifies *intermediate*, not executed.
+/// Exoneration twin of `compiled_fluid_inert_sink_fictional_demand_rejects`.
 #[test]
 fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    // 100 mB WATER / 5 ticks = 20 mB/tick demand.
-    let seg = SegmentBuilder::new()
-        .factory(fluid_consumer(WATER, 100, 5000))
+    // 100 mB WATER / 5 ticks = 20 mB/tick demand, drawn by a cycling chain.
+    let seg = cycling_fluid_consumer(SegmentBuilder::new(), 0, WATER, 100, 5000, CONV_TPC, 90)
         .build_for_world(&universe, world);
     let seg_id = universe.add_segment(world, seg).unwrap();
 
@@ -2773,7 +2803,7 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
         .attach_passive_fluid_source(seg_id, src, node.local)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
         .unwrap();
 
     prime(&mut universe, 40);
@@ -2781,7 +2811,7 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
     let (eligible, errors) = eligibility(&universe, seg_id);
     assert!(
         eligible,
-        "source-funded pure-fluid converter should compile: {errors:?}"
+        "source-funded cycling fluid consumer should compile: {errors:?}"
     );
 
     let seg_arc = universe.segment(seg_id).unwrap();
@@ -2789,8 +2819,86 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
     assert!(guard.compile(universe.slot_limit_registry()).is_ok());
     let state = guard.compiled_state().unwrap();
     assert!(
-        state.is_intermediate(FactoryId::new(0)),
-        "pure-fluid converter must classify intermediate (D4), not executed"
+        state.is_intermediate(FactoryId::new(1)),
+        "the fluid-consuming mid must classify intermediate, not executed"
+    );
+}
+
+/// #233 regression: an *inert* fluid sink (fluid input, no item I/O, no fluid
+/// output) never cycles, so its config demand is fictional — a network whose
+/// config *looks* balanced (`S == config C`) has real net inflow and must
+/// reject. This exact fixture compiled before the effective-demand law (it
+/// was the pre-#233 accept fixture) while its interpreted pool filled at
+/// +20 mB/tick against a frozen compiled pool.
+#[test]
+fn compiled_fluid_inert_sink_fictional_demand_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(inert_fluid_sink(WATER, 100, 5000)) // config C = 20 mB/tick, effective 0
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    universe.add_fluid_to_pool(net, 5_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S == config C
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+
+    prime(&mut universe, 40);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        !eligible,
+        "inert-sink fictional demand must not compile (S=20 vs effective C=0)"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "expected FluidNetworkUnbalanced for fictional demand, got: {errors:?}"
+    );
+}
+
+/// #233 regression (activity gate): a passive source filling a tank with no
+/// consumers at all — no fluid factory anywhere — is net inflow and must
+/// reject: interpreted fills the pool to capacity while compiled freezes it.
+/// Pre-#233 the law only ran when `P > 0` or `config C > 0`, so this shape
+/// compiled. The segment carries a minimal item chain so the reject is
+/// attributable to the fluid law, not an empty-segment artifact.
+#[test]
+fn compiled_fluid_source_only_pool_fill_rejects() {
+    let (mut universe, world, _pn, _cfg) = fluid_universe();
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(FOO, 1, CONV_TPC))
+        .factory(FactoryBuilder::sink(vec![(FOO, 1)], CONV_TPC))
+        .connect_factories(0, 0, 1, 0)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    let (node, net) = universe.add_fluid_node(seg_id).unwrap();
+    universe.add_tank_capacity(net, 10_000).unwrap();
+    let src = universe.add_passive_fluid_source(seg_id, 20).unwrap(); // S > 0, C = 0
+    universe
+        .attach_passive_fluid_source(seg_id, src, node.local)
+        .unwrap();
+
+    prime(&mut universe, 10);
+
+    let (eligible, errors) = eligibility(&universe, seg_id);
+    assert!(
+        !eligible,
+        "source-only pool-fill network must not compile (S=20 vs C=0)"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::FluidNetworkUnbalanced { .. })),
+        "expected FluidNetworkUnbalanced for source-only inflow, got: {errors:?}"
     );
 }
 
@@ -2804,9 +2912,8 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
 #[test]
 fn compiled_fluid_source_surplus_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
-        .build_for_world(&universe, world);
+    let seg = cycling_fluid_consumer(SegmentBuilder::new(), 0, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (cycling)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -2817,7 +2924,7 @@ fn compiled_fluid_source_surplus_rejects() {
         .attach_passive_fluid_source(seg_id, src, node.local)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
         .unwrap();
 
     prime(&mut universe, 40);
@@ -2838,10 +2945,9 @@ fn compiled_fluid_source_surplus_rejects() {
 #[test]
 fn compiled_fluid_producer_loop_balanced_compiles() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_producer(WATER, 100, 5000)) // P = 20 mB/tick
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
-        .build_for_world(&universe, world);
+    let builder = SegmentBuilder::new().factory(fluid_producer(WATER, 100, 5000)); // P = 20 mB/tick
+    let seg = cycling_fluid_consumer(builder, 1, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (cycling, fid 2)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -2851,7 +2957,7 @@ fn compiled_fluid_producer_loop_balanced_compiles() {
         .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(2)), 0, net)
         .unwrap();
 
     prime(&mut universe, 60);
@@ -2861,6 +2967,19 @@ fn compiled_fluid_producer_loop_balanced_compiles() {
         eligible,
         "balanced producer loop with a tank should compile: {errors:?}"
     );
+
+    // D4: the pure-fluid *producer* (fluid output, no item I/O) still
+    // classifies intermediate — an isolated graph node kept out of the
+    // executed set. (The pure-fluid *consumer* variant is now rejected as
+    // inert, so this is D4's remaining live consumer-side coverage.)
+    let seg_arc = universe.segment(seg_id).unwrap();
+    let mut guard = seg_arc.lock().unwrap();
+    assert!(guard.compile(universe.slot_limit_registry()).is_ok());
+    let state = guard.compiled_state().unwrap();
+    assert!(
+        state.is_intermediate(FactoryId::new(0)),
+        "pure-fluid producer must classify intermediate (D4), not executed"
+    );
 }
 
 /// Two independent balanced fluid networks in one segment compile — fluid
@@ -2868,10 +2987,9 @@ fn compiled_fluid_producer_loop_balanced_compiles() {
 #[test]
 fn compiled_fluid_multi_network_independent_compiles() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_consumer(WATER, 100, 5000))
-        .factory(fluid_consumer(STEAM, 100, 5000))
-        .build_for_world(&universe, world);
+    let builder = cycling_fluid_consumer(SegmentBuilder::new(), 0, WATER, 100, 5000, CONV_TPC, 90);
+    let seg = cycling_fluid_consumer(builder, 3, STEAM, 100, 5000, CONV_TPC, 92)
+        .build_for_world(&universe, world); // fluid mids at fids 1 and 4
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (node_a, net_a) = universe.add_fluid_node(seg_id).unwrap();
@@ -2882,7 +3000,7 @@ fn compiled_fluid_multi_network_independent_compiles() {
         .attach_passive_fluid_source(seg_id, src_a, node_a.local)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net_a)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net_a)
         .unwrap();
 
     let (node_b, net_b) = universe.add_fluid_node(seg_id).unwrap();
@@ -2893,7 +3011,7 @@ fn compiled_fluid_multi_network_independent_compiles() {
         .attach_passive_fluid_source(seg_id, src_b, node_b.local)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net_b)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(4)), 0, net_b)
         .unwrap();
 
     prime(&mut universe, 40);
@@ -2916,12 +3034,12 @@ fn compiled_fluid_multi_network_independent_compiles() {
 #[test]
 fn compiled_fluid_ceil_adverse_exact_balance_compiles() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(FactoryBuilder::processor(vec![], vec![], 1).with_fluid_output(WATER, 1, 5000))
-        .factory(FactoryBuilder::processor(vec![], vec![], 3).with_fluid_input(WATER, 1, 5000))
-        .factory(FactoryBuilder::processor(vec![], vec![], 3).with_fluid_input(WATER, 1, 5000))
-        .factory(FactoryBuilder::processor(vec![], vec![], 3).with_fluid_input(WATER, 1, 5000))
-        .build_for_world(&universe, world);
+    let builder = SegmentBuilder::new()
+        .factory(FactoryBuilder::processor(vec![], vec![], 1).with_fluid_output(WATER, 1, 5000));
+    let builder = cycling_fluid_consumer(builder, 1, WATER, 1, 5000, 3, 90);
+    let builder = cycling_fluid_consumer(builder, 4, WATER, 1, 5000, 3, 92);
+    let seg =
+        cycling_fluid_consumer(builder, 7, WATER, 1, 5000, 3, 94).build_for_world(&universe, world); // fluid mids at fids 2, 5, 8
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -2930,7 +3048,7 @@ fn compiled_fluid_ceil_adverse_exact_balance_compiles() {
     universe
         .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
         .unwrap();
-    for fid in 1..=3 {
+    for fid in [2, 5, 8] {
         universe
             .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(fid)), 0, net)
             .unwrap();
@@ -2953,9 +3071,8 @@ fn compiled_fluid_ceil_adverse_exact_balance_compiles() {
 #[test]
 fn compiled_fluid_source_deficit_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
-        .build_for_world(&universe, world);
+    let seg = cycling_fluid_consumer(SegmentBuilder::new(), 0, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (cycling)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -2966,7 +3083,7 @@ fn compiled_fluid_source_deficit_rejects() {
         .attach_passive_fluid_source(seg_id, src, node.local)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
         .unwrap();
 
     prime(&mut universe, 20);
@@ -2986,10 +3103,9 @@ fn compiled_fluid_source_deficit_rejects() {
 #[test]
 fn compiled_fluid_producer_surplus_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_producer(WATER, 120, 5000)) // P = 24 mB/tick
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
-        .build_for_world(&universe, world);
+    let builder = SegmentBuilder::new().factory(fluid_producer(WATER, 120, 5000)); // P = 24 mB/tick
+    let seg = cycling_fluid_consumer(builder, 1, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (cycling, fid 2)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -2999,7 +3115,7 @@ fn compiled_fluid_producer_surplus_rejects() {
         .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(2)), 0, net)
         .unwrap();
 
     prime(&mut universe, 30);
@@ -3019,10 +3135,9 @@ fn compiled_fluid_producer_surplus_rejects() {
 #[test]
 fn compiled_fluid_producer_deficit_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_producer(WATER, 80, 5000)) // P = 16 mB/tick
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick
-        .build_for_world(&universe, world);
+    let builder = SegmentBuilder::new().factory(fluid_producer(WATER, 80, 5000)); // P = 16 mB/tick
+    let seg = cycling_fluid_consumer(builder, 1, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (cycling, fid 2)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -3032,7 +3147,7 @@ fn compiled_fluid_producer_deficit_rejects() {
         .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(2)), 0, net)
         .unwrap();
 
     prime(&mut universe, 30);
@@ -3065,10 +3180,9 @@ fn compiled_fluid_producer_deficit_rejects() {
 #[test]
 fn compiled_fluid_undersized_producer_network_rejects_on_capacity_floor() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_producer(WATER, 100, 5000)) // P = 20 mB/tick, +100 stored cap
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick (balanced)
-        .build_for_world(&universe, world);
+    let builder = SegmentBuilder::new().factory(fluid_producer(WATER, 100, 5000)); // P = 20 mB/tick, +100 stored cap
+    let seg = cycling_fluid_consumer(builder, 1, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (balanced, cycling, fid 2)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
@@ -3076,7 +3190,7 @@ fn compiled_fluid_undersized_producer_network_rejects_on_capacity_floor() {
         .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(2)), 0, net)
         .unwrap();
     // The producer port provisioned 100 mB of stored capacity; strip it to 10,
     // below the floor `ceil(S + P) = ceil(20) = 20`.
@@ -3108,8 +3222,10 @@ fn compiled_fluid_undersized_producer_network_rejects_on_capacity_floor() {
 #[test]
 fn compiled_fluid_detached_port_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
+    // The inert sink is fine here: detachment is checked per live row,
+    // independent of effective demand.
     let seg = SegmentBuilder::new()
-        .factory(fluid_consumer(WATER, 100, 5000))
+        .factory(inert_fluid_sink(WATER, 100, 5000))
         .build_for_world(&universe, world);
     let seg_id = universe.add_segment(world, seg).unwrap();
     // Deliberately do NOT attach the fluid input to any network.
@@ -3132,21 +3248,20 @@ fn compiled_fluid_detached_port_rejects() {
 #[test]
 fn compiled_fluid_unsatisfied_at_compile_rejects() {
     let (mut universe, world, _pn, _cfg) = fluid_universe();
-    let seg = SegmentBuilder::new()
-        .factory(fluid_producer(WATER, 100, 5000)) // P = 20 mB/tick
-        .factory(fluid_consumer(WATER, 100, 5000)) // C = 20 mB/tick (balanced)
-        .build_for_world(&universe, world);
+    let builder = SegmentBuilder::new().factory(fluid_producer(WATER, 100, 5000)); // P = 20 mB/tick
+    let seg = cycling_fluid_consumer(builder, 1, WATER, 100, 5000, CONV_TPC, 90)
+        .build_for_world(&universe, world); // C = 20 mB/tick (balanced, cycling, fid 2)
     let seg_id = universe.add_segment(world, seg).unwrap();
 
     let (_node, net) = universe.add_fluid_node(seg_id).unwrap();
     universe.add_tank_capacity(net, 10_000).unwrap();
-    // No pre-fill: the pool starts empty and (with the converters inert) no
-    // production ever reaches it, so satisfaction stays 0.
+    // No pre-fill: the pool starts empty and the producer's first cycle has
+    // not completed within the 3-tick prime, so satisfaction stays 0.
     universe
         .attach_fluid_output_to_network(FactoryRef::new(seg_id, FactoryId::new(0)), 0, net)
         .unwrap();
     universe
-        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(1)), 0, net)
+        .attach_fluid_input_to_network(FactoryRef::new(seg_id, FactoryId::new(2)), 0, net)
         .unwrap();
 
     prime(&mut universe, 3);
