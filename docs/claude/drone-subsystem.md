@@ -216,7 +216,7 @@ Known limitation: the client's `drone_networks` retains stale `pending_demands` 
 
 ### Cross-world flight `active_flights` handling on client unsubscribe
 
-When a client unsubscribes from world W via `UnsubscribeWorld` (user-initiated, not destructive), in-flight cross-world drones may have one endpoint in W and one in a still-subscribed world. `Universe::remove_world_cache` does **not** evict matching `active_flights` entries — readers iterate `(network_id, flight_id) → ActiveFlight` and must no-op gracefully on missing `world_for_segment` lookups for either endpoint. Option (iii) in the Phase-3 design notes; this is the cheapest correct option because flights aren't part of any world's `state_hash` and server is still authoritatively ticking the flight for clients that remain subscribed to both endpoints.
+When a client unsubscribes from world W via `UnsubscribeWorld` (user-initiated, not destructive), in-flight cross-world drones may have one endpoint in W and one in a still-subscribed world. `Universe::remove_world_cache` does **not** evict matching `active_flights` entries — readers iterate the registry (correlation-keyed `CoreCorrelationId → ActiveFlight` since #145's re-key) and must no-op gracefully on missing `world_for_segment` lookups for either endpoint. Option (iii) in the Phase-3 design notes; this is the cheapest correct option because flights aren't part of any world's `state_hash` and server is still authoritatively ticking the flight for clients that remain subscribed to both endpoints.
 
 ### Threat / coverage table
 

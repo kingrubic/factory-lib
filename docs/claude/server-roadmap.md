@@ -202,7 +202,7 @@ Same predicate at every fan-out point — Schedule, Cancel, and Applied for both
 
 **Adjacent concern: `SegmentId` ABA.** If a `SegmentId` is reusable inside the handle-index GC window, the same-segment check passes structurally but actually points at a different segment. Tracked separately (`segment-id-aba-audit`, under the #137 wire-ABA umbrella) — audit first, guard only if reachable.
 
-### 6.4 Universe-level mutation API audit ✅ landed (audit; Phase 2 landed the research ops; config registries #143 ✅ + world lifecycle #144 ✅ landed; drone-network lifecycle #145 remaining)
+### 6.4 Universe-level mutation API audit ✅ landed (audit; Phase 2 landed the research ops; config registries #143 ✅ + world lifecycle #144 ✅ + drone-network lifecycle #145 ✅ — the family is complete)
 
 Audit doc: [`universe-mutation-audit.md`](universe-mutation-audit.md). The audit catalogues every universe-level mutable state slice (worlds, segment lifecycle, slot/transport/stack-size config registries, research caps, drone-network lifecycle, drone-network → cost-config mapping) with current mutators, default origin policy, and gen-tracking decisions.
 
@@ -213,11 +213,11 @@ Audit doc: [`universe-mutation-audit.md`](universe-mutation-audit.md). The audit
 - `UniverseOp::SetResearchCap { rt, cap: Option<u64> }` — server-origin (game logic on server).
 - `UniverseOp::UpdateResearchBlocked { bitmap }` — server-origin, fired when the `proposed_research_blocked_bitmap` detection sees a flip.
 
-These are the simplest possible universe-mutation ops (single field, predictable side-effects) and validate the lifecycle. The remaining slices are tracked per-family under the #138 epic — config registries (**#143** — the **core** slot-limit + stack-size slices **✅ landed**), world lifecycle (**#144** — **✅ landed**), drone-network lifecycle (**#145**); the families and their ops:
+These are the simplest possible universe-mutation ops (single field, predictable side-effects) and validate the lifecycle. The per-family slices under the #138 epic have all landed — config registries (**#143** — the **core** slot-limit + stack-size slices **✅**), world lifecycle (**#144 ✅**), drone-network lifecycle (**#145 ✅**); the families and their ops:
 
 - config registries (#143, **✅ landed**): `SetSlotLimitConfig` (raise-only in v1, D3 wake sweep on apply), `AddSlotLimitConfig` (deterministic `registry.len()` mint), `SetStackSizeConfig` (unrestricted). The transport-cost registry is spatial-resident post-#187, so `Set/AddTransportCostConfig` moved to the spatial wire family under **#145** (out of `UniverseOp` scope).
 - world lifecycle (#144, **✅ landed**): `AddWorld { coords }` (deterministic `DenseMap::allocate_with` mint, read-after-apply, id-space-guarded), `AddWorldSegment { world_id }` (**payload-free** empty shell — content rides the segment tier — with the D3 uniformity rule + `on_segment_added` spatial seed) (`RemoveWorld` already landed Phase 3D). Add-side makes the op stream the steady-state topology channel; D9/D10 harden the full-resync straddle.
-- drone-network lifecycle (#145): `AddDroneNetwork`, `SetDroneNetworkTransportCostConfig`, and `RemoveDroneNetwork` when remove paths land — the latter needs the wire-ABA generation gate
+- drone-network lifecycle (#145, **✅ landed**): `SpatialUniverseOp::{AddTransportCostConfig, SetTransportCostConfig, AddDroneNetwork, SetDroneNetworkTransportCostConfig, RemoveDroneNetwork}` — **spatial-resident post-#187, so the family rides the spatial scheduled lane** (a new `SpatialAddonScheduled::Universe` arm; `SPATIAL_PROTOCOL_VERSION` 40→42, `PROTOCOL`/`SAVE` untouched), mirroring this lifecycle shape at the spatial tier with its own uniformity rule and the #142 wire-ABA generation gate on the network-addressed ops. Remove = server-only demand-expiry sweep + shared structural drop; in-flight flights complete untouched; demand-gen network-liveness gate; free-list-faithful resync/restore installs. Details + the #234 pre-existing restore gap: [`universe-mutation-audit.md`](universe-mutation-audit.md) §"Spatial-tier ops"
 
 **Origin: server-only, uniformly.** All universe-tier mutations originate in server-side game logic and are injected via `ServerSubsystem::schedule_server_universe_mutation`. There is no client-origin wire path for universe mutations — player intent (e.g., spend research points to unlock tech X) flows through embedder-specific channels first, where server-side game logic validates the intent and decides whether to fire the universe mutation.
 
@@ -543,7 +543,7 @@ The outstanding worklist now lives in GitHub under the **#138** multiplayer / au
 
 | Concern | Roadmap § | Issue |
 |---|---|---|
-| Universe-mutation-op slices — config registries (**✅ landed**, core slot-limit + stack-size) / world lifecycle (**✅ landed**) / drone-network lifecycle | §6.4 | #143 ✅ / #144 ✅ / #145 |
+| Universe-mutation-op slices — config registries (**✅ landed**, core slot-limit + stack-size) / world lifecycle (**✅ landed**) / drone-network lifecycle (**✅ landed**, spatial tier) | §6.4 | #143 ✅ / #144 ✅ / #145 ✅ |
 | Dead-code `validate_*_ref` wire-op coverage | [`wire-aba-validation.md`](wire-aba-validation.md) | #141 (under #137) |
 | Client known limitations — drone-network scrub on `RemoveWorld`, world-mapping symmetry | §6.6 / §6.3 | #147 |
 | Phase 4 UX — bootstrap-grace, spectator demotion, subscribe-time auth | §6.8 | #148 |
