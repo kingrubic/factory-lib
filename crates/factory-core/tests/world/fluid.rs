@@ -2519,7 +2519,8 @@ fn fluid_brownout_reduces_factory_throughput() {
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
-        // Zero pool capacity: all fluid delivered via satisfaction counter only.
+        // (The raw rate add provisions matching pool capacity — the #229
+        // floor — so the granted flow transits the pool tick by tick.)
         universe
             .add_passive_production_to_network(fluid_net, 10)
             .unwrap();
@@ -2571,7 +2572,8 @@ fn fluid_brownout_reduces_factory_throughput() {
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // 5 mB/tick production vs 10 mB/tick consumption → 50% satisfaction.
-        // Zero pool capacity forces PoolEmpty regime immediately.
+        // (Capacity is provisioned at the 5 mB rate — far below one tick of
+        // consumption, so the PoolEmpty brownout regime engages immediately.)
         universe
             .add_passive_production_to_network(fluid_net, 5)
             .unwrap();
@@ -5149,5 +5151,183 @@ fn resize_fluid_shrink_sheds_pool_capacity() {
         stored_pool_capacity(&universe, net),
         0,
         "resize-shrink removing the attached row must shed its contribution"
+    );
+}
+
+// =========================================================================
+// Zero-capacity mint guard + rate-frame conservation oracle (GH #231)
+// =========================================================================
+
+/// #231 regression: a zero-capacity network must starve its consumers, not
+/// sustain them on minted fluid. `pool <= pool_capacity` is invariant, so
+/// capacity 0 pins the pool at 0 and every deposit is discarded at the
+/// clamp; pre-fix, the surplus arm still granted `S/C >= FLUID_SCALE` from
+/// rates alone and consumers ran on fluid that never transited the pool.
+/// Zero capacity is unreachable via sanctioned paths (every rate/vpc
+/// registration provisions capacity — the #229 floor), so the fixture
+/// injects it with the raw `remove_tank_capacity` corruption tool.
+#[test]
+fn zero_capacity_network_starves_instead_of_minting() {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let power_node = {
+        let __w = world;
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let generator = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(generator, power_node)
+        .unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Item source cycling on WATER (10 mB / 1-tick cycle), pushing to storage.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 1)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 10, 500),
+        )
+        .storage(100_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    let net = universe.add_fluid_network(segment_id).unwrap();
+    // S == C == 10 mB/tick; the raw add provisions capacity 10 (#229 floor).
+    universe.add_passive_production_to_network(net, 10).unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(segment_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+
+    // Healthy control: with the provisioned capacity, the factory produces.
+    for _ in 0..50 {
+        tick_core(&mut universe);
+    }
+    let items_healthy = {
+        let seg = universe.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        items_healthy > 0,
+        "control: capacity-provisioned network must sustain the consumer"
+    );
+
+    // Corrupt the stored capacity to zero (raw, no-entity adjustment) — the
+    // pool clamps to 0 and, post-fix, the surplus grant degrades to 0.
+    universe.remove_tank_capacity(net, 10).unwrap();
+
+    for _ in 0..50 {
+        tick_core(&mut universe);
+    }
+    let items_after_corruption = {
+        let seg = universe.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    // The consumer's residual buffer (up to 500 mB = 50 cycles) may finish
+    // out, but a sustained mint would add ~50 items over 50 ticks forever.
+    // Corrupt-then-run again to assert full starvation once drained.
+    for _ in 0..100 {
+        tick_core(&mut universe);
+    }
+    let items_final = {
+        let seg = universe.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert_eq!(
+        items_final,
+        {
+            // One more stretch must add nothing: the network grants 0.
+            for _ in 0..50 {
+                tick_core(&mut universe);
+            }
+            let seg = universe.segment(segment_id).unwrap();
+            let seg = seg.lock().unwrap();
+            seg.storages()[0].total_item_count()
+        },
+        "zero-capacity network must starve the consumer (pre-fix it minted \
+         ~1 item/tick indefinitely); healthy={items_healthy}, \
+         post-corruption={items_after_corruption}"
+    );
+}
+
+/// #231 oracle: rate-frame fluid conservation on a sanctioned surplus
+/// network — items produced can never consume more WATER than the source
+/// rate funded over the elapsed span (plus the initial pool stock). Pins
+/// the no-overdraw invariant the satisfaction/delivery machinery must
+/// preserve through regime transitions and surplus uncapping.
+#[test]
+fn surplus_network_delivery_never_exceeds_source_funding() {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let power_node = {
+        let __w = world;
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let generator = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(generator, power_node)
+        .unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Consumer at 10 mB / 2-tick cycle = 5 mB/tick vs source at 8 mB/tick:
+    // a genuine surplus network (S > C), satisfaction uncapped above 1024.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 2)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 10, 500),
+        )
+        .storage(100_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    let net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_passive_production_to_network(net, 8).unwrap();
+    universe
+        .attach_fluid_input_to_network(FactoryRef::new(segment_id, FactoryId::new(0)), 0, net)
+        .unwrap();
+
+    const TICKS: u64 = 400;
+    for _ in 0..TICKS {
+        tick_core(&mut universe);
+    }
+
+    let (items, buffered) = {
+        let seg = universe.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let items = seg.storages()[0].total_item_count() as u64;
+        let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
+        let buffered = seg.fluid_buffers().consumer_level(cid) as u64;
+        (items, buffered)
+    };
+    // Every produced item consumed 10 mB at cycle START; fluid still sitting
+    // in the consumer buffer was delivered but not yet consumed. Both must
+    // be covered by what the source funded (initial pool is 0).
+    let consumed_plus_buffered = items * 10 + buffered;
+    let funded = 8 * TICKS;
+    assert!(
+        consumed_plus_buffered <= funded,
+        "delivered fluid must be source-funded: items({items})*10 + \
+         buffered({buffered}) = {consumed_plus_buffered} > {funded} funded"
+    );
+    // And the network genuinely ran (non-vacuous): near-nominal throughput.
+    assert!(
+        items >= (TICKS / 2) - 10,
+        "surplus network should sustain ~nominal cycling, got {items} items \
+         over {TICKS} ticks"
     );
 }

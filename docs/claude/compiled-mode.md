@@ -374,10 +374,6 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   execution on belt-bottlenecked segments is the contract).
 - **#225** StorageOverflow remainder loss in release when the output-buffer
   landing itself overflows.
-- **#231** interpreted fluid can mint when the pool cannot cover accrued
-  fills (pre-existing substrate, surfaced by the #222 review; v1
-  compiled-fluid matches interpreted throughput, so compiled mode is not
-  made unsound by it).
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
