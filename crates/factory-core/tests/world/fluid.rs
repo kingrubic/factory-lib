@@ -4967,3 +4967,187 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
         "Brownout on one input should reduce throughput: brownout={brownout_items}, control={control_items}"
     );
 }
+
+// =========================================================================
+// Pool-capacity maintenance across producer-vpc changes (GH #229)
+// =========================================================================
+//
+// Producer attach registers the then-current `volume_per_cycle` into the
+// network's `pool_capacity` ("a producer's output buffer is its one-cycle
+// tank"). These tests pin EXACT equality across every sanctioned path that
+// changes an attached row's vpc afterwards — the class that used to leave
+// the stored value stale. The `sanity-check` 6c audit asserts the tracked
+// floor globally; exact per-path deltas are pinned here.
+
+/// Reads a network's stored pool_capacity through the public segment lock.
+fn stored_pool_capacity(
+    universe: &Universe,
+    net: factory_types::FluidNetworkRef,
+) -> factory_types::FluidVolume {
+    let seg = universe.segment(net.segment).unwrap();
+    let seg = seg.lock().unwrap();
+    seg.fluid_network(net.local).unwrap().pool_capacity()
+}
+
+/// An item-source recipe with one WATER output at `vpc` (same fluid shape as
+/// the `with_fluid_output` fixture, so plain `set_factory_recipe` applies
+/// in place — no resize, no detach).
+fn water_out_recipe(vpc: u16) -> Recipe {
+    Recipe {
+        input_requirements: vec![],
+        output_products: vec![],
+        fluid_inputs: vec![],
+        fluid_outputs: vec![FluidBatch {
+            fluid_type: WATER,
+            volume_per_cycle: vpc,
+        }],
+        research_contributions: vec![],
+    }
+}
+
+/// A one-producer fixture: pure-fluid WATER producer (vpc 100) attached to a
+/// fresh network. Returns `(universe, segment, factory, network)`.
+fn attached_producer_fixture() -> (
+    Universe,
+    SegmentId,
+    FactoryId,
+    factory_types::FluidNetworkRef,
+) {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::processor(vec![], vec![], 5).with_fluid_output(WATER, 100, 5000))
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+    let net = universe.add_fluid_network(segment_id).unwrap();
+    let fid = FactoryId::new(0);
+    universe
+        .attach_fluid_output_to_network(FactoryRef::new(segment_id, fid), 0, net)
+        .unwrap();
+    (universe, segment_id, fid, net)
+}
+
+/// In-place vpc rewrite on an attached producer (`SetFactoryRecipe`, same
+/// fluid shape): the stored capacity must follow the vpc in BOTH directions.
+#[test]
+fn set_recipe_vpc_change_maintains_pool_capacity() {
+    let (mut universe, segment_id, fid, net) = attached_producer_fixture();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        100,
+        "attach registers the current vpc"
+    );
+
+    // Raise 100 → 1000.
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_factory_recipe(fid, water_out_recipe(1000), 5);
+    universe
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        1000,
+        "vpc raise must grow the stored pool_capacity with it"
+    );
+
+    // Lower 1000 → 40.
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_factory_recipe(fid, water_out_recipe(40), 5);
+    universe
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        40,
+        "vpc lower must shed the difference"
+    );
+
+    // A few ticks so the sanity-check 6c floor audit runs over the result.
+    for _ in 0..3 {
+        tick_core(&mut universe);
+    }
+}
+
+/// Recipe change that stops using the fluid output (deactivation zeroes the
+/// attached row's vpc in place) must shed the contribution; re-using it
+/// later (reactivation, vpc 0 → new) must re-register it.
+#[test]
+fn set_recipe_deactivation_and_reactivation_maintain_pool_capacity() {
+    let (mut universe, segment_id, fid, net) = attached_producer_fixture();
+    assert_eq!(stored_pool_capacity(&universe, net), 100);
+
+    // New recipe with NO fluid outputs (all-empty, matching the fixture's
+    // zero item buffers): the allocated row deactivates (vpc → 0) but stays
+    // attached.
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_factory_recipe(
+        fid,
+        Recipe {
+            input_requirements: vec![],
+            output_products: vec![],
+            fluid_inputs: vec![],
+            fluid_outputs: vec![],
+            research_contributions: vec![],
+        },
+        5,
+    );
+    universe
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        0,
+        "deactivating the attached producer row must shed its contribution"
+    );
+
+    // Back to a fluid recipe: the same attached row reactivates at vpc 250.
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_factory_recipe(fid, water_out_recipe(250), 5);
+    universe
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        250,
+        "reactivating the attached row must register its new vpc"
+    );
+}
+
+/// `ResizeFluid` shrink removing a still-attached producer row must shed the
+/// row's current contribution. The live sequence is clear-recipe (leaves the
+/// row's vpc intact — capacity stays registered) then shrink (resize below
+/// an ACTIVE recipe's counts is rejected, so this is the only shrink that
+/// can remove an attached row carrying vpc).
+#[test]
+fn resize_fluid_shrink_sheds_pool_capacity() {
+    let (mut universe, segment_id, fid, net) = attached_producer_fixture();
+    assert_eq!(stored_pool_capacity(&universe, net), 100);
+
+    let mut batch = SegmentMutationBatch::new();
+    batch.clear_factory_recipe(fid);
+    universe
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        100,
+        "clear_recipe leaves the attached row's vpc (and capacity) intact"
+    );
+
+    let mut batch = SegmentMutationBatch::new();
+    batch.resize_fluid_buffers(fid, 0, 0, 0, 0);
+    universe
+        .commit_segment_batch(segment_id, batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_pool_capacity(&universe, net),
+        0,
+        "resize-shrink removing the attached row must shed its contribution"
+    );
+}

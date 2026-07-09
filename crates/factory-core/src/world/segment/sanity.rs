@@ -112,6 +112,55 @@ impl Segment {
             }
         }
 
+        // 6c. Pool-capacity conservation floor (#229): the stored
+        //     `pool_capacity` must cover the attach-registered contributions
+        //     at their CURRENT values — Σ volume_per_cycle over attached
+        //     producer rows (a producer's output buffer is its one-cycle
+        //     tank) + Σ rate over attached passive sources + Σ tank
+        //     capacity. Attach/detach/removal/split/merge maintain the
+        //     stored value directly; in-place vpc changes (SetFactoryRecipe
+        //     rewrite / reactivation / deactivation) flow through
+        //     `SetRecipeResult::attached_producer_vpc_deltas`, and
+        //     resize-shrinks through the vpc captured in
+        //     `removed_producer_networks`.
+        //
+        //     A `>=` floor, not equality: `Universe::add_tank_capacity` /
+        //     `remove_tank_capacity` are sanctioned RAW adjustments with no
+        //     backing entity (fixture/scenario tooling), so untracked
+        //     capacity above the floor is legal. Understatement is what the
+        //     one-cycle-tank rationale (and the D3 compile floor's premise)
+        //     cannot tolerate — the overstatement half of the #229 class is
+        //     pinned by the per-path regression tests instead.
+        {
+            use factory_types::FluidEntityId;
+            for (nid, network) in &self.fluid_networks {
+                let mut tracked_floor: u64 = 0;
+                for &pid in network.producers() {
+                    tracked_floor += self.fluid_buffers.producer_volume_per_cycle(pid) as u64;
+                }
+                for entity in self.fluid_node_graph.entities_in_network(nid) {
+                    match entity {
+                        FluidEntityId::Tank(tid) => {
+                            tracked_floor += self.fluid_tanks.capacity(tid).unwrap_or(0) as u64;
+                        }
+                        FluidEntityId::PassiveSource(sid) => {
+                            tracked_floor += self.fluid_sources.rate(sid).unwrap_or(0) as u64;
+                        }
+                        FluidEntityId::FactoryInput(..) | FluidEntityId::FactoryOutput(..) => {}
+                    }
+                }
+                debug_assert!(
+                    network.pool_capacity() as u64 >= tracked_floor,
+                    "network {nid:?} pool_capacity {} fell below the sum of its \
+                     current tracked contributions {} (Σ attached producer vpc + \
+                     Σ source rate + Σ tank capacity) — some vpc/rate-changing \
+                     path failed to maintain the attach-time registration (#229)",
+                    network.pool_capacity(),
+                    tracked_floor
+                );
+            }
+        }
+
         // === Cross-cutting structural consistency ===
 
         // 7. Belt sleep arrays length matches belts

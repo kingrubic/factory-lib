@@ -515,9 +515,12 @@ pub struct FluidBufferResizeResult {
     /// (consumer, network) pairs for removed consumers that were attached.
     /// Used by the caller to clean up FluidNetwork membership lists.
     pub removed_consumer_networks: Vec<(FluidConsumerId, FluidNetworkId)>,
-    /// (producer, network) pairs for removed producers that were attached.
-    /// Used by the caller to clean up FluidNetwork membership lists.
-    pub removed_producer_networks: Vec<(FluidProducerId, FluidNetworkId)>,
+    /// (producer, network, vpc-at-removal) for removed producers that were
+    /// attached. Used by the caller to clean up FluidNetwork membership
+    /// lists AND to shed the removed row's `pool_capacity` contribution
+    /// (attach registered its then-current vpc; a shrink that only removed
+    /// membership left capacity overstated — #229).
+    pub removed_producer_networks: Vec<(FluidProducerId, FluidNetworkId, CompactFluidVolume)>,
     /// New consumer buffer IDs allocated (growing).
     pub new_consumers: Vec<FluidConsumerId>,
     /// New producer buffer IDs allocated (growing).
@@ -566,6 +569,16 @@ pub struct SetRecipeResult {
     pub displaced_fluid_inputs: Vec<DisplacedFluid>,
     /// Fluid displaced from producer buffers (type changed or buffer deactivated).
     pub displaced_fluid_outputs: Vec<DisplacedFluid>,
+    /// *Attached* producer rows whose `volume_per_cycle` changed with the
+    /// recipe: `(network, old_vpc, new_vpc)`, `old != new`. Producer attach
+    /// registers the then-current vpc into the network's `pool_capacity`
+    /// (the "a producer's output buffer is its one-cycle tank" rationale),
+    /// so the apply wrapper must adjust `pool_capacity` by these deltas or
+    /// the stored value goes stale (#229). Covers in-place rewrites,
+    /// reactivations (`old == 0`), and deactivations (`new == 0`).
+    /// `FactoryArrays` cannot apply them itself — it has no access to
+    /// `fluid_networks`.
+    pub attached_producer_vpc_deltas: Vec<(FluidNetworkId, CompactFluidVolume, CompactFluidVolume)>,
 }
 
 /// Error returned when modifying a factory's recipe or buffers.
@@ -2246,9 +2259,11 @@ impl FactoryArrays {
                     source: DisplacedFluidSource::Producer(pid),
                 });
             }
-            // Capture network ID before tombstoning clears it
+            // Capture network ID + current vpc before tombstoning clears them
+            // (the vpc is the row's live pool_capacity contribution, #229).
             if let Some(nid) = fluid_buffers.producer_network_id(pid) {
-                result.removed_producer_networks.push((pid, nid));
+                let vpc = fluid_buffers.producer_volume_per_cycle(pid);
+                result.removed_producer_networks.push((pid, nid, vpc));
             }
             fluid_buffers.tombstone_producer(pid);
             result.removed_producers.push(pid);
@@ -2493,6 +2508,10 @@ impl FactoryArrays {
         // Update used producer buffers
         for (slot_idx, batch) in recipe.fluid_outputs.iter().enumerate() {
             let pid = self.fluid_producer_ids.get(idx)[slot_idx];
+            // #229: capture the pre-rewrite vpc (before the displacement
+            // path below zeroes it) so an attached row's in-place change
+            // reaches the network's pool_capacity via the result deltas.
+            let old_vpc = fluid_buffers.producer_volume_per_cycle(pid);
             // Displace if fluid type changed and buffer has fluid
             if fluid_buffers.producer_fluid_type(pid) != batch.fluid_type
                 && fluid_buffers.producer_level(pid) > 0
@@ -2506,6 +2525,13 @@ impl FactoryArrays {
             }
             fluid_buffers.set_producer_fluid_type(pid, batch.fluid_type);
             fluid_buffers.set_producer_volume_per_cycle(pid, batch.volume_per_cycle);
+            if old_vpc != batch.volume_per_cycle
+                && let Some(nid) = fluid_buffers.producer_network_id(pid)
+            {
+                result
+                    .attached_producer_vpc_deltas
+                    .push((nid, old_vpc, batch.volume_per_cycle));
+            }
         }
 
         // Deactivate unused consumer buffers
@@ -2523,12 +2549,21 @@ impl FactoryArrays {
         // Deactivate unused producer buffers
         for slot_idx in need_fluid_producers..have_fluid_producers {
             let pid = self.fluid_producer_ids.get(idx)[slot_idx];
+            // #229: deactivation zeroes the vpc in place while the row stays
+            // attached — the network's pool_capacity must shed the old
+            // contribution.
+            let old_vpc = fluid_buffers.producer_volume_per_cycle(pid);
             if let Some((fluid_type, volume)) = fluid_buffers.deactivate_producer(pid) {
                 result.displaced_fluid_outputs.push(DisplacedFluid {
                     fluid_type,
                     volume,
                     source: DisplacedFluidSource::Producer(pid),
                 });
+            }
+            if old_vpc != 0
+                && let Some(nid) = fluid_buffers.producer_network_id(pid)
+            {
+                result.attached_producer_vpc_deltas.push((nid, old_vpc, 0));
             }
         }
 

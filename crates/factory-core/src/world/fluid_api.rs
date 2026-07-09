@@ -2789,6 +2789,12 @@ impl Universe {
     }
 
     /// Adds tank capacity to a fluid network.
+    ///
+    /// **Raw adjustment, no backing entity** (fixture/scenario tooling —
+    /// production capacity normally rides `add_tank` / the attach paths).
+    /// Untracked capacity sits *above* the sanity-check 6c conservation
+    /// floor (#229), so raw adds are audit-safe; raw *removals* below the
+    /// tracked floor trip the audit on the next checked tick.
     pub fn add_tank_capacity(
         &mut self,
         network: FluidNetworkRef,
@@ -2807,6 +2813,12 @@ impl Universe {
     }
 
     /// Removes tank capacity from a fluid network.
+    ///
+    /// **Raw adjustment, no backing entity** — see
+    /// [`Self::add_tank_capacity`]. Removing below the entity-tracked floor
+    /// (Σ attached producer vpc + Σ source rate + Σ tank capacity) leaves
+    /// the network failing the sanity-check 6c audit (#229); tests use
+    /// exactly that to inject stored-capacity corruption.
     pub fn remove_tank_capacity(
         &mut self,
         network: FluidNetworkRef,

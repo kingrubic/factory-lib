@@ -151,9 +151,13 @@ anything the runtime cannot model**. Classification first, then the checks:
     `pool_capacity ≥ ceil(one tick of S + P)`
     (`FluidPoolCapacityInsufficient`) — the pool is the transfer medium, and
     the floor validates the **stored** value the decompile rebase consumes.
-    Unreachable via the sanctioned attach path (ports/sources auto-provision
-    their own capacity) but reachable via the #229 staleness class; kept as
-    the validator's independent soundness clause.
+    Since the #229 fix the sanctioned mutation paths keep the stored value
+    current (in-place vpc rewrites/deactivations ride
+    `SetRecipeResult::attached_producer_vpc_deltas`; resize-shrinks shed the
+    removed row's vpc; a `sanity-check` 6c audit asserts the tracked floor),
+    so under-floor values arise only from raw
+    `Universe::remove_tank_capacity` adjustments or corrupt bytes — the
+    floor stays as the validator's independent soundness clause.
   - **Readiness**: every consumer-bearing network at full satisfaction at
     compile (`FluidNetworkUnsatisfied` below `FLUID_SCALE` — the fluid
     mirror of `FactoryOffline`, also catching the ceil-adverse edge where
@@ -370,9 +374,6 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   execution on belt-bottlenecked segments is the contract).
 - **#225** StorageOverflow remainder loss in release when the output-buffer
   landing itself overflows.
-- **#229** fluid `pool_capacity` bookkeeping staleness (in-place vpc rewrite /
-  resize-shrink) — the D3 capacity floor above validates the stored value
-  against exactly this class, and stays after the fix.
 - **#231** interpreted fluid can mint when the pool cannot cover accrued
   fills (pre-existing substrate, surfaced by the #222 review; v1
   compiled-fluid matches interpreted throughput, so compiled mode is not

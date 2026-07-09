@@ -6621,9 +6621,14 @@ fn apply_resize_fluid_buffers_inner(
             network.remove_consumer(*cid);
         }
     }
-    for (pid, nid) in &r.removed_producer_networks {
+    for (pid, nid, vpc) in &r.removed_producer_networks {
         if let Some(network) = segment.fluid_networks.get_mut(*nid) {
             network.remove_producer(*pid);
+            // #229: shed the removed row's pool_capacity contribution
+            // (attach registered its then-current vpc; membership-only
+            // removal left the stored capacity overstated). The clamp
+            // inside `remove_tank_capacity` handles any displaced level.
+            network.remove_tank_capacity(*vpc as FluidVolume);
         }
     }
 
@@ -6660,6 +6665,23 @@ fn apply_set_factory_recipe_inner(
             factory: id,
             source,
         })?;
+
+    // #229: keep pool_capacity current across in-place vpc changes on
+    // attached producer rows (rewrite / reactivation / deactivation).
+    // Attach registered the then-current vpc; the *rate* half of the
+    // bookkeeping re-establishes itself via the offline-report +
+    // next-online cycle, but capacity has no such healing path — apply the
+    // deltas here, where the segment's fluid_networks are in reach.
+    for &(nid, old_vpc, new_vpc) in &r.attached_producer_vpc_deltas {
+        if let Some(network) = segment.fluid_networks.get_mut(nid) {
+            if new_vpc > old_vpc {
+                network.add_tank_capacity((new_vpc - old_vpc) as FluidVolume);
+            } else {
+                // Clamps pool_level to the shrunk capacity.
+                network.remove_tank_capacity((old_vpc - new_vpc) as FluidVolume);
+            }
+        }
+    }
 
     for ds in &r.displaced_inputs {
         result.item_loss.factory_buffers.push((
