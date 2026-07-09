@@ -71,11 +71,12 @@ pub struct CarryHomeRedeposit {
 
 /// Slot-reusing allocator backing `DroneNetworkId` with `DenseMap::allocate`.
 ///
-/// Mirrors `PowerNetAlloc` / `FluidNetAlloc`. No `remove_drone_network`
-/// API exists today, so the free list stays empty in practice — the
-/// scaffolding is here for symmetry and for when a future remove path
-/// lands. Also owns the bump on the `drone_network_generations`
-/// sidecar (`SpatialSim.drone_network_generations`).
+/// Mirrors `PowerNetAlloc` / `FluidNetAlloc`. `SpatialSim::remove_drone_network`
+/// frees slots, so the free list is LIVE: `allocate` reuses the lowest freed
+/// index first (the deterministic read-after-apply mint every peer
+/// reproduces) and bumps the reused slot's entry in the
+/// `drone_network_generations` sidecar (`SpatialSim.drone_network_generations`)
+/// — the wire-ABA generation the network-addressed ops validate against.
 ///
 /// Callers pass the constructed `DroneNetwork` (with a placeholder id);
 /// the allocator takes ownership, asks `DenseMap::allocate` for a slot,
@@ -583,6 +584,41 @@ impl DroneNetwork {
             }
         });
         expired
+    }
+
+    /// Emits an `AgedOut` [`CancelOp`] (`flight: None`) for **every** pending
+    /// (un-scheduled) demand — the network-removal analog of
+    /// [`Self::expire_old_demands`] with no age threshold (the whole network is
+    /// going away, GH #145). Each cancel releases the demander's
+    /// `pending_request` + `reserved_incoming` and wakes the station on apply
+    /// (both peers), so the reservation ledger this family exists to clear does
+    /// not leak when the network vanishes.
+    ///
+    /// Reads only `pending_demands` — **never** `pending_dispatches` — so it
+    /// touches neither in-flight flights (whose pre-enqueued segment-side legs
+    /// complete deterministically) nor the decided-but-unenqueued flights
+    /// still sitting in the driver's `pending_outputs` (the driver sweeps those
+    /// separately, flagging `target_never_enqueued` for the enqueue-suppression
+    /// pre-pass). `&self`: the whole network is dropped by the caller
+    /// immediately after, so there is nothing to retain.
+    ///
+    /// `target_never_enqueued: false` — a pending demand was never scheduled, so
+    /// its `request_id` cannot match a flight in `pending_outputs`; the driver's
+    /// shared membership funnel re-stamps this uniformly anyway.
+    pub fn expire_all_pending_demands_for_removal(&self, apply_at_tick: Ticks) -> CancelBatch {
+        self.pending_demands
+            .iter()
+            .map(|(&request_id, request)| CancelOp {
+                correlation: request_id,
+                network_id: self.id,
+                flight_id: FlightId::NONE,
+                demander_segment: request.demander.segment,
+                disposition: FlightDisposition::AgedOut,
+                apply_at_tick,
+                flight: None,
+                target_never_enqueued: false,
+            })
+            .collect()
     }
 
     /// Schedules trips for pending demands using PULL-first, PUSH-fallback strategy.

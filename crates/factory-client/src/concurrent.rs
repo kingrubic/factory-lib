@@ -53,8 +53,8 @@ use crate::{
     handle_ghost_mutation_scheduled_inner, handle_segment_mutation_rejected_inner,
     handle_segment_mutation_scheduled_inner, handle_spatial_mutation_rejected_inner,
     handle_spatial_segment_mutation_scheduled_inner, handle_spatial_universe_context_inner,
-    handle_subscribe_rejected_inner, handle_tick_post_sync_phase_inner,
-    handle_tick_sim_phase_inner, handle_universe_context_inner,
+    handle_spatial_universe_mutation_scheduled_inner, handle_subscribe_rejected_inner,
+    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_universe_context_inner,
     handle_universe_mutation_applied_inner, handle_universe_mutation_scheduled_inner,
     handle_welcome_inner, handle_world_mutation_rejected_inner,
     handle_world_mutation_scheduled_inner, handle_world_snapshot_bundle_inner,
@@ -475,6 +475,17 @@ impl ConcurrentNetworkedClient {
                         handle_ghost_mutation_scheduled_inner(
                             &mut sim.sim_state,
                             registries,
+                            s,
+                            current_tick,
+                        )
+                    }
+                    // GH #145: the server-origin spatial-universe arm is
+                    // sim-mutex only (touches `sim_state.requests`, no services).
+                    factory_drone::mutation::SpatialAddonScheduled::Universe(s) => {
+                        let mut sim = self.sim.lock();
+                        let current_tick = sim.host.universe().current_tick();
+                        handle_spatial_universe_mutation_scheduled_inner(
+                            &mut sim.sim_state,
                             s,
                             current_tick,
                         )

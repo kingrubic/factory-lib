@@ -173,6 +173,27 @@ impl<K: DenseId, V> DenseMap<K, V> {
         self.entries.shrink_to_fit();
     }
 
+    /// Grows the backing storage so that [`capacity`](Self::capacity)`() == n`,
+    /// pushing every newly-created trailing index onto the free list (as if the
+    /// slot had been allocated then freed). A no-op when `n <= capacity()`
+    /// (it never shrinks or renumbers — pair with [`compact_tail`](Self::compact_tail)
+    /// to reclaim tail memory).
+    ///
+    /// Resync / restore installs use this to reconstruct a source map's
+    /// **trailing** freed slots: re-inserting the shipped occupied entries into
+    /// a fresh map gap-fills *interior* holes via the [`insert`](Self::insert)
+    /// past-end path, but a trailing hole left by removing the highest-index
+    /// entry has no occupied entry to imply it. Normalizing capacity to the
+    /// authoritative sidecar length restores those holes so
+    /// [`peek_next_index`](Self::peek_next_index) — hence the next
+    /// [`allocate`](Self::allocate) mint — matches the source map on every peer.
+    pub fn grow_capacity_to(&mut self, n: usize) {
+        while self.entries.len() < n {
+            self.free_list.insert(self.entries.len());
+            self.entries.push(None);
+        }
+    }
+
     #[inline]
     pub fn get(&self, id: K) -> Option<&V> {
         self.entries.get(id.to_index())?.as_ref()
@@ -570,6 +591,33 @@ mod tests {
         assert_eq!(map.allocate(12), a);
         assert_eq!(map.peek_next_index(), 2);
         let _ = b;
+    }
+
+    #[test]
+    fn grow_capacity_to_reconstructs_trailing_free_holes() {
+        // Mirror a resync/restore install: rebuild {0, 1} into a fresh map
+        // (capacity 2, no free holes), then normalize to a source capacity of 4
+        // where slots 2 and 3 were freed trailing holes. The next mint must
+        // reuse slot 2 (lowest-free), matching the source's `peek_next_index`.
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        map.insert(PowerNetworkId::from_index(0), 10);
+        map.insert(PowerNetworkId::from_index(1), 11);
+        assert_eq!(map.capacity(), 2);
+        assert_eq!(map.peek_next_index(), 2);
+
+        map.grow_capacity_to(4);
+        assert_eq!(map.capacity(), 4);
+        // The two trailing holes are on the free list, lowest-first.
+        assert_eq!(map.peek_next_index(), 2);
+        assert_eq!(map.allocate(12).to_index(), 2);
+        assert_eq!(map.allocate(13).to_index(), 3);
+        // Both trailing holes consumed → next mint grows.
+        assert_eq!(map.peek_next_index(), 4);
+
+        // Idempotent / never-shrinks: a target at or below capacity is a no-op.
+        map.grow_capacity_to(1);
+        assert_eq!(map.capacity(), 4);
+        assert_eq!(map.len(), 4);
     }
 
     #[test]

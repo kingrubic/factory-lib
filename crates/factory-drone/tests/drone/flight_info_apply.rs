@@ -31,6 +31,12 @@ use factory_types::{
     SlotBankId, SlotBankRef, SlotId, TransportMode,
 };
 
+/// The `CoreCorrelationId` (`request_id`) `sample_flight(fid, _, dst)` mints —
+/// the `active_flights` registry key since GH #145 (was `(network, fid)`).
+fn req(dst_seg: SegmentId, flight_id: FlightId) -> RequestId {
+    RequestId::from_segment(dst_seg, flight_id.0)
+}
+
 fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) -> FlightInfo {
     FlightInfo {
         flight_id,
@@ -107,13 +113,15 @@ fn active_flights_register_lookup_and_iterate() {
     spatial.upsert_active_flight(flight_a);
     spatial.upsert_active_flight(flight_b);
 
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_some());
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(2)).is_some());
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(99)).is_none());
+    assert!(spatial.flight(req(dst, FlightId(1))).is_some());
+    assert!(spatial.flight(req(dst, FlightId(2))).is_some());
+    assert!(spatial.flight(req(dst, FlightId(99))).is_none());
 
     let entries: Vec<_> = spatial.active_flights().collect();
     assert_eq!(entries.len(), 2);
-    // Iteration order is `(network_id, flight_id)`-ascending — flight_id 1 before 2.
+    // Iteration order is `CoreCorrelationId`(`request_id`)-ascending since GH
+    // #145; here both flights share a demander segment so it tracks the sequence
+    // number — flight_id 1 (seq 1) before 2 (seq 2).
     assert_eq!(entries[0].flight.flight_id, FlightId(1));
     assert_eq!(entries[1].flight.flight_id, FlightId(2));
     assert!(entries.iter().all(|e| e.status == FlightStatus::Active));
@@ -134,11 +142,11 @@ fn cleanup_completed_flights_drops_past_return_with_margin() {
 
     // current=21, margin=4 ⇒ cutoff=17; 20 > 17 retains.
     spatial.cleanup_completed_flights(21, 4);
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_some());
+    assert!(spatial.flight(req(dst, FlightId(1))).is_some());
 
     // current=24, margin=4 ⇒ cutoff=20; 20 > 20 is false ⇒ drop.
     spatial.cleanup_completed_flights(24, 4);
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_none());
+    assert!(spatial.flight(req(dst, FlightId(1))).is_none());
 }
 
 #[test]
@@ -154,8 +162,7 @@ fn cleanup_completed_flights_uses_new_return_tick_for_converted() {
     let flight = sample_flight(FlightId(1), src, dst);
     spatial.upsert_active_flight(flight);
     spatial.update_flight_status(
-        DroneNetworkId(0),
-        FlightId(1),
+        flight.request_id,
         FlightStatus::ConvertedReturning {
             new_return_tick: 100,
         },
@@ -164,11 +171,11 @@ fn cleanup_completed_flights_uses_new_return_tick_for_converted() {
     // At current=24 / margin=4 the original return_tick would have
     // expired the entry; the converted new_return_tick=100 keeps it.
     spatial.cleanup_completed_flights(24, 4);
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_some());
+    assert!(spatial.flight(req(dst, FlightId(1))).is_some());
 
     // Past the converted tick + margin: drops.
     spatial.cleanup_completed_flights(110, 4);
-    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_none());
+    assert!(spatial.flight(req(dst, FlightId(1))).is_none());
 }
 
 #[test]
@@ -194,13 +201,13 @@ fn apply_demand_expired_owner_killed_outbound_marks_cancelled_idempotent() {
 
     // First apply mutates status.
     spatial.apply_demand_expired(&universe, &expired);
-    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    let entry = spatial.flight(req(dst, FlightId(1))).unwrap();
     assert_eq!(entry.status, FlightStatus::Cancelled);
 
     // Idempotent: second apply keeps the registry consistent (still
     // Cancelled — already-stamped status doesn't change).
     spatial.apply_demand_expired(&universe, &expired);
-    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    let entry = spatial.flight(req(dst, FlightId(1))).unwrap();
     assert_eq!(entry.status, FlightStatus::Cancelled);
 }
 
@@ -228,7 +235,7 @@ fn apply_demand_expired_converted_updates_to_converted_returning() {
     };
 
     spatial.apply_demand_expired(&universe, &expired);
-    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    let entry = spatial.flight(req(dst, FlightId(1))).unwrap();
     assert_eq!(
         entry.status,
         FlightStatus::ConvertedReturning {
@@ -259,7 +266,7 @@ fn apply_demand_expired_owner_killed_returning_marks_delivery_complete() {
     };
 
     spatial.apply_demand_expired(&universe, &expired);
-    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    let entry = spatial.flight(req(dst, FlightId(1))).unwrap();
     assert_eq!(entry.status, FlightStatus::DeliveryComplete);
 }
 
@@ -316,27 +323,18 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
     // Tick 7 fires only the first cancellation.
     spatial.apply_due_demand_expirations(&universe, 7);
     assert_eq!(
-        spatial
-            .flight(DroneNetworkId(0), FlightId(1))
-            .unwrap()
-            .status,
+        spatial.flight(req(dst, FlightId(1))).unwrap().status,
         FlightStatus::Cancelled
     );
     assert_eq!(
-        spatial
-            .flight(DroneNetworkId(0), FlightId(2))
-            .unwrap()
-            .status,
+        spatial.flight(req(dst, FlightId(2))).unwrap().status,
         FlightStatus::Active
     );
 
     // Tick 9 fires the second.
     spatial.apply_due_demand_expirations(&universe, 9);
     assert_eq!(
-        spatial
-            .flight(DroneNetworkId(0), FlightId(2))
-            .unwrap()
-            .status,
+        spatial.flight(req(dst, FlightId(2))).unwrap().status,
         FlightStatus::Cancelled
     );
 

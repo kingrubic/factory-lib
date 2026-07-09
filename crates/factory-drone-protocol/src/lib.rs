@@ -706,7 +706,36 @@ impl SpatialTick {
 ///   Naming/structure only (no behavior change).
 ///   `factory_core::world::SAVE_VERSION 39 → 40` and
 ///   `factory_protocol::PROTOCOL_VERSION 44 → 45` bump in parallel.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 40;
+///
+/// **40 → 41 (GH #145 P1 — spatial-tier universe ops: the lane + add/set
+///   ops):** the tag-0 [`factory_drone::mutation::SpatialAddonScheduled`]
+///   wrapper gains a third, **server-origin** arm `Universe(...)` carrying
+///   `SpatialUniverseMutationScheduled { handle, apply_at_tick, op }` for the
+///   new `SpatialUniverseOp` family — the drone-network / transport-cost
+///   registry lifecycle (`AddTransportCostConfig`, `SetTransportCostConfig`,
+///   `AddDroneNetwork`, `SetDroneNetworkTransportCostConfig`). A wire-shape
+///   change under tag 0, caught cross-build by the `BuildCompat` handshake.
+///   No `Request`/`Rejected` arms (server-origin, no client-intent path); no
+///   `Applied` beacon (mints are read-after-apply). `factory_core::world::SAVE_VERSION`
+///   stays 40 and `factory_protocol::PROTOCOL_VERSION` stays 52 — the
+///   `SpatialUniverseContext` already ships every field this family maintains,
+///   so no snapshot/save shape changes.
+///
+/// **41 → 42 (GH #145 P2 — the `RemoveDroneNetwork` op):** the
+///   [`factory_drone::mutation::SpatialUniverseOp`] enum gains the
+///   `RemoveDroneNetwork { network_id, generation }` variant (an
+///   archived-shape change under tag 0, caught cross-build by the `BuildCompat`
+///   handshake — a pre-remove peer would warn-drop the undecodable frame, a
+///   silent one-op desync of exactly the class this family closes). Apply =
+///   the server-only demand-expiry sweep + the shared structural drop of
+///   `drone_networks`/`network_config_ids` (in-flight flights complete
+///   untouched); the render-only `active_flights` registry is re-keyed by
+///   `CoreCorrelationId` (an internal change, not on the wire —
+///   `active_flights_projection` carries `ActiveFlight` values, not keys).
+///   `factory_core::world::SAVE_VERSION` stays 40 and
+///   `factory_protocol::PROTOCOL_VERSION` stays 52 (no snapshot/save shape
+///   change — `SpatialUniverseContext` already ships every maintained field).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 42;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

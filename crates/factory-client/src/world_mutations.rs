@@ -77,6 +77,20 @@ pub struct ClientRequestBookkeeping {
     /// matching apply tick by
     /// [`crate::mutation_pump::apply_scheduled_ghost_mutations_impl`].
     pub scheduled_ghost: BTreeMap<Ticks, Vec<factory_drone::mutation::GhostMutationScheduled>>,
+    /// Server-origin **spatial-tier universe-scoped** mutations scheduled for
+    /// future application, keyed by `apply_at_tick` (GH #145). Sibling of
+    /// [`Self::scheduled_universe_mutations`] for the spatial tier (the
+    /// drone-network / transport-cost registry lifecycle,
+    /// `factory_drone::mutation::SpatialUniverseOp`). Populated on receipt of
+    /// `BroadcastAddonScheduled` carrying a `SpatialAddonScheduled::Universe`
+    /// (`ClientInput::ReceiveAddonScheduled`) and on full-resync replay;
+    /// drained at the matching apply tick by
+    /// [`crate::mutation_pump::apply_scheduled_spatial_universe_mutations_impl`].
+    /// The only insert site is
+    /// [`crate::handle_spatial_universe_mutation_scheduled_inner`] (server-origin
+    /// — no client-request path).
+    pub scheduled_spatial_universe:
+        BTreeMap<Ticks, Vec<factory_drone::mutation::SpatialUniverseMutationScheduled>>,
     /// `request_id → server-allocated handle` map, populated on
     /// [`SegmentMutationScheduled`] / [`WorldMutationScheduled`] broadcast
     /// receipt. Used by [`WorldMutator::cancel`] to look up the
@@ -1323,7 +1337,7 @@ impl<'a> WorldMutator<'a> {
 }
 
 /// Locate the `apply_at_tick` for a [`ScheduledMutationHandle`]
-/// across all three scheduled-mutation queues. O(n) over pending
+/// across all four scheduled-mutation queues. O(n) over pending
 /// entries; pending counts are bounded by the effective-floor window
 /// so the walk stays cheap.
 fn scheduled_apply_at_tick_for(
@@ -1341,6 +1355,11 @@ fn scheduled_apply_at_tick_for(
         }
     }
     for (&tick, entries) in &requests.scheduled_universe_mutations {
+        if entries.iter().any(|m| m.handle == handle) {
+            return Some(tick);
+        }
+    }
+    for (&tick, entries) in &requests.scheduled_spatial_universe {
         if entries.iter().any(|m| m.handle == handle) {
             return Some(tick);
         }

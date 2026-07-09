@@ -318,7 +318,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     // Defaults: local_static_ticks=30, local_distance_per_tick=10 →
     // travel ~38 ticks one-way over distance 80; dispatch typically
     // ~10-20 ticks in.
-    let (network_id, flight_id, flight_info) =
+    let (_network_id, _flight_id, flight_info) =
         run_until_outbound_flight(&mut universe, &mut spatial, 60);
     assert_eq!(flight_info.src.segment, supplier_seg_id);
     assert_eq!(flight_info.direction, factory_drone::FlightDirection::Push);
@@ -372,7 +372,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     spatial.remove_world_cache(&mut universe, world_b);
 
     let af = spatial
-        .flight(network_id, flight_id)
+        .flight(flight_info.request_id)
         .expect("flight still in registry after cascade");
     assert_eq!(
         af.status,
@@ -405,7 +405,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     }
 
     let af = spatial
-        .flight(network_id, flight_id)
+        .flight(flight_info.request_id)
         .expect("flight still in registry post-apply");
     let new_return_tick = match af.status {
         FlightStatus::ConvertedReturning { new_return_tick } => new_return_tick,

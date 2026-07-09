@@ -728,6 +728,43 @@ impl ListenHost {
         Ok((handle, translate_server_outputs(outputs)))
     }
 
+    /// Injects a server-origin scheduled spatial-tier **universe-scoped**
+    /// mutation ([`SpatialUniverseOp`] — the drone-network / transport-cost
+    /// registry lifecycle, GH #145). Forwards to
+    /// [`ServerSubsystem::schedule_server_spatial_universe_mutation`] and routes
+    /// the resulting broadcast through the listen-host translator (which
+    /// **swallows** it: the shared sim already scheduled + will apply the op, so
+    /// re-applying a wire copy would double-apply — the same rationale as the
+    /// universe-tier swallow).
+    ///
+    /// This is the single-player embedder path to fire drone-network / registry
+    /// ops through the same lockstep pipeline as networked mode; mid-session
+    /// these MUST ride this forwarder (not the direct `SpatialSim` mutators —
+    /// `add_drone_network`, `add_transport_cost_config`, etc.) or a networked
+    /// client of the listen-host diverges. Minted ids (`AddTransportCostConfig`,
+    /// `AddDroneNetwork`) are **read-after-apply** — query [`Self::spatial`]
+    /// after `apply_at_tick`.
+    ///
+    /// [`SpatialUniverseOp`]: factory_drone::mutation::SpatialUniverseOp
+    pub fn schedule_server_spatial_universe_mutation(
+        &mut self,
+        op: factory_drone::mutation::SpatialUniverseOp,
+        delay: Ticks,
+    ) -> Result<
+        (
+            factory_protocol::ScheduledMutationHandle,
+            Vec<LocalClientEvent>,
+        ),
+        ScheduleError,
+    > {
+        let universe = self.client.universe();
+        let spatial = self.client.spatial();
+        let (handle, outputs) = self
+            .server
+            .schedule_server_spatial_universe_mutation(universe, spatial, op, delay)?;
+        Ok((handle, translate_server_outputs(outputs)))
+    }
+
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`. Returns translated events
@@ -1545,6 +1582,12 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     // `LocalClientEvent` sibling); the schedule already took
                     // effect in shared memory.
                     Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(_)) => {}
+                    // Server-origin spatial-universe op (GH #145): no
+                    // local-client submitter to ack + no separate wire mirror to
+                    // apply against (shared sim). Schedule + apply have already
+                    // taken effect in shared memory — the broadcast is swallowed,
+                    // the same posture as `BroadcastUniverseMutationScheduled`.
+                    Ok(factory_drone::mutation::SpatialAddonScheduled::Universe(_)) => {}
                     Err(e) => {
                         // In-process frame encoded by this same binary — a
                         // decode failure is a programmer error, not wire skew

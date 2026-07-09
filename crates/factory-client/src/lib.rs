@@ -1662,6 +1662,16 @@ impl NetworkedClient {
                 // hash-covered contract (their value-op refire wart is tracked
                 // as forward work, not addressed here).
                 self.sim_state.requests.scheduled_universe_mutations.clear();
+                // GH #145: clear the retained spatial-tier
+                // universe-scoped queue too, then let the buffered-input drain
+                // below rebuild it from the server's full-resync replay (the
+                // same REPLACE posture, same reasoning as the universe tier
+                // above — an op ingested before AwaitingResync would otherwise
+                // refire against post-snapshot state, e.g. an `AddDroneNetwork`
+                // minting a phantom id the context already reflects). Full-only:
+                // subscribe-driven leaves the cursor behind `at_tick`, so
+                // retained entries are future ops both peers still apply.
+                self.sim_state.requests.scheduled_spatial_universe.clear();
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -1753,13 +1763,30 @@ impl NetworkedClient {
     // === Segment Management ===
 
     // === Drone Network Management ===
+    //
+    // Foot-gun (GH #145): every mutator below writes ONLY this client's
+    // local mirror — no wire round-trip. They are boot-fixture / test
+    // conveniences. Calling one mid-session on a networked client desyncs
+    // the mirror silently and PERMANENTLY: drone-network / registry state
+    // is in no per-world hash, so no checksum ever trips and no resync
+    // heals it, and every later server-minted id lands shifted on this
+    // mirror. Mid-session changes are server-origin `SpatialUniverseOp`s.
 
-    /// Adds a drone network and returns its ID.
+    /// Adds a drone network **to the local mirror only** and returns its ID.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// section note above. The mid-session path is the server-origin
+    /// `SpatialUniverseOp::AddDroneNetwork`.
     pub fn add_drone_network(&mut self) -> DroneNetworkId {
         self.spatial.add_drone_network()
     }
 
-    /// Registers a transport cost config and returns its ID.
+    /// Registers a transport cost config **on the local mirror only** and
+    /// returns its ID.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// section note above. The mid-session path is the server-origin
+    /// `SpatialUniverseOp::AddTransportCostConfig`.
     pub fn add_transport_cost_config(
         &mut self,
         config: factory_drone::TransportCostConfig,
@@ -1767,10 +1794,16 @@ impl NetworkedClient {
         self.spatial.add_transport_cost_config(config)
     }
 
-    /// Replaces the transport cost config at the given ID.
+    /// Replaces the transport cost config at the given ID **on the local
+    /// mirror only**.
     ///
     /// All networks sharing this config ID see the change immediately.
     /// Returns `true` if the ID was valid.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// section note above. The mid-session path is the server-origin
+    /// `SpatialUniverseOp::SetTransportCostConfig` (the research-driven
+    /// config-progression path).
     pub fn set_transport_cost_config(
         &mut self,
         id: TransportCostConfigId,
@@ -1779,9 +1812,14 @@ impl NetworkedClient {
         self.spatial.set_transport_cost_config(id, config)
     }
 
-    /// Sets the transport cost config ID for a drone network.
+    /// Sets the transport cost config ID for a drone network **on the local
+    /// mirror only**.
     ///
     /// Switches which config the network uses for cost calculations.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// section note above. The mid-session path is the server-origin
+    /// `SpatialUniverseOp::SetDroneNetworkTransportCostConfig`.
     pub fn set_drone_network_transport_cost_config(
         &mut self,
         network_id: DroneNetworkId,
@@ -1791,7 +1829,12 @@ impl NetworkedClient {
             .set_drone_network_transport_cost_config(network_id, config_id)
     }
 
-    /// Adds a drone network with a specific transport cost config.
+    /// Adds a drone network with a specific transport cost config **to the
+    /// local mirror only**.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// section note above. The mid-session path is the server-origin
+    /// `SpatialUniverseOp::AddDroneNetwork`.
     pub fn add_drone_network_with_config(
         &mut self,
         transport_cost_config_id: TransportCostConfigId,
@@ -1870,6 +1913,9 @@ impl NetworkedClient {
             }
             Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(scheduled)) => {
                 self.handle_ghost_mutation_scheduled(scheduled)
+            }
+            Ok(factory_drone::mutation::SpatialAddonScheduled::Universe(scheduled)) => {
+                self.handle_spatial_universe_mutation_scheduled(scheduled)
             }
             Err(e) => {
                 warn!("dropping malformed spatial addon scheduled frame: {e}");
@@ -1966,6 +2012,18 @@ impl NetworkedClient {
         rejected: factory_drone::mutation::SpatialSegmentMutationRejected,
     ) -> Vec<ClientOutput> {
         handle_spatial_mutation_rejected_inner(&mut self.sim_state, rejected)
+    }
+
+    fn handle_spatial_universe_mutation_scheduled(
+        &mut self,
+        scheduled: factory_drone::mutation::SpatialUniverseMutationScheduled,
+    ) -> Vec<ClientOutput> {
+        let current_tick = self.current_tick();
+        handle_spatial_universe_mutation_scheduled_inner(
+            &mut self.sim_state,
+            scheduled,
+            current_tick,
+        )
     }
 
     fn handle_ghost_mutation_scheduled(
@@ -2367,6 +2425,17 @@ pub fn tick_sim_inner(
         sim_state,
         services,
         addons.spatial_mut(),
+    );
+    // Spatial-tier universe-scoped ops (GH #145) apply immediately after the
+    // core universe tier, before Segment — the pinned order Universe →
+    // SpatialUniverse → Segment → SpatialSegment → Ghost → PowerTopology,
+    // matching the server's `execute_tick_impl` exactly (load-bearing for
+    // lockstep determinism — both sides drain identical entries in the identical
+    // order at the identical tick via the same `apply_spatial_universe_op`).
+    mutation_pump::apply_scheduled_spatial_universe_mutations_impl(
+        host.universe_mut(),
+        addons.spatial_mut(),
+        &mut sim_state.requests.scheduled_spatial_universe,
     );
     mutation_pump::apply_scheduled_mutations_impl(
         host.universe_mut(),
@@ -3486,6 +3555,7 @@ fn addon_scheduled_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
         .map(|s| match s {
             factory_drone::mutation::SpatialAddonScheduled::Segment(s) => s.apply_at_tick,
             factory_drone::mutation::SpatialAddonScheduled::Ghost(g) => g.apply_at_tick,
+            factory_drone::mutation::SpatialAddonScheduled::Universe(u) => u.apply_at_tick,
         })
 }
 
@@ -4740,6 +4810,41 @@ pub fn handle_universe_mutation_scheduled_inner(
     vec![]
 }
 
+/// Free-fn body for the spatial-tier universe-scoped scheduled broadcast (GH
+/// #145) — a `SpatialAddonScheduled::Universe` frame arriving via
+/// [`ClientInput::ReceiveAddonScheduled`].
+///
+/// Sibling of [`handle_universe_mutation_scheduled_inner`] for the spatial tier:
+/// server-origin (no originator ack ⇒ no [`ClientOutput`]), handle-deduped at
+/// ingest (a re-delivered entry — e.g. an op that rode both the buffered stream
+/// and the full-resync replay — is skipped), late-warn as the **sixth**
+/// scheduled family. The entry drains at its `apply_at_tick` via
+/// [`crate::mutation_pump::apply_scheduled_spatial_universe_mutations_impl`].
+#[doc(hidden)]
+pub fn handle_spatial_universe_mutation_scheduled_inner(
+    sim_state: &mut SimState,
+    scheduled: factory_drone::mutation::SpatialUniverseMutationScheduled,
+    current_tick: Ticks,
+) -> Vec<ClientOutput> {
+    let apply_at_tick = scheduled.apply_at_tick;
+    let handle = scheduled.handle;
+    warn_if_scheduled_late("spatial-universe mutation", apply_at_tick, current_tick);
+    let already_queued = sim_state
+        .requests
+        .scheduled_spatial_universe
+        .values()
+        .any(|v| v.iter().any(|m| m.handle == handle));
+    if !already_queued {
+        sim_state
+            .requests
+            .scheduled_spatial_universe
+            .entry(apply_at_tick)
+            .or_default()
+            .push(scheduled);
+    }
+    vec![]
+}
+
 /// Free-fn body for
 /// [`ClientInput::ReceiveUniverseMutationApplied`].
 ///
@@ -5192,6 +5297,36 @@ pub fn drain_pending_cancellations_sim_inner(
             entries.retain(|m| m.handle != handle);
             if entries.is_empty() {
                 sim_state.requests.scheduled_ghost.remove(&tick);
+            }
+            drained.push((handle, reason));
+            continue;
+        }
+
+        // Scan the spatial-tier universe-scoped queue (GH #145). Same contract
+        // as the ghost / spatial-segment blocks: `scheduled_spatial_universe` is
+        // a sixth client-side queue driven through an apply pass
+        // (`apply_scheduled_spatial_universe_mutations_impl` in `tick_sim`).
+        // Without this block a server-initiated `BroadcastCancelled` for a
+        // spatial-universe handle (a `cancel_scheduled` of an in-flight
+        // drone-network op) falls through to the unknown-handle arm, leaving the
+        // entry to apply on the client while the server already dropped it —
+        // silent lockstep desync.
+        let spatial_universe_tick = sim_state
+            .requests
+            .scheduled_spatial_universe
+            .iter()
+            .find_map(|(tick, entries)| {
+                entries.iter().any(|m| m.handle == handle).then_some(*tick)
+            });
+        if let Some(tick) = spatial_universe_tick {
+            let entries = sim_state
+                .requests
+                .scheduled_spatial_universe
+                .get_mut(&tick)
+                .unwrap();
+            entries.retain(|m| m.handle != handle);
+            if entries.is_empty() {
+                sim_state.requests.scheduled_spatial_universe.remove(&tick);
             }
             drained.push((handle, reason));
             continue;

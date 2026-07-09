@@ -402,6 +402,160 @@ fn listen_mode_add_world_segment_wire_op_applies_and_local_client_can_mutate() {
     );
 }
 
+/// GH #145 listen-mode: spatial-tier universe-scoped ops
+/// (`SpatialUniverseOp`) through the `schedule_server_spatial_universe_mutation`
+/// forwarder apply once in shared memory (the broadcast is swallowed by the
+/// translator — no double-apply), and the minted ids are read-after-apply.
+/// Exercises the `ListenHost` forwarder + the shared `apply_spatial_universe_op`
+/// body in listen mode.
+#[test]
+fn listen_mode_spatial_universe_ops_apply_read_after_apply() {
+    use factory_client::factory_types::TransportCostConfigId;
+    use factory_drone::TransportCostConfig;
+    use factory_drone::mutation::SpatialUniverseOp;
+
+    let mut listen = ListenHost::with_min_apply_latency(3);
+    // Boot fixture: one drone network (id 0) + default config (id 0).
+    let net0 = listen.spatial_mut().add_drone_network();
+    assert_eq!(net0, DroneNetworkId(0));
+    assert_eq!(listen.spatial().transport_cost_registry().len(), 1);
+
+    // A distinct config so the replace is observable.
+    let cfg = TransportCostConfig {
+        local_static_ticks: 4242,
+        ..Default::default()
+    };
+
+    // Phase 1: AddTransportCostConfig → mints config id 1 (read-after-apply).
+    let (_h, _e) = listen
+        .schedule_server_spatial_universe_mutation(
+            SpatialUniverseOp::AddTransportCostConfig {
+                config: cfg.clone(),
+            },
+            3,
+        )
+        .expect("schedule AddTransportCostConfig");
+    listen.tick(vec![]);
+    listen.tick(vec![]);
+    assert_eq!(
+        listen.spatial().transport_cost_registry().len(),
+        1,
+        "not applied during the lead-in"
+    );
+    listen.tick(vec![]);
+    assert_eq!(
+        listen.spatial().transport_cost_registry().len(),
+        2,
+        "AddTransportCostConfig applied once at apply_at_tick (no double-apply)"
+    );
+    assert_eq!(
+        listen
+            .spatial()
+            .transport_cost_registry()
+            .try_get(TransportCostConfigId(1)),
+        Some(&cfg),
+    );
+
+    // Phase 2: AddDroneNetwork{config 1} → mints network id 1 now that config 1
+    // exists (the read-after-apply discipline).
+    let (_h, _e) = listen
+        .schedule_server_spatial_universe_mutation(
+            SpatialUniverseOp::AddDroneNetwork {
+                transport_cost_config_id: TransportCostConfigId(1),
+            },
+            3,
+        )
+        .expect("schedule AddDroneNetwork");
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    assert_eq!(listen.spatial().drone_network_count(), 2);
+    assert_eq!(
+        listen.spatial().drone_network_config_id(DroneNetworkId(1)),
+        Some(TransportCostConfigId(1)),
+    );
+
+    // Phase 3: SetDroneNetworkTransportCostConfig{network 1, gen 0, config 0}
+    // switches network 1's config (through the wire-ABA generation gate).
+    let (_h, _e) = listen
+        .schedule_server_spatial_universe_mutation(
+            SpatialUniverseOp::SetDroneNetworkTransportCostConfig {
+                network_id: DroneNetworkId(1),
+                generation: 0,
+                config_id: TransportCostConfigId(0),
+            },
+            3,
+        )
+        .expect("schedule SetDroneNetworkTransportCostConfig");
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    assert_eq!(
+        listen.spatial().drone_network_config_id(DroneNetworkId(1)),
+        Some(TransportCostConfigId(0)),
+    );
+
+    // Phase 4: RemoveDroneNetwork{network 1, gen 0} → applies once in shared
+    // memory; then AddDroneNetwork re-mints the freed id 1 with a bumped
+    // generation (read-after-apply, no double-apply through the swallowed
+    // broadcast).
+    let (_h, _e) = listen
+        .schedule_server_spatial_universe_mutation(
+            SpatialUniverseOp::RemoveDroneNetwork {
+                network_id: DroneNetworkId(1),
+                generation: 0,
+            },
+            3,
+        )
+        .expect("schedule RemoveDroneNetwork");
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    assert_eq!(
+        listen.spatial().drone_network_count(),
+        1,
+        "RemoveDroneNetwork applied once (no double-apply)",
+    );
+    assert_eq!(
+        listen.spatial().drone_network_config_id(DroneNetworkId(1)),
+        None
+    );
+
+    let (_h, _e) = listen
+        .schedule_server_spatial_universe_mutation(
+            SpatialUniverseOp::AddDroneNetwork {
+                transport_cost_config_id: TransportCostConfigId(0),
+            },
+            3,
+        )
+        .expect("schedule AddDroneNetwork");
+    for _ in 0..4 {
+        listen.tick(vec![]);
+    }
+    assert_eq!(listen.spatial().drone_network_count(), 2);
+    assert_eq!(
+        listen.spatial().drone_network_generations().get(1).copied(),
+        Some(1),
+        "the reused slot's generation bumped to 1 (the wire-ABA gate)",
+    );
+
+    // Schedule-time validation still guards the forwarder: a stale network ref
+    // is rejected before it hits the wire (the exact `ScheduleError` variant is
+    // asserted in the server-side test). Network 1 is now generation 1.
+    assert!(
+        listen
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::RemoveDroneNetwork {
+                    network_id: DroneNetworkId(1),
+                    generation: 9,
+                },
+                3,
+            )
+            .is_err(),
+        "stale generation rejected at schedule time"
+    );
+}
+
 /// Server-origin schedule then cancel before apply: the pending entry is
 /// removed from the server queue, a `Cancelled` event fires, and
 /// ticking past the original `apply_at_tick` does NOT emit `SegmentMutationApplied`.

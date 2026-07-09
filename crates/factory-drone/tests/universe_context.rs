@@ -68,10 +68,10 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
         power_source_generation: factory_types::PowerBufferGeneration::ZERO,
     };
     // `upsert_active_flight` inserts `ActiveFlight { flight, status:
-    // FlightStatus::Active }` keyed by `(network_id, flight_id)` —
-    // byte-identical to the prior direct `active_flights.insert`
-    // (the public-API equivalent now that the registry is private
-    // on `SpatialSim`).
+    // FlightStatus::Active }` keyed by `CoreCorrelationId` (`request_id`, the
+    // registry key since GH #145) — the public-API equivalent of the prior
+    // direct `active_flights.insert` now that the registry is private on
+    // `SpatialSim`.
     spatial.upsert_active_flight(flight);
     // Force-advance the cursor to a non-zero tick so
     // `last_drone_apply_tick` and `current_tick` come back equal.

@@ -583,6 +583,36 @@ pub(crate) fn apply_scheduled_universe_mutations_impl(
     }
 }
 
+/// Drain server-origin spatial-tier **universe-scoped** mutations scheduled to
+/// apply at the next tick boundary (GH #145). Spatial sibling of
+/// [`apply_scheduled_universe_mutations_impl`], slotted immediately after it in
+/// `tick_sim` so the apply order is Universe → SpatialUniverse → … — matching
+/// the server's `execute_tick_impl` exactly.
+///
+/// Calls [`SpatialSim::apply_spatial_universe_op`] — the **same** body the
+/// server's `apply_pending_spatial_universe_mutations_impl` calls — at the same
+/// `apply_tick` and in the same handle-sorted drain order, so server and client
+/// apply byte-identical effective ops to byte-identical universe-universal
+/// state. Load-bearing for lockstep determinism. No `handle_mappings` plumbing
+/// (the family has no `Add*` cross-batch refs) and no `ClientOutput`
+/// (server-origin, no ack, no applied beacon).
+pub(crate) fn apply_scheduled_spatial_universe_mutations_impl(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    scheduled: &mut BTreeMap<Ticks, Vec<factory_drone::mutation::SpatialUniverseMutationScheduled>>,
+) {
+    let apply_tick = universe.current_tick() + 1;
+    let entries = drain_due_scheduled(scheduled, apply_tick, "spatial-universe mutation");
+    for entry in entries {
+        spatial.apply_spatial_universe_op(universe, entry.op);
+        tracing::debug!(
+            "Client applied spatial-universe mutation handle={:?} at tick {}",
+            entry.handle,
+            apply_tick,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

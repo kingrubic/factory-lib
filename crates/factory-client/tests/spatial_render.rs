@@ -114,11 +114,9 @@ fn status_flip_then_tick_reflects_in_projection() {
     let _ = client.process(receive_tick(1));
 
     // Flip the sim-half status, then tick: the projection republishes.
-    client.spatial_mut().update_flight_status(
-        DroneNetworkId(0),
-        FlightId(0),
-        FlightStatus::Cancelled,
-    );
+    client
+        .spatial_mut()
+        .update_flight_status(flight().request_id, FlightStatus::Cancelled);
     let _ = client.process(receive_tick(2));
 
     let view = client.render_view();

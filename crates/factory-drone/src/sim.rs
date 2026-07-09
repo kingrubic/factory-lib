@@ -822,17 +822,21 @@ pub struct SpatialSim {
     /// Drone networks indexed by `DroneNetworkId`. **DenseMap with
     /// freelist reuse**. Allocation goes through
     /// `DroneNetAlloc` which wraps `DenseMap::allocate` and bumps
-    /// `drone_network_generations[idx]` on reuse. No remove path exists
-    /// today; the scaffolding is here for symmetry with `power_networks`
-    /// and readiness for a future `remove_drone_network` API.
+    /// `drone_network_generations[idx]` on reuse. [`Self::remove_drone_network`]
+    /// frees slots (the `RemoveDroneNetwork` wire arm), so the free list is
+    /// live: iteration must go by real id, never by dense index.
     drone_networks:
         factory_core::utils::dense_map::DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
     /// Per-slot generation sidecar for `DroneNetworkId`. See
     /// `power_network_generations` for the access pattern.
     drone_network_generations: Vec<u16>,
     /// Cached mapping of drone network ID → transport cost config ID.
-    /// Updated on network add and config change, avoiding per-tick mutex locks.
-    /// Kept in strict lockstep with `drone_networks`.
+    /// Updated on network add / config change / remove, avoiding per-tick
+    /// mutex locks. Kept in strict OCCUPANCY lockstep with `drone_networks`
+    /// (same keys always); its capacity/free-set is NOT normalized at the
+    /// install seams — only ever `insert`/`get`/`remove`, never allocated
+    /// from. Allocating from this map would need the same
+    /// `grow_capacity_to` normalization `drone_networks` gets.
     network_config_ids:
         factory_core::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
     /// Per-segment scheduler-facing spatial state
@@ -855,9 +859,26 @@ pub struct SpatialSim {
     /// Pending [`CancelOp`] applies, keyed by the
     /// `apply_at_tick` they were stamped with.
     pending_demand_expired_applies: BTreeMap<Ticks, Vec<CancelOp>>,
-    /// Render-only registry of currently active flights.
-    /// Keyed by `(network_id, flight_id)` (FlightId is network-local).
-    active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>,
+    /// Registry of currently in-flight drones, keyed by
+    /// [`CoreCorrelationId`](factory_core::port::effect::CoreCorrelationId)
+    /// (`== FlightInfo.request_id`, globally unique per flight — NOT the former
+    /// `(network_id, flight_id)`, whose network-local `FlightId` would let a
+    /// re-minted network's first flights collide with a still-flying old-network
+    /// row after `RemoveDroneNetwork`/re-add, GH #145).
+    ///
+    /// **Not "render-only" in the load-bearing sense.** On the **server** it is
+    /// the live correlation→flight lookup the mid-flight bounce reactions read
+    /// (`react_to_withdraw_bounces` / `react_to_deposit_bounces` recover the
+    /// demander + deliver tick from it) — scrubbing a still-flying row would skip
+    /// the bounce sweep and let the paired `PortDeposit` fabricate cargo, so
+    /// `remove_drone_network` deliberately does NOT scrub it. "Render-only" is
+    /// true only in the hash/serialization sense: omitted from `SpatialSnapshot`
+    /// so it stays out of every `state_hash` / `world_state_hash` / save / wire
+    /// checksum (re-populated organically from the next tick's `FlightInfo`
+    /// broadcasts after a resync). On a **mirror** it genuinely is render-only
+    /// (the bounce reacts are server-only). Entries self-remove at each peer's
+    /// own `Return` / cancel / margin-sweep.
+    active_flights: BTreeMap<CoreCorrelationId, ActiveFlight>,
     /// Monotonic render-only publish cursor for [`Self::active_flights`],
     /// bumped on every registry mutation (upsert / status flip / remove /
     /// margin-sweep / resync REPLACE). A client's Phase-2 render publish
@@ -1368,6 +1389,12 @@ impl SpatialSim {
     /// Allocates via `DroneNetAlloc`, which wraps
     /// `DenseMap::allocate` and bumps `drone_network_generations` on slot
     /// reuse. Keeps `network_config_ids` in strict lockstep.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// in networked mode a new network for a mid-session-added world's logistics
+    /// must ride the scheduled `SpatialUniverseOp::AddDroneNetwork`
+    /// (read-after-apply id — query after `apply_at_tick`) or every mirror
+    /// diverges (no channel announces the new `DroneNetworkId`).
     pub fn add_drone_network_with_config(
         &mut self,
         transport_cost_config_id: TransportCostConfigId,
@@ -1428,6 +1455,13 @@ impl SpatialSim {
     ///
     /// Registers a default `TransportCostConfig` in the registry and creates
     /// a network referencing it. Convenient for tests and simple setups.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only — this
+    /// no-arg convenience gets **no wire op** (it composes two registry+network
+    /// mutations). Mid-session in networked mode, game logic composes a
+    /// scheduled `SpatialUniverseOp::AddTransportCostConfig` → (after it applies)
+    /// `SpatialUniverseOp::AddDroneNetwork` under the read-after-apply
+    /// discipline; a direct call desyncs every mirror.
     pub fn add_drone_network(&mut self) -> DroneNetworkId {
         let config_id = self
             .transport_cost_registry
@@ -1487,18 +1521,20 @@ impl SpatialSim {
     }
 
     /// Validates an external `DroneNetworkId` against the per-slot
-    /// generation sidecar in `drone_network_generations`.
+    /// generation sidecar in `drone_network_generations` — the wire-ABA
+    /// generation gate for `SpatialUniverseOp::{SetDroneNetworkTransportCostConfig,
+    /// RemoveDroneNetwork}`.
     ///
-    /// No remove path exists for drone
-    /// networks today, so the `Mismatch` branch is unreachable via
-    /// normal operation; tests exercise it by claiming a non-zero
-    /// generation on a freshly-allocated slot.
+    /// `NotFound` covers a freed slot (post-`RemoveDroneNetwork`, GH #145);
+    /// `Mismatch` covers a remove→re-add that re-minted the slot with a bumped
+    /// generation while a stale op still names the old occupant. Both are
+    /// no-op-warn verdicts at the apply arm.
     ///
     /// Calls the `pub` core seam
     /// [`factory_core::world::check_dense_map_generation`] cross-crate.
     //
     // `pub`: consumed by the `drone_network_sidecar` integration tests
-    // (`factory-drone/tests`). Drone networks have no wire ops yet.
+    // (`factory-drone/tests`).
     pub fn validate_drone_network_ref(
         &self,
         id: DroneNetworkId,
@@ -1518,7 +1554,8 @@ impl SpatialSim {
     // =========================================================================
 
     /// Iterates every currently active flight in deterministic
-    /// `(network_id, flight_id)` order.
+    /// [`CoreCorrelationId`] (`request_id`) order — the registry's key since GH
+    /// #145 (was `(network_id, flight_id)`).
     ///
     /// Render-only; the per-segment apply queue and the
     /// authoritative `flight_arrays` on each network drive simulation
@@ -3309,11 +3346,12 @@ impl SpatialSim {
         links
     }
 
-    /// Looks up a single flight by `(network_id, flight_id)`. Returns
-    /// `None` when the flight has been auto-cleaned (past `return_tick
-    /// + small_margin`) or never existed in this mirror's view.
-    pub fn flight(&self, network_id: DroneNetworkId, flight_id: FlightId) -> Option<&ActiveFlight> {
-        self.active_flights.get(&(network_id, flight_id))
+    /// Looks up a single flight by its [`CoreCorrelationId`]
+    /// (`== FlightInfo.request_id`). Returns `None` when the flight has been
+    /// auto-cleaned (past `return_tick + small_margin`) or never existed in this
+    /// mirror's view.
+    pub fn flight(&self, correlation: CoreCorrelationId) -> Option<&ActiveFlight> {
+        self.active_flights.get(&correlation)
     }
 
     /// Inserts (or replaces) an [`ActiveFlight`] entry.
@@ -3324,7 +3362,7 @@ impl SpatialSim {
     /// for the same `FlightInfo`).
     pub fn upsert_active_flight(&mut self, flight: FlightInfo) -> Option<ActiveFlight> {
         let prev = self.active_flights.insert(
-            (flight.network_id, flight.flight_id),
+            flight.request_id,
             ActiveFlight {
                 flight,
                 status: FlightStatus::Active,
@@ -3351,11 +3389,10 @@ impl SpatialSim {
     /// the cancellation apply path is idempotent so this is fine.
     pub fn update_flight_status(
         &mut self,
-        network_id: DroneNetworkId,
-        flight_id: FlightId,
+        correlation: CoreCorrelationId,
         status: FlightStatus,
     ) -> bool {
-        let found = if let Some(entry) = self.active_flights.get_mut(&(network_id, flight_id)) {
+        let found = if let Some(entry) = self.active_flights.get_mut(&correlation) {
             entry.status = status;
             true
         } else {
@@ -3371,12 +3408,8 @@ impl SpatialSim {
     /// auto-cleanup pass after `return_tick` and by the explicit
     /// remove path in cancellation flows that no longer need to be
     /// drawn.
-    pub fn remove_active_flight(
-        &mut self,
-        network_id: DroneNetworkId,
-        flight_id: FlightId,
-    ) -> Option<ActiveFlight> {
-        let removed = self.active_flights.remove(&(network_id, flight_id));
+    pub fn remove_active_flight(&mut self, correlation: CoreCorrelationId) -> Option<ActiveFlight> {
+        let removed = self.active_flights.remove(&correlation);
         if removed.is_some() {
             self.bump_flights_render_generation();
         }
@@ -4497,11 +4530,11 @@ impl SpatialSim {
             // — so the `active_flights` shared borrow ends before the `&mut
             // self` field writes after the loop). The server holds every
             // flight; the registry entry survives until `return_tick` (+
-            // margin). Lookup by the unique `request_id` is order-independent.
+            // margin). Since GH #145 the registry is keyed by the unique
+            // `CoreCorrelationId`, so this is a direct O(log n) lookup.
             let redirect = self
                 .active_flights
-                .values()
-                .find(|af| af.flight.request_id == bounce.correlation)
+                .get(&bounce.correlation)
                 .map(|af| af.flight)
                 .filter(|flight| {
                     // Redirect only a PUSH original deposit (bounce at the
@@ -4675,17 +4708,13 @@ impl SpatialSim {
         bounces.sort_unstable();
         let mut sweeps: Vec<WithdrawBounceSweep> = Vec::new();
         for correlation in bounces {
-            let demander = self
-                .active_flights
-                .values()
-                .find(|af| af.flight.request_id == correlation)
-                .map(|af| {
-                    let f = &af.flight;
-                    match f.direction {
-                        FlightDirection::Push => (f.dst.segment, f.dst.local, f.dst_arrival_tick),
-                        FlightDirection::Pull => (f.src.segment, f.src.local, f.return_tick),
-                    }
-                });
+            let demander = self.active_flights.get(&correlation).map(|af| {
+                let f = &af.flight;
+                match f.direction {
+                    FlightDirection::Push => (f.dst.segment, f.dst.local, f.dst_arrival_tick),
+                    FlightDirection::Pull => (f.src.segment, f.src.local, f.return_tick),
+                }
+            });
             let Some((demander_seg, demander_station, deliver_tick)) = demander else {
                 // A withdraw bounce fires at pickup, well before the flight's
                 // return — so the flight is always live in `active_flights`.
@@ -4785,7 +4814,7 @@ impl SpatialSim {
     pub fn apply_demand_expired(&mut self, core: &Universe, expired: &DemandExpired) {
         let flight = self
             .active_flights
-            .get(&(expired.network_id, expired.flight_id))
+            .get(&expired.request_id)
             .map(|af| CancelFlightRef {
                 src_segment: af.flight.src.segment,
                 dst_segment: af.flight.dst.segment,
@@ -5174,7 +5203,7 @@ impl SpatialSim {
             }
             FlightDisposition::AgedOut => return,
         };
-        self.update_flight_status(op.network_id, op.flight_id, new_status);
+        self.update_flight_status(op.correlation, new_status);
     }
 
     /// Cleans up the named drone network's references to a removed
@@ -5204,15 +5233,30 @@ impl SpatialSim {
         network_id: DroneNetworkId,
         removed: SlotBankRef,
     ) {
-        let Some(arc) = self.drone_networks.get(network_id) else {
-            return;
-        };
         let drone_pipeline_delay = self.drone_pipeline_delay;
         let current_tick = core.current_tick();
-        let (demand_expirations, carry_home) = {
-            let mut net = arc.lock().expect("drone network lock poisoned");
-            net.cleanup_for_removed_station(removed, current_tick, drone_pipeline_delay)
-        };
+        let (demand_expirations, carry_home) =
+            if let Some(arc) = self.drone_networks.get(network_id) {
+                let mut net = arc.lock().expect("drone network lock poisoned");
+                net.cleanup_for_removed_station(removed, current_tick, drone_pipeline_delay)
+            } else {
+                // The station's network was removed while its flights were still
+                // airborne (`remove_drone_network` leaves in-flight flights to
+                // complete via their pre-enqueued segment events). Removing an
+                // endpoint STATION now still needs the flight cleanup: a silent
+                // return here would leave the removed endpoint's queued paired
+                // effects unswept — a withdraw that ABA-skips at the tombstoned
+                // bank while its paired deposit fires at the surviving endpoint
+                // fabricates cargo. The network's flight rows are gone, so
+                // compose the same kill/convert cancels from the retained
+                // correlation-keyed `active_flights` rows instead.
+                self.compose_cleanup_from_flight_registry(
+                    network_id,
+                    removed,
+                    current_tick,
+                    drone_pipeline_delay,
+                )
+            };
         // Carry-home (server-only): for each `Converted` PUSH
         // flight whose cargo is ABOARD, return the cargo to the
         // owner/supplier slot it came from. We **compose** the redirect HERE
@@ -5359,6 +5403,106 @@ impl SpatialSim {
                     .is_some_and(|o| o.flights.iter().any(|f| f.request_id == op.correlation));
                 op
             }));
+    }
+
+    /// Network-object-less sibling of
+    /// [`DroneNetwork::cleanup_for_removed_station`]: composes the removed
+    /// station's kill/convert cancels (+ PUSH carry-home candidates) from
+    /// the retained correlation-keyed `active_flights` rows, for the case
+    /// where the station's network was already removed while its flights
+    /// were still airborne. Each peer composes from the rows it holds —
+    /// the same per-peer posture as the network-alive path, whose flight
+    /// set is subscription-filtered on mirrors too; iteration is
+    /// correlation-ordered (BTreeMap), so emission order is deterministic.
+    ///
+    /// Terminal rows (`Cancelled` / `DeliveryComplete`) are skipped —
+    /// their cancels already ran. Leg classification is by the
+    /// wire-carried tick schedule (the same timeline the flight layer's
+    /// own transitions run on); the exact-arrival-tick boundary is
+    /// conservation-safe either way, because the cancel applies
+    /// `drone_pipeline_delay` later and sweeps by correlation — a deposit
+    /// that fired in the window simply leaves nothing to sweep, and the
+    /// aboard test in the drop-notify reads the actual pending effects.
+    fn compose_cleanup_from_flight_registry(
+        &self,
+        network_id: DroneNetworkId,
+        removed: SlotBankRef,
+        current_tick: Ticks,
+        drone_pipeline_delay: Ticks,
+    ) -> (Vec<CancelOp>, Vec<CarryHomeRedeposit>) {
+        let apply_at_tick = current_tick.wrapping_add(drone_pipeline_delay);
+        let mut cancels = Vec::new();
+        let mut carry_home = Vec::new();
+        for entry in self.active_flights.values() {
+            let f = &entry.flight;
+            if f.network_id != network_id || (f.src != removed && f.dst != removed) {
+                continue;
+            }
+            let (returning, new_return_tick) = match entry.status {
+                FlightStatus::Cancelled | FlightStatus::DeliveryComplete => continue,
+                FlightStatus::ConvertedReturning { new_return_tick } => (true, new_return_tick),
+                FlightStatus::Active => (
+                    !factory_types::tick_is_after(f.dst_arrival_tick, current_tick),
+                    // A conversion's return leg spans one one-way home leg
+                    // from now — the same duration the original schedule's
+                    // return leg spans. Only read by the conversion arm.
+                    current_tick.wrapping_add(f.return_tick.wrapping_sub(f.dst_arrival_tick)),
+                ),
+            };
+            let disposition = if f.src == removed {
+                // Owner removed: kill (the drone has no home to return to).
+                if returning {
+                    FlightDisposition::OwnerKilledReturning
+                } else {
+                    FlightDisposition::OwnerKilledOutbound
+                }
+            } else if !returning {
+                // Far endpoint removed mid-Outbound: convert home. A PUSH
+                // conversion's cargo rides home — capture the owner-slot
+                // identity for the carry-home composer.
+                if f.direction == FlightDirection::Push {
+                    carry_home.push(CarryHomeRedeposit {
+                        correlation: f.request_id,
+                        origin_seg: f.src.segment,
+                        station: f.src.local,
+                        slot: f.src_slot,
+                        item: f.item_type,
+                        qty: f.quantity,
+                        demander_segment: f.dst.segment,
+                        new_return_tick,
+                    });
+                }
+                FlightDisposition::Converted { new_return_tick }
+            } else {
+                // Far endpoint removed while Returning: the drone is
+                // already heading home to the (alive) owner — nothing to
+                // cancel.
+                continue;
+            };
+            let demander_segment = match f.direction {
+                FlightDirection::Push => f.dst.segment,
+                FlightDirection::Pull => f.src.segment,
+            };
+            cancels.push(CancelOp {
+                correlation: f.request_id,
+                network_id,
+                flight_id: f.flight_id,
+                demander_segment,
+                disposition,
+                apply_at_tick,
+                flight: Some(CancelFlightRef {
+                    src_segment: f.src.segment,
+                    dst_segment: f.dst.segment,
+                    src_station: f.src.local,
+                    transport_mode: f.transport_mode,
+                    direction: f.direction,
+                }),
+                // Stamped at the shared buffering funnel, like every
+                // cleanup-composed cancel.
+                target_never_enqueued: false,
+            });
+        }
+        (cancels, carry_home)
     }
 
     /// Drives the generic [`StructuralEvent`] seam. For each
@@ -5784,6 +5928,15 @@ impl SpatialSim {
     /// the entire flight is in the no-rescind window — flights using
     /// the config cannot be cancelled mid-flight. Logged but not
     /// rejected.
+    ///
+    /// **Foot-gun (GH #145):** a direct call is a **boot / single-player
+    /// fixture** path. Mid-session in networked mode, register configs via the
+    /// scheduled `SpatialUniverseOp::AddTransportCostConfig`
+    /// (`ServerSubsystem::schedule_server_spatial_universe_mutation` /
+    /// `ListenHost::schedule_server_spatial_universe_mutation`) — a direct call
+    /// desyncs every connected mirror (no channel announces the new id, and the
+    /// registries drift, so a later `network.transport_cost_config_id` read
+    /// panics `registry.get` on a mirror).
     pub fn add_transport_cost_config(
         &mut self,
         config: TransportCostConfig,
@@ -5796,6 +5949,11 @@ impl SpatialSim {
     ///
     /// Returns `true` if the ID was valid, `false` otherwise.
     /// Soft-validation matches [`Self::add_transport_cost_config`].
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// in networked mode use the scheduled
+    /// `SpatialUniverseOp::SetTransportCostConfig` (the research-driven config
+    /// progression path) or every mirror's registry diverges.
     pub fn set_transport_cost_config(
         &mut self,
         id: TransportCostConfigId,
@@ -5835,9 +5993,16 @@ impl SpatialSim {
     /// This switches which config the network uses for cost calculations.
     /// Useful for upgrading a specific network to a faster config.
     ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// in networked mode use the scheduled
+    /// `SpatialUniverseOp::SetDroneNetworkTransportCostConfig` (which also gates
+    /// the network ref with the wire-ABA generation) or every mirror diverges.
+    ///
     /// # Panics
     ///
-    /// Panics if the network ID is not found.
+    /// Panics if the network ID is not found. The wire apply arm pre-validates
+    /// the ref (via [`Self::validate_drone_network_ref`]), so this panic path is
+    /// unreachable through the scheduled op.
     pub fn set_drone_network_transport_cost_config(
         &mut self,
         network_id: DroneNetworkId,
@@ -5852,9 +6017,326 @@ impl SpatialSim {
         self.network_config_ids.insert(network_id, config_id);
     }
 
+    /// Removes drone network `id` (GH #145 — the backing method behind
+    /// [`crate::mutation::SpatialUniverseOp::RemoveDroneNetwork`]). Runs the
+    /// removal recipe in two phases.
+    ///
+    /// **Phase 1 — the server-only demand-expiry sweep, before the drop**
+    /// (`is_client_mirror()`-gated; products ride the wire so mirrors converge
+    /// through them — the `RemoveWorld` cascade posture). Two classes of
+    /// demander reservation are released, with **no flight dispositions
+    /// anywhere**. *Pending demands* (accepted, never scheduled) get one
+    /// `AgedOut` cancel each
+    /// ([`DroneNetwork::expire_all_pending_demands_for_removal`]).
+    /// *Decided-but-not-yet-enqueued flights* (this tick's `pending_outputs`,
+    /// network `id`) get one `AgedOut` cancel each,
+    /// flagged `target_never_enqueued` so the `pre_core`
+    /// [`Self::enqueue_outputs`] suppression pre-pass drops the co-batched flight
+    /// up front (no reservation / events / `active_flights` upsert) while the same
+    /// cancel owns the demander release; both classes flow through the shared
+    /// `target_never_enqueued` membership funnel (the `consume_structural`
+    /// stamping precedent) into `pending_drone_demand_expirations`.
+    /// *In-flight (already-emitted) flights are deliberately untouched* — their
+    /// pre-enqueued segment-side legs complete deterministically on both peers
+    /// against the surviving segments, and their network-side rows vanish with
+    /// the object (only the server-only scheduler read them).
+    ///
+    /// **Phase 2 — the shared uniform drop, both peers**: remove `id` from
+    /// `drone_networks` + `network_config_ids` — and **nothing else**.
+    /// `active_flights` entries are deliberately NOT scrubbed (the registry is the
+    /// server's live bounce-react lookup for in-flight flights, keyed by unique
+    /// `CoreCorrelationId` so a re-minted network cannot collide;
+    /// entries self-remove at each peer's own `Return` / cancel / margin sweep).
+    /// Dangling `station_index.network_id` refs on surviving stations are the
+    /// pre-add deferred-reference steady state (their future demands bin to a
+    /// non-existent network and drop at each scheduler pass); a re-add re-mints
+    /// the lowest freed id and re-binds them.
+    ///
+    /// The freed `DroneNetworkId` slot's generation bumps on the next
+    /// `AddDroneNetwork` reuse (`DroneNetAlloc::allocate`) — the wire-ABA
+    /// generation gate.
+    ///
+    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// in networked mode remove a network via the scheduled
+    /// `SpatialUniverseOp::RemoveDroneNetwork` (which gates the ref with the
+    /// wire-ABA generation) or every mirror diverges.
+    pub fn remove_drone_network(&mut self, core: &Universe, id: DroneNetworkId) {
+        // Phase 1 — server-only demand-expiry sweep (the RemoveWorld posture:
+        // products ride the wire, mirrors converge through them). Skipped
+        // wholesale on a mirror, which has no `pending_outputs` and must not
+        // locally emit CancelOps (they are never broadcast and would diverge
+        // from the server's authoritative fan-out — the
+        // `cleanup_drone_state_for_removed_segment` contract).
+        if !self.is_client_mirror {
+            let apply_at_tick = core.current_tick().wrapping_add(self.drone_pipeline_delay);
+            // Class 1: pending (un-scheduled) demands.
+            let mut sweep: Vec<CancelOp> = if let Some(arc) = self.drone_networks.get(id) {
+                arc.lock()
+                    .expect("drone network lock poisoned")
+                    .expire_all_pending_demands_for_removal(apply_at_tick)
+            } else {
+                Vec::new()
+            };
+            // Class 1b: demands addressed to `id` still parked in segment
+            // queues (emitted by demand-gen but not yet collected — the
+            // one-collect-wide window). Their messages will bin-drop
+            // harmlessly once the network is gone, but their demander-side
+            // `pending_requests` reservations would leak toward the
+            // safety-net deadline. Emit an AgedOut cancel per queued demand:
+            // the release rides the wire and applies at the SAME tick on
+            // every peer (a local queue-drain + release would be
+            // peer-asymmetric — queue occupancy differs by pipeline
+            // position). Read-only walk; the messages themselves are left
+            // to bin-drop.
+            for (_seg, spatial_mutex) in self.segment_spatial.iter() {
+                let spatial = spatial_mutex.lock().expect("spatial lock poisoned");
+                for (request_id, demander) in spatial
+                    .drone_queues()
+                    .queued_demand_requests_for_network(id)
+                {
+                    sweep.push(CancelOp {
+                        correlation: request_id,
+                        network_id: id,
+                        flight_id: FlightId::NONE,
+                        demander_segment: demander.segment,
+                        disposition: FlightDisposition::AgedOut,
+                        apply_at_tick,
+                        flight: None,
+                        // Never scheduled ⇒ absent from `pending_outputs`;
+                        // the shared funnel below re-stamps uniformly anyway.
+                        target_never_enqueued: false,
+                    });
+                }
+            }
+            // Class 2: decided-but-not-yet-enqueued flights of `id` in this
+            // tick's `pending_outputs` (the one-tick pipeline's not-yet-enqueued
+            // batch). The demander segment is the flight's receiving endpoint
+            // (PUSH → dst, PULL → src), matching the enqueue-rejection composer.
+            if let Some(outputs) = self.pending_outputs.as_ref() {
+                for flight in outputs.flights.iter().filter(|f| f.network_id == id) {
+                    let demander_segment = match flight.direction {
+                        FlightDirection::Push => flight.dst.segment,
+                        FlightDirection::Pull => flight.src.segment,
+                    };
+                    sweep.push(CancelOp {
+                        correlation: flight.request_id,
+                        network_id: id,
+                        flight_id: flight.flight_id,
+                        demander_segment,
+                        disposition: FlightDisposition::AgedOut,
+                        apply_at_tick,
+                        flight: None,
+                        // Re-stamped by the shared funnel below.
+                        target_never_enqueued: false,
+                    });
+                }
+            }
+            // Stamp `target_never_enqueued` through the SAME membership funnel
+            // the `consume_structural` cleanup uses: a cancel whose correlation
+            // is a flight still sitting in `pending_outputs` is the suppression
+            // partner the `pre_core` enqueue merge co-batches and drops. Class-1
+            // (never-scheduled) correlations are absent from `pending_outputs`
+            // ⇒ `false`; class-2 correlations are present ⇒ `true`.
+            self.pending_drone_demand_expirations
+                .extend(sweep.into_iter().map(|mut op| {
+                    op.target_never_enqueued = self
+                        .pending_outputs
+                        .as_ref()
+                        .is_some_and(|o| o.flights.iter().any(|f| f.request_id == op.correlation));
+                    op
+                }));
+        }
+
+        // Phase 2 — shared uniform drop (both peers): the two universe-universal
+        // maps. `active_flights` is deliberately left intact — it is the
+        // server's live correlation→flight lookup for the mid-flight bounce
+        // reactions, and entries self-remove at each peer's own event applies.
+        self.drone_networks.remove(id);
+        self.network_config_ids.remove(id);
+
+        // No supplier-cache or queue scrub: the capacity scatter repopulates
+        // sub-caches from member stations regardless of network liveness (a
+        // scrub can never be authoritative), queued messages bin-drop on
+        // their own, and demand-gen's liveness gate (`network_config_ids`
+        // occupancy — dropped above, in lockstep) is what stops post-remove
+        // demand emission, exactly as it does pre-add for a deferred
+        // reference. In-window reservations release via the class-1b wire
+        // cancels above.
+    }
+
     /// Returns a reference to the transport cost config registry.
     pub fn transport_cost_registry(&self) -> &TransportCostConfigRegistry {
         &self.transport_cost_registry
+    }
+
+    /// The transport-cost config id a drone network currently references, or
+    /// `None` if the network id is unoccupied. Reads the `network_config_ids`
+    /// lockstep cache (universe-universal state — shipped unfiltered in
+    /// `SpatialUniverseContext` and op-maintained after), so it reads back
+    /// identically on every peer that received the same op stream. `pub` for
+    /// the #145 lifecycle-parity integration tests.
+    pub fn drone_network_config_id(
+        &self,
+        network_id: DroneNetworkId,
+    ) -> Option<TransportCostConfigId> {
+        self.network_config_ids.get(network_id).copied()
+    }
+
+    /// Applies one server-origin [`SpatialUniverseOp`](crate::mutation::SpatialUniverseOp)
+    /// (GH #145) — the single apply body **both** peers run at the replicated
+    /// `apply_at_tick` for lockstep determinism (the drone-tier analog of
+    /// `factory_protocol::mutation::apply_universe_op`; no `ScheduledApplyHook`
+    /// seam because the op's home crate — `factory-drone` — *is* the addon
+    /// crate, so `core` is untouched).
+    ///
+    /// Every verdict reads **only** universe-universal state (the
+    /// `transport_cost_registry`, the `drone_networks` occupied set + its
+    /// generation sidecar, `network_config_ids`) — never `DroneNetwork` content
+    /// (flights/demands/caches, which diverge on partially-subscribed mirrors) —
+    /// so both peers reach the same verdict and mint the same id. Every failure
+    /// is a **deterministic no-op + `tracing::warn!` identically on both peers**
+    /// (the tier has no `Cancelled` escalation); apply-time is the authority
+    /// (a pending earlier op can move "current" during the schedule→apply window,
+    /// so schedule-time validation is best-effort UX only).
+    ///
+    /// `core` is threaded for the `RemoveDroneNetwork` demand-expiry sweep
+    /// (`current_tick()` for the cancel `apply_at_tick`); the add/set arms do
+    /// not read it.
+    pub fn apply_spatial_universe_op(
+        &mut self,
+        core: &factory_core::world::Universe,
+        op: crate::mutation::SpatialUniverseOp,
+    ) {
+        use crate::mutation::SpatialUniverseOp;
+        match op {
+            SpatialUniverseOp::AddTransportCostConfig { config } => {
+                // Pure append; `len()` mint; read-after-apply on every peer
+                // (registries seeded in lockstep + identical op stream ⇒
+                // identical id). The `warn_transport_cost_config_below_apply_delay`
+                // soft-check fires uniformly inside the backing call (its input
+                // `drone_pipeline_delay` is context-shipped + ingress-clamped
+                // identically). No wake — nothing sleeps on transport cost.
+                let _id = self.add_transport_cost_config(config);
+            }
+            SpatialUniverseOp::SetTransportCostConfig { id, config } => {
+                // Re-check bounds at apply (the deterministic authority): `set`
+                // returns `false` on an out-of-range id ⇒ no-op-warn uniformly.
+                // Replace-only keeps `registry.get` panic-free for every
+                // already-referencing network. Unrestricted (a config change
+                // only alters FUTURE trip-cost computations, read fresh per
+                // scheduling pass) — no wake sweep.
+                if !self.set_transport_cost_config(id, config) {
+                    tracing::warn!(
+                        "SpatialUniverseOp::SetTransportCostConfig: config id {:?} out of \
+                         registry bounds (len {}) — no-op",
+                        id,
+                        self.transport_cost_registry.len(),
+                    );
+                }
+            }
+            SpatialUniverseOp::AddDroneNetwork {
+                transport_cost_config_id,
+            } => {
+                // Re-check the config id is in bounds (a uniform verdict — else
+                // the next scheduler pass panics on `registry.get`).
+                if self
+                    .transport_cost_registry
+                    .try_get(transport_cost_config_id)
+                    .is_none()
+                {
+                    tracing::warn!(
+                        "SpatialUniverseOp::AddDroneNetwork: transport-cost config id {:?} out \
+                         of registry bounds (len {}) — no-op",
+                        transport_cost_config_id,
+                        self.transport_cost_registry.len(),
+                    );
+                    return;
+                }
+                // Id-space guard (mirrors the #144 `AddWorld` apply's guard;
+                // one comparison): reject a mint whose index would collide
+                // with the `DroneNetworkId::NONE` sentinel rather than
+                // corrupting the id space. A reused free-list slot is always
+                // below the sentinel, so exhaustion only arrives via the
+                // growth path — astronomically unreachable, but every mint
+                // ingress is covered.
+                if self.drone_networks.peek_next_index() >= DroneNetworkId::NONE.0 as usize {
+                    tracing::warn!(
+                        "SpatialUniverseOp::AddDroneNetwork: drone-network id space exhausted \
+                         — no-op",
+                    );
+                    return;
+                }
+                // Deterministic read-after-apply id (`DroneNetAlloc` mint:
+                // lowest freed index, gen bump on reuse — identical on every
+                // peer since map occupancy + free set are universe-universal
+                // state). The backing call also inserts `network_config_ids` +
+                // `backfill_station_coords` against each peer's own
+                // `segment_spatial` (a partial mirror backfills only the
+                // stations it knows — the scheduler-facing coord registry is
+                // maintained the same way by the station-add mirror path
+                // everywhere else; motivated divergence, out of every hash).
+                let _id = self.add_drone_network_with_config(transport_cost_config_id);
+            }
+            SpatialUniverseOp::SetDroneNetworkTransportCostConfig {
+                network_id,
+                generation,
+                config_id,
+            } => {
+                // Wire-ABA generation gate: a stale/missing network ref
+                // (generation mismatch or freed slot) is a no-op-warn uniformly.
+                if let Err(e) = self.validate_drone_network_ref(network_id, generation) {
+                    tracing::warn!(
+                        "SpatialUniverseOp::SetDroneNetworkTransportCostConfig: stale/missing \
+                         network ref {:?} (claimed gen {}): {:?} — no-op",
+                        network_id,
+                        generation,
+                        e,
+                    );
+                    return;
+                }
+                // Config bounds re-check (uniform verdict).
+                if self.transport_cost_registry.try_get(config_id).is_none() {
+                    tracing::warn!(
+                        "SpatialUniverseOp::SetDroneNetworkTransportCostConfig: config id {:?} \
+                         out of registry bounds (len {}) — no-op",
+                        config_id,
+                        self.transport_cost_registry.len(),
+                    );
+                    return;
+                }
+                // Both gates passed ⇒ the network exists at this id with this
+                // generation, so the backing method's missing-network panic
+                // path is unreachable (the wire arm never panics).
+                self.set_drone_network_transport_cost_config(network_id, config_id);
+            }
+            SpatialUniverseOp::RemoveDroneNetwork {
+                network_id,
+                generation,
+            } => {
+                // Wire-ABA generation gate: a stale/missing network ref
+                // (generation mismatch or an already-freed slot) is a
+                // no-op-warn uniformly.
+                // The gate reads only universe-universal state (the occupied
+                // set + the generation sidecar), so both peers reach the same
+                // verdict; the occupancy is re-checked by the gate's NotFound
+                // arm, so no separate re-check is needed.
+                if let Err(e) = self.validate_drone_network_ref(network_id, generation) {
+                    tracing::warn!(
+                        "SpatialUniverseOp::RemoveDroneNetwork: stale/missing network ref {:?} \
+                         (claimed gen {}): {:?} — no-op",
+                        network_id,
+                        generation,
+                        e,
+                    );
+                    return;
+                }
+                // The removal recipe: the server-only demand-expiry sweep
+                // (skipped on mirrors, which converge through the wire cancels)
+                // then the shared drop of the two maps. `active_flights` is
+                // left intact.
+                self.remove_drone_network(core, network_id);
+            }
+        }
     }
 }
 
@@ -6074,10 +6556,8 @@ impl SpatialSim {
 
         // Iterate the **real** `DroneNetworkId` carried per entry (from
         // `SpatialSim::drone_networks_iter`), NOT a re-derived
-        // `enumerate()` index. With a future `remove_drone_network` the
-        // `DenseMap` could have holes and the index would mis-map
-        // networks; today there is no remove path so this is a no-op
-        // fix on current behavior (the parity goldens are unaffected).
+        // `enumerate()` index — `remove_drone_network` frees slots, so the
+        // `DenseMap` has holes and an index would mis-map networks.
         // Bin the collected segment messages by `network_id` in one
         // stable pass up front, so each network reads its own bin in
         // O(log networks) instead of rescanning all three vectors.
@@ -7322,16 +7802,33 @@ impl SpatialSim {
         // cache from each network's `transport_cost_config_id()` rather
         // than carrying it on the wire (see the field-level rustdoc on
         // `SpatialUniverseContext::drone_networks` for the rationale).
-        self.drone_networks.clear();
-        self.network_config_ids.clear();
+        //
+        // **Free-list-faithful install (GH #145).** Rebuild into a FRESH
+        // `DenseMap` (never in-place `clear()` + `insert()`): `clear()` empties
+        // the free list while keeping capacity, and a below-capacity `insert()`
+        // only removes free-list entries, so an in-place rebuild after a
+        // `RemoveDroneNetwork` of a MIDDLE slot would leave the mirror with no
+        // interior hole (`peek_next_index` = stale length) while the server kept
+        // its freed slot — the next `AddDroneNetwork` would then mint DIFFERENT
+        // ids on the two peers (networks are in no state hash, so nothing
+        // cross-checks them and the desync is silent). A fresh map's
+        // insert-past-end gap-fills interior holes into the free list. The
+        // authoritative `drone_network_generations` length then drives
+        // `grow_capacity_to`, reconstructing any TRAILING
+        // holes (a remove of the highest slot leaves no occupied entry to imply
+        // them) so `capacity == sidecar.len()` — the invariant
+        // `DroneNetAlloc::allocate` asserts on the first post-install add.
+        let mut drone_networks = factory_core::utils::dense_map::DenseMap::new();
+        let mut network_config_ids = factory_core::utils::dense_map::DenseMap::new();
         let mut drone_network_generations = spatial.drone_network_generations;
         for (id, network) in spatial.drone_networks {
-            self.network_config_ids
-                .insert(id, network.transport_cost_config_id());
-            self.drone_networks
-                .insert(id, Arc::new(Mutex::new(network)));
+            network_config_ids.insert(id, network.transport_cost_config_id());
+            drone_networks.insert(id, Arc::new(Mutex::new(network)));
             grow_generations_to_fit(&mut drone_network_generations, id.idx());
         }
+        drone_networks.grow_capacity_to(drone_network_generations.len());
+        self.drone_networks = drone_networks;
+        self.network_config_ids = network_config_ids;
         self.drone_network_generations = drone_network_generations;
 
         // `active_flights` is render-only. Replace the registry so the
@@ -7341,8 +7838,7 @@ impl SpatialSim {
         // partial projection from a per-client filter is safe.
         self.active_flights.clear();
         for entry in spatial.active_flights_projection {
-            self.active_flights
-                .insert((entry.flight.network_id, entry.flight.flight_id), entry);
+            self.active_flights.insert(entry.flight.request_id, entry);
         }
         // Wholesale REPLACE — the client's render projection must rebuild.
         self.bump_flights_render_generation();
@@ -7452,8 +7948,7 @@ impl SpatialSim {
                 && !world_segments.contains(&af.flight.dst.segment)
         });
         for entry in active_flights_touching_world {
-            self.active_flights
-                .insert((entry.flight.network_id, entry.flight.flight_id), entry);
+            self.active_flights.insert(entry.flight.request_id, entry);
         }
         // Per-world evict-then-upsert REPLACE — rebuild the render projection.
         self.bump_flights_render_generation();
@@ -7502,6 +7997,13 @@ impl SpatialSim {
             drone_networks.insert(id, Arc::new(Mutex::new(network)));
             grow_generations_to_fit(&mut drone_network_generations, id.idx());
         }
+        // Normalize capacity to the authoritative sidecar length so a restore
+        // after a `RemoveDroneNetwork` of the highest slot reconstructs the
+        // TRAILING freed hole the fresh rebuild (shrunk to max-occupied+1)
+        // would otherwise drop — otherwise the first post-restore add trips the
+        // `DroneNetAlloc` sidecar==capacity debug-assert and mints a different
+        // id than a non-restored peer (GH #145).
+        drone_networks.grow_capacity_to(drone_network_generations.len());
         self.drone_networks = drone_networks;
         self.network_config_ids = network_config_ids;
         self.drone_network_generations = drone_network_generations;

@@ -49,8 +49,9 @@
 use factory_core::world::Universe;
 use factory_spatial::GlobalPosition;
 use factory_types::{
-    PowerBufferGeneration, PowerBufferId, PowerBufferRef, ScheduledMutationHandle,
-    ScheduledMutationOrigin, SegmentId, SlotBankId, SlotBankRef, Ticks, TransportMode, WorldId,
+    DroneNetworkId, PowerBufferGeneration, PowerBufferId, PowerBufferRef, ScheduledMutationHandle,
+    ScheduledMutationOrigin, SegmentId, SlotBankId, SlotBankRef, Ticks, TransportCostConfigId,
+    TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -913,15 +914,132 @@ pub struct AppliedGhostOutcome {
 }
 
 // =============================================================================
+// SpatialUniverseOp — the spatial-tier UNIVERSE-scoped wire IR (GH #145)
+// =============================================================================
+
+/// Spatial-tier **universe-scoped** mutation wire op family — the drone-network
+/// and transport-cost registry lifecycle (GH #145). **Server-origin only**
+/// (there is no `SpatialAddonRequest`/`SpatialAddonRejected` arm): the family
+/// mirrors the core `factory_protocol::mutation::UniverseOp` posture — player
+/// intent flows through embedder channels, server game logic decides, and the
+/// op stream replicates the decision to every peer at the same `apply_at_tick`.
+///
+/// The state this family maintains is **universe-scoped** on `SpatialSim`
+/// (`transport_cost_registry`, `drone_networks` + its generation sidecar +
+/// `network_config_ids`) — all shipped unfiltered in `SpatialUniverseContext`
+/// at welcome / full-resync. Apply arms read **only** that universe-universal
+/// state, so both peers reach the same verdict and mint the same id
+/// (read-after-apply — nothing on the wire).
+///
+/// Every apply-arm failure (out-of-bounds config id, stale/missing network ref)
+/// is a **deterministic no-op + `tracing::warn!` identically on both peers** —
+/// the tier has no `Cancelled` escalation. Schedule-time validation
+/// ([`crate::SpatialSim`] callers) is best-effort UX; apply-time is the
+/// authority (a pending earlier op can move "current" during the window).
+///
+/// Variant changes here are archived-shape changes — they bump
+/// `SPATIAL_PROTOCOL_VERSION` (history in the `factory-drone-protocol`
+/// changelog).
+///
+/// No `Eq` derive: [`TransportCostConfig`] is `PartialEq`-only (float-free but
+/// not `Eq`-derived), matching [`GhostOp`].
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub enum SpatialUniverseOp {
+    /// Register a new [`TransportCostConfig`] in the universe-wide
+    /// `transport_cost_registry`. Pure append; the id is minted `registry.len()`
+    /// and is **read-after-apply** on every peer (registries seed in lockstep
+    /// from `SpatialUniverseContext` and receive the identical op stream ⇒
+    /// identical id; never carried on the wire). No side effects — nothing
+    /// sleeps on transport cost. Shape mirrors the #143 `AddSlotLimitConfig`.
+    AddTransportCostConfig { config: TransportCostConfig },
+    /// Replace the [`TransportCostConfig`] at `id`. **Unrestricted** (the #143
+    /// `SetStackSizeConfig` argument transfers: a config change only alters
+    /// *future* trip-cost computations, read fresh per scheduling pass; nothing
+    /// sleeps on it, so no wake sweep). Apply re-checks bounds — an out-of-range
+    /// `id` is a no-op-warn on both peers (keeps `registry.get` panic-free for
+    /// every already-referencing network).
+    SetTransportCostConfig {
+        id: TransportCostConfigId,
+        config: TransportCostConfig,
+    },
+    /// Add a drone network referencing the registry config `transport_cost_config_id`.
+    /// The `DroneNetworkId` is minted lowest-freed-index-first (the generation
+    /// bumps when a slot freed by `RemoveDroneNetwork` is reused) and is
+    /// **read-after-apply** — deterministic on every peer since the map
+    /// occupancy + free set are universe-universal (context-shipped +
+    /// op-maintained) state. Apply re-checks the config id is in bounds (else
+    /// the next scheduler pass panics on `registry.get`) + the id-space guard.
+    /// Shape mirrors the #144 `AddWorld`.
+    AddDroneNetwork {
+        transport_cost_config_id: TransportCostConfigId,
+    },
+    /// Switch drone network `network_id`'s transport-cost config to `config_id`.
+    /// The `{network_id, generation}` pair is the wire-ABA generation gate
+    /// (validated at apply via `SpatialSim::validate_drone_network_ref`; a
+    /// stale/missing ref is a no-op-warn on both peers). Apply also re-checks
+    /// `config_id` bounds.
+    /// No wake (same argument as `SetTransportCostConfig`).
+    SetDroneNetworkTransportCostConfig {
+        network_id: DroneNetworkId,
+        /// The network's wire-ABA generation claim.
+        generation: u16,
+        config_id: TransportCostConfigId,
+    },
+    /// Remove drone network `network_id` (GH #145). The
+    /// `{network_id, generation}` pair is the wire-ABA generation gate (a
+    /// stale/missing ref is a no-op-warn on both peers). Apply runs the removal
+    /// recipe: a **server-only** demand-expiry sweep (a `DemandExpired` cancel
+    /// per pending demand + a `target_never_enqueued`-flagged cancel per
+    /// decided-but-unenqueued flight — releasing each demander's reservation on
+    /// both peers) followed by the **shared** structural drop of the network
+    /// from `drone_networks` + `network_config_ids`. In-flight flights are
+    /// deliberately untouched — their pre-enqueued segment-side legs complete
+    /// deterministically on both peers, and the freed slot's generation bumps
+    /// on the next `AddDroneNetwork` reuse. See
+    /// [`SpatialSim::remove_drone_network`](crate::SpatialSim::remove_drone_network).
+    RemoveDroneNetwork {
+        network_id: DroneNetworkId,
+        /// The network's wire-ABA generation claim.
+        generation: u16,
+    },
+}
+
+/// A spatial-tier universe-scoped mutation scheduled for future application.
+/// **Server-origin only** — no `origin`/`request_id` fields (mirrors
+/// `factory_protocol::mutation::UniverseMutationScheduled`). Rides the tag-0
+/// addon frame as [`SpatialAddonScheduled::Universe`]; reshipped verbatim on
+/// broadcast + connect-time / full-resync replay and re-applied at
+/// `apply_at_tick` via
+/// [`SpatialSim::apply_spatial_universe_op`](crate::SpatialSim::apply_spatial_universe_op)
+/// — the single body both server and client run for lockstep determinism.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct SpatialUniverseMutationScheduled {
+    /// Unique scheduled-entry id, minted by the server's monotonic counter
+    /// (shared across all wire families under `SERVER_ORIGIN_PREFIX`).
+    pub handle: ScheduledMutationHandle,
+    /// Tick at which every participant applies this op deterministically.
+    pub apply_at_tick: Ticks,
+    /// The op to apply.
+    pub op: SpatialUniverseOp,
+}
+
+impl factory_types::ScheduledMutation for SpatialUniverseMutationScheduled {
+    fn scheduled_handle(&self) -> ScheduledMutationHandle {
+        self.handle
+    }
+}
+
+// =============================================================================
 // SpatialAddon* — tag-0 addon-frame discriminated wrappers
 // =============================================================================
 //
-// The ghost family rides `SPATIAL_ADDON_TAG` (tag 0) alongside the
+// The ghost + universe families ride `SPATIAL_ADDON_TAG` (tag 0) alongside the
 // spatial-segment family (the locked decision: no new addon/tag). The
-// generic addon-frame request / scheduled / rejected payloads thus carry two
-// message types under one tag ⇒ the payload must be self-describing. These thin
-// wrappers are the discriminator; the **applied** payload does not wrap (it
-// rides a distinct typed `SpatialTick::ghost_mutations_applied` field).
+// generic addon-frame request / scheduled / rejected payloads thus carry
+// multiple message types under one tag ⇒ the payload must be self-describing.
+// These thin wrappers are the discriminator; the **applied** payload does not
+// wrap (it rides a distinct typed `SpatialTick::ghost_mutations_applied` field;
+// the server-origin universe family has no applied beacon — GH #145).
 
 /// The tag-0 addon-frame **request** payload: the spatial-segment family or the
 /// ghost family. Decoded by the server's `handle_client_addon_mutation`.
@@ -937,6 +1055,9 @@ pub enum SpatialAddonRequest {
 pub enum SpatialAddonScheduled {
     Segment(SpatialSegmentMutationScheduled),
     Ghost(GhostMutationScheduled),
+    /// Server-origin universe-scoped spatial op (GH #145). No `Request`/
+    /// `Rejected` sibling arms (the family has no client-intent path).
+    Universe(SpatialUniverseMutationScheduled),
 }
 
 /// The tag-0 addon-frame **rejected** payload (schedule-time, originating

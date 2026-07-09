@@ -594,6 +594,17 @@ enum HandleFamily {
     /// allocator with the other families; the discriminator routes
     /// `cancel_scheduled` + disconnect cleanup to `pending_ghost_mutations`.
     Ghost,
+    /// Spatial-tier **universe-scoped** mutation lifecycle (GH #145,
+    /// server-origin only). Holds the handle for entries in
+    /// `pending_spatial_universe_mutations` and the corresponding cancel
+    /// transition. Shares the single handle allocator with the other families;
+    /// the discriminator routes `cancel_scheduled` to
+    /// `pending_spatial_universe_mutations`. Unlike the other families the
+    /// *apply* transition **removes** the handle from the index (no
+    /// `AppliedMappings::SpatialUniverse` wire variant exists — the family has
+    /// no cross-batch refs and no applied beacon, so a terminal marker would
+    /// buy nothing; a post-apply cancel already resolves to `NotFound`).
+    SpatialUniverse,
 }
 
 // `AppliedMappings` lives in `factory_protocol` (wire-visible) —
@@ -699,6 +710,20 @@ struct ScheduledUniverseMutation {
     /// Wire payload reshipped on broadcast and re-applied at
     /// `apply_at_tick`. Sole owner of the op until drain.
     wire: factory_protocol::mutation::UniverseMutationScheduled,
+}
+
+/// A spatial-tier **universe-scoped** mutation accepted by the server and
+/// awaiting apply (GH #145). Server-origin only — no `originator` field
+/// (mirrors [`ScheduledUniverseMutation`]). The wire payload is reshipped
+/// verbatim inside a tag-0 [`ServerOutput::BroadcastAddonScheduled`] frame
+/// (`SpatialAddonScheduled::Universe`) on broadcast + connect-time / full-resync
+/// replay, and re-applied at `apply_at_tick` via
+/// [`SpatialSim::apply_spatial_universe_op`](factory_drone::SpatialSim::apply_spatial_universe_op)
+/// — the single body both server and client run for lockstep determinism.
+struct ScheduledSpatialUniverseMutation {
+    /// Wire payload reshipped on broadcast and re-applied at
+    /// `apply_at_tick`. Sole owner of the op until drain.
+    wire: factory_drone::mutation::SpatialUniverseMutationScheduled,
 }
 
 /// A spatial-segment-tier mutation accepted by
@@ -821,6 +846,26 @@ pub enum ScheduleError {
     ///
     /// [`UniverseOp::AddWorld`]: factory_protocol::mutation::UniverseOp::AddWorld
     WorldIdSpaceExhausted,
+    /// A [`SpatialUniverseOp`](factory_drone::mutation::SpatialUniverseOp)
+    /// naming a transport-cost config `id` failed schedule-time validation:
+    /// `id` is out of the `transport_cost_registry`'s bounds (GH #145). Raised
+    /// for `SetTransportCostConfig`, `AddDroneNetwork` (the network would name
+    /// a nonexistent config), and `SetDroneNetworkTransportCostConfig`.
+    ///
+    /// Best-effort UX: a pending earlier op can move "current" before this op's
+    /// apply tick, so the shared `apply_spatial_universe_op` body re-validates
+    /// (the deterministic authority) and no-op-warns on a raced violation.
+    InvalidTransportCostConfig {
+        id: factory_types::TransportCostConfigId,
+    },
+    /// A [`SpatialUniverseOp::SetDroneNetworkTransportCostConfig`](factory_drone::mutation::SpatialUniverseOp::SetDroneNetworkTransportCostConfig)
+    /// named a drone network that is missing or whose `generation` is stale (the
+    /// wire-ABA generation gate; GH #145). Best-effort UX — apply-time re-validates
+    /// via `SpatialSim::validate_drone_network_ref` and no-op-warns on a race.
+    StaleDroneNetworkRef {
+        network_id: factory_types::DroneNetworkId,
+        generation: u16,
+    },
 }
 
 /// Why a schedule-time [`ScheduleError::InvalidSlotLimitConfig`] was raised.
@@ -939,6 +984,18 @@ pub struct ServerSubsystem {
     /// world-scoped; recipients filtered by the owning world against each
     /// client's `assigned_worlds`).
     pending_ghost_mutations: BTreeMap<Ticks, Vec<ScheduledGhostMutation>>,
+    /// Spatial-tier **universe-scoped** mutations queued for future application,
+    /// keyed by apply tick (GH #145). Server-origin only; parallel to
+    /// [`Self::pending_universe_mutations`] for the spatial tier. Drained in the
+    /// pre-tick slot via `apply_pending_spatial_universe_mutations_impl`,
+    /// slotted immediately after the core universe tier so the apply order is:
+    /// Universe → SpatialUniverse → Segment → SpatialSegment → Ghost →
+    /// PowerTopology (server and client identical). **Universally** broadcast
+    /// (universe-scoped state; no per-world filter — same recipient policy as
+    /// [`Self::pending_universe_mutations`]). In-flight entries are re-emitted
+    /// to late-joiners + full-resyncing clients so they survive connect/resync
+    /// without riding the snapshot itself.
+    pending_spatial_universe_mutations: BTreeMap<Ticks, Vec<ScheduledSpatialUniverseMutation>>,
     /// Minimum latency floor applied to every scheduled mutation, in
     /// ticks. Construction-only: set on [`DedicatedServer::new`] /
     /// [`DedicatedServer::with_min_apply_latency`] /
@@ -1529,6 +1586,7 @@ impl DedicatedServer {
                 pending_universe_mutations: BTreeMap::new(),
                 pending_spatial_segment_mutations: BTreeMap::new(),
                 pending_ghost_mutations: BTreeMap::new(),
+                pending_spatial_universe_mutations: BTreeMap::new(),
                 min_apply_latency,
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
@@ -1886,6 +1944,26 @@ impl DedicatedServer {
             .schedule_server_universe_mutation(self.host.universe(), op, delay)
     }
 
+    /// Injects a server-origin scheduled spatial-tier **universe-scoped**
+    /// mutation ([`SpatialUniverseOp`](factory_drone::mutation::SpatialUniverseOp) —
+    /// the drone-network / transport-cost registry lifecycle, GH #145). Forwards
+    /// to [`ServerSubsystem::schedule_server_spatial_universe_mutation`]; see
+    /// there for the full contract. Minted ids (`AddTransportCostConfig`,
+    /// `AddDroneNetwork`) are **read-after-apply** — query
+    /// [`Self::spatial`] after `apply_at_tick`.
+    pub fn schedule_server_spatial_universe_mutation(
+        &mut self,
+        op: factory_drone::mutation::SpatialUniverseOp,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        self.server.schedule_server_spatial_universe_mutation(
+            self.host.universe(),
+            &self.spatial,
+            op,
+            delay,
+        )
+    }
+
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`.
@@ -1936,6 +2014,7 @@ impl ServerSubsystem {
             pending_universe_mutations: BTreeMap::new(),
             pending_spatial_segment_mutations: BTreeMap::new(),
             pending_ghost_mutations: BTreeMap::new(),
+            pending_spatial_universe_mutations: BTreeMap::new(),
             min_apply_latency,
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
@@ -2305,6 +2384,137 @@ impl ServerSubsystem {
             vec![ServerOutput::BroadcastUniverseMutationScheduled {
                 recipients,
                 scheduled: broadcast,
+            }],
+        ))
+    }
+
+    /// Spatial-tier sibling of [`Self::schedule_server_universe_mutation`] for
+    /// the drone-network / transport-cost registry lifecycle (GH #145).
+    ///
+    /// Server-origin only (no client-request path — upper-layer game rules own
+    /// when a `SpatialUniverseOp` fires: research-driven config progression, a
+    /// new world's logistics network, …). Schedule-time validation is
+    /// **best-effort UX** (a typed [`ScheduleError`] rather than a silently-dead
+    /// op); apply-time re-validation against the same universe-universal state
+    /// is the deterministic authority (a pending earlier op can move "current"
+    /// during the schedule→apply window). Apply runs at
+    /// `current + max(delay, effective_floor())` deterministically on every
+    /// participant (these are Scheduled-lane structural ops, so the same
+    /// `min_apply_latency` floor applies).
+    ///
+    /// The broadcast rides the tag-0 addon frame
+    /// ([`ServerOutput::BroadcastAddonScheduled`], `SpatialAddonScheduled::Universe`)
+    /// addressed to **every** connected client — the state is universe-scoped,
+    /// the same posture as [`ServerOutput::BroadcastUniverseMutationScheduled`].
+    /// There is **no `Applied` beacon**: mints are read-after-apply.
+    pub fn schedule_server_spatial_universe_mutation(
+        &mut self,
+        universe: &Universe,
+        spatial: &SpatialSim,
+        op: factory_drone::mutation::SpatialUniverseOp,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        use factory_drone::mutation::SpatialUniverseOp;
+        // Schedule-time validation (best-effort UX). Apply-time re-validates
+        // against the registry / network set — the deterministic authority —
+        // because a pending earlier op can change the current state before this
+        // op's apply tick.
+        let registry_len = spatial.transport_cost_registry().len();
+        match &op {
+            SpatialUniverseOp::AddTransportCostConfig { .. } => {}
+            SpatialUniverseOp::SetTransportCostConfig { id, .. } => {
+                if id.0 as usize >= registry_len {
+                    return Err(ScheduleError::InvalidTransportCostConfig { id: *id });
+                }
+            }
+            SpatialUniverseOp::AddDroneNetwork {
+                transport_cost_config_id,
+            } => {
+                if transport_cost_config_id.0 as usize >= registry_len {
+                    return Err(ScheduleError::InvalidTransportCostConfig {
+                        id: *transport_cost_config_id,
+                    });
+                }
+            }
+            SpatialUniverseOp::SetDroneNetworkTransportCostConfig {
+                network_id,
+                generation,
+                config_id,
+            } => {
+                if spatial
+                    .validate_drone_network_ref(*network_id, *generation)
+                    .is_err()
+                {
+                    return Err(ScheduleError::StaleDroneNetworkRef {
+                        network_id: *network_id,
+                        generation: *generation,
+                    });
+                }
+                if config_id.0 as usize >= registry_len {
+                    return Err(ScheduleError::InvalidTransportCostConfig { id: *config_id });
+                }
+            }
+            SpatialUniverseOp::RemoveDroneNetwork {
+                network_id,
+                generation,
+            } => {
+                if spatial
+                    .validate_drone_network_ref(*network_id, *generation)
+                    .is_err()
+                {
+                    return Err(ScheduleError::StaleDroneNetworkRef {
+                        network_id: *network_id,
+                        generation: *generation,
+                    });
+                }
+            }
+        }
+
+        let current = universe.current_tick();
+        let floor = self.effective_floor();
+        let effective_delay = delay.max(floor);
+        if delay < floor {
+            debug!(
+                "schedule_server_spatial_universe_mutation: delay {} below floor {}, clamping up",
+                delay, floor
+            );
+        }
+        let apply_at_tick =
+            current
+                .checked_add(effective_delay)
+                .ok_or(ScheduleError::DelayOverflow {
+                    current_tick: current,
+                    requested_delay: effective_delay,
+                })?;
+        let handle = self.allocate_handle();
+
+        let wire = factory_drone::mutation::SpatialUniverseMutationScheduled {
+            handle,
+            apply_at_tick,
+            op,
+        };
+        let broadcast = wire.clone();
+
+        self.pending_spatial_universe_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(ScheduledSpatialUniverseMutation { wire });
+        self.index_scheduled(handle, HandleFamily::SpatialUniverse, apply_at_tick, None);
+
+        debug!(
+            "Server-origin spatial-universe mutation handle={:?} scheduled for tick {} (delay={})",
+            handle, apply_at_tick, effective_delay
+        );
+
+        let recipients: Vec<ClientHandle> = self.clients.keys().copied().collect();
+        Ok((
+            handle,
+            vec![ServerOutput::BroadcastAddonScheduled {
+                recipients,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(
+                    &factory_drone::mutation::SpatialAddonScheduled::Universe(broadcast),
+                ),
             }],
         ))
     }
@@ -2734,6 +2944,25 @@ impl ServerSubsystem {
                     self.pending_ghost_mutations.remove(&tick);
                 }
                 recipients_for_world(self, entry.owning_world)
+            }
+            HandleFamily::SpatialUniverse => {
+                // Spatial-tier universe-scoped cancellation (GH #145). Every
+                // connected client observes universe-scoped spatial ops, so the
+                // cancel broadcast fans out universally too — same recipient
+                // policy as the `Universe` arm and the schedule path.
+                let queue = self
+                    .pending_spatial_universe_mutations
+                    .get_mut(&tick)
+                    .expect("index says handle is scheduled at this tick");
+                let idx = queue
+                    .iter()
+                    .position(|m| m.wire.handle == handle)
+                    .expect("index says handle is in this queue");
+                queue.remove(idx);
+                if queue.is_empty() {
+                    self.pending_spatial_universe_mutations.remove(&tick);
+                }
+                self.clients.keys().copied().collect()
             }
         };
         self.handle_index.remove(&handle);
@@ -3452,6 +3681,22 @@ fn handle_client_connected_impl(
             });
         }
     }
+    // Ship in-flight spatial-tier universe-scoped mutations to the late-joiner
+    // too (GH #145) — the same rationale as the universe-tier replay above: an
+    // op scheduled before the connect but applied after would otherwise land on
+    // the server only, silently diverging the mirror's drone-network / registry
+    // state. Reshipped as the tag-0 addon frame the client already routes.
+    for queue in server.pending_spatial_universe_mutations.values() {
+        for entry in queue {
+            outputs.push(ServerOutput::BroadcastAddonScheduled {
+                recipients: vec![client],
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(
+                    &factory_drone::mutation::SpatialAddonScheduled::Universe(entry.wire.clone()),
+                ),
+            });
+        }
+    }
     outputs
 }
 
@@ -3786,6 +4031,28 @@ fn handle_client_request_resync_impl(
                 outputs.push(ServerOutput::BroadcastUniverseMutationScheduled {
                     recipients: vec![client],
                     scheduled: entry.wire.clone(),
+                });
+            }
+        }
+        // Full resync only: reship in-flight spatial-tier universe-scoped
+        // mutations (GH #145), sibling to the universe-tier replay above. The
+        // client's Full-resync branch clears `scheduled_spatial_universe` before
+        // the buffered-input drain rebuilds it (the #144 clear-then-rebuild
+        // posture); handle-
+        // dedupe in `handle_spatial_universe_mutation_scheduled_inner` makes a
+        // re-emit for a before-T_snap op that also rode the buffered stream
+        // idempotent. Subscribe-driven skips (the per-world `SpatialWorldBundle`
+        // carries no universe-tier state — nothing to straddle).
+        for queue in server.pending_spatial_universe_mutations.values() {
+            for entry in queue {
+                outputs.push(ServerOutput::BroadcastAddonScheduled {
+                    recipients: vec![client],
+                    tag: SPATIAL_ADDON_TAG,
+                    payload: encode_addon_frame(
+                        &factory_drone::mutation::SpatialAddonScheduled::Universe(
+                            entry.wire.clone(),
+                        ),
+                    ),
                 });
             }
         }
@@ -4891,6 +5158,49 @@ fn apply_pending_universe_mutations_impl(
     }
 }
 
+/// Drain `pending_spatial_universe_mutations[apply_tick]` and apply each entry
+/// deterministically (GH #145). Spatial-tier sibling of
+/// [`apply_pending_universe_mutations_impl`]; slotted immediately after it (and
+/// before the segment / spatial-segment / ghost / power-topology drains) so the
+/// apply order is Universe → SpatialUniverse → … on both peers.
+///
+/// Server-origin only + no `Applied` beacon, so — unlike the other tiers —
+/// this produces no `ServerOutput` and needs no `applied` list: the op was
+/// broadcast once at schedule time (`schedule_server_spatial_universe_mutation`),
+/// and every peer re-applies it deterministically from its own retained queue
+/// via the shared [`SpatialSim::apply_spatial_universe_op`] body. On apply the
+/// handle is **removed** from the index (no `AppliedMappings::SpatialUniverse`
+/// variant exists — no cross-batch refs / beacon to preserve; a later in-process
+/// or wire cancel resolves to `NotFound`, matching the terminal-`Applied`
+/// behaviour of the other tiers).
+fn apply_pending_spatial_universe_mutations_impl(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
+) {
+    let apply_tick = universe.current_tick() + 1;
+    let mut queue = match server
+        .pending_spatial_universe_mutations
+        .remove(&apply_tick)
+    {
+        Some(q) => q,
+        None => return,
+    };
+    // Deterministic same-tick apply order — handle-sorted, matching every other
+    // tier's drain + the client's `drain_due_scheduled`.
+    queue.sort_unstable_by_key(|e| e.wire.scheduled_handle());
+    for entry in queue {
+        let handle = entry.wire.handle;
+        spatial.apply_spatial_universe_op(universe, entry.wire.op);
+        // Retire the handle (see the fn docs — no terminal marker needed).
+        server.handle_index.remove(&handle);
+        debug!(
+            "Applied spatial-universe mutation handle={:?} at tick {}",
+            handle, apply_tick
+        );
+    }
+}
+
 /// The construction bridge — the server-side half of the
 /// two-layer split: `SpatialSim` (which sits below `factory-server` and gets
 /// only `&Universe` in its addon hooks) decides + emits; the server schedules
@@ -5240,6 +5550,15 @@ fn execute_tick_impl(
         rejections: universe_rejections,
         side_effect_outputs: universe_side_effect_outputs,
     } = apply_pending_universe_mutations_impl(universe, server, addons.spatial_mut());
+
+    // Spatial-tier universe-scoped ops (GH #145) apply immediately after the
+    // core universe tier and before every segment / world drain — the pinned
+    // order is Universe → SpatialUniverse → Segment → SpatialSegment → Ghost →
+    // PowerTopology (core-first tier layering; both peers identical). No op in
+    // either universe tier reads the other's state today; the position is pinned
+    // purely for lockstep determinism. Server-origin + no `Applied` beacon, so
+    // the drain produces no output.
+    apply_pending_spatial_universe_mutations_impl(universe, server, addons.spatial_mut());
 
     // Apply pending mutations before running the simulation
     let AppliedSegmentMutationsOutcome {

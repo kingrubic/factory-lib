@@ -807,9 +807,29 @@ pub fn generate_demand_requests(
         // `network_id` lives on the spatial-owned `station_index`
         // column-mirror.
         let network_id = spatial.station_index.network_id(station_id);
-        let max_drone_capacity = network_config_ids
-            .get(network_id)
-            .and_then(|&config_id| cost_registry.try_get(config_id))
+        // Liveness gate: a station whose network is not currently registered
+        // (a deferred reference before its `AddDroneNetwork`, or a network
+        // since removed) must not demand — the emission would bin-drop at the
+        // scheduler's per-network routing while its `pending_requests`
+        // reservation leaked toward the message-loss safety net. The
+        // `network_config_ids` occupancy is the lockstep liveness signal
+        // (context-shipped + op-maintained identically on every peer); the
+        // supplier sub-cache is NOT usable for this — the capacity scatter
+        // repopulates it from member stations regardless of network
+        // liveness. Timed retry (the no-supplier cadence) so a later add
+        // revives the station.
+        let Some(&config_id) = network_config_ids.get(network_id) else {
+            spatial.station_index.sleep(station_id);
+            spatial.station_index.schedule_wake(
+                station_id,
+                current_tick
+                    .wrapping_add(CAPACITY_BROADCAST_INTERVAL)
+                    .wrapping_add(1),
+            );
+            continue;
+        };
+        let max_drone_capacity = cost_registry
+            .try_get(config_id)
             .map_or(0, |c| c.max_drone_capacity);
 
         let generated = process_station_demand_requests(
@@ -1303,7 +1323,7 @@ mod tests {
     #[test]
     fn generate_demand_requests_splits_by_max_batch_size() {
         let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 25);
-        let (reg, ids) = empty_registry();
+        let (reg, ids) = registry_with_network_0();
 
         generate_demand_requests(
             &mut port,
@@ -1347,7 +1367,7 @@ mod tests {
     fn generate_demand_requests_min_batch_zero_terminates_with_positive_quantities() {
         let (mut port, mut spatial, power_buffer_arrays) =
             setup_demand_generation_test_with_min_batch(100, 25, 0);
-        let (reg, ids) = empty_registry();
+        let (reg, ids) = registry_with_network_0();
 
         generate_demand_requests(
             &mut port,
@@ -1379,7 +1399,7 @@ mod tests {
     #[test]
     fn generate_demand_requests_no_max_batch_emits_single_request() {
         let (mut port, mut spatial, power_buffer_arrays) = setup_demand_generation_test(100, 0);
-        let (reg, ids) = empty_registry();
+        let (reg, ids) = registry_with_network_0();
 
         generate_demand_requests(
             &mut port,
@@ -1400,14 +1420,20 @@ mod tests {
         assert_eq!(demands[0].quantity, 100);
     }
 
-    fn empty_registry() -> (
+    /// A registry + config-id map with `DroneNetworkId(0)` REGISTERED (default
+    /// config, no drone-capacity cap): demand-gen's network-liveness gate
+    /// skips stations whose network id is absent from the map, so a fixture
+    /// that wants demands emitted must register the network like production
+    /// does at `AddDroneNetwork`.
+    fn registry_with_network_0() -> (
         transport_cost::TransportCostConfigRegistry,
         factory_core::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
-        (
-            transport_cost::TransportCostConfigRegistry::new(),
-            factory_core::utils::dense_map::DenseMap::new(),
-        )
+        let mut registry = transport_cost::TransportCostConfigRegistry::new();
+        let config_id = registry.add(transport_cost::TransportCostConfig::default());
+        let mut ids = factory_core::utils::dense_map::DenseMap::new();
+        ids.insert(DroneNetworkId(0), config_id);
+        (registry, ids)
     }
 
     fn registry_with_cap(

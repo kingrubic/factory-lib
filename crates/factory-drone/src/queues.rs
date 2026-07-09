@@ -304,6 +304,26 @@ impl DroneQueues {
         before - (self.outgoing_demand_requests.len() + self.pending_demand_requests.len())
     }
 
+    /// Enumerates every parked demand request (outgoing + pending)
+    /// addressed to `network_id` as `(request_id, demander)` pairs —
+    /// read-only. The network-removal sweep composes a wire cancel per
+    /// pair so the demander-side `pending_requests` reservation releases
+    /// at the same tick on every peer; the messages themselves are left
+    /// in place to bin-drop at the scheduler's per-network binning
+    /// (local queue occupancy is pipeline-position-skewed across peers,
+    /// so a local drain + release would break lockstep).
+    pub fn queued_demand_requests_for_network(
+        &self,
+        network_id: DroneNetworkId,
+    ) -> Vec<(RequestId, SlotBankRef)> {
+        self.outgoing_demand_requests
+            .iter()
+            .chain(self.pending_demand_requests.iter())
+            .filter(|r| r.network_id == network_id)
+            .map(|r| (r.request_id, r.demander))
+            .collect()
+    }
+
     // === Request ID generation ===
 
     /// Generates the next request ID.

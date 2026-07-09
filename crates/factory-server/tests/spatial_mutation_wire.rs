@@ -65,6 +65,7 @@ fn decode_seg_scheduled(payload: &[u8]) -> SpatialSegmentMutationScheduled {
     match decode_addon_frame::<SpatialAddonScheduled>(payload).unwrap() {
         SpatialAddonScheduled::Segment(s) => s,
         SpatialAddonScheduled::Ghost(_) => panic!("expected a Segment scheduled frame"),
+        SpatialAddonScheduled::Universe(_) => panic!("expected a Segment scheduled frame"),
     }
 }
 

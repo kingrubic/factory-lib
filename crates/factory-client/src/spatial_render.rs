@@ -195,14 +195,20 @@ impl SpatialRenderState {
     }
 
     /// Iterates every projected flight in the sim half's deterministic
-    /// `(network_id, flight_id)` order.
+    /// order (correlation-keyed since GH #145's registry re-key).
     pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
         self.active_flights.iter()
     }
 
-    /// Looks up one projected flight by its `(network_id, flight_id)` key.
+    /// Looks up one projected flight by its `(network_id, flight_id)` pair.
     /// Linear scan — the set is bounded (in-flight drones + a few ticks of
     /// margin), so no index is warranted at v1.
+    ///
+    /// The pair is NOT unique across a `RemoveDroneNetwork` → re-add: a
+    /// still-flying old-network flight and a re-minted network's flight can
+    /// share it, and this returns the first (lowest-correlation) match —
+    /// render-only ambiguity, tolerated. Callers that must be exact should
+    /// match on `flight.request_id` (the unique correlation) instead.
     pub fn active_flight(
         &self,
         network_id: DroneNetworkId,
@@ -635,7 +641,7 @@ mod tests {
             FlightStatus::Cancelled,
             FlightStatus::DeliveryComplete,
         ] {
-            sim.update_flight_status(DroneNetworkId(0), FlightId(0), status);
+            sim.update_flight_status(base_flight().request_id, status);
             state.publish_from(&sim);
             let entry = state.active_flight(DroneNetworkId(0), FlightId(0)).unwrap();
             assert_eq!(
@@ -703,6 +709,9 @@ mod tests {
 
         let mut second = base_flight();
         second.flight_id = FlightId(1);
+        // Distinct `request_id` — the `active_flights` registry key since GH
+        // #145 (varying only `flight_id` would collide onto the same entry).
+        second.request_id = RequestId::new(0, 0, 1);
         sim.upsert_active_flight(second); // mutation "after" the primary publish
         state.publish_from(&sim); // late-publish
         assert_eq!(state.active_flights().count(), 2);

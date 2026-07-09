@@ -58,7 +58,7 @@ fn status_update_bumps_only_when_found() {
     sim.upsert_active_flight(flight(FlightId(0)));
 
     let before = sim.flights_render_generation();
-    let hit = sim.update_flight_status(DroneNetworkId(0), FlightId(0), FlightStatus::Cancelled);
+    let hit = sim.update_flight_status(flight(FlightId(0)).request_id, FlightStatus::Cancelled);
     assert!(hit);
     assert_ne!(
         sim.flights_render_generation(),
@@ -68,7 +68,7 @@ fn status_update_bumps_only_when_found() {
 
     // Missing entry ⇒ no mutation ⇒ no bump.
     let before = sim.flights_render_generation();
-    let hit = sim.update_flight_status(DroneNetworkId(0), FlightId(9), FlightStatus::Cancelled);
+    let hit = sim.update_flight_status(flight(FlightId(9)).request_id, FlightStatus::Cancelled);
     assert!(!hit);
     assert_eq!(
         sim.flights_render_generation(),
@@ -84,14 +84,14 @@ fn remove_bumps_only_when_present() {
 
     let before = sim.flights_render_generation();
     assert!(
-        sim.remove_active_flight(DroneNetworkId(0), FlightId(0))
+        sim.remove_active_flight(flight(FlightId(0)).request_id)
             .is_some()
     );
     assert_ne!(sim.flights_render_generation(), before, "remove must bump");
 
     let before = sim.flights_render_generation();
     assert!(
-        sim.remove_active_flight(DroneNetworkId(0), FlightId(0))
+        sim.remove_active_flight(flight(FlightId(0)).request_id)
             .is_none()
     );
     assert_eq!(

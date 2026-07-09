@@ -6964,8 +6964,14 @@ mod world_removal_cascade_wire_routing {
         // Sanity-check the underlying flight metadata — we wired a
         // genuine PUSH cross-world flight, not a degenerate case.
         // (Active flight may already be cleaned up if the apply ran
-        // before we checked; lookup is best-effort.)
-        if let Some(af) = server.spatial().flight(network_id, flight_id) {
+        // before we checked; lookup is best-effort. The registry is keyed by
+        // `CoreCorrelationId` since GH #145, so match by the (network,
+        // flight) fields on the entry rather than the former tuple key.)
+        if let Some(af) = server
+            .spatial()
+            .active_flights()
+            .find(|af| af.flight.network_id == network_id && af.flight.flight_id == flight_id)
+        {
             assert_eq!(af.flight.direction, FlightDirection::Push);
         }
 
@@ -7993,6 +7999,174 @@ mod scheduler_pipeline_wire_lockstep {
             "the full subscriber received no FlightInfo over the wire (saw {}) — the \
              spatial-hash convergence assert would be vacuous",
             full_stats.flights,
+        );
+    }
+
+    /// A `RemoveDroneNetwork` scheduled while a cross-world PULL flight is
+    /// mid-air: the structural drop lands at the same tick on both peers, the
+    /// straddling flight completes untouched via its pre-enqueued segment
+    /// events on BOTH peers (core + spatial per-world hashes stay equal every
+    /// tick through delivery), and the owner's drone reservoir is restored at
+    /// `Return` — the wire-level leg of the in-flight-completes-untouched
+    /// contract, exercising the mirror's drop-with-live-flights path.
+    #[test]
+    fn remove_network_with_straddling_flight_converges_via_wire() {
+        use factory_drone::mutation::SpatialUniverseOp;
+        use factory_types::TransportMode;
+
+        const DEMANDER_DRONES: u16 = 4;
+        let (mut server, world_a, world_b, _sup_seg, dem_seg, drone_net) =
+            build_two_world_drone_server_pull(3, DEMANDER_DRONES);
+
+        let full_handle = ClientHandle(1);
+        let mut full = NetworkedClient::new();
+        full.set_client_id(factory_protocol::ClientId(full_handle.0));
+        let mut full_stats = WireStats::default();
+        {
+            let outs = register_client(&mut server, full_handle, &[world_a, world_b]);
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: full_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: full_handle,
+                tick: current,
+            });
+        }
+
+        // The PULL owner's (demander's) reservoir, on either peer. The fixture
+        // parks its drones in Local mode (both stations share the global
+        // origin position; only their local coords differ).
+        let reservoir = |spatial: &factory_drone::SpatialSim| -> u16 {
+            spatial
+                .segment_spatial(dem_seg)
+                .expect("demander spatial present")
+                .lock()
+                .expect("spatial lock")
+                .station_index()
+                .available_drones_for_mode(SlotBankId::new(0), TransportMode::Local)
+        };
+
+        // Reservoir baseline (post-join, pre-flight): the restore assert below
+        // is against this, so it cannot silently pass on a mis-aimed accessor.
+        let baseline = reservoir(server.spatial());
+        assert!(
+            baseline > 0,
+            "arrangement: the PULL owner's Global reservoir must be non-zero at rest \
+             (got 0 — wrong station/mode read?)",
+        );
+        let mut removed = false;
+        let mut saw_mid_flight_removed_state = false;
+        let mut saw_reservoir_dip = false;
+        for _ in 0..160 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: full_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let full_outputs = deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let tick = server.current_tick();
+            assert_no_resync_request(&full_outputs, "full", tick);
+
+            // First mid-air sighting: schedule the remove (gen read from the
+            // live sidecar) and deliver its broadcast.
+            if !removed && server.spatial().active_flights().count() > 0 {
+                let generation = server.spatial().drone_network_generations()[0];
+                let (_h, o) = server
+                    .schedule_server_spatial_universe_mutation(
+                        SpatialUniverseOp::RemoveDroneNetwork {
+                            network_id: drone_net,
+                            generation,
+                        },
+                        1,
+                    )
+                    .expect("schedule RemoveDroneNetwork mid-flight");
+                // This module's `deliver` routes tick/resync frames only —
+                // route the scheduled broadcast explicitly.
+                for out in &o {
+                    if let ServerOutput::BroadcastAddonScheduled {
+                        recipients,
+                        tag,
+                        payload,
+                    } = out
+                        && recipients.contains(&full_handle)
+                    {
+                        let _ = full.process(ClientInput::ReceiveAddonScheduled {
+                            tag: *tag,
+                            payload: payload.clone(),
+                        });
+                    }
+                }
+                removed = true;
+            }
+            if removed
+                && server.spatial().drone_network_count() == 0
+                && server.spatial().active_flights().count() > 0
+            {
+                // The straddle is real: the network is gone while the flight
+                // still flies.
+                saw_mid_flight_removed_state = true;
+            }
+            if reservoir(server.spatial()) < baseline {
+                // A drone is genuinely out — the restore assert below is
+                // non-vacuous.
+                saw_reservoir_dip = true;
+            }
+
+            for w in [world_a, world_b] {
+                assert_eq!(
+                    full.universe().world_state_hash(w),
+                    server.universe().world_state_hash(w),
+                    "core hash diverged for {w:?} at tick {tick} across the remove",
+                );
+                assert_eq!(
+                    full.spatial().world_state_hash(full.universe(), w),
+                    server.spatial().world_state_hash(server.universe(), w),
+                    "spatial hash diverged for {w:?} at tick {tick} — the straddling \
+                     flight did not complete identically across the remove",
+                );
+            }
+        }
+
+        // Non-vacuity + end-state: the remove landed mid-flight on both peers,
+        // the flight completed (registry self-cleaned), and the owner's
+        // reservoir was restored at Return — identically on both peers.
+        assert!(
+            removed,
+            "no flight ever dispatched — the fixture never fed the pipeline"
+        );
+        assert!(
+            saw_mid_flight_removed_state,
+            "the remove never straddled a live flight (window missed — the assert \
+             set above would not have exercised the drop-with-live-flights path)",
+        );
+        assert_eq!(server.spatial().drone_network_count(), 0);
+        assert_eq!(full.spatial().drone_network_count(), 0);
+        assert_eq!(
+            server.spatial().active_flights().count(),
+            0,
+            "the straddling flight completed and its registry row self-cleaned",
+        );
+        assert!(
+            saw_reservoir_dip,
+            "arrangement: the reservoir never dipped — no drone was ever out, so the \
+             restore assert would be vacuous",
+        );
+        assert_eq!(
+            reservoir(server.spatial()),
+            baseline,
+            "the owner's reservoir restored at Return despite the removed network",
+        );
+        assert_eq!(
+            reservoir(full.spatial()),
+            baseline,
+            "the owner's reservoir restored at Return on the mirror too",
         );
     }
 
@@ -13098,6 +13272,828 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
                 .world_build_queue(world)
                 .is_empty(),
             "client {name}: the cancelled ghost is gone"
+        );
+    }
+}
+
+// =============================================================================
+// GH #145 — spatial-tier universe ops (drone-network / transport-cost
+// registry lifecycle) ride the server-origin scheduled lane. These exercise
+// the wire vehicle (`SpatialAddonScheduled::Universe`) + the full lifecycle:
+// schedule → broadcast → deterministic apply on both peers, connect-time /
+// full-resync replay, in-process cancel, and the schedule-time validation.
+// =============================================================================
+
+#[cfg(test)]
+mod spatial_universe_ops_tests {
+    use super::*;
+    use factory_drone::TransportCostConfig;
+    use factory_drone::mutation::SpatialUniverseOp;
+    use factory_server::ScheduleError;
+    use factory_types::{DroneNetworkId, TransportCostConfigId};
+
+    /// A distinct (non-default) transport-cost config so replaces are visible.
+    fn distinct_config(marker: factory_types::Ticks) -> TransportCostConfig {
+        TransportCostConfig {
+            local_static_ticks: marker,
+            ..Default::default()
+        }
+    }
+
+    /// Route one batch of server outputs to a single client, applying the arms
+    /// this family touches: the boot handshake (welcome + per-world subscribe),
+    /// the per-tick pair (tick + addon tick, with ack forwarding), the resync
+    /// stream, the tag-0 addon scheduled broadcast (the spatial-universe
+    /// vehicle), and the cancel broadcast. Everything else is ignored.
+    fn su_dispatch(
+        server: &mut DedicatedServer,
+        outs: &[ServerOutput],
+        handle: ClientHandle,
+        client: &mut NetworkedClient,
+    ) {
+        for out in outs {
+            match out {
+                ServerOutput::SendWelcome {
+                    client: c,
+                    assigned_worlds,
+                    initial_tick,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWelcome {
+                        assigned_worlds: assigned_worlds.clone(),
+                        initial_tick: *initial_tick,
+                    });
+                }
+                ServerOutput::SendWorldSubscribed { client: c, ack } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
+                }
+                ServerOutput::SendTick {
+                    client: c,
+                    tick,
+                    segment_mutations_applied,
+                    world_mutations_applied,
+                    world_checksums,
+                    ..
+                } if *c == handle => {
+                    let cos = client.process(ClientInput::ReceiveTick {
+                        tick: *tick,
+                        segment_mutations_applied: segment_mutations_applied.clone(),
+                        world_mutations_applied: world_mutations_applied.clone(),
+                        world_checksums: world_checksums.clone(),
+                    });
+                    for co in &cos {
+                        if let ClientOutput::SendTickAck { tick } = co {
+                            server.process(ServerInput::ClientTickAck {
+                                client: handle,
+                                tick: *tick,
+                            });
+                        }
+                    }
+                }
+                ServerOutput::SendAddonTick {
+                    client: c,
+                    tag,
+                    payload,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveAddonTick {
+                        tag: *tag,
+                        payload: payload.clone(),
+                    });
+                }
+                ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveUniverseContext {
+                        context: context.clone(),
+                    });
+                }
+                ServerOutput::SendAddonUniverseCtx {
+                    client: c,
+                    tag,
+                    payload,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveAddonUniverseContext {
+                        tag: *tag,
+                        payload: (**payload).clone(),
+                    });
+                }
+                ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWorldSnapshot {
+                        bundle: bundle.clone(),
+                    });
+                }
+                ServerOutput::SendAddonWorldSnapshot {
+                    client: c,
+                    tag,
+                    world,
+                    payload,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveAddonWorldSnapshot {
+                        tag: *tag,
+                        world: *world,
+                        payload: payload.clone(),
+                    });
+                }
+                ServerOutput::ResyncComplete {
+                    client: c,
+                    at_tick,
+                    worlds,
+                    assigned_worlds,
+                    kind,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveResyncComplete {
+                        at_tick: *at_tick,
+                        worlds: worlds.clone(),
+                        assigned_worlds: assigned_worlds.clone(),
+                        kind: *kind,
+                    });
+                }
+                // The spatial-universe wire vehicle (tag-0 addon frame).
+                ServerOutput::BroadcastAddonScheduled {
+                    recipients,
+                    tag,
+                    payload,
+                } if recipients.contains(&handle) => {
+                    let _ = client.process(ClientInput::ReceiveAddonScheduled {
+                        tag: *tag,
+                        payload: payload.clone(),
+                    });
+                }
+                ServerOutput::BroadcastCancelled {
+                    recipients,
+                    cancelled,
+                } if recipients.contains(&handle) => {
+                    let _ = client.process(ClientInput::ReceiveCancelled(cancelled.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Boot a full-subscription client (world A, `world_subset: None`) against a
+    /// server whose spatial already holds a boot drone network. Returns a
+    /// rehydrated, healthy client at the server's current tick.
+    fn boot_full_sub_client(
+        server: &mut DedicatedServer,
+        handle: ClientHandle,
+        world: WorldId,
+    ) -> NetworkedClient {
+        let mut client = NetworkedClient::new();
+        let connect = register_client(server, handle, &[world]);
+        su_dispatch(server, &connect, handle, &mut client);
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        su_dispatch(server, &resync, handle, &mut client);
+        server.process(ServerInput::ClientTickAck {
+            client: handle,
+            tick: server.current_tick(),
+        });
+        client
+    }
+
+    /// Force one server tick and deliver its outputs (ack forwarded).
+    fn advance(server: &mut DedicatedServer, handle: ClientHandle, client: &mut NetworkedClient) {
+        let outs = server.force_tick();
+        su_dispatch(server, &outs, handle, client);
+    }
+
+    /// End-to-end lifecycle parity + read-after-apply mints under full
+    /// subscription: each op is composed under the read-after-apply discipline
+    /// (a network can only name an already-applied config), lands at
+    /// `apply_at_tick` on both peers, and every peer's drone-network /
+    /// transport-cost state converges. The per-world `state_hash` stays equal
+    /// throughout (segment traffic in lockstep; the universe-tier spatial ops
+    /// don't perturb it — drone-network state is in no hash).
+    #[test]
+    fn lifecycle_parity_and_read_after_apply_mints() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        // Boot fixture: one drone network (id 0) + default config (id 0).
+        server.spatial_mut().add_drone_network();
+
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+
+        // Baseline: the boot network + config replicated through the context.
+        assert_eq!(client.spatial().drone_network_count(), 1);
+        assert_eq!(client.spatial().transport_cost_registry().len(), 1);
+
+        let hash_eq = |s: &DedicatedServer, c: &NetworkedClient| {
+            assert_eq!(
+                c.universe().world_state_hash(world),
+                s.universe().world_state_hash(world),
+                "per-world state_hash diverged",
+            );
+        };
+
+        // Phase 1: AddTransportCostConfig → mints config id 1 (read-after-apply).
+        let cfg1 = distinct_config(111);
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddTransportCostConfig {
+                    config: cfg1.clone(),
+                },
+                1,
+            )
+            .expect("schedule AddTransportCostConfig");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(server.spatial().transport_cost_registry().len(), 2);
+        assert_eq!(client.spatial().transport_cost_registry().len(), 2);
+        assert_eq!(
+            client
+                .spatial()
+                .transport_cost_registry()
+                .try_get(TransportCostConfigId(1)),
+            Some(&cfg1),
+        );
+        hash_eq(&server, &client);
+
+        // Phase 2: AddDroneNetwork{config 1} → mints network id 1 (now that
+        // config 1 exists on the server — the read-after-apply discipline).
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddDroneNetwork {
+                    transport_cost_config_id: TransportCostConfigId(1),
+                },
+                1,
+            )
+            .expect("schedule AddDroneNetwork");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(server.spatial().drone_network_count(), 2);
+        assert_eq!(client.spatial().drone_network_count(), 2);
+        // Read-after-apply mint parity: same id, same fresh generation, same
+        // config link on both peers.
+        assert_eq!(
+            server.spatial().drone_network_config_id(DroneNetworkId(1)),
+            Some(TransportCostConfigId(1)),
+        );
+        assert_eq!(
+            client.spatial().drone_network_config_id(DroneNetworkId(1)),
+            server.spatial().drone_network_config_id(DroneNetworkId(1)),
+        );
+        assert_eq!(
+            client.spatial().drone_network_generations(),
+            server.spatial().drone_network_generations(),
+        );
+        hash_eq(&server, &client);
+
+        // Phase 3: SetTransportCostConfig{id 0} → replaces the default config 0.
+        let cfg0b = distinct_config(222);
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::SetTransportCostConfig {
+                    id: TransportCostConfigId(0),
+                    config: cfg0b.clone(),
+                },
+                1,
+            )
+            .expect("schedule SetTransportCostConfig");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(
+            server
+                .spatial()
+                .transport_cost_registry()
+                .try_get(TransportCostConfigId(0)),
+            Some(&cfg0b),
+        );
+        assert_eq!(
+            client
+                .spatial()
+                .transport_cost_registry()
+                .try_get(TransportCostConfigId(0)),
+            Some(&cfg0b),
+        );
+        hash_eq(&server, &client);
+
+        // Phase 4: SetDroneNetworkTransportCostConfig{network 1, gen 0, config 0}
+        // → switches network 1 from config 1 to config 0 (through the wire-ABA
+        // generation gate).
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::SetDroneNetworkTransportCostConfig {
+                    network_id: DroneNetworkId(1),
+                    generation: 0,
+                    config_id: TransportCostConfigId(0),
+                },
+                1,
+            )
+            .expect("schedule SetDroneNetworkTransportCostConfig");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(
+            server.spatial().drone_network_config_id(DroneNetworkId(1)),
+            Some(TransportCostConfigId(0)),
+        );
+        assert_eq!(
+            client.spatial().drone_network_config_id(DroneNetworkId(1)),
+            Some(TransportCostConfigId(0)),
+        );
+        hash_eq(&server, &client);
+    }
+
+    /// A late-joiner connecting while a spatial-universe op is in flight
+    /// receives it via the connect-time replay and applies it at the same tick
+    /// as the server (the registry converges).
+    #[test]
+    fn late_join_replay_applies_at_same_tick() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        server.spatial_mut().add_drone_network();
+
+        // Schedule an op BEFORE the client connects — a large delay keeps it
+        // pending across the connect + a few ticks.
+        let cfg1 = distinct_config(333);
+        let (_h, sched_out) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddTransportCostConfig {
+                    config: cfg1.clone(),
+                },
+                6,
+            )
+            .expect("schedule");
+        // No client yet — nothing to dispatch. Advance a couple of ticks so the
+        // op is genuinely mid-window at connect.
+        assert!(matches!(
+            sched_out.as_slice(),
+            [ServerOutput::BroadcastAddonScheduled { recipients, .. }] if recipients.is_empty()
+        ));
+        for _ in 0..2 {
+            let _ = server.force_tick();
+        }
+
+        // Now connect: the connect-time replay ships the pending op.
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+        // Not yet applied on either peer.
+        assert_eq!(server.spatial().transport_cost_registry().len(), 1);
+        assert_eq!(client.spatial().transport_cost_registry().len(), 1);
+
+        // Run past the apply tick; both peers apply once and converge.
+        for _ in 0..8 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(server.spatial().transport_cost_registry().len(), 2);
+        assert_eq!(client.spatial().transport_cost_registry().len(), 2);
+        assert_eq!(
+            client
+                .spatial()
+                .transport_cost_registry()
+                .try_get(TransportCostConfigId(1)),
+            Some(&cfg1),
+        );
+    }
+
+    /// Drive the real client into a full resync (`awaiting_resync = true`) via
+    /// the documented checksum-mismatch trigger — a `ReceiveTick` with a
+    /// deliberately-wrong `world_checksums` entry. Mirrors the #144 module's
+    /// `force_full_resync` (not visible from this module).
+    fn force_full_resync(client: &mut NetworkedClient, world: WorldId) {
+        let real = client
+            .universe()
+            .world_state_hash(world)
+            .expect("subscribed world has a local hash");
+        let next_tick = client.universe().current_tick() + 1;
+        let outs = client.process(ClientInput::ReceiveTick {
+            tick: next_tick,
+            segment_mutations_applied: Arc::from(Vec::new()),
+            world_mutations_applied: Arc::from(Vec::new()),
+            world_checksums: Arc::from(vec![(world, real ^ 0xDEAD_BEEF)]),
+        });
+        assert!(
+            outs.iter().any(|o| matches!(
+                o,
+                ClientOutput::RequestResync {
+                    world_subset: None,
+                    ..
+                }
+            )),
+            "bogus checksum must trigger a full RequestResync, got {outs:?}",
+        );
+    }
+
+    /// Full-resync straddle (the spatial sibling of the #144 universe-tier
+    /// clear-then-rebuild): an op pending (not yet applied) at
+    /// snapshot time is cleared then rebuilt from the full-resync replay and
+    /// applies exactly once — handle-dedupe prevents a double-apply. The client
+    /// must be in AwaitingResync so the reshipped broadcast is *buffered* and
+    /// re-drained after the clear (a Running client would apply-then-clear).
+    #[test]
+    fn full_resync_straddle_applies_once() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        server.spatial_mut().add_drone_network();
+
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+
+        // Schedule with a delay that keeps it pending across the resync, and
+        // ingest it into the client's retained queue while Running.
+        let cfg1 = distinct_config(444);
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddTransportCostConfig {
+                    config: cfg1.clone(),
+                },
+                6,
+            )
+            .expect("schedule");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        // Advance a couple of ticks (still pending: apply_at_tick 6).
+        for _ in 0..2 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(client.spatial().transport_cost_registry().len(), 1);
+
+        // Client enters a full resync; the pending op (apply_at_tick 6 >
+        // at_tick) rides the reshipped BroadcastAddonScheduled, is buffered
+        // during AwaitingResync, and is re-drained after the retained-queue
+        // clear.
+        force_full_resync(&mut client, world);
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        su_dispatch(&mut server, &resync, handle, &mut client);
+
+        // Run past the apply tick: applied exactly once on both peers (len grows
+        // by exactly 1 — a double-apply would push it to 3, and being cleared
+        // without a rebuild would leave it at 1).
+        for _ in 0..8 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(server.spatial().transport_cost_registry().len(), 2);
+        assert_eq!(
+            client.spatial().transport_cost_registry().len(),
+            2,
+            "op applied exactly once across the full resync (no double-apply, no drop)",
+        );
+        assert_eq!(
+            client
+                .spatial()
+                .transport_cost_registry()
+                .try_get(TransportCostConfigId(1)),
+            Some(&cfg1),
+        );
+    }
+
+    /// An in-process `cancel_scheduled` before the apply tick drops the op on
+    /// both peers — it never applies.
+    #[test]
+    fn in_process_cancel_before_apply() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        server.spatial_mut().add_drone_network();
+
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+
+        // Schedule with a comfortable window, then cancel before it applies.
+        let (mut_handle, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddTransportCostConfig {
+                    config: distinct_config(555),
+                },
+                6,
+            )
+            .expect("schedule");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        // Advance one tick, then cancel.
+        advance(&mut server, handle, &mut client);
+        let cancel_out = server
+            .cancel_scheduled(mut_handle)
+            .expect("cancel before apply");
+        su_dispatch(&mut server, &cancel_out, handle, &mut client);
+
+        // Run past where it would have applied: it never does, on either peer.
+        for _ in 0..8 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(
+            server.spatial().transport_cost_registry().len(),
+            1,
+            "cancelled op did not apply on the server",
+        );
+        assert_eq!(
+            client.spatial().transport_cost_registry().len(),
+            1,
+            "cancelled op did not apply on the client",
+        );
+    }
+
+    /// An in-process cancel landing AFTER a full resync has cleared and
+    /// rebuilt the client's scheduled queue still kills the rebuilt entry on
+    /// both peers — the cancel-composes-with-rebuild case (the sibling family's
+    /// historical in-window cancel-leak shape). The rebuilt entry must not
+    /// outlive the cancel just because it re-entered the queue via the
+    /// resync replay.
+    #[test]
+    fn cancel_after_full_resync_rebuild_kills_rebuilt_entry() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        server.spatial_mut().add_drone_network();
+
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+
+        // Pending op with a wide window (survives the resync + the cancel).
+        let (mut_handle, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddTransportCostConfig {
+                    config: distinct_config(666),
+                },
+                10,
+            )
+            .expect("schedule");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        advance(&mut server, handle, &mut client);
+
+        // Full resync: the client clears its scheduled queue and rebuilds it
+        // from the server's pending replay — the op is now a REBUILT entry.
+        force_full_resync(&mut client, world);
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        su_dispatch(&mut server, &resync, handle, &mut client);
+        advance(&mut server, handle, &mut client);
+
+        // Cancel AFTER the rebuild, still inside the window.
+        let cancel_out = server
+            .cancel_scheduled(mut_handle)
+            .expect("cancel the rebuilt entry before apply");
+        su_dispatch(&mut server, &cancel_out, handle, &mut client);
+
+        // Run well past the would-be apply tick: the rebuilt entry never
+        // applies on either peer.
+        for _ in 0..12 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(
+            server.spatial().transport_cost_registry().len(),
+            1,
+            "cancelled rebuilt op did not apply on the server",
+        );
+        assert_eq!(
+            client.spatial().transport_cost_registry().len(),
+            1,
+            "cancelled rebuilt op did not apply on the client (no rebuilt-entry leak)",
+        );
+    }
+
+    /// Schedule-time validation (best-effort UX): out-of-bounds config ids and
+    /// missing / stale network refs surface a typed `ScheduleError` instead of a
+    /// silently-dead op.
+    #[test]
+    fn schedule_validation_rejects_invalid() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        // Boot: network 0 + config 0.
+        server.spatial_mut().add_drone_network();
+
+        // Out-of-bounds config on SetTransportCostConfig.
+        let err = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::SetTransportCostConfig {
+                    id: TransportCostConfigId(9),
+                    config: TransportCostConfig::default(),
+                },
+                1,
+            )
+            .expect_err("OOB config id rejected");
+        assert!(matches!(
+            err,
+            ScheduleError::InvalidTransportCostConfig { id } if id == TransportCostConfigId(9)
+        ));
+
+        // Out-of-bounds config on AddDroneNetwork.
+        let err = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddDroneNetwork {
+                    transport_cost_config_id: TransportCostConfigId(9),
+                },
+                1,
+            )
+            .expect_err("OOB network config id rejected");
+        assert!(matches!(
+            err,
+            ScheduleError::InvalidTransportCostConfig { .. }
+        ));
+
+        // Stale generation on the network ref.
+        let err = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::SetDroneNetworkTransportCostConfig {
+                    network_id: DroneNetworkId(0),
+                    generation: 7,
+                    config_id: TransportCostConfigId(0),
+                },
+                1,
+            )
+            .expect_err("stale generation rejected");
+        assert!(matches!(
+            err,
+            ScheduleError::StaleDroneNetworkRef { network_id, generation }
+                if network_id == DroneNetworkId(0) && generation == 7
+        ));
+
+        // Missing network id.
+        let err = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::SetDroneNetworkTransportCostConfig {
+                    network_id: DroneNetworkId(5),
+                    generation: 0,
+                    config_id: TransportCostConfigId(0),
+                },
+                1,
+            )
+            .expect_err("missing network rejected");
+        assert!(matches!(err, ScheduleError::StaleDroneNetworkRef { .. }));
+
+        // Stale generation on RemoveDroneNetwork.
+        let err = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::RemoveDroneNetwork {
+                    network_id: DroneNetworkId(0),
+                    generation: 7,
+                },
+                1,
+            )
+            .expect_err("stale-generation Remove rejected");
+        assert!(matches!(err, ScheduleError::StaleDroneNetworkRef { .. }));
+    }
+
+    /// Remove wire-path lifecycle: `RemoveDroneNetwork` replicates to a
+    /// full-subscription client (both peers drop the network at the same tick,
+    /// per-world hash stays equal), and a subsequent `AddDroneNetwork` re-mints
+    /// the freed id with a bumped generation identically on both peers.
+    #[test]
+    fn remove_drone_network_lifecycle_parity_and_remint() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        // Boot fixture: two drone networks (ids 0, 1) + default configs.
+        server.spatial_mut().add_drone_network();
+        server.spatial_mut().add_drone_network();
+
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+        assert_eq!(client.spatial().drone_network_count(), 2);
+
+        let hash_eq = |s: &DedicatedServer, c: &NetworkedClient| {
+            assert_eq!(
+                c.universe().world_state_hash(world),
+                s.universe().world_state_hash(world),
+                "per-world state_hash diverged",
+            );
+        };
+
+        // Remove network 1 (generation 0).
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::RemoveDroneNetwork {
+                    network_id: DroneNetworkId(1),
+                    generation: 0,
+                },
+                1,
+            )
+            .expect("schedule RemoveDroneNetwork");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(server.spatial().drone_network_count(), 1);
+        assert_eq!(
+            client.spatial().drone_network_count(),
+            1,
+            "the network dropped on the mirror at the replicated tick",
+        );
+        assert_eq!(
+            client.spatial().drone_network_config_id(DroneNetworkId(1)),
+            None
+        );
+        hash_eq(&server, &client);
+
+        // Re-add: the freed id 1 is re-minted with a bumped generation on BOTH
+        // peers (read-after-apply — nothing on the wire).
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddDroneNetwork {
+                    transport_cost_config_id: TransportCostConfigId(0),
+                },
+                1,
+            )
+            .expect("schedule AddDroneNetwork");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(server.spatial().drone_network_count(), 2);
+        assert_eq!(client.spatial().drone_network_count(), 2);
+        assert_eq!(
+            client.spatial().drone_network_generations(),
+            server.spatial().drone_network_generations(),
+            "the reused slot's bumped generation matches on both peers",
+        );
+        assert_eq!(
+            server.spatial().drone_network_generations().get(1).copied(),
+            Some(1),
+            "network 1's generation bumped to 1 on re-mint",
+        );
+        hash_eq(&server, &client);
+    }
+
+    /// The free-list-faithful install regression at the wire
+    /// level: remove the MIDDLE network of {0,1,2}, replicate, then force
+    /// a Full resync on the (pre-capacity) running client. After the resync
+    /// reinstall a subsequent `AddDroneNetwork` must mint the same reused id on
+    /// both peers — the in-place install would leave the mirror without the
+    /// interior hole and mint a different id (a silent desync — networks are in
+    /// no hash).
+    #[test]
+    fn remove_then_full_resync_preserves_mint_parity() {
+        let (mut server, _seg, _cfg) = setup_production_server_with_floor(3);
+        let world = WorldId(0);
+        for _ in 0..3 {
+            server.spatial_mut().add_drone_network();
+        }
+
+        let handle = ClientHandle(1);
+        let mut client = boot_full_sub_client(&mut server, handle, world);
+        assert_eq!(client.spatial().drone_network_count(), 3);
+
+        // Remove the middle network → interior hole at id 1 on both peers.
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::RemoveDroneNetwork {
+                    network_id: DroneNetworkId(1),
+                    generation: 0,
+                },
+                1,
+            )
+            .expect("schedule RemoveDroneNetwork");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(client.spatial().drone_network_count(), 2);
+
+        // Force a Full resync: the client (capacity 3, interior hole at 1)
+        // reinstalls its drone networks from the server context.
+        force_full_resync(&mut client, world);
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        su_dispatch(&mut server, &resync, handle, &mut client);
+        server.process(ServerInput::ClientTickAck {
+            client: handle,
+            tick: server.current_tick(),
+        });
+        assert_eq!(client.spatial().drone_network_count(), 2);
+
+        // Re-add: both peers must mint the reused interior id 1 with the same
+        // bumped generation (the free-list-faithful install kept the hole).
+        let (_h, o) = server
+            .schedule_server_spatial_universe_mutation(
+                SpatialUniverseOp::AddDroneNetwork {
+                    transport_cost_config_id: TransportCostConfigId(0),
+                },
+                1,
+            )
+            .expect("schedule AddDroneNetwork");
+        su_dispatch(&mut server, &o, handle, &mut client);
+        for _ in 0..5 {
+            advance(&mut server, handle, &mut client);
+        }
+        assert_eq!(
+            server.spatial().drone_network_config_id(DroneNetworkId(1)),
+            Some(TransportCostConfigId(0)),
+            "server re-minted the reused interior id 1",
+        );
+        assert_eq!(
+            client.spatial().drone_network_config_id(DroneNetworkId(1)),
+            server.spatial().drone_network_config_id(DroneNetworkId(1)),
+            "the mirror minted the SAME id after the free-list-faithful resync install",
+        );
+        assert_eq!(
+            client.spatial().drone_network_generations(),
+            server.spatial().drone_network_generations(),
         );
     }
 }
