@@ -668,16 +668,27 @@ fn listen_mode_compiled_segment_decompile_surfaces_event() {
     let segment_id = listen.add_segment(WorldId(0), segment).unwrap();
 
     // Prime the source to mid-cycle over the authoritative loopback, then
-    // compile by reaching into the shared universe.
-    for _ in 0..17 {
+    // compile via the sanctioned scheduled op. (A raw `Segment::compile` on
+    // a universe-resident segment would bypass the commit choke point that
+    // feeds the #227 compiled-segment index, and the decompile-event drain
+    // visits only indexed segments — production compiles always ride a
+    // commit.) The prime count keeps the op's apply tick off the source's
+    // 5-tick cycle boundary, as compile readiness requires.
+    for _ in 0..18 {
+        listen.tick(vec![]);
+    }
+    listen
+        .schedule_server_mutation(WorldId(0), segment_id, vec![SegmentOp::CompileSegment], 3)
+        .unwrap();
+    for _ in 0..4 {
         listen.tick(vec![]);
     }
     {
         let arc = listen.segment(segment_id).unwrap();
-        let mut seg = arc.lock().unwrap();
-        seg.compile(listen.universe().slot_limit_registry())
-            .unwrap_or_else(|e| panic!("primed source segment should compile: {e:?}"));
-        assert!(seg.is_compiled());
+        assert!(
+            arc.lock().unwrap().is_compiled(),
+            "the scheduled CompileSegment op must compile the primed segment"
+        );
     }
 
     // Schedule a non-exempt AddFactory. The server's coarse hook decompiles

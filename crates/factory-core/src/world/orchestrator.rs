@@ -433,6 +433,28 @@ pub struct Universe {
     /// Lives on `Universe` (not `World`) so that segments minted in different
     /// worlds get distinct IDs — `segment_to_world` keys must be globally unique.
     pub(super) next_segment: usize,
+    /// Index of segments currently in compiled mode (#227): the narrowed
+    /// visit set for [`Universe::drain_segment_decompile_events`], replacing
+    /// its all-segment per-tick sweep.
+    ///
+    /// Maintenance contract — every way a segment can (stop) being compiled:
+    /// - **insert**: the commit choke point (`commit_segment_locked` — every
+    ///   compile applies inside a commit), segment insertion/restore
+    ///   (`insert_segment_internal`, `apply_world_snapshot`, `from_snapshot`)
+    ///   when the segment carries `compiled_state`;
+    /// - **remove**: the drain's self-clean ONLY, plus segment/world teardown
+    ///   (`remove_segment`, `remove_world_cache`, `apply_world_snapshot`'s
+    ///   replaced set). ALL decompiles — user ops and the coarse hook (which
+    ///   land at the commit choke point) as much as `run_compiled`'s
+    ///   `CompiledOutcome` and the power-topology hooks (which don't) — leave
+    ///   a pending event in the segment's log, so the entry must survive
+    ///   until the next drain visits, takes the events, and drops it.
+    ///   Removing at decompile time would orphan the event.
+    ///
+    /// Deliberately absent from `UniverseSnapshot` (rebuilt from each
+    /// segment's `compiled_state` at restore) and from `state_hash` —
+    /// determinism-inert bookkeeping, exactly like `segment_ids_cache`.
+    pub(super) compiled_segments: BTreeSet<SegmentId>,
 
     // Consumer logistics
     //
@@ -550,6 +572,7 @@ impl Universe {
             worlds: DenseMap::new(),
             segment_to_world: BTreeMap::new(),
             next_segment: 0,
+            compiled_segments: BTreeSet::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
@@ -816,6 +839,8 @@ impl Universe {
         let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
         for seg in &segments {
             self.segment_to_world.remove(seg);
+            // #227: the dropped world's segments leave the compiled index too.
+            self.compiled_segments.remove(seg);
             // The scheduler-facing `segment_spatial` entries are not
             // dropped here — the paired
             // `factory_drone::SpatialSim::remove_world_cache` drops
@@ -1024,11 +1049,17 @@ impl Universe {
         }
 
         // Insert segment into the target world
+        let inserted_compiled = segment.is_compiled();
         let w = self.worlds.get_mut(world_id).expect("world not found");
         w.segments.insert(id, Arc::new(Mutex::new(segment)));
         w.segment_ids_cache.insert(id);
         // Update reverse index
         self.segment_to_world.insert(id, world_id);
+        // #227: an inserted segment can already carry `compiled_state`
+        // (clone/restore-built fixtures) — index it like the restore seams do.
+        if inserted_compiled {
+            self.compiled_segments.insert(id);
+        }
 
         // The per-segment `SegmentSpatialState` create + the
         // consumer-queue request-ID counter seed live on the paired
@@ -1094,22 +1125,33 @@ impl Universe {
     /// the power-topology hooks) cannot grow unbounded on the authoritative
     /// process. Every tick MUST call it exactly once.
     ///
-    /// Iterates all segments today; narrowing to only compiled segments (a
-    /// `Universe`-level compiled-segment index) is tracked in #227.
+    /// Visits only the `compiled_segments` index (#227) — a segment can hold
+    /// undrained events only if it has been compiled since the last drain,
+    /// and every compile passes through the commit choke point that inserts
+    /// it. Entries **self-clean** here: a visited segment that is no longer
+    /// compiled (decompiled between drains by `run_compiled`, the coarse
+    /// hook, or a power-topology hook) is dropped from the index after its
+    /// events are taken, so a segment that stays interpreted costs nothing.
     pub fn drain_segment_decompile_events(
-        &self,
+        &mut self,
     ) -> Vec<(SegmentId, super::compiled_state::DecompileReason)> {
         let mut events = Vec::new();
-        for segment_id in self.segment_ids() {
-            if let Some(seg_arc) = self.segment_arc(segment_id) {
-                for reason in seg_arc
-                    .lock()
-                    .expect("segment lock poisoned")
-                    .take_decompile_events()
-                {
-                    events.push((segment_id, reason));
-                }
+        let mut stale: Vec<SegmentId> = Vec::new();
+        for &segment_id in &self.compiled_segments {
+            let Some(seg_arc) = self.segment_arc(segment_id) else {
+                stale.push(segment_id);
+                continue;
+            };
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            for reason in seg.take_decompile_events() {
+                events.push((segment_id, reason));
             }
+            if !seg.is_compiled() {
+                stale.push(segment_id);
+            }
+        }
+        for segment_id in stale {
+            self.compiled_segments.remove(&segment_id);
         }
         events
     }
@@ -2378,10 +2420,21 @@ impl Universe {
         // Commit while segment is locked, then drop the lock before
         // processing side effects (fluid node cleanup needs to lock
         // segments).
-        let result = {
+        let (result, is_compiled) = {
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
-            f(&mut seg, &self.slot_limit_registry)
+            let result = f(&mut seg, &self.slot_limit_registry);
+            (result, seg.is_compiled())
         };
+
+        // Compiled-segment index maintenance (#227): every compile applies
+        // inside a commit, so this choke point inserts. Deliberately NO
+        // remove on the decompile direction (user op / coarse hook): the
+        // decompile event is still sitting in the segment's log, and the
+        // drain must visit the segment once more to surface it — the drain's
+        // self-clean drops the entry after taking the events.
+        if is_compiled {
+            self.compiled_segments.insert(segment);
+        }
 
         // Side effects fire for whatever committed — Ok's `CommitResult`
         // or Err's `partial_result`. The segment has been mutated either
@@ -2647,7 +2700,10 @@ impl Universe {
             }
         }
 
-        // Remove from the owning world + reverse index
+        // Remove from the owning world + reverse index (+ the #227
+        // compiled-segment index — a dead id must not linger in the drain's
+        // visit set).
+        self.compiled_segments.remove(&segment);
         if let Some(w) = self.worlds.get_mut(world_id) {
             w.segments.remove(&segment);
             w.segment_ids_cache.remove(&segment);
@@ -3272,6 +3328,9 @@ impl Universe {
             .unwrap_or_default();
         for seg_id in &existing_segments {
             self.segment_to_world.remove(seg_id);
+            // #227: the replaced segments leave the compiled index; the
+            // bundle's segments re-enter below from their own compiled_state.
+            self.compiled_segments.remove(seg_id);
         }
 
         // Update `segment_to_world` for the bundle's segments first
@@ -3316,15 +3375,22 @@ impl Universe {
         // `self.worlds`, so the restore-eligibility check reads it while the
         // `world` borrow is live.)
         let slot_limit_registry = &self.slot_limit_registry;
+        let mut restored_compiled: Vec<SegmentId> = Vec::new();
         for (id, mut segment) in segments {
             segment.rebuild_derived_state();
             // Late-join resync trusts the serialized `compiled_state`; under
             // `sanity-check` this hard-fails corrupt bytes rather than silently
             // decompiling one peer (#217). No-op in release.
             segment.debug_assert_restored_compiled_eligibility(slot_limit_registry);
+            if segment.is_compiled() {
+                restored_compiled.push(id);
+            }
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
         }
+        // #227: index the bundle's compiled segments (world borrow ends
+        // above; `compiled_segments` is a disjoint Universe field anyway).
+        self.compiled_segments.extend(restored_compiled);
 
         Ok(existing_segments)
     }
@@ -3388,12 +3454,18 @@ impl Universe {
         // Route each segment to its owning world via the persisted reverse
         // index. Rebuilds `World::segment_ids_cache` along the way.
         let segment_to_world = snapshot.segment_to_world;
+        // #227: rebuild the compiled-segment index from each segment's
+        // restored `compiled_state` (the index itself is never serialized).
+        let mut compiled_segments: BTreeSet<SegmentId> = BTreeSet::new();
         for (id, mut segment) in snapshot.segments {
             segment.rebuild_derived_state();
             // Restore trusts the serialized `compiled_state`; under
             // `sanity-check` this hard-fails corrupt bytes rather than silently
             // decompiling one peer (#217). No-op in release.
             segment.debug_assert_restored_compiled_eligibility(&snapshot.slot_limit_registry);
+            if segment.is_compiled() {
+                compiled_segments.insert(id);
+            }
             let world_id = segment_to_world.get(&id).copied().unwrap_or_else(|| {
                 panic!(
                     "snapshot segment_to_world missing entry for segment {:?}",
@@ -3424,6 +3496,7 @@ impl Universe {
             worlds,
             segment_to_world,
             next_segment: snapshot.next_segment,
+            compiled_segments,
             current_tick: snapshot.current_tick,
             stack_size_config: snapshot.stack_size_config,
             slot_limit_registry: snapshot.slot_limit_registry,
@@ -3456,6 +3529,113 @@ impl Default for Universe {
 fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
     if gens.len() <= idx {
         gens.resize(idx + 1, 0);
+    }
+}
+
+#[cfg(test)]
+mod compiled_segment_index_tests {
+    //! #227 — `Universe::compiled_segments` maintenance: population at the
+    //! commit choke point + the restore seams, self-clean at the drain
+    //! (never at decompile time — the pending decompile event must survive
+    //! until the next drain visits), teardown scrub.
+
+    use super::*;
+    use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
+    use crate::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use crate::world::compiled_state::DecompileReason;
+    use crate::world::mutation::SegmentMutationBatch;
+    use factory_types::ItemType;
+
+    const PRODUCT: ItemType = 3;
+    const CYCLE: u16 = 5;
+
+    /// A universe holding one compile-eligible segment (primed to mid-cycle
+    /// standalone, then installed — mirrors `restore_tests`' fixture).
+    fn universe_with_eligible_segment() -> (Universe, SegmentId) {
+        let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut segment = SegmentBuilder::new()
+            .with_id(SegmentId::new(0, 0))
+            .factory(FactoryBuilder::source(PRODUCT, 1, CYCLE))
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build();
+        let config = StackSizeConfig::default();
+        for _ in 0..8 {
+            segment.prepare_sync_bitmaps();
+            segment.run(&[], &config, &registry);
+        }
+        let mut universe = Universe::new_sequential();
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
+        let seg_id = universe.add_segment(world, segment).unwrap();
+        (universe, seg_id)
+    }
+
+    #[test]
+    fn index_population_and_drain_self_clean() {
+        let (mut universe, seg_id) = universe_with_eligible_segment();
+        assert!(!universe.compiled_segments.contains(&seg_id));
+
+        // Compile via the commit choke point → indexed.
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment();
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("compile commits");
+        assert!(
+            universe.compiled_segments.contains(&seg_id),
+            "compile-at-commit must index the segment"
+        );
+
+        // Compiling produces no decompile events; the entry stays.
+        assert!(universe.drain_segment_decompile_events().is_empty());
+        assert!(universe.compiled_segments.contains(&seg_id));
+
+        // Decompile via commit: the entry MUST survive until the drain —
+        // removing it at decompile time would orphan the pending
+        // UserRequested event still sitting in the segment's log.
+        let mut batch = SegmentMutationBatch::new();
+        batch.decompile_segment();
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("decompile commits");
+        assert!(
+            universe.compiled_segments.contains(&seg_id),
+            "a decompiled entry must survive until its events are drained"
+        );
+
+        // The narrowed drain surfaces the event, then self-cleans the entry.
+        let events = universe.drain_segment_decompile_events();
+        assert_eq!(events, vec![(seg_id, DecompileReason::UserRequested)]);
+        assert!(
+            !universe.compiled_segments.contains(&seg_id),
+            "the drain must self-clean a no-longer-compiled entry"
+        );
+        assert!(universe.drain_segment_decompile_events().is_empty());
+    }
+
+    #[test]
+    fn index_rebuilt_from_snapshot_and_scrubbed_on_removal() {
+        let (mut universe, seg_id) = universe_with_eligible_segment();
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment();
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("compile commits");
+
+        // Restore rebuilds the index from each segment's compiled_state (the
+        // index itself is never serialized).
+        let mut restored = Universe::from_snapshot(universe.snapshot());
+        assert!(
+            restored.compiled_segments.contains(&seg_id),
+            "from_snapshot must rebuild the compiled-segment index"
+        );
+
+        // Teardown scrubs: a removed segment leaves the drain's visit set.
+        assert!(restored.remove_segment(seg_id));
+        assert!(!restored.compiled_segments.contains(&seg_id));
     }
 }
 

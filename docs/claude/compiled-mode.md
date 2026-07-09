@@ -66,7 +66,14 @@ identically, so no decompile message exists on the wire.
   sites funnel through `Segment::decompile(reason)`, whose single event-push
   feeds a Skip'd `sync_decompile_events` log drained per tick into
   `ClientOutput::SegmentDecompiled { segment, reason }` (networked mirror)
-  and `LocalClientEvent::SegmentDecompiled` (listen host). The listen-host
+  and `LocalClientEvent::SegmentDecompiled` (listen host). The per-tick
+  drain visits only the `Universe::compiled_segments` index (#227) —
+  populated at the commit choke point (every compile rides a commit; a raw
+  `Segment::compile` on a universe-resident segment is unsupported for
+  exactly this reason) and the restore seams, self-cleaned at the drain
+  *after* taking a decompiled segment's events (never at decompile time,
+  which would orphan the pending event) — so interpreted segments cost the
+  drain nothing. The listen-host
   arm deliberately diverges from the networked-only ambient observational
   family (#223): a decompile is the delayed lifecycle completion of a
   *user-initiated* op, so the one-shot feedback loop must reach the

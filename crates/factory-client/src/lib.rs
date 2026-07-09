@@ -2717,7 +2717,7 @@ pub fn tick_sim_inner(
     // applied above before `CompositionDriver::run`) and its run-time reasons
     // (`run_compiled`) — it survives `prepare_sync_bitmaps` for exactly this
     // reason — and is emptied here so the next tick re-accumulates cleanly.
-    for (segment_id, reason) in host.universe().drain_segment_decompile_events() {
+    for (segment_id, reason) in host.universe_mut().drain_segment_decompile_events() {
         build_failures.push(ClientOutput::SegmentDecompiled {
             segment: segment_id,
             reason,

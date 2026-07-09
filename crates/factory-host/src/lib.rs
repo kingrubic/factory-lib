@@ -1485,7 +1485,7 @@ pub(crate) fn tick_sim_inner(
     // processing + scheduled apply above) and its run-time reasons
     // (`run_compiled` inside `force_tick`) have landed in the logs by now. No
     // wire: `force_tick` computed them locally.
-    for (segment_id, reason) in host.universe().drain_segment_decompile_events() {
+    for (segment_id, reason) in host.universe_mut().drain_segment_decompile_events() {
         events.push(LocalClientEvent::SegmentDecompiled {
             segment: segment_id,
             reason,

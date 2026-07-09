@@ -1835,8 +1835,8 @@ impl DedicatedServer {
     /// that impl too (via `ServerView::force_tick`) and its own tick drains the
     /// logs to *surface* the events, so draining in the shared path would steal
     /// them from the listen host.
-    fn discard_decompile_events(&self) {
-        let _ = self.host.universe().drain_segment_decompile_events();
+    fn discard_decompile_events(&mut self) {
+        let _ = self.host.universe_mut().drain_segment_decompile_events();
     }
 
     /// Returns whether all clients have acknowledged the current tick.

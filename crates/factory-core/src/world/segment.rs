@@ -1584,6 +1584,14 @@ impl Segment {
     /// externally observable behavior. Internal state is frozen.
     ///
     /// Returns Ok(()) on success, or Err with validation errors if compilation fails.
+    ///
+    /// **Universe-resident segments must compile via a mutation commit**
+    /// (`SegmentOp::CompileSegment` / `SegmentMutationBatch::compile_segment`
+    /// — the #217 contract): the commit choke point feeds the `Universe`
+    /// compiled-segment index (#227) that scopes the decompile-event drain.
+    /// Calling this directly on a segment inside a `Universe` bypasses the
+    /// index, and the segment's later decompile events would never surface.
+    /// Direct calls are for standalone segments (tests, tooling) only.
     pub fn compile(
         &mut self,
         slot_limit_registry: &SlotLimitConfigRegistry,
