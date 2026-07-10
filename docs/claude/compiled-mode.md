@@ -192,10 +192,19 @@ Two passes per tick, split by `CompiledOutcome`:
 - **Plan pass (pre-apply, atomic)**: check network satisfaction
   (`< 1024` → `NoPower` — full power is required; partial-power scaling does
   not exist), research caps (`ResearchCapped`), cumulative external-input
-  availability (`SourceInputDepleted`) and external-output acceptance via
-  `Storage::can_accept` (`ExitOutputBlocked`). Any failure →
-  `AbortBeforeApply`: nothing has mutated, the segment decompiles and
-  **interpreted execution runs this same tick**.
+  availability (`SourceInputDepleted`) and external-output acceptance
+  (`ExitOutputBlocked`). The output check is the whole tick's push set
+  **replayed per storage in apply order** via `Storage::can_accept_all`: the
+  scratch push sequence (`compiled_push_sequence`, one entry per completer
+  output in completer × output order) is stable-sorted by `StorageId`, and each
+  storage's contiguous run is replayed on a clone of that storage — sharing
+  `push`'s exact fill logic so the verdict cannot drift from the executor, and
+  replaying apply order so it is exact under slot filters (distinct item types
+  contending for one shared slot fit in one order and overflow in another).
+  This closes #225: a per-`(storage, item_type)` `can_accept` double-counts
+  empty slots shared by two item types and admits a set that overflows in
+  aggregate. Any failure → `AbortBeforeApply`: nothing has mutated, the segment
+  decompiles and **interpreted execution runs this same tick**.
 - **Apply pass**: advance the tick; executed factories decrement/restart
   (`remaining <= 1` restarts to `ticks_per_cycle`, so executed factories stay
   `remaining >= 1` between ticks — an invariant the restore assert relies
@@ -203,13 +212,15 @@ Two passes per tick, split by `CompiledOutcome`:
   storages directly (buffers/belts are bypassed — internal flow is virtual),
   accrue research contributions, and set `sync_executed_factories` bits
   (belts/routers/intermediates are never marked — the client renders them
-  frozen). A push overflow despite the pre-check (distinct item types
-  contending for shared slots) pushes what fits, lands the remainder in the
-  completer's own frozen output buffer, **completes the tick**, then →
-  `DecompileAfterApply(StorageOverflow)` — decompile at end of run *without*
-  re-running interpreted (the tick was consumed; re-running would
-  double-advance). **Known gap (#225)**: the buffer landing is debug-asserted
-  only — if it also overflows, release drops the leftover.
+  frozen). The `can_accept_all` pre-check makes an apply-pass push overflow
+  **unreachable**; the remainder-landing arm — push what fits, land the rest in
+  the completer's own frozen output buffer, complete the tick, then →
+  `DecompileAfterApply(StorageOverflow)` (decompile at end of run *without*
+  re-running interpreted, since the tick was consumed) — is retained as a
+  defence-in-depth backstop. If it is ever reached and even the buffer cannot
+  hold the remainder, the loss is logged (`tracing::error!` with the lost
+  quantity) rather than dropped silently, and a `debug_assert` fires in debug
+  builds (#225).
 
 **The fluid layer freezes wholesale (#222).** Pools, satisfaction, buffer
 levels, and passive deposits do not move while compiled — `run_compiled`
@@ -264,7 +275,7 @@ decompile wakes every frozen factory/router/belt at `current_tick + 1`
 | Reason | Fires where |
 |---|---|
 | `SourceInputDepleted` / `ExitOutputBlocked` / `NoPower` / `ResearchCapped` | `run_compiled` plan pass (`AbortBeforeApply` — interpreted runs same tick) |
-| `StorageOverflow` | `run_compiled` apply pass (`DecompileAfterApply` — tick consumed, interpreted resumes next tick) |
+| `StorageOverflow` | `run_compiled` apply pass (`DecompileAfterApply` — tick consumed, interpreted resumes next tick). **Unreachable since #225** — the plan-pass `can_accept_all` pre-check aborts first; retained as a hardened backstop |
 | `TopologyChanged` | the coarse `commit_inner` hook: any queued batch **not exclusively** in the exemption set (below) on a compiled segment, before the batch applies |
 | `PowerTopologyChanged` | the power-wire apply path: any op changing network membership of an entity in the segment (`AttachToPowerNode` / `DetachFromPower` via `sync_factory_network`, merges/splits via the two `remap_power_network` sites) — these bypass `commit_inner`, hence the dedicated hooks |
 | `UserRequested` | `SegmentOp::DecompileSegment` (the trailing compile-control category) |
@@ -372,8 +383,6 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   compiled flow (split from #222; #210-gated).
 - **#224** per-edge demand-based belt validation (until then: nominal-rate
   execution on belt-bottlenecked segments is the contract).
-- **#225** StorageOverflow remainder loss in release when the output-buffer
-  landing itself overflows.
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
@@ -384,7 +393,15 @@ conservation oracle is `deep_chain_conservation_with_frozen_intermediates`
 intermediates asserted non-advancing); balance bidirectionality
 (surplus / disjoint-component rejects, demand-adaptive split accepts);
 per-trigger, exemption + horizon, apply-last, rejection-mirror, and
-`FactoryOffline` bidirectional tests. Fluid (#222, same file): the
+`FactoryOffline` bidirectional tests. The #225 shared-slot admission is covered
+by `Storage::can_accept_all` unit tests in `logistics::storage`
+(push-replay-equivalence sweep, the shared-slot double-overflow, and the
+order-exact-under-filters never-false-accept case) plus two integration tests —
+`shared_slot_overflow_aborts_before_apply_and_conserves` (plan-pass
+`ExitOutputBlocked`, not apply-pass `StorageOverflow`; conservation vs an
+interpreted twin) and `shared_slot_overflow_never_reaches_buffer_landing_arm`
+(a bounded, pre-filled output buffer whose neuter panics in the
+would-be-lossy backstop arm). Fluid (#222, same file): the
 accept/reject matrix with exoneration twins (balanced loop, source surplus,
 multi-network, ceil-adverse exact balance vs source/producer deficit,
 producer surplus, forced capacity floor, detached port, mid-brownout,

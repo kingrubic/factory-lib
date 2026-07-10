@@ -19,9 +19,11 @@ pub struct ExternalOutput {
     /// Quantity produced per cycle.
     pub quantity: u16,
     /// Recipe output-product slot index this push maps to. Recorded so the
-    /// `StorageOverflow` decompile path can land any push remainder into the
-    /// factory's own output buffer for that exact slot (an O(1),
-    /// same-item-type-ambiguity-free lookup, unlike matching by item type).
+    /// `StorageOverflow` decompile path — a hardened backstop since #225, made
+    /// unreachable by the plan-pass `Storage::can_accept_all` pre-check — can
+    /// land any push remainder into the factory's own output buffer for that
+    /// exact slot (an O(1), same-item-type-ambiguity-free lookup, unlike
+    /// matching by item type).
     pub output_index: usize,
 }
 

@@ -1159,6 +1159,24 @@ fn tick_n(segment: &mut factory_core::world::Segment, setup: &TestSetup, n: usiz
     }
 }
 
+/// Total item count across every location a segment can hold items: storage
+/// slots, all connection buffers (which include factory input/output buffers),
+/// and all belts. For source-only fixtures — no processors, so no mid-cycle
+/// recipe state hiding items — this captures every item, making it an exact
+/// conservation oracle across the compile/decompile boundary.
+fn full_inventory(seg: &factory_core::world::Segment) -> u32 {
+    let storage: u32 = seg.storages().iter().map(|s| s.total_item_count()).sum();
+    let buffers: u32 = (0..seg.connection_buffers().len())
+        .map(|i| {
+            seg.connection_buffers()
+                .buffered_item_count(factory_types::ConnectionBufferId::new(i as u16))
+                as u32
+        })
+        .sum();
+    let belts: u32 = seg.belts().iter().map(|b| b.item_count() as u32).sum();
+    storage + buffers + belts
+}
+
 /// Brownout (satisfaction below 100% but above 0) must trigger decompile —
 /// a compiled segment that stays compiled under partial satisfaction would
 /// silently advance at full speed.
@@ -1936,68 +1954,175 @@ fn balance_accepts_demand_adaptive_split() {
     );
 }
 
-/// StorageOverflow resurrection: a push that passes the per-item
-/// pre-check but overflows shared slots lands its remainder in the factory's
-/// own output buffer and decompiles the tick *after* it completes. Two sources
-/// push different item types into a shared 1-slot storage.
+const OVERFLOW_ITEM_A: ItemType = 30;
+const OVERFLOW_ITEM_B: ItemType = 31;
+
+/// #225: two synchronized sources push distinct item types into one shared
+/// storage slot. Each type passes a per-item output check, so the pre-fix code
+/// let the pair through to the apply pass and overflowed there; the strengthened
+/// 3a admission pre-check (`Storage::can_accept_all`) now catches the aggregate
+/// overflow **before apply**, so the tick aborts and runs interpreted from a
+/// clean state (`ExitOutputBlocked`, never the apply-pass `StorageOverflow`). A
+/// compiled twin and an always-interpreted twin conserve total inventory
+/// exactly. (LIFO/FIFO fill-order and filtered-slot contention are unit-tested
+/// directly on `Storage::can_accept_all` in `logistics::storage` — the builder
+/// cannot inject storage mode/filters through `build()`.)
 #[test]
-fn storage_overflow_lands_in_output_buffer_and_decompiles() {
-    let mut s = make_test_setup();
-    const ITEM_A: ItemType = 30;
-    const ITEM_B: ItemType = 31;
+fn shared_slot_overflow_aborts_before_apply_and_conserves() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let config = StackSizeConfig::default();
 
-    let segment = SegmentBuilder::new()
-        .with_id(SegmentId::new(0, 0))
-        // Factory 0 → storage (ITEM_A); Factory 1 → same storage (ITEM_B).
-        .factory(FactoryBuilder::source(ITEM_A, 1, PROCESSOR_CYCLE_TICKS))
-        .factory(FactoryBuilder::source(ITEM_B, 1, PROCESSOR_CYCLE_TICKS))
-        .storage(1, s.cfg) // single-slot storage: the two item types contend
-        .connect_factory_to_storage(0, 0)
-        .connect_factory_to_storage(1, 0)
-        .build();
+    let build = |id: SegmentId| {
+        SegmentBuilder::new()
+            .with_id(id)
+            .factory(FactoryBuilder::source(
+                OVERFLOW_ITEM_A,
+                1,
+                PROCESSOR_CYCLE_TICKS,
+            ))
+            .factory(FactoryBuilder::source(
+                OVERFLOW_ITEM_B,
+                1,
+                PROCESSOR_CYCLE_TICKS,
+            ))
+            // Single shared slot: the two item types contend for it.
+            .storage(1, cfg)
+            .connect_factory_to_storage(0, 0)
+            .connect_factory_to_storage(1, 0)
+            .build()
+    };
 
-    s.universe
-        .insert_segment(s.world, SegmentId::new(0, 0), segment)
-        .unwrap();
-    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
-    let mut segment = segment_arc.lock().unwrap();
+    let mut compiled = build(SegmentId::new(0, 0));
+    let mut interpreted = build(SegmentId::new(1, 0));
 
-    prime_network(&mut s.universe, s.network);
-    // Prime a couple ticks (both sources mid-cycle, storage still empty).
-    tick_n(&mut segment, &s, 2);
-
+    // Prime both identically to a mid-cycle steady state, then compile one.
+    tick_unpowered(&mut compiled, &config, &registry, 2);
+    tick_unpowered(&mut interpreted, &config, &registry, 2);
     assert!(
-        segment.compile(&s.registry).is_ok(),
+        compiled.compile(&registry).is_ok(),
         "two sources to distinct item types in one storage should compile: {:?}",
-        segment.can_compile(&s.registry)
+        compiled.can_compile(&registry)
     );
 
-    // Run compiled until the shared-slot overflow forces a post-apply decompile.
+    // Run both in lockstep until the joint completion trips the pre-check.
+    for _ in 0..(PROCESSOR_CYCLE_TICKS as usize + 3) {
+        if !compiled.is_compiled() {
+            break;
+        }
+        compiled.prepare_sync_bitmaps();
+        compiled.run(&[], &config, &registry);
+        interpreted.prepare_sync_bitmaps();
+        interpreted.run(&[], &config, &registry);
+    }
+
+    assert!(
+        !compiled.is_compiled(),
+        "shared-slot overflow must decompile"
+    );
+    // The decompile is a *plan-pass* `ExitOutputBlocked` (abort before apply),
+    // NOT the apply-pass `StorageOverflow` — 3a caught the shared-slot overflow
+    // before any push, so the lossy backstop arm was never reached.
+    let events = compiled.decompile_events();
+    assert!(
+        events
+            .iter()
+            .any(|r| matches!(r, DecompileReason::ExitOutputBlocked { .. })),
+        "must abort before apply via ExitOutputBlocked, got: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|r| matches!(r, DecompileReason::StorageOverflow { .. })),
+        "must NOT reach the apply-pass StorageOverflow arm, got: {events:?}"
+    );
+    // Zero items lost: total inventory matches the always-interpreted twin.
+    assert_eq!(
+        full_inventory(&compiled),
+        full_inventory(&interpreted),
+        "net inventory must be conserved across the abort-to-interpreted boundary"
+    );
+}
+
+/// #225 compounding case: the frozen output buffer that would catch an
+/// apply-pass overflow is itself full (bounded stack limit + pre-seeded to the
+/// limit), so the pre-fix apply path drops the remainder — the exact release
+/// silent-loss #225 names. Post-fix the strengthened 3a pre-check aborts before
+/// apply, so the buffer-landing arm is never reached. (Under the neuter, apply
+/// runs and the full buffer forces a nonzero leftover — the `debug_assert`
+/// fires; see the report's neuter check.)
+#[test]
+fn shared_slot_overflow_never_reaches_buffer_landing_arm() {
+    use factory_core::logistics::Stack;
+    use factory_core::production::FactoryBufferPort;
+
+    const BUFFER_LIMIT: u16 = 4;
+
+    // A bounded stack limit so the frozen output buffer can actually fill.
+    let mut registry = SlotLimitConfigRegistry::new();
+    let bounded = registry.add(SlotLimitConfig::new(BUFFER_LIMIT));
+    let config = StackSizeConfig::default();
+
+    let mut segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(
+            OVERFLOW_ITEM_A,
+            1,
+            PROCESSOR_CYCLE_TICKS,
+        ))
+        .factory(
+            FactoryBuilder::source(OVERFLOW_ITEM_B, 1, PROCESSOR_CYCLE_TICKS)
+                .with_slot_limit_config(bounded),
+        )
+        .storage(1, bounded) // single shared slot
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_registry(&registry);
+
+    // Prime to a mid-cycle steady state.
+    tick_unpowered(&mut segment, &config, &registry, 2);
+
+    // Fill factory 1's output buffer to the stack limit, so an apply-pass
+    // remainder would have nowhere to land (the compounding half of #225).
+    {
+        let mut m = segment.begin_mutation();
+        m.factory_buffer_push(
+            FactoryId::new(1),
+            FactoryBufferPort::Output(0),
+            Stack::new(OVERFLOW_ITEM_B, BUFFER_LIMIT),
+        );
+        m.commit(&registry).expect("buffer stage commits");
+    }
+
+    assert!(
+        segment.compile(&registry).is_ok(),
+        "should compile with a full output buffer: {:?}",
+        segment.can_compile(&registry)
+    );
+
     for _ in 0..(PROCESSOR_CYCLE_TICKS as usize + 3) {
         if !segment.is_compiled() {
             break;
         }
-        tick_with_sat(&mut segment, &s, 1024);
+        segment.prepare_sync_bitmaps();
+        segment.run(&[], &config, &registry);
     }
+
     assert!(
         !segment.is_compiled(),
-        "shared-slot push overflow must decompile (StorageOverflow)"
+        "shared-slot overflow must decompile"
     );
-
-    // Factory 0 (lower id) pushed first and filled the slot; factory 1's push
-    // overflowed and its remainder landed in factory 1's own output buffer —
-    // nothing was destroyed.
-    let stored_a = segment.storages()[0].item_count(ITEM_A);
-    let stored_b = segment.storages()[0].item_count(ITEM_B);
-    let buffer_id = segment
-        .factory_arrays()
-        .output_buffer_ids(FactoryId::new(1))[0];
-    let buffered_b = segment.connection_buffers().buffered_item_count(buffer_id);
-    assert_eq!(stored_a, 1, "factory 0's ITEM_A took the slot");
-    assert_eq!(stored_b, 0, "no ITEM_B fit the shared slot");
-    assert_eq!(
-        buffered_b, 1,
-        "factory 1's overflowed ITEM_B must be preserved in its output buffer (zero loss)"
+    let events = segment.decompile_events();
+    assert!(
+        events
+            .iter()
+            .any(|r| matches!(r, DecompileReason::ExitOutputBlocked { .. })),
+        "must abort before apply (never reaching the full-buffer landing arm), got: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|r| matches!(r, DecompileReason::StorageOverflow { .. })),
+        "must NOT reach the apply-pass buffer-landing arm, got: {events:?}"
     );
 }
 

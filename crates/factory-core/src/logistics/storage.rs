@@ -894,6 +894,41 @@ impl Storage {
         headroom >= quantity as u32
     }
 
+    /// Read-only multi-item admission check: replays a sequence of pushes on a
+    /// throwaway clone and reports whether they all land. Returns `None` when
+    /// the whole sequence fits with zero remainder, or `Some(item_type)` for
+    /// the first push that would overflow.
+    ///
+    /// This is the cumulative counterpart to [`can_accept`](Self::can_accept):
+    /// distinct item types pushed into one storage share its empty slots, so a
+    /// per-item-type `can_accept` loop double-counts that shared headroom and
+    /// can accept a set that overflows in aggregate (#225). Cloning and
+    /// replaying [`push`](Self::push) reuses the exact fill logic (partial-stack
+    /// merge, then filter-aware empty-slot placement, honouring stack limits and
+    /// FIFO/LIFO mode), so the admission verdict can never drift from the
+    /// executor.
+    ///
+    /// `pushes` MUST be supplied in the order the executor will push them. Order
+    /// is load-bearing once slot filters make empty slots non-fungible — two
+    /// item types contending for one shared slot fit in one order and overflow
+    /// in the other — so replaying the executor's exact order makes the verdict
+    /// exact: a `None` result guarantees the real pushes leave zero remainder
+    /// (it never false-accepts). Used by compiled-mode segment execution to
+    /// pre-check the whole per-storage exit-push set before any side effect.
+    pub fn can_accept_all(
+        &self,
+        pushes: impl IntoIterator<Item = (ItemType, u16)>,
+        config: &SlotLimitConfig,
+    ) -> Option<ItemType> {
+        let mut sim = self.clone();
+        for (item_type, count) in pushes {
+            if sim.push(item_type, count, config) > 0 {
+                return Some(item_type);
+            }
+        }
+        None
+    }
+
     /// Drains exactly `quantity` items of `item_type` from storage.
     ///
     /// Returns `true` on success, `false` if insufficient items of that type
@@ -2274,6 +2309,123 @@ mod tests {
         assert_eq!(st.push(5, 10, &cfg), 10);
         assert!(st.is_empty());
         assert!(!st.can_accept(5, 1, &cfg));
+    }
+
+    // =========================================================================
+    // can_accept_all (multi-item admission, #225)
+    // =========================================================================
+
+    /// The admission verdict must never drift from a real run of `push`: for
+    /// every (storage shape, ordered push set), `can_accept_all` returns `None`
+    /// iff replaying the same pushes leaves zero remainder. Covers FIFO/LIFO,
+    /// filtered slots, partial pre-contents, same-type splits, and multi-type
+    /// contention in one sweep.
+    #[test]
+    fn can_accept_all_agrees_with_push_replay() {
+        let cfg = cfg(64);
+
+        // Replays `pushes` on a clone and returns total leftover.
+        let replay = |base: &Storage, pushes: &[(ItemType, u16)]| -> u32 {
+            let mut sim = base.clone();
+            pushes
+                .iter()
+                .map(|&(it, q)| sim.push(it, q, &cfg) as u32)
+                .sum()
+        };
+
+        let lifo = || {
+            let mut s = Storage::new(3, TEST_CFG);
+            s.set_mode(StorageMode::Lifo);
+            s
+        };
+        let any_then_typed = || {
+            let mut s = Storage::new(2, TEST_CFG);
+            s.set_slot_filter(1, SlotFilter::Typed(1));
+            s
+        };
+        let typed_then_any = || {
+            let mut s = Storage::new(2, TEST_CFG);
+            s.set_slot_filter(0, SlotFilter::Typed(1));
+            s
+        };
+
+        let shapes: Vec<Storage> = vec![
+            Storage::new(1, TEST_CFG),
+            Storage::new(3, TEST_CFG),
+            lifo(),
+            any_then_typed(),
+            typed_then_any(),
+            Storage::with_contents(3, TEST_CFG, vec![s(1, 40)]),
+        ];
+        let seqs: Vec<Vec<(ItemType, u16)>> = vec![
+            vec![(1, 64), (2, 64)],
+            vec![(2, 64), (1, 64)],
+            vec![(1, 30), (1, 40)],
+            vec![(1, 64), (2, 64), (1, 64)],
+            vec![(1, 200)],
+            vec![(1, 20), (2, 20), (3, 20)],
+        ];
+
+        for base in &shapes {
+            for seq in &seqs {
+                let verdict = base.can_accept_all(seq.iter().copied(), &cfg);
+                let leftover = replay(base, seq);
+                assert_eq!(
+                    verdict.is_none(),
+                    leftover == 0,
+                    "can_accept_all disagreed with push replay: base_slots={:?} seq={:?} \
+                     verdict={:?} leftover={}",
+                    base.slots(),
+                    seq,
+                    verdict,
+                    leftover,
+                );
+            }
+        }
+    }
+
+    /// The #225 core: two item types pushed into one shared slot each pass a
+    /// per-item `can_accept` (each counts the same empty slot as headroom), but
+    /// the cumulative `can_accept_all` rejects — the second push has no slot.
+    #[test]
+    fn can_accept_all_rejects_shared_slot_double_overflow() {
+        let cfg = cfg(64);
+        let st = Storage::new(1, TEST_CFG);
+        // Per-item, each type "fits" the one empty slot.
+        assert!(st.can_accept(1, 64, &cfg));
+        assert!(st.can_accept(2, 64, &cfg));
+        // Cumulatively they do not: the second type overflows the single slot.
+        assert_eq!(st.can_accept_all([(1, 64), (2, 64)], &cfg), Some(2));
+    }
+
+    /// Filters make empty slots non-fungible, so the fit verdict depends on push
+    /// order. `can_accept_all` replays the caller's exact order, so it returns
+    /// the true verdict for each order and never false-accepts — while a
+    /// per-item `can_accept` accepts the overflowing order outright.
+    #[test]
+    fn can_accept_all_is_order_exact_under_filters() {
+        let cfg = cfg(64);
+        // slot0 = Any, slot1 = Typed(1). Type 1 may use either slot; type 2 may
+        // use only slot0 (Any). FIFO fills from cursor 0.
+        let mut st = Storage::new(2, TEST_CFG);
+        st.set_slot_filter(1, SlotFilter::Typed(1));
+
+        // A per-item check accepts both — the naive double-accept.
+        assert!(st.can_accept(1, 64, &cfg));
+        assert!(st.can_accept(2, 64, &cfg));
+
+        // Pushing type 1 first: it grabs slot0 (Any), stranding type 2 (which
+        // cannot use the Typed(1) slot) → overflow.
+        assert_eq!(st.can_accept_all([(1, 64), (2, 64)], &cfg), Some(2));
+        // Pushing type 2 first: it takes slot0 (Any), type 1 lands in slot1
+        // (Typed(1)) → the identical push set now fits.
+        assert_eq!(st.can_accept_all([(2, 64), (1, 64)], &cfg), None);
+
+        // The verdicts match what real pushes do in each order (never drift).
+        let mut a_first = st.clone();
+        assert!(a_first.push(1, 64, &cfg) == 0 && a_first.push(2, 64, &cfg) > 0);
+        let mut b_first = st.clone();
+        assert!(b_first.push(2, 64, &cfg) == 0 && b_first.push(1, 64, &cfg) == 0);
     }
 
     #[test]

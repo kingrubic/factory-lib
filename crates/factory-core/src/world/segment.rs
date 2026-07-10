@@ -654,16 +654,22 @@ pub struct Segment {
     sync_decompile_events: Vec<super::compiled_state::DecompileReason>,
 
     // === Compiled-mode scratch (transient, refilled in run_compiled) ===
-    /// Per-tick cumulative push demand by `(storage, item_type)`. Held on
-    /// `Segment` so the Vec capacity persists across ticks — most ticks
-    /// have a small bounded number of completers, so this avoids allocation
-    /// in steady state. Sorted by key (binary-search insert) so iteration
-    /// is deterministic without an explicit sort step. Cleared at the start
-    /// and end of each `run_compiled` call; meaningful only inside.
+    /// Per-tick push sequence in apply order: one `(storage, item_type,
+    /// quantity)` per completer output, appended in completer × output order —
+    /// exactly the order the apply pass will push. Held on `Segment` so the Vec
+    /// capacity persists across ticks. Stable-sorted by `StorageId` just before
+    /// the 3a admission pre-check so each storage's pushes form a contiguous run
+    /// still in apply order; `Storage::can_accept_all` then replays that run and
+    /// so cannot drift from the executor (#225 — a per-`(storage, item_type)`
+    /// check double-counts empty slots shared by distinct item types). Cleared
+    /// at the start and end of each `run_compiled` call; meaningful only inside.
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) compiled_push_demand: Vec<((StorageId, factory_types::ItemType), u32)>,
-    /// Per-tick cumulative drain demand by `(storage, item_type)`. Same
-    /// shape and lifecycle as `compiled_push_demand`.
+    pub(super) compiled_push_sequence: Vec<(StorageId, factory_types::ItemType, u16)>,
+    /// Per-tick cumulative drain demand by `(storage, item_type)`, aggregated
+    /// via `add_demand`. Drain availability is order-independent (each item type
+    /// draws from its own slots), so — unlike the push side — this needs no
+    /// ordered replay. Sorted by key (binary-search insert); same
+    /// clear-at-start-and-end lifecycle as the other compiled scratch.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) compiled_drain_demand: Vec<((StorageId, factory_types::ItemType), u32)>,
     /// Per-tick list of factories that complete a cycle this tick. In
@@ -975,7 +981,7 @@ impl Segment {
             compiled_state: None,
             compiled_depletion_check_at: TICK_NEVER,
             sync_decompile_events: Vec::new(),
-            compiled_push_demand: Vec::new(),
+            compiled_push_sequence: Vec::new(),
             compiled_drain_demand: Vec::new(),
             compiled_completers: Vec::new(),
         };
@@ -1969,16 +1975,16 @@ impl Segment {
         // Two-pass design:
         //
         //   Plan pass: brownout check, then walk executed factories to
-        //   identify which ones complete this tick and accumulate
-        //   per-(storage, item_type) cumulative push/drain demand so the
-        //   pre-check catches duplicate-storage interactions that would
-        //   silently fail in release if checked per-entry.
+        //   identify which ones complete this tick, record the apply-order
+        //   push sequence, and accumulate per-(storage, item_type) cumulative
+        //   drain demand.
         //
-        //   Pre-checks: validate push capacity and drain availability
-        //   against the cumulative demand. Any failure returns Err with
-        //   no side effects — not even the tick counter advances. The
-        //   dispatch in `Segment::run` then calls `decompile` and
-        //   `run_interpreted` for this same tick from a clean state.
+        //   Pre-checks: validate push capacity (the push set replayed per
+        //   storage in apply order) and drain availability (the summed drain
+        //   demand). Any failure returns Err with no side effects — not even
+        //   the tick counter advances. The dispatch in `Segment::run` then
+        //   calls `decompile` and `run_interpreted` for this same tick from a
+        //   clean state.
         //
         //   Apply pass: only reached when every check passed. Advance the
         //   tick counter, advance phases (decrement non-completers /
@@ -2018,21 +2024,22 @@ impl Segment {
         let external_outputs = &compiled.external_outputs;
         let external_inputs = &compiled.external_inputs;
 
-        // Reset scratch to the empty state. The Vecs are held on `Segment`
-        // so their capacity is preserved across ticks; only the
-        // contents are re-derived. Sorted-by-key invariant maintained on
-        // insert via binary_search_by_key, so iteration is deterministic
-        // without an explicit sort step (closes the BTreeMap-style
-        // determinism contract while amortising allocation).
+        // Reset scratch to the empty state. The Vecs are held on `Segment` so
+        // their capacity is preserved across ticks; only the contents are
+        // re-derived. The drain demand keeps its sorted-by-key invariant via
+        // `add_demand`'s binary-search insert; the push sequence is appended in
+        // apply order and stable-sorted by storage just before the 3a
+        // pre-check.
         self.compiled_completers.clear();
-        self.compiled_push_demand.clear();
+        self.compiled_push_sequence.clear();
         self.compiled_drain_demand.clear();
 
-        // 2. Plan pass. Identify completers and accumulate cumulative
-        //    storage demand so the pre-checks see the *total* per
-        //    (storage, item_type) — single-entry checks would let two
-        //    recipe slots backed by the same storage and item type pass
-        //    individually but fail in aggregate.
+        // 2. Plan pass. Identify completers, record the apply-order push
+        //    sequence, and accumulate cumulative drain demand. The push
+        //    pre-check (3a) replays the whole per-storage push set so it sees
+        //    shared-slot contention that per-entry checks miss — two outputs
+        //    into one storage that each fit alone but overflow in aggregate
+        //    (#225) — while the drain side stays a simple per-key sum.
         for &fid in executed_factories {
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
             // A factory completes a cycle this tick iff its remaining ticks
@@ -2054,11 +2061,13 @@ impl Segment {
             self.compiled_completers.push(fid);
             if let Some(outputs) = external_outputs.get(&fid) {
                 for output in outputs {
-                    Self::add_demand(
-                        &mut self.compiled_push_demand,
-                        (output.storage, output.item_type),
-                        output.quantity as u32,
-                    );
+                    // Record in apply order (completer × output): the 3a
+                    // pre-check replays this exact sequence per storage.
+                    self.compiled_push_sequence.push((
+                        output.storage,
+                        output.item_type,
+                        output.quantity,
+                    ));
                 }
             }
             if let Some(inputs) = external_inputs.get(&fid) {
@@ -2072,21 +2081,26 @@ impl Segment {
             }
         }
 
-        // 3. Cumulative pre-checks. Any failure surfaces the *first*
-        //    completer that contributed to the failed (storage, item_type)
-        //    in iteration order — keeps error attribution stable given a
-        //    sorted `executed_factories` (see compile()).
+        // 3. Pre-checks. Any failure surfaces the *first* completer that
+        //    contributed to the failed (storage, item_type) in iteration
+        //    order — keeps error attribution stable given a sorted
+        //    `executed_factories` (see compile()).
 
-        // 3a. Output pre-check: every (storage, item_type) must accept
-        //     the cumulative push demand.
-        for &((sid, item_type), cumulative) in &self.compiled_push_demand {
+        // 3a. Output pre-check: stable-sort the push sequence by storage
+        //     (preserving apply order within each storage), then replay each
+        //     storage's push run against a clone via `can_accept_all`. A
+        //     shared-slot overflow that distinct item types would each slip
+        //     past a per-item `can_accept` is caught here (#225), and replaying
+        //     apply order makes the verdict exact — it never false-accepts, so
+        //     the apply-pass overflow arm below is a defence-in-depth backstop.
+        self.compiled_push_sequence.sort_by_key(|&(sid, _, _)| sid);
+        for run in self.compiled_push_sequence.chunk_by(|a, b| a.0 == b.0) {
+            let sid = run[0].0;
             let storage = &self.storages.items()[sid.idx()];
             let config = slot_limit_registry.get(storage.slot_limit_config_id());
-            // can_accept takes u16; cumulative > u16::MAX implies the storage
-            // can't possibly fit the demand and we surface ExitOutputBlocked.
-            let fits = cumulative <= u16::MAX as u32
-                && storage.can_accept(item_type, cumulative as u16, config);
-            if !fits {
+            if let Some(item_type) =
+                storage.can_accept_all(run.iter().map(|&(_, it, q)| (it, q)), config)
+            {
                 let factory = self
                     .compiled_completers
                     .iter()
@@ -2097,7 +2111,7 @@ impl Segment {
                                 .any(|o| o.storage == sid && o.item_type == item_type)
                         })
                     })
-                    .expect("push_demand key implies a completer pushed it");
+                    .expect("push sequence entry implies a completer pushed it");
                 return CompiledOutcome::AbortBeforeApply(
                     super::compiled_state::DecompileReason::ExitOutputBlocked {
                         factory,
@@ -2196,14 +2210,15 @@ impl Segment {
                         sid,
                     );
                     if overflow > 0 {
-                        // The cumulative pre-check (3a) proves each (storage,
-                        // item_type) fits, but distinct item types competing
-                        // for the same shared storage slots can still overflow
-                        // a push that individually passed `can_accept`. Rather
-                        // than destroy items, land the remainder in the
-                        // completing factory's own (frozen) output buffer for
-                        // this recipe slot — interpreted mode drains it next
-                        // tick — and decompile once the tick completes.
+                        // Defence-in-depth backstop (#225). The 3a pre-check now
+                        // replays this exact per-storage push set via
+                        // `can_accept_all` and aborts before apply if it would
+                        // overflow, so this arm is unreachable in practice.
+                        // Retained anyway: rather than destroy items, land the
+                        // remainder in the completing factory's own (frozen)
+                        // output buffer for this recipe slot — interpreted mode
+                        // drains it next tick — and decompile once the tick
+                        // completes.
                         let buffer_id = self
                             .factory_arrays
                             .output_buffer_ids(fid)
@@ -2211,11 +2226,31 @@ impl Segment {
                             .copied();
                         let factory_cfg =
                             slot_limit_registry.get(self.factory_arrays.slot_limit_config_id(fid));
-                        let leftover = buffer_id
+                        let landing = buffer_id
                             .and_then(|bid| self.connection_buffers.get_mut(bid))
-                            .and_then(|buf| buf.as_output_item_mut())
-                            .map(|out| out.inc_item_count(output.item_type, overflow, factory_cfg))
-                            .unwrap_or(overflow);
+                            .and_then(|buf| buf.as_output_item_mut());
+                        let leftover = match landing {
+                            Some(out) => {
+                                out.inc_item_count(output.item_type, overflow, factory_cfg)
+                            }
+                            // No landing buffer for this slot — the whole
+                            // remainder is unplaceable.
+                            None => overflow,
+                        };
+                        if leftover > 0 {
+                            // Both loss arms (missing buffer / buffer full) land
+                            // here. Make the loss legible in release rather than
+                            // dropping it on the floor behind the debug assert.
+                            tracing::error!(
+                                factory = fid.idx(),
+                                storage = sid.idx(),
+                                item_type = output.item_type,
+                                lost = leftover,
+                                "compiled-mode push overflow exceeded the frozen output-buffer \
+                                 backstop; items lost (unreachable — the 3a admission pre-check \
+                                 should have aborted this tick)"
+                            );
+                        }
                         debug_assert_eq!(
                             leftover, 0,
                             "compiled push overflow must fit the frozen factory output buffer"
@@ -2272,7 +2307,7 @@ impl Segment {
         // capture transient state. The capacity stays around — that's the
         // whole point of holding the Vecs on `Segment`.
         self.compiled_completers.clear();
-        self.compiled_push_demand.clear();
+        self.compiled_push_sequence.clear();
         self.compiled_drain_demand.clear();
 
         // In compiled mode, only factories are executed (no belts/routers).
@@ -2285,8 +2320,9 @@ impl Segment {
 
     /// Inserts (or sums into existing) a `(key, qty)` entry in a sorted
     /// demand vector, preserving the sort. Used by `run_compiled`'s plan
-    /// pass to accumulate per-(storage, item_type) cumulative demand
-    /// without a HashMap allocation.
+    /// pass to accumulate per-(storage, item_type) cumulative drain demand
+    /// without a HashMap allocation. (The push side is order-sensitive and
+    /// uses an apply-order sequence instead — see `compiled_push_sequence`.)
     #[inline]
     fn add_demand(
         demand: &mut Vec<((StorageId, factory_types::ItemType), u32)>,
