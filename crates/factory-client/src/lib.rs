@@ -1658,9 +1658,24 @@ impl NetworkedClient {
                 // universe entries are *future* ops both peers still apply —
                 // clearing them would itself desync (mirrors
                 // `is_stale_buffered_input`'s `SubscribeDriven => false` arm).
-                // Other scheduled tiers keep today's warn-documented,
-                // hash-covered contract (their value-op refire wart is tracked
-                // as forward work, not addressed here).
+                // The other four scheduled tiers (segment / world-power-
+                // topology / spatial-segment / ghost) are the *other* flavor
+                // of the same REPLACE discipline: they rebuild not from this
+                // replay but from the per-world snapshot bundle, so they
+                // reconcile at bundle-install (`apply_world_snapshot_bundle_
+                // immediate_inner`) instead of here — a world-keyed scrub that
+                // drops only the bundle-covered entries (accepted at or before
+                // the cut) and reinstalls from the bundle, paired with the
+                // accepted-at staleness key in `is_stale_buffered_input` that
+                // drops the matching in-window broadcasts. Together those close
+                // the in-window cancel leak and the subscribe-driven new-world
+                // dup. Two recorded limitations remain (not closed classes): an
+                // own op accepted AND terminally resolved inside the window
+                // loses its ack (unrecoverable client-side — the resolving
+                // broadcasts were pre-cut), and under an unordered transport a
+                // post-build broadcast with `accepted == at_tick` can be
+                // dropped while absent from the bundle (hash-covered, healed by
+                // the next resync).
                 self.sim_state.requests.scheduled_universe_mutations.clear();
                 // clear the retained spatial-tier
                 // universe-scoped queue too, then let the buffered-input drain
@@ -3540,21 +3555,31 @@ fn addon_tick_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
         .map(|t| t.tick)
 }
 
-/// Apply tick of a generic scheduled addon frame
-/// ([`ClientInput::ReceiveAddonScheduled`]) — the thin-layer decode of the
-/// `apply_at_tick` the typed payload carries (at N=1
-/// `SpatialSegmentMutationScheduled::apply_at_tick`). `None` on an
-/// unregistered tag or malformed payload (treated as not-stale → applied,
-/// where the apply-tick drain / handler dedupe is the backstop).
-fn addon_scheduled_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
+/// Full-resync staleness-comparison tick for a generic scheduled addon
+/// frame ([`ClientInput::ReceiveAddonScheduled`]) — **arm-aware**, because
+/// the spatial tiers rebuild from two different sources (see the
+/// tier-divergent key rule in [`is_stale_buffered_input`]):
+///
+/// - `Segment` / `Ghost` are **bundle-rebuilt** (the per-world snapshot
+///   bundle is authoritative), so their staleness key is `accepted_at_tick`
+///   — an entry accepted at or before the cut is already spoken for by its
+///   world's bundle.
+/// - `Universe` is **replay-rebuilt** (its rebuild source is the buffered
+///   full-resync replay, whose entries were all accepted pre-cut), so it
+///   keeps the `apply_at_tick` key — an accepted-at key would drop the
+///   entire replay.
+///
+/// `None` on an unregistered tag or malformed payload (treated as not-stale
+/// → applied, where the apply-tick drain / handler dedupe is the backstop).
+fn addon_scheduled_frame_staleness_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
     if tag != SPATIAL_ADDON_TAG {
         return None;
     }
     decode_addon_frame::<factory_drone::mutation::SpatialAddonScheduled>(payload)
         .ok()
         .map(|s| match s {
-            factory_drone::mutation::SpatialAddonScheduled::Segment(s) => s.apply_at_tick,
-            factory_drone::mutation::SpatialAddonScheduled::Ghost(g) => g.apply_at_tick,
+            factory_drone::mutation::SpatialAddonScheduled::Segment(s) => s.accepted_at_tick,
+            factory_drone::mutation::SpatialAddonScheduled::Ghost(g) => g.accepted_at_tick,
             factory_drone::mutation::SpatialAddonScheduled::Universe(u) => u.apply_at_tick,
         })
 }
@@ -3577,10 +3602,44 @@ pub(crate) fn is_stale_buffered_input(
             ClientInput::ReceiveAddonTick { tag, payload } => {
                 addon_tick_frame_tick(*tag, payload).is_some_and(|t| t <= at_tick)
             }
-            ClientInput::ReceiveSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
-            ClientInput::ReceiveWorldMutationScheduled(s) => s.apply_at_tick <= at_tick,
+            // Tier-divergent staleness key. The scheduled tiers rebuild from
+            // two different sources at a full resync, so they key on two
+            // different ticks:
+            //   - **Bundle-rebuilt** (segment / world-power-topology /
+            //     spatial-segment / ghost): the per-world snapshot bundle is
+            //     the authoritative post-resync set. An entry accepted at or
+            //     before the cut is bundle-covered — reshipped if still
+            //     pending, deliberately absent if applied or cancelled pre-cut
+            //     — so drop the broadcast and let the bundle speak. Key on
+            //     `accepted_at_tick`. (Keying on `apply_at_tick` here leaks:
+            //     an op accepted AND cancelled inside the awaiting window has
+            //     `apply_at_tick > at_tick`, so the apply-at key would KEEP the
+            //     Scheduled while its paired Cancelled — keyed `cancel_at_tick
+            //     <= at_tick` — is dropped, refiring an op the server never
+            //     applied.) An entry accepted after the cut is genuinely new
+            //     and kept; bundles install before this drain, so the ingest's
+            //     handle-dedupe makes the keep idempotent.
+            //   - **Replay-rebuilt** (universe / spatial-universe): rebuilt
+            //     from the buffered replay, whose entries were all accepted
+            //     pre-cut, so they must key on `apply_at_tick` (an accepted-at
+            //     key would drop the whole replay).
+            //
+            // Ordered-delivery assumption + the unordered same-tick sliver:
+            // `accepted <= cut ⇒ bundle-covered` holds when the resync stream
+            // is delivered in order relative to broadcasts (true of the
+            // server's synchronous single-`at_tick` snapshot build). Under an
+            // unordered transport a post-build broadcast with `accepted_at_tick
+            // == at_tick` arriving before the terminator would be dropped while
+            // absent from the bundle (op lost → hash-covered churn, healed by
+            // the next resync) — where the old apply-at key would have kept it.
+            // `<=` (not `<`) is still correct: it fully closes the in-window
+            // cancel leak under ordered delivery, and the unordered same-tick
+            // sliver is strictly narrower than the unordered exposure that
+            // exists regardless.
+            ClientInput::ReceiveSegmentMutationScheduled(s) => s.accepted_at_tick <= at_tick,
+            ClientInput::ReceiveWorldMutationScheduled(s) => s.accepted_at_tick <= at_tick,
             ClientInput::ReceiveAddonScheduled { tag, payload } => {
-                addon_scheduled_frame_tick(*tag, payload).is_some_and(|t| t <= at_tick)
+                addon_scheduled_frame_staleness_tick(*tag, payload).is_some_and(|t| t <= at_tick)
             }
             ClientInput::ReceiveUniverseMutationScheduled(s) => s.apply_at_tick <= at_tick,
             ClientInput::ReceiveUniverseMutationApplied(a) => a.apply_at_tick <= at_tick,
@@ -3755,14 +3814,47 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     spatial: SpatialWorldBundle,
 ) -> Vec<ClientOutput> {
     let world_id = bundle.world_id;
+    // The tick the server extracted this bundle at. The scrub cutoff below
+    // reads it: accepted-at-or-before-the-cut is bundle-covered.
+    let bundle_at_tick = bundle.at_tick;
+    // The bundle's segment ids, hoisted above the scrub so the two
+    // segment-scoped predicates can recognize an about-to-install segment
+    // as in-world (see the segment-key note below). Also drives the
+    // render-cache clear + overlay drop further down.
+    let bundle_segment_ids: std::collections::BTreeSet<SegmentId> =
+        bundle.segments.iter().map(|(id, _)| *id).collect();
 
-    // Drop any prior scheduled entries for this world from the local
-    // queues — the bundle's `pending_*_mutations` is the
-    // authoritative set. Walk every tick-bucket, retain only entries
-    // *not* in this world; collect ticks that emptied for removal.
+    // Bundle REPLACE reconciliation: drop this world's prior scheduled
+    // entries so the bundle's `pending_*_mutations` becomes the
+    // authoritative set — but only the entries the bundle actually
+    // covers. An entry is bundle-covered iff it targets this world AND was
+    // accepted at or before the cut (`accepted_at_tick <= bundle_at_tick`):
+    // such an entry is either reshipped in the bundle's pending list (still
+    // in flight at the cut) or deliberately absent (applied / cancelled
+    // pre-cut), so dropping it and reinstalling from the bundle is a clean
+    // REPLACE. An entry accepted AFTER the cut cannot be in the bundle
+    // (built at the cut) — the server still applies it, so it must survive
+    // the scrub (retain-polarity inverts: *retain* when not-in-world OR
+    // accepted-after-cut).
+    //
+    // Segment-key note: the two segment-scoped tiers broaden "in this
+    // world" to `world_for_segment(seg) == Some(world_id) ||
+    // bundle_segment_ids.contains(&seg)`. Without the second disjunct a
+    // subscribe-driven install has a hole: a Scheduled for the new world's
+    // segment, buffered then re-ingested before the deferred install (kept
+    // by the `SubscribeDriven => false` staleness arm), sits in the queue
+    // while `world_for_segment` still returns `None` (the segment isn't
+    // installed yet). The scrub would retain it and the dedup-free install
+    // push below would duplicate the handle → double-apply. The world- and
+    // ghost-tiers need no broadening — they key on the wire `world_id`,
+    // already populated.
     let mut empty_segment_ticks: Vec<Ticks> = Vec::new();
     for (tick, entries) in sim_state.requests.scheduled_mutations.iter_mut() {
-        entries.retain(|m| universe.world_for_segment(m.segment_id) != Some(world_id));
+        entries.retain(|m| {
+            let in_world = universe.world_for_segment(m.segment_id) == Some(world_id)
+                || bundle_segment_ids.contains(&m.segment_id);
+            !(in_world && m.accepted_at_tick <= bundle_at_tick)
+        });
         if entries.is_empty() {
             empty_segment_ticks.push(*tick);
         }
@@ -3772,7 +3864,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     }
     let mut empty_world_ticks: Vec<Ticks> = Vec::new();
     for (tick, entries) in sim_state.requests.scheduled_power_topology.iter_mut() {
-        entries.retain(|r| r.world_id != world_id);
+        entries.retain(|r| !(r.world_id == world_id && r.accepted_at_tick <= bundle_at_tick));
         if entries.is_empty() {
             empty_world_ticks.push(*tick);
         }
@@ -3780,14 +3872,15 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for tick in empty_world_ticks {
         sim_state.requests.scheduled_power_topology.remove(&tick);
     }
-    // Spatial-segment sibling. Mirror the
-    // segment-family scan above (filter by `world_for_segment`). The
-    // bundle's `pending_spatial_segment_mutations` is the
-    // authoritative post-resync set; clear local entries for this
-    // world before installing the bundle's set below.
+    // Spatial-segment sibling — same segment-scoped predicate as the core
+    // segment tier above.
     let mut empty_spatial_ticks: Vec<Ticks> = Vec::new();
     for (tick, entries) in sim_state.requests.scheduled_spatial.iter_mut() {
-        entries.retain(|m| universe.world_for_segment(m.segment_id) != Some(world_id));
+        entries.retain(|m| {
+            let in_world = universe.world_for_segment(m.segment_id) == Some(world_id)
+                || bundle_segment_ids.contains(&m.segment_id);
+            !(in_world && m.accepted_at_tick <= bundle_at_tick)
+        });
         if entries.is_empty() {
             empty_spatial_ticks.push(*tick);
         }
@@ -3795,15 +3888,12 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for tick in empty_spatial_ticks {
         sim_state.requests.scheduled_spatial.remove(&tick);
     }
-    // Ghost sibling. Mirror the spatial scan above, but
-    // ghost mutations are WORLD-keyed → filter by `world_id`. The bundle's
-    // `pending_ghost_mutations` is the authoritative post-resync set;
-    // clearing this world's local entries first prevents a duplicate handle
-    // (and a double-apply desync) if the bundle reships a ghost the client
-    // already queued from a prior broadcast.
+    // Ghost sibling — WORLD-keyed (like the power-topology tier). The
+    // world_id-keyed scrub is what prevents a reshipped ghost the client
+    // already queued from a prior broadcast becoming a duplicate handle.
     let mut empty_ghost_ticks: Vec<Ticks> = Vec::new();
     for (tick, entries) in sim_state.requests.scheduled_ghost.iter_mut() {
-        entries.retain(|m| m.world_id != world_id);
+        entries.retain(|m| !(m.world_id == world_id && m.accepted_at_tick <= bundle_at_tick));
         if entries.is_empty() {
             empty_ghost_ticks.push(*tick);
         }
@@ -3830,9 +3920,9 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for seg_id in &pre_replace_segments {
         services.remove_segment(*seg_id);
     }
-    // Note bundle.segments' IDs before apply consumes the Vec.
-    let post_replace_segments: Vec<SegmentId> = bundle.segments.iter().map(|(id, _)| *id).collect();
-    for seg_id in &post_replace_segments {
+    // The bundle's segment ids (`bundle_segment_ids`, collected above the
+    // scrub) — clear their caches too.
+    for seg_id in &bundle_segment_ids {
         services.remove_segment(*seg_id);
     }
 
@@ -3845,7 +3935,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     let affected_segments: std::collections::BTreeSet<SegmentId> = pre_replace_segments
         .iter()
         .copied()
-        .chain(post_replace_segments.iter().copied())
+        .chain(bundle_segment_ids.iter().copied())
         .collect();
     let OverlayRegistries {
         overlay,
@@ -3922,6 +4012,25 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     // only ever holds our own requests (inserted under the scheduled
     // handler's `is_ours` gate, removed at apply/reject/cancel —
     // exactly when the registry entry dies too).
+    //
+    // Own-op ack rehydrate: for an own request accepted *inside* the
+    // full-resync window, the accept broadcast was dropped by the
+    // accepted-at staleness filter, so its originator ack never ran. The
+    // bundle reships the entry, so re-run the ack the dropped broadcast
+    // would have: claim the still-live `pending` entry, record the handle,
+    // and surface the family's `*MutationAccepted`. Gating on
+    // `pending.remove(..).is_some()` makes this a no-op for an own op
+    // already acked pre-window (its `pending` entry is gone), and
+    // idempotent against a later post-cut re-delivery of the same
+    // broadcast (its own `pending.remove` then finds nothing). Limitation:
+    // with `my_client_id` unset the `request_to_handle.contains` ownership
+    // fallback can't recognize an in-window-accepted op (its Scheduled
+    // never inserted the handle), so this only rehydrates for networked
+    // clients (which always have `my_client_id`) — the offline/test
+    // fallback is narrowed, not covered. The complementary residual (an own
+    // op accepted AND terminally resolved in-window) is unrecoverable
+    // client-side and left as a bounded stuck-`pending` leak.
+    let mut outputs: Vec<ClientOutput> = Vec::new();
     let OverlayRegistries {
         pending_constructions,
         pending_removals,
@@ -3965,6 +4074,17 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                     });
                 }
             }
+            // In-window-accepted own op — rehydrate the dropped ack.
+            if sim_state.requests.pending.remove(&s.request_id).is_some() {
+                sim_state
+                    .requests
+                    .request_to_handle
+                    .insert(s.request_id, s.handle);
+                outputs.push(ClientOutput::SegmentMutationAccepted {
+                    request_id: s.request_id,
+                    apply_at_tick: s.apply_at_tick,
+                });
+            }
         }
         let apply_at_tick = s.apply_at_tick;
         sim_state
@@ -3975,6 +4095,28 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
             .push(s);
     }
     for r in bundle.pending_world_mutations {
+        // Same in-window-accepted own-op ack rehydrate as the segment tier
+        // (the power-topology tier has no eager registry to rebuild).
+        let is_ours = match (r.origin, sim_state.my_client_id) {
+            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                sender == my_id
+            }
+            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => sim_state
+                .requests
+                .request_to_handle
+                .contains_key(&r.request_id),
+            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+        };
+        if is_ours && sim_state.requests.pending.remove(&r.request_id).is_some() {
+            sim_state
+                .requests
+                .request_to_handle
+                .insert(r.request_id, r.handle);
+            outputs.push(ClientOutput::WorldMutationAccepted {
+                request_id: r.request_id,
+                apply_at_tick: r.apply_at_tick,
+            });
+        }
         let apply_at_tick = r.apply_at_tick;
         sim_state
             .requests
@@ -3988,6 +4130,27 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     // `SpatialWorldBundle` field populated server-side by
     // `build_spatial_world_bundle`.
     for s in spatial.pending_spatial_segment_mutations {
+        // Same in-window-accepted own-op ack rehydrate as the segment tier.
+        let is_ours = match (s.origin, sim_state.my_client_id) {
+            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                sender == my_id
+            }
+            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => sim_state
+                .requests
+                .request_to_handle
+                .contains_key(&s.request_id),
+            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+        };
+        if is_ours && sim_state.requests.pending.remove(&s.request_id).is_some() {
+            sim_state
+                .requests
+                .request_to_handle
+                .insert(s.request_id, s.handle);
+            outputs.push(ClientOutput::SpatialMutationAccepted {
+                request_id: s.request_id,
+                apply_at_tick: s.apply_at_tick,
+            });
+        }
         let apply_at_tick = s.apply_at_tick;
         sim_state
             .requests
@@ -4054,6 +4217,18 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                     | factory_drone::mutation::GhostOp::SetConstructionTransportCost { .. } => {}
                 }
             }
+            // In-window-accepted own ghost op — rehydrate the dropped ack
+            // (same discipline as the segment tier).
+            if sim_state.requests.pending.remove(&s.request_id).is_some() {
+                sim_state
+                    .requests
+                    .request_to_handle
+                    .insert(s.request_id, s.handle);
+                outputs.push(ClientOutput::GhostMutationAccepted {
+                    request_id: s.request_id,
+                    apply_at_tick: s.apply_at_tick,
+                });
+            }
         }
         let apply_at_tick = s.apply_at_tick;
         sim_state
@@ -4085,7 +4260,9 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         sim_state.requests.handle_mappings.insert(handle, mappings);
     }
 
-    vec![]
+    // Own-op accept acks rehydrated for in-window-accepted requests
+    // (empty on the common path where no own op was accepted mid-resync).
+    outputs
 }
 
 /// Drains every deferred bundle whose `at_tick` matches
@@ -4431,6 +4608,8 @@ pub fn handle_world_unsubscribed_inner(
 ///    segment was in the removed world.
 /// 3. `sim_state.requests.scheduled_power_topology` entries whose
 ///    `world_id` is the removed world.
+/// 3b. `sim_state.requests.scheduled_spatial` entries whose target
+///    segment was in the removed world (segment-keyed, like item 2).
 /// 4. `sim_state.requests.handle_mappings` (and parallel
 ///    `handle_mapping_apply_ticks`) entries whose scope is the
 ///    removed world (Segment in our segments, or World with our
@@ -4442,8 +4621,12 @@ pub fn handle_world_unsubscribed_inner(
 /// 7. Per-segment `ClientServices` caches (factory / belt / storage /
 ///    station / etc.) for every removed segment.
 ///
-/// Does NOT touch `scheduled_universe_mutations` (universe-scoped)
-/// or `request_to_handle` (forward index, GC'd by liveness sweep).
+/// Does NOT touch `scheduled_universe_mutations` /
+/// `scheduled_spatial_universe` (universe-scoped) or `request_to_handle`
+/// (the `request_id → handle` forward index — cleaned up at
+/// apply / cancel / reject time by the mutation pumps, not by any liveness
+/// sweep; the `gc_handle_mappings` sweep operates on `handle_mappings`, a
+/// different map).
 #[doc(hidden)]
 pub fn on_world_removed_inner(
     sim_state: &mut SimState,
@@ -5778,5 +5961,688 @@ mod world_lifecycle_144_tests {
             client.universe().world(wb).is_none(),
             "D9: the omitted world is dropped from the client mirror (no ghost)"
         );
+    }
+}
+
+#[cfg(test)]
+mod resync_refire_232_tests {
+    //! Full-resync reconciliation for the four **bundle-rebuilt** scheduled
+    //! tiers (segment / world-power-topology / spatial-segment / ghost). Pins:
+    //! the accepted-at staleness key that closes the in-window cancel leak
+    //! (D1), the accepted-at install-scrub cutoff + segment-key completion
+    //! (D2), and the own-op ack rehydrate at bundle install (D1a). The
+    //! replay-rebuilt universe tiers are covered by `world_lifecycle_144_tests`
+    //! (unchanged here).
+    use super::*;
+    use factory_addon_types::encode_addon_frame;
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_drone::mutation::{
+        GhostMutationScheduled, SpatialAddonScheduled, SpatialSegmentMutationScheduled,
+        SpatialUniverseMutationScheduled, SpatialUniverseOp,
+    };
+    use factory_drone::{ConstructionFlightArrays, TransportCostConfig};
+    use factory_protocol::WorldSnapshotBundle;
+    use factory_protocol::{
+        CancellationReason, Cancelled, ResyncKind, ScheduledMutationHandle, ScheduledMutationOrigin,
+    };
+    use factory_spatial::WorldCoords;
+    use factory_types::{ClientId, SegmentId, Ticks, WorldId};
+
+    fn h(seq: u32) -> ScheduledMutationHandle {
+        ScheduledMutationHandle::new(1, seq)
+    }
+
+    fn resync_complete_full(at_tick: Ticks) -> ClientInput {
+        ClientInput::ReceiveResyncComplete {
+            at_tick,
+            worlds: vec![],
+            assigned_worlds: vec![],
+            kind: ResyncKind::Full,
+        }
+    }
+
+    // -- Synthetic wire builders (empty ops — these entries are queued /
+    //    scrubbed, never applied, so the op payload is irrelevant). --
+
+    fn seg_sched(
+        request_id: u64,
+        handle: ScheduledMutationHandle,
+        segment_id: SegmentId,
+        accepted_at_tick: Ticks,
+        apply_at_tick: Ticks,
+        origin: ScheduledMutationOrigin,
+    ) -> SegmentMutationScheduled {
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin,
+            segment_id,
+            operations: vec![],
+            reconfig_rejected: vec![],
+            accepted_at_tick,
+            apply_at_tick,
+        }
+    }
+
+    fn world_sched(
+        request_id: u64,
+        handle: ScheduledMutationHandle,
+        world_id: WorldId,
+        accepted_at_tick: Ticks,
+        apply_at_tick: Ticks,
+        origin: ScheduledMutationOrigin,
+    ) -> WorldMutationScheduled {
+        WorldMutationScheduled {
+            request_id,
+            handle,
+            origin,
+            world_id,
+            ops: vec![],
+            accepted_at_tick,
+            apply_at_tick,
+        }
+    }
+
+    fn spatial_seg_sched(
+        request_id: u64,
+        handle: ScheduledMutationHandle,
+        segment_id: SegmentId,
+        accepted_at_tick: Ticks,
+        apply_at_tick: Ticks,
+        origin: ScheduledMutationOrigin,
+    ) -> SpatialSegmentMutationScheduled {
+        SpatialSegmentMutationScheduled {
+            request_id,
+            handle,
+            origin,
+            segment_id,
+            operations: vec![],
+            accepted_at_tick,
+            apply_at_tick,
+        }
+    }
+
+    fn ghost_sched(
+        request_id: u64,
+        handle: ScheduledMutationHandle,
+        world_id: WorldId,
+        accepted_at_tick: Ticks,
+        apply_at_tick: Ticks,
+        origin: ScheduledMutationOrigin,
+    ) -> GhostMutationScheduled {
+        GhostMutationScheduled {
+            request_id,
+            handle,
+            origin,
+            world_id,
+            operations: vec![],
+            accepted_at_tick,
+            apply_at_tick,
+        }
+    }
+
+    fn addon_input(scheduled: SpatialAddonScheduled) -> ClientInput {
+        ClientInput::ReceiveAddonScheduled {
+            tag: SPATIAL_ADDON_TAG,
+            payload: encode_addon_frame(&scheduled),
+        }
+    }
+
+    // -- Queue-handle collectors. --
+
+    fn seg_handles(client: &NetworkedClient) -> Vec<ScheduledMutationHandle> {
+        client
+            .sim_state
+            .requests
+            .scheduled_mutations
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.handle))
+            .collect()
+    }
+    fn world_handles(client: &NetworkedClient) -> Vec<ScheduledMutationHandle> {
+        client
+            .sim_state
+            .requests
+            .scheduled_power_topology
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.handle))
+            .collect()
+    }
+    fn spatial_handles(client: &NetworkedClient) -> Vec<ScheduledMutationHandle> {
+        client
+            .sim_state
+            .requests
+            .scheduled_spatial
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.handle))
+            .collect()
+    }
+    fn ghost_handles(client: &NetworkedClient) -> Vec<ScheduledMutationHandle> {
+        client
+            .sim_state
+            .requests
+            .scheduled_ghost
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.handle))
+            .collect()
+    }
+    fn spatial_universe_handles(client: &NetworkedClient) -> Vec<ScheduledMutationHandle> {
+        client
+            .sim_state
+            .requests
+            .scheduled_spatial_universe
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.handle))
+            .collect()
+    }
+    fn count_handle(handles: &[ScheduledMutationHandle], target: ScheduledMutationHandle) -> usize {
+        handles.iter().filter(|&&x| x == target).count()
+    }
+
+    fn push_seg(client: &mut NetworkedClient, s: SegmentMutationScheduled) {
+        client
+            .sim_state
+            .requests
+            .scheduled_mutations
+            .entry(s.apply_at_tick)
+            .or_default()
+            .push(s);
+    }
+    fn push_ghost(client: &mut NetworkedClient, g: GhostMutationScheduled) {
+        client
+            .sim_state
+            .requests
+            .scheduled_ghost
+            .entry(g.apply_at_tick)
+            .or_default()
+            .push(g);
+    }
+
+    // -- Bundle scaffolding (real segments extracted from a source universe;
+    //    the client mirror installs them via the REPLACE path). --
+
+    fn src_world_with_segment() -> (Universe, WorldId, SegmentId) {
+        let mut src = Universe::new_sequential();
+        let w = src.add_world(WorldCoords::default());
+        let seg = SegmentBuilder::new().build_for_world(&src, w);
+        let s = src.add_segment(w, seg).unwrap();
+        (src, w, s)
+    }
+
+    fn bundle_from(
+        src: &Universe,
+        w: WorldId,
+        at_tick: Ticks,
+        pending_segment_mutations: Vec<SegmentMutationScheduled>,
+    ) -> WorldSnapshotBundle {
+        let world = src.world_snapshot(w).unwrap();
+        let segments = src
+            .segment_to_world()
+            .iter()
+            .filter(|(_, wid)| **wid == w)
+            .map(|(id, _)| (*id, src.segment(*id).unwrap().lock().unwrap().clone()))
+            .collect();
+        WorldSnapshotBundle {
+            world_id: w,
+            world,
+            segments,
+            at_tick,
+            pending_segment_mutations,
+            pending_world_mutations: vec![],
+            handle_id_mappings: vec![],
+        }
+    }
+
+    fn empty_spatial(w: WorldId, at_tick: Ticks) -> SpatialWorldBundle {
+        SpatialWorldBundle {
+            world_id: w,
+            at_tick,
+            active_flights_touching_world: vec![],
+            pending_demand_expired_applies_touching_world: vec![],
+            segment_spatial_touching_world: vec![],
+            pending_spatial_segment_mutations: vec![],
+            construction_build_queue: vec![],
+            construction_depot: None,
+            construction_flights: ConstructionFlightArrays::default(),
+            construction_build_time: 0,
+            construction_transport_cost: None,
+            pending_ghost_mutations: vec![],
+            ghost_handle_mappings: vec![],
+        }
+    }
+
+    fn install_bundle(
+        client: &mut NetworkedClient,
+        bundle: WorldSnapshotBundle,
+        spatial: SpatialWorldBundle,
+    ) -> Vec<ClientOutput> {
+        apply_world_snapshot_bundle_immediate_inner(
+            client.host.universe_mut(),
+            &mut client.sim_state,
+            &mut client.services,
+            &mut client.spatial,
+            bundle,
+            spatial,
+        )
+    }
+
+    // ---- 1. In-window cancel leak, per tier ×4 (the headline) --------------
+    // A scheduled op accepted (accepted <= at_tick) AND cancelled (cancel_at <=
+    // at_tick) inside the awaiting window: both broadcasts buffer, the resync
+    // bundle omits the op (the server dropped it), and the accepted-at
+    // staleness key drops the buffered Scheduled so it never re-ingests → the
+    // op does not refire. Non-vacuous: reverting the key to apply-at keeps the
+    // Scheduled (apply > at_tick) while its Cancelled (cancel_at <= at_tick) is
+    // still dropped → the leak.
+
+    #[test]
+    fn in_window_cancel_leak_segment_tier() {
+        let mut client = NetworkedClient::new();
+        let seg = SegmentId::new(3, 0);
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveSegmentMutationScheduled(seg_sched(
+                0,
+                h(300),
+                seg,
+                5,
+                15,
+                ScheduledMutationOrigin::Server,
+            )));
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveCancelled(Cancelled {
+                handle: h(300),
+                reason: CancellationReason::ServerRequested,
+                cancel_at_tick: 5,
+            }));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            seg_handles(&client).is_empty(),
+            "segment: in-window accepted+cancelled op must not re-ingest"
+        );
+    }
+
+    #[test]
+    fn in_window_cancel_leak_world_tier() {
+        let mut client = NetworkedClient::new();
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveWorldMutationScheduled(world_sched(
+                0,
+                h(301),
+                WorldId(2),
+                5,
+                15,
+                ScheduledMutationOrigin::Server,
+            )));
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveCancelled(Cancelled {
+                handle: h(301),
+                reason: CancellationReason::ServerRequested,
+                cancel_at_tick: 5,
+            }));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            world_handles(&client).is_empty(),
+            "world-power-topology: in-window accepted+cancelled op must not re-ingest"
+        );
+    }
+
+    #[test]
+    fn in_window_cancel_leak_spatial_segment_tier() {
+        let mut client = NetworkedClient::new();
+        let seg = SegmentId::new(3, 0);
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(addon_input(SpatialAddonScheduled::Segment(
+                spatial_seg_sched(0, h(302), seg, 5, 15, ScheduledMutationOrigin::Server),
+            )));
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveCancelled(Cancelled {
+                handle: h(302),
+                reason: CancellationReason::ServerRequested,
+                cancel_at_tick: 5,
+            }));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            spatial_handles(&client).is_empty(),
+            "spatial-segment: in-window accepted+cancelled op must not re-ingest"
+        );
+    }
+
+    #[test]
+    fn in_window_cancel_leak_ghost_tier() {
+        let mut client = NetworkedClient::new();
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(addon_input(SpatialAddonScheduled::Ghost(ghost_sched(
+                0,
+                h(303),
+                WorldId(2),
+                5,
+                15,
+                ScheduledMutationOrigin::Server,
+            ))));
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveCancelled(Cancelled {
+                handle: h(303),
+                reason: CancellationReason::ServerRequested,
+                cancel_at_tick: 5,
+            }));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            ghost_handles(&client).is_empty(),
+            "ghost: in-window accepted+cancelled op must not re-ingest"
+        );
+    }
+
+    // ---- 4. Boundary: accepted == at_tick is bundle-covered (drops) --------
+
+    #[test]
+    fn boundary_accepted_equal_at_tick_dropped() {
+        // Documents the `<=` (not `<`) boundary: an entry accepted exactly at
+        // the cut is bundle-covered and dropped. Non-vacuous: the apply-at key
+        // (apply=20 > 10) would keep it.
+        let mut client = NetworkedClient::new();
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveSegmentMutationScheduled(seg_sched(
+                0,
+                h(310),
+                SegmentId::new(3, 0),
+                10,
+                20,
+                ScheduledMutationOrigin::Server,
+            )));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert!(
+            seg_handles(&client).is_empty(),
+            "accepted == at_tick is bundle-covered and dropped"
+        );
+    }
+
+    // ---- 5. Replay-rebuilt spatial-universe arm still keys on apply-at ------
+
+    #[test]
+    fn full_resync_keeps_spatial_universe_broadcast_via_apply_at_key() {
+        // The arm-aware staleness helper's Universe arm keeps the apply-at key
+        // (replay-rebuilt tier): a buffered spatial-universe broadcast with
+        // apply > at_tick is KEPT and re-ingested — the D10/#145 replay, the
+        // spatial-universe sibling of the core tier `world_lifecycle_144_tests`
+        // pins.
+        let mut client = NetworkedClient::new();
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(addon_input(SpatialAddonScheduled::Universe(
+                SpatialUniverseMutationScheduled {
+                    handle: h(320),
+                    apply_at_tick: 15,
+                    op: SpatialUniverseOp::AddTransportCostConfig {
+                        config: TransportCostConfig::default(),
+                    },
+                },
+            )));
+
+        let _ = client.process(resync_complete_full(10));
+
+        assert_eq!(
+            spatial_universe_handles(&client),
+            vec![h(320)],
+            "spatial-universe broadcast (apply > at_tick) is kept (replay-rebuilt)"
+        );
+    }
+
+    // ---- 6. Subscribe-driven new-world dup (D2 segment-key completion) ------
+
+    #[test]
+    fn subscribe_driven_new_world_scheduled_dedup_at_install() {
+        // A Scheduled for the new world's segment, queued before the deferred
+        // install (kept by the SubscribeDriven arm), must be scrubbed at
+        // install even though `world_for_segment` still returns None (segment
+        // not installed yet) — else the dedup-free install push duplicates the
+        // handle. Non-vacuous: reverting the predicate to bare
+        // `world_for_segment` retains the local copy → two copies.
+        let (src, w, s) = src_world_with_segment();
+        let mut client = NetworkedClient::new();
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+        push_seg(
+            &mut client,
+            seg_sched(0, h(330), s, 5, 15, ScheduledMutationOrigin::Server),
+        );
+
+        let bundle = bundle_from(
+            &src,
+            w,
+            10,
+            vec![seg_sched(
+                0,
+                h(330),
+                s,
+                5,
+                15,
+                ScheduledMutationOrigin::Server,
+            )],
+        );
+        let _ = install_bundle(&mut client, bundle, empty_spatial(w, 10));
+
+        assert_eq!(
+            count_handle(&seg_handles(&client), h(330)),
+            1,
+            "exactly one queue copy post-install (scrub dropped the local, bundle reinstalled)"
+        );
+    }
+
+    // ---- 2. Post-cut acceptance survives the deferred install (D2 cutoff) ---
+
+    #[test]
+    fn post_cut_acceptance_survives_deferred_install() {
+        // A Scheduled accepted AFTER the cut (accepted > at_tick), ingested
+        // before the deferred install, must survive the install scrub — the
+        // bundle (built at the cut) cannot contain it, yet the server applies
+        // it. Non-vacuous: dropping the accepted-at cutoff scrubs it (in-world
+        // via the bundle segment) and it is lost.
+        let (src, w, s) = src_world_with_segment();
+        let mut client = NetworkedClient::new();
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+        push_seg(
+            &mut client,
+            seg_sched(0, h(340), s, 12, 20, ScheduledMutationOrigin::Server),
+        );
+
+        // Bundle installs segment s but does NOT carry h(340).
+        let bundle = bundle_from(&src, w, 10, vec![]);
+        let _ = install_bundle(&mut client, bundle, empty_spatial(w, 10));
+
+        assert_eq!(
+            count_handle(&seg_handles(&client), h(340)),
+            1,
+            "post-cut acceptance survives the scrub (cutoff retains accepted-after-cut)"
+        );
+    }
+
+    // ---- 3. Existing-scrub baseline pins (reship ⇒ single copy) ------------
+
+    #[test]
+    fn full_resync_reshipped_segment_not_double_applied() {
+        // Full path (world_for_segment-keyed): a pre-cut retained segment entry
+        // the bundle reships is scrubbed then reinstalled → exactly one copy.
+        let mut client = NetworkedClient::new();
+        let w = client.host.universe_mut().add_world(WorldCoords::default());
+        let seg = SegmentBuilder::new().build_for_world(client.universe(), w);
+        let s = client.host.universe_mut().add_segment(w, seg).unwrap();
+
+        push_seg(
+            &mut client,
+            seg_sched(0, h(350), s, 5, 15, ScheduledMutationOrigin::Server),
+        );
+
+        // Reship the segment + the op from the client's own universe.
+        let bundle = bundle_from(
+            client.universe(),
+            w,
+            10,
+            vec![seg_sched(
+                0,
+                h(350),
+                s,
+                5,
+                15,
+                ScheduledMutationOrigin::Server,
+            )],
+        );
+        let _ = install_bundle(&mut client, bundle, empty_spatial(w, 10));
+
+        assert_eq!(
+            count_handle(&seg_handles(&client), h(350)),
+            1,
+            "reshipped segment entry is scrubbed then reinstalled — no double-apply"
+        );
+    }
+
+    #[test]
+    fn full_resync_reshipped_ghost_not_double_applied() {
+        // Ghost tier (world_id-keyed): a pre-cut ghost op the client already
+        // queued, reshipped by the bundle, is scrubbed then reinstalled →
+        // exactly one copy (the double-apply the ghost scrub prevents).
+        let (src, w, _s) = src_world_with_segment();
+        let mut client = NetworkedClient::new();
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+        push_ghost(
+            &mut client,
+            ghost_sched(0, h(360), w, 5, 15, ScheduledMutationOrigin::Server),
+        );
+
+        let bundle = bundle_from(&src, w, 10, vec![]);
+        let mut spatial = empty_spatial(w, 10);
+        spatial.pending_ghost_mutations = vec![ghost_sched(
+            0,
+            h(360),
+            w,
+            5,
+            15,
+            ScheduledMutationOrigin::Server,
+        )];
+        let _ = install_bundle(&mut client, bundle, spatial);
+
+        assert_eq!(
+            count_handle(&ghost_handles(&client), h(360)),
+            1,
+            "reshipped ghost op is scrubbed then reinstalled — no double-apply"
+        );
+    }
+
+    // ---- 7. Own-op ack rehydrate at bundle install (D1a) -------------------
+
+    #[test]
+    fn own_op_ack_rehydrated_at_bundle_install() {
+        // An own request accepted INSIDE the resync window: its accept
+        // broadcast was dropped by the accepted-at staleness filter, so
+        // `pending` still holds it and no ack ran. The bundle reships it → the
+        // install rehydrates the ack. Non-vacuous: dropping the rehydrate
+        // leaves `pending` populated, emits no ack, and cancel fails.
+        let (src, w, s) = src_world_with_segment();
+        let mut client = NetworkedClient::new();
+        client.sim_state.my_client_id = Some(ClientId(7));
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+        let request_id = 500u64;
+        // The pending entry the dropped accept broadcast would have removed.
+        client.sim_state.requests.pending.insert(request_id, 5);
+
+        let bundle = bundle_from(
+            &src,
+            w,
+            10,
+            vec![seg_sched(
+                request_id,
+                h(370),
+                s,
+                5,
+                15,
+                ScheduledMutationOrigin::Client(ClientId(7)),
+            )],
+        );
+        let outputs = install_bundle(&mut client, bundle, empty_spatial(w, 10));
+
+        // 1. exactly one accept ack for the in-window own op.
+        let ack_count = outputs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    ClientOutput::SegmentMutationAccepted { request_id: r, apply_at_tick }
+                        if *r == request_id && *apply_at_tick == 15
+                )
+            })
+            .count();
+        assert_eq!(ack_count, 1, "one SegmentMutationAccepted rehydrated");
+
+        // 2. pending cleared for the request.
+        assert!(
+            !client.sim_state.requests.pending.contains_key(&request_id),
+            "pending cleared by the rehydrate"
+        );
+
+        // 3. request_to_handle bound so cancel-by-request-id can resolve.
+        assert_eq!(
+            client.sim_state.requests.request_to_handle.get(&request_id),
+            Some(&h(370)),
+            "the server-allocated handle is bound to our request_id"
+        );
+
+        // 4. cancel(request_id) resolves the handle post-resync.
+        let cancel = client.world_mut(w).unwrap().mutations().cancel(request_id);
+        match cancel {
+            Ok(outs) => assert!(
+                outs.iter().any(|o| matches!(
+                    o,
+                    ClientOutput::SendCancelScheduledMutation(c) if c.handle == h(370)
+                )),
+                "cancel emits the wire envelope for the rehydrated handle"
+            ),
+            other => panic!("expected Ok cancel of the rehydrated handle, got {other:?}"),
+        }
     }
 }
