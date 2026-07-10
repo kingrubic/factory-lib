@@ -717,7 +717,7 @@ impl SpatialTick {
 ///   change under tag 0, caught cross-build by the `BuildCompat` handshake.
 ///   No `Request`/`Rejected` arms (server-origin, no client-intent path); no
 ///   `Applied` beacon (mints are read-after-apply). `factory_core::world::SAVE_VERSION`
-///   stays 40 and `factory_protocol::PROTOCOL_VERSION` stays 52 — the
+///   stays 41 and `factory_protocol::PROTOCOL_VERSION` stays 52 — the
 ///   `SpatialUniverseContext` already ships every field this family maintains,
 ///   so no snapshot/save shape changes.
 ///
@@ -732,10 +732,30 @@ impl SpatialTick {
 ///   untouched); the render-only `active_flights` registry is re-keyed by
 ///   `CoreCorrelationId` (an internal change, not on the wire —
 ///   `active_flights_projection` carries `ActiveFlight` values, not keys).
-///   `factory_core::world::SAVE_VERSION` stays 40 and
+///   `factory_core::world::SAVE_VERSION` stays 41 and
 ///   `factory_protocol::PROTOCOL_VERSION` stays 52 (no snapshot/save shape
 ///   change — `SpatialUniverseContext` already ships every maintained field).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 42;
+///
+/// **42 → 43 (GH #234 — the in-flight registry survives a save):** the save-path
+///   [`factory_drone::SpatialSnapshot`] gains a flat `active_flights:
+///   Vec<ActiveFlight>` field — the same self-contained
+///   [`factory_drone::ActiveFlight`] element the resync
+///   [`factory_drone::SpatialUniverseContext`] already ships in its
+///   `active_flights_projection`. A **server** restored mid-flight now rebuilds
+///   `SpatialSim::active_flights` through the shared `install_active_flights`
+///   seam (also used by the resync apply, so the two restore paths can't
+///   drift), so the mid-flight bounce reactions keep their `(demander,
+///   deliver_tick)` lookup instead of skipping the withdraw-bounce sweep and
+///   fabricating a phantom deposit for a flight straddling the save. An
+///   archived-shape change under tag 0, caught cross-build by the `BuildCompat`
+///   handshake. `factory_core::world::SAVE_VERSION 41 → 42` bumps in parallel
+///   (the composite `SaveBlob` gates the spatial section under the core save
+///   version). The registry stays **runtime-only** — `SpatialSim::state_hash`
+///   serializes the `SpatialSnapshotHashable` projection (`active_flights`
+///   dropped), so it is folded into **no** `state_hash` and the parity
+///   `state_traj` goldens are byte-identical. `factory_protocol::PROTOCOL_VERSION`
+///   stays 52 (no core wire change).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 43;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

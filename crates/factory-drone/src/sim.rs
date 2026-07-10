@@ -597,10 +597,12 @@ fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
 /// state, so the render entry has nothing left to advertise.
 ///
 /// Not part of the determinism oracle: the parent
-/// [`SpatialSim::active_flights`] field is omitted from
-/// `SpatialSnapshot` so render-only state stays out of
-/// per-world `state_hash`. Re-populated organically as the next
-/// tick's [`FlightInfo`] broadcasts arrive after a resync.
+/// [`SpatialSim::active_flights`] field rides the `SpatialSnapshot` SAVE
+/// (GH #234, so a restored server keeps its bounce-react lookup) but is
+/// dropped from `state_hash` via `SpatialSnapshot::into_hashable`, so
+/// render-only state stays out of every `state_hash` / `world_state_hash`.
+/// After a resync it is also re-populated organically as the next tick's
+/// [`FlightInfo`] broadcasts arrive.
 ///
 /// rkyv derives so the universe-context resync payload can
 /// ship a projection of in-flight drones to a newly-connected client
@@ -871,13 +873,16 @@ pub struct SpatialSim {
     /// (`react_to_withdraw_bounces` / `react_to_deposit_bounces` recover the
     /// demander + deliver tick from it) — scrubbing a still-flying row would skip
     /// the bounce sweep and let the paired `PortDeposit` fabricate cargo, so
-    /// `remove_drone_network` deliberately does NOT scrub it. "Render-only" is
-    /// true only in the hash/serialization sense: omitted from `SpatialSnapshot`
-    /// so it stays out of every `state_hash` / `world_state_hash` / save / wire
-    /// checksum (re-populated organically from the next tick's `FlightInfo`
-    /// broadcasts after a resync). On a **mirror** it genuinely is render-only
-    /// (the bounce reacts are server-only). Entries self-remove at each peer's
-    /// own `Return` / cancel / margin-sweep.
+    /// `remove_drone_network` deliberately does NOT scrub it. It rides the
+    /// `SpatialSnapshot` SAVE too, so a server restored mid-flight keeps that
+    /// lookup instead of phantom-depositing a straddling flight's cargo
+    /// (GH #234). "Render-only" is true only in the hash sense: it is dropped
+    /// from `state_hash` (via `SpatialSnapshot::into_hashable`) and never enters
+    /// `world_state_hash` / the wire checksum, so it stays out of every
+    /// determinism hash (re-populated organically from the next tick's
+    /// `FlightInfo` broadcasts after a resync). On a **mirror** it genuinely is
+    /// render-only (the bounce reacts are server-only). Entries self-remove at
+    /// each peer's own `Return` / cancel / margin-sweep.
     active_flights: BTreeMap<CoreCorrelationId, ActiveFlight>,
     /// Monotonic render-only publish cursor for [`Self::active_flights`],
     /// bumped on every registry mutation (upsert / status flip / remove /
@@ -3382,6 +3387,24 @@ impl SpatialSim {
     #[inline]
     fn bump_flights_render_generation(&mut self) {
         self.flights_render_generation = self.flights_render_generation.wrapping_add(1);
+    }
+
+    /// Wholesale-REPLACE the in-flight registry from a save/resync projection:
+    /// clear, re-key each entry by its flight's `CoreCorrelationId`
+    /// (`== FlightInfo.request_id`), and bump the render generation so a
+    /// client's Phase-2 projection rebuilds. The shared install seam for BOTH
+    /// [`Self::apply_spatial_snapshot`] (SAVE) and
+    /// [`Self::apply_spatial_universe_context`] (resync) — a single loop so the
+    /// two restore paths cannot drift (the drift that opened GH #234). Never
+    /// reads any `DroneNetwork`, so a flight whose owning network was removed
+    /// pre-save (GH #145) installs fine.
+    fn install_active_flights(&mut self, flights: Vec<ActiveFlight>) {
+        self.active_flights.clear();
+        for entry in flights {
+            self.active_flights.insert(entry.flight.request_id, entry);
+        }
+        // Wholesale REPLACE — the client's render projection must rebuild.
+        self.bump_flights_render_generation();
     }
 
     /// Updates the lifecycle status of an existing entry. No-op (and
@@ -7720,6 +7743,11 @@ impl SpatialSim {
             // field is the complete pipeline state.
             pending_scheduler_outputs: self.pending_outputs.clone(),
             construction: self.construction.clone(),
+            // The in-flight registry (GH #234) — captured exactly as
+            // `spatial_universe_context` captures `active_flights_projection`.
+            // It rides the SAVE but is dropped from `state_hash` (see
+            // `SpatialSnapshot::into_hashable`), so hashing stays unchanged.
+            active_flights: self.active_flights.values().cloned().collect(),
         }
     }
 
@@ -7831,17 +7859,12 @@ impl SpatialSim {
         self.network_config_ids = network_config_ids;
         self.drone_network_generations = drone_network_generations;
 
-        // `active_flights` is render-only. Replace the registry so the
-        // post-resync renderer has every flight the server believed
-        // was in flight at snapshot time. The cancellation apply path
-        // tolerates a missing entry (see `apply_demand_expired`), so a
-        // partial projection from a per-client filter is safe.
-        self.active_flights.clear();
-        for entry in spatial.active_flights_projection {
-            self.active_flights.insert(entry.flight.request_id, entry);
-        }
-        // Wholesale REPLACE — the client's render projection must rebuild.
-        self.bump_flights_render_generation();
+        // Replace the registry so the post-resync renderer has every flight
+        // the server believed was in flight at snapshot time. The cancellation
+        // apply path tolerates a missing entry (see `apply_demand_expired`), so
+        // a partial projection from a per-client filter is safe. Shared install
+        // seam with `apply_spatial_snapshot` (GH #234).
+        self.install_active_flights(spatial.active_flights_projection);
 
         // REPLACE-apply the cross-segment construction state:
         // a resyncing / late-joining client rehydrates the full build
@@ -8027,6 +8050,11 @@ impl SpatialSim {
             segment_spatial.insert(id, Mutex::new(sp));
         }
         self.segment_spatial = segment_spatial;
+
+        // Restore the in-flight registry so a server resumed mid-flight keeps
+        // its bounce-react demander lookup (GH #234) — shared install seam with
+        // `apply_spatial_universe_context`.
+        self.install_active_flights(spatial.active_flights);
 
         // REPLACE-apply the cross-segment construction state. The
         // server-only power ledgers rebuild from the durable flights
@@ -8240,8 +8268,18 @@ impl crate::composition::AddonSave for SpatialSim {
         // The addon's own canonical hash — the spatial half only. The
         // composite fold (`factory_composition::state_hash`) mixes this
         // with the core snapshot hash.
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&self.spatial_snapshot(core))
-            .expect("SpatialSnapshot rkyv serialization is infallible for valid worlds");
+        //
+        // Hash the `SpatialSnapshotHashable` projection, NOT the full snapshot:
+        // the `active_flights` registry rides the SAVE but is runtime-only and
+        // MUST stay out of every state hash (a server and a client-mirror hold
+        // legitimately different registries; folding it in would false-desync).
+        // The projection mirrors the pre-#234 snapshot fields 1:1, so this hash
+        // is byte-identical to before — the parity `state_traj` goldens hold.
+        let bytes =
+            rkyv::to_bytes::<rkyv::rancor::Error>(&self.spatial_snapshot(core).into_hashable())
+                .expect(
+                    "SpatialSnapshotHashable rkyv serialization is infallible for valid worlds",
+                );
         xxhash_rust::xxh3::xxh3_64(&bytes)
     }
 }

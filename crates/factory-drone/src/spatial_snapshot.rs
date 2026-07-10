@@ -105,6 +105,86 @@ pub struct SpatialSnapshot {
     /// the per-segment `segment_spatial`. Empty for a snapshot with no
     /// construction state.
     pub construction: ConstructionSubsystem,
+
+    /// In-flight drone registry (`SpatialSim::active_flights`), re-keyed at
+    /// install by `CoreCorrelationId`. Persisted so a **server** restored
+    /// mid-flight keeps its bounce-react lookup: `react_to_withdraw_bounces` /
+    /// `react_to_deposit_bounces` recover the demander + deliver tick from it,
+    /// and a straddling flight's paired `PortDeposit` rides the core
+    /// `effect_apply_queue` save — so an empty registry after restore would
+    /// skip the withdraw-bounce sweep and fabricate cargo (GH #234). The
+    /// self-contained `ActiveFlight` values install with **no** `DroneNetwork`
+    /// lookup, so a flight whose owning network was removed pre-save (the
+    /// GH #145 constraint) restores intact.
+    ///
+    /// **Runtime-only in the hash sense.** `SpatialSim::state_hash` serializes
+    /// only the `SpatialSnapshotHashable` projection (`Self::into_hashable`
+    /// drops this field), so the registry stays out of every `state_hash` /
+    /// determinism oracle — a server and a client-mirror hold legitimately
+    /// different registries, and the projection is byte-identical to the
+    /// pre-#234 hash. It still rides the SAVE (via `AddonSave::save`) and every
+    /// direct `apply_spatial_snapshot` restore. Empty for a snapshot with no
+    /// in-flight drones.
+    pub active_flights: Vec<ActiveFlight>,
+}
+
+/// The determinism-hashed projection of [`SpatialSnapshot`]: every field
+/// **except** the runtime-only `active_flights` registry.
+///
+/// `SpatialSim::state_hash` serializes THIS (via
+/// [`SpatialSnapshot::into_hashable`]), not the full snapshot, so the in-flight
+/// registry — which a server and a client-mirror legitimately hold differently
+/// — stays out of every `state_hash` while still riding the SAVE on the parent
+/// [`SpatialSnapshot`] (GH #234). Its fields mirror `SpatialSnapshot`'s
+/// non-`active_flights` fields 1:1 (same types, same order), so the projected
+/// hash is **byte-identical** to the pre-#234 `hash(SpatialSnapshot)` — the
+/// parity `state_traj` goldens hold. Serialize-only (it is never deserialized):
+/// no `Clone` / `Deserialize` derive.
+#[derive(Archive, RkyvSerialize)]
+pub(crate) struct SpatialSnapshotHashable {
+    pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
+    pub drone_network_generations: Vec<u16>,
+    pub transport_cost_registry: TransportCostConfigRegistry,
+    pub drone_pipeline_delay: Ticks,
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<CancelOp>>,
+    pub segment_spatial: Vec<(SegmentId, SegmentSpatialState)>,
+    pub pending_scheduler_outputs: Option<NetworkOutputs>,
+    pub construction: ConstructionSubsystem,
+}
+
+impl SpatialSnapshot {
+    /// Consumes the snapshot and returns its determinism-hashed projection
+    /// ([`SpatialSnapshotHashable`]) — every field except the runtime-only
+    /// `active_flights` registry (GH #234).
+    ///
+    /// The exhaustive destructure below is a **compile-time drift guard**: a
+    /// new `SpatialSnapshot` field will fail to compile here until it is
+    /// handled — mirrored into `SpatialSnapshotHashable` to hash it, or
+    /// bound-and-dropped (like `active_flights`) to keep it hash-excluded —
+    /// so a hashable field can never silently escape the hash.
+    pub(crate) fn into_hashable(self) -> SpatialSnapshotHashable {
+        let SpatialSnapshot {
+            drone_networks,
+            drone_network_generations,
+            transport_cost_registry,
+            drone_pipeline_delay,
+            pending_demand_expired_applies,
+            segment_spatial,
+            pending_scheduler_outputs,
+            construction,
+            active_flights: _,
+        } = self;
+        SpatialSnapshotHashable {
+            drone_networks,
+            drone_network_generations,
+            transport_cost_registry,
+            drone_pipeline_delay,
+            pending_demand_expired_applies,
+            segment_spatial,
+            pending_scheduler_outputs,
+            construction,
+        }
+    }
 }
 
 /// Resync-wire spatial sibling of

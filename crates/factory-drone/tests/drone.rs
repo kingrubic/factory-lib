@@ -19,6 +19,7 @@ mod drone {
     mod reconfig_lock;
     mod remove_drone_network;
     mod routing_stranding;
+    mod save_restore_bounce;
     mod seed_uniqueness;
     mod sleep_scheduling;
     mod snapshot;

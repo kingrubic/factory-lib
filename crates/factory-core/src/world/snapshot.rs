@@ -780,7 +780,22 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 //   spatial payload). Behavior-neutral for non-compiled segments — `wake_traj`
 //   parity goldens stay byte-identical; only `state_traj` re-records (the
 //   archived-layout growth touches every segment's `state_hash`).
-pub const SAVE_VERSION: u32 = 41;
+// - `42`: GH #234 — the in-flight drone registry survives a save. The spatial
+//   addon's `SpatialSnapshot` gains a flat `active_flights: Vec<ActiveFlight>`
+//   field (the same `ActiveFlight` element the resync
+//   `SpatialUniverseContext.active_flights_projection` already carries), so a
+//   server restored mid-flight keeps its bounce-react demander lookup instead
+//   of skipping the withdraw-bounce sweep and fabricating cargo. The
+//   `factory-composition` `SaveBlob` gates every section under this single core
+//   `SAVE_VERSION`, so the reshaped spatial section rides this bump.
+//   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION 42 → 43` bumps in parallel
+//   (the same `SpatialSnapshot` shape rides the composite save);
+//   `factory_protocol::PROTOCOL_VERSION` unchanged (no core wire/save change).
+//   Behavior- AND hash-neutral: `active_flights` is runtime-only, dropped from
+//   `state_hash` via `SpatialSnapshot::into_hashable`, so BOTH `state_traj` and
+//   `wake_traj` parity goldens stay byte-identical (the projection reproduces
+//   the pre-#234 hash bytes).
+pub const SAVE_VERSION: u32 = 42;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
