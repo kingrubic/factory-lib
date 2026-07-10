@@ -113,12 +113,17 @@ anything the runtime cannot model**. Classification first, then the checks:
   back-pressure-and-spill semantics, not an even split) — and
   `validate_belt_throughput` checks the assigned flow against
   `throughput_capacity` (`BeltSpeedInsufficient`). Downstream demand is a
-  memoized, cycle-safe reverse trace (`downstream_demand`, the structural
-  mirror of `trace_upstream_production_inner`: a factory is a terminal sink at
-  its `node_consumption`, a router/relay forwards the sum over its outgoing
-  targets). Factory→storage edges are external outputs (the storage absorbs
-  the whole product, no per-item demand to attribute) so they carry the
-  factory's total production. This closes the pre-#224 gap where router-output
+  **query-local**, cycle-safe reverse trace (`downstream_demand`, the exact
+  discipline of `trace_upstream_production_inner`: a per-query never-removed
+  visited set — counting each node once cuts cycles and dedups converging
+  paths — a factory is a terminal sink at its `node_consumption`, a
+  router/relay forwards the sum over its outgoing targets). Deliberately no
+  cross-query memo: a demand computed under an active cycle cut is
+  path-dependent, and caching it poisons sibling queries into under-assigned
+  flow (false belt accepts); per-query tracing is poison-immune and stays
+  polynomial on any graph. Factory→storage edges are external outputs (the
+  storage absorbs the whole product, no per-item demand to attribute) so they
+  carry the factory's total production. This closes the pre-#224 gap where router-output
   belts were assigned a bogus zero requirement, letting a belt-bottlenecked
   fan-out compile and run at nominal where interpreted would throttle. Rational
   `ThroughputRate` throughout; all output-producing iteration is anchored on
@@ -410,7 +415,9 @@ intermediates asserted non-advancing); balance bidirectionality
 #224 per-edge belt-flow bidirectionals (`belt_rejects_undersized_router_output_branch`
 asserting the branch carries exactly its demand `2/5`, not an even `1.5/5`;
 the fan-in `belt_rejects_undersized_router_input_branch` per-producer
-attribution; `belt_chain_through_router`; and `belt_cycle_is_visited_set_safe`);
+attribution; `belt_chain_through_router`; `belt_cycle_is_visited_set_safe`;
+and `belt_demand_trace_immune_to_cycle_cut_poisoning` — the shared-relay-cycle
+fixture proving one query's cycle cut never leaks into another's demand);
 per-trigger, exemption + horizon, apply-last, rejection-mirror, and
 `FactoryOffline` bidirectional tests. The #225 shared-slot admission is covered
 by `Storage::can_accept_all` unit tests in `logistics::storage`

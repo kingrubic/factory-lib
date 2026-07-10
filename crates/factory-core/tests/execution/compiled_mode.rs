@@ -6,7 +6,9 @@
 
 use super::super::common::{BeltOrderChecker, tick_core};
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
-use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_core::utils::builders::{
+    EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
+};
 use factory_core::world::mutation::FactorySpec;
 use factory_core::world::validation::{
     ThroughputRate, ValidationError, validate_compilation_eligibility,
@@ -2147,11 +2149,13 @@ fn belt_chain_through_router() {
     );
 }
 
-/// #224 the demand tracer is cycle-safe: a balanced material 2-cycle (`A→B` on
-/// RAW, `B→A` on MID) must not hang the flow assignment, and — every belt
-/// carrying a sub-1/tick flow — must produce NO spurious belt error (the cycle
-/// is rejected for lacking a source/dest, not for belts). If the visited-set
-/// discipline were dropped the reverse-demand trace would recurse without bound.
+/// #224 flow assignment on a material cycle: a balanced 2-cycle (`A→B` on
+/// RAW, `B→A` on MID) must not hang the validator, and — every belt carrying a
+/// sub-1/tick flow — must produce NO spurious belt error (the cycle is
+/// rejected for lacking a source/dest, not for belts). Factories are terminal
+/// sinks in the demand trace, so a factory-level cycle never recurses it; the
+/// relay-level (router/storage) cycle discipline is pinned by
+/// `belt_demand_trace_immune_to_cycle_cut_poisoning`.
 #[test]
 fn belt_cycle_is_visited_set_safe() {
     let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
@@ -2180,6 +2184,95 @@ fn belt_cycle_is_visited_set_safe() {
             .iter()
             .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
         "a balanced material cycle on adequate belts must not produce a belt error, got: {:?}",
+        errors
+    );
+}
+
+/// #224 review follow-up: one query's cycle cut must not leak into another
+/// query's demand (cross-query memo poisoning).
+///
+/// Routers R and R2 both feed storage S; S feeds back into R; R also feeds
+/// the real consumer F. The first pass-1 query (P1's edge into R) evaluates
+/// S's demand while R is an active cycle cut — S's value on that path is 0
+/// (its only outgoing edge points back at R). A cross-query memo caches that
+/// path-dependent 0, and the later P2→R2 query — which reaches S with R *not*
+/// an ancestor — reads it, understating demand(R2) to 0 and assigning the
+/// P2→R2 belt zero flow: a false accept the pre-#224 max-conservative model
+/// would have rejected. The demand trace is query-local, so the P2→R2 edge
+/// must carry the unpoisoned `min(P2's 3/5 supply, F's 2/5 demand via
+/// S→R→F) = 2/5`, rejecting the 0-capacity belt.
+#[test]
+fn belt_demand_trace_immune_to_cycle_cut_poisoning() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    let build = |slow: bool| {
+        let p2_edge = if slow {
+            EdgeSpec::factory_to_router_rr(1, 1).with_belt(BELT_LEN, SLOW_BELT)
+        } else {
+            EdgeSpec::factory_to_router_rr(1, 1)
+        };
+        SegmentBuilder::new()
+            .with_id(SegmentId::new(0, 0))
+            .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS)) // 0 = P1
+            .factory(FactoryBuilder::source(RAW, 3, PROCESSOR_CYCLE_TICKS)) // 1 = P2
+            .factory(FactoryBuilder::sink(vec![(RAW, 2)], PROCESSOR_CYCLE_TICKS)) // 2 = F
+            .storage(1000, cfg) // 0 = S
+            .edge(EdgeSpec::factory_to_router_rr(0, 0)) // P1 → R
+            .edge(EdgeSpec::router_rr_to_factory(0, 2)) // R → F
+            .edge(EdgeSpec::from_router(
+                0,
+                RouterPortKind::RoundRobin,
+                Endpoint::storage(0),
+            )) // R → S
+            .edge(EdgeSpec::to_router(
+                Endpoint::storage(0),
+                0,
+                RouterPortKind::RoundRobin,
+            )) // S → R: the back-edge that makes S's demand path-dependent
+            .edge(p2_edge) // P2 → R2 (the probed belt)
+            .edge(EdgeSpec::from_router(
+                1,
+                RouterPortKind::RoundRobin,
+                Endpoint::storage(0),
+            )) // R2 → S
+            .build()
+    };
+
+    let starved = build(true);
+    let errors = validate_compilation_eligibility(&starved, &registry).errors;
+    let (required, capacity) = errors
+        .iter()
+        .find_map(|e| match e {
+            ValidationError::BeltSpeedInsufficient {
+                required, capacity, ..
+            } => Some((*required, *capacity)),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the starved P2→R2 belt must reject with BeltSpeedInsufficient \
+                 (a poisoned demand memo understates it to zero flow), got: {:?}",
+                errors
+            )
+        });
+    // The unpoisoned demand through S→R→F is F's 2/5; P2 supplies 3/5, so the
+    // edge carries exactly min(3/5, 2/5) = 2/5 (both can_satisfy directions).
+    let unpoisoned = ThroughputRate::new(2, PROCESSOR_CYCLE_TICKS as u64);
+    assert!(
+        required.can_satisfy(&unpoisoned) && unpoisoned.can_satisfy(&required),
+        "P2→R2 must carry the unpoisoned demand (2/5), got required {:?}",
+        required
+    );
+    assert_eq!(capacity.items, 0, "the probed belt is 0-capacity");
+
+    // Adequate belts → no belt error (the same topology is belt-feasible).
+    let adequate = build(false);
+    let errors = validate_compilation_eligibility(&adequate, &registry).errors;
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+        "adequate belts must not produce a belt error, got: {:?}",
         errors
     );
 }

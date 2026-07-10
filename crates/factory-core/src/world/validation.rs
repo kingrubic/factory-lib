@@ -1352,10 +1352,9 @@ impl FlowGraph {
         }
 
         for &item_type in &items {
-            // Demand memo is per-item (keyed by node); the cross-item running
-            // total lives in `flow`, and a per-item scratch keeps a router's
-            // phase-2 incoming sum reading only *this* item's phase-1 flow.
-            let mut memo: HashMap<GraphNode, ThroughputRate> = HashMap::new();
+            // Per-item scratch: keeps a router's phase-2 incoming sum reading
+            // only *this* item's phase-1 flow; the cross-item running total
+            // lives in `flow`.
             let mut flow_x = vec![ThroughputRate::zero(); self.edges.len()];
 
             // Pass 1: producing factories push onto internal outgoing edges.
@@ -1372,13 +1371,7 @@ impl FlowGraph {
                 if production.items == 0 {
                     continue;
                 }
-                self.distribute_demand_adaptive(
-                    node,
-                    production,
-                    item_type,
-                    &mut flow_x,
-                    &mut memo,
-                );
+                self.distribute_demand_adaptive(node, production, item_type, &mut flow_x);
             }
 
             // Pass 2: routers split their incoming flow onto their outgoing edges.
@@ -1392,7 +1385,7 @@ impl FlowGraph {
                         incoming = incoming.add(&flow_x[i]);
                     }
                 }
-                self.distribute_demand_adaptive(node, incoming, item_type, &mut flow_x, &mut memo);
+                self.distribute_demand_adaptive(node, incoming, item_type, &mut flow_x);
             }
 
             for (total, x) in flow.iter_mut().zip(flow_x.iter()) {
@@ -1424,7 +1417,6 @@ impl FlowGraph {
         supply: ThroughputRate,
         item_type: ItemType,
         flow_x: &mut [ThroughputRate],
-        memo: &mut HashMap<GraphNode, ThroughputRate>,
     ) {
         let mut remaining = supply;
         for (i, edge) in self.edges.iter().enumerate() {
@@ -1434,69 +1426,71 @@ impl FlowGraph {
             if matches!(edge.to, GraphNode::Storage(_)) {
                 continue;
             }
-            let demand = self.downstream_demand(edge.to, item_type, memo);
+            let demand = self.downstream_demand(edge.to, item_type);
             let assigned = remaining.min(&demand);
             flow_x[i] = flow_x[i].add(&assigned);
             remaining = remaining.saturating_sub(&assigned);
         }
     }
 
-    /// Demand a node draws for `item_type` looking downstream — the memoized,
-    /// cycle-safe structural mirror of [`Self::trace_upstream_production_inner`].
+    /// Demand a node draws for `item_type` looking downstream — the cycle-safe
+    /// structural mirror of [`Self::trace_upstream_production_inner`] (the same
+    /// per-query, never-removed visited-set discipline).
     ///
     /// A factory *consumes* the item (a terminal sink — its outputs are other
     /// item types with their own demand trace), so it contributes exactly its
     /// `node_consumption` and does not relay. Every other node (router, storage,
     /// port) *relays*: it forwards the sum of its outgoing targets' demand. The
-    /// visited-set discipline makes it safe on a cyclic flow graph.
-    fn downstream_demand(
-        &self,
-        node: GraphNode,
-        item_type: ItemType,
-        memo: &mut HashMap<GraphNode, ThroughputRate>,
-    ) -> ThroughputRate {
-        let mut on_stack = HashSet::new();
-        self.downstream_demand_inner(node, item_type, memo, &mut on_stack)
+    /// never-removed visited set counts each node at most once per query,
+    /// cutting cycles AND deduplicating converging paths (a consumer reachable
+    /// via two routes is still one consumer).
+    ///
+    /// Deliberately **query-local — no cross-query memo**: a demand computed
+    /// while a cycle back-edge was being cut is correct only for that query's
+    /// ancestor path, so caching it would poison a later query that reaches
+    /// the node with the cut ancestor off-path (understated demand →
+    /// under-assigned flow → a false belt accept). Gating a cache on
+    /// cut-freeness closes the poisoning but re-expands uncacheable regions
+    /// per path, which a legal router↔storage relay lattice inside one cycle
+    /// makes exponential; the per-query trace is poison-immune and stays
+    /// polynomial on any graph (each node expands at most once per query).
+    fn downstream_demand(&self, node: GraphNode, item_type: ItemType) -> ThroughputRate {
+        let mut visited = HashSet::new();
+        self.downstream_demand_inner(node, item_type, &mut visited)
     }
 
     fn downstream_demand_inner(
         &self,
         node: GraphNode,
         item_type: ItemType,
-        memo: &mut HashMap<GraphNode, ThroughputRate>,
-        on_stack: &mut HashSet<GraphNode>,
+        visited: &mut HashSet<GraphNode>,
     ) -> ThroughputRate {
-        if let Some(&cached) = memo.get(&node) {
-            return cached;
-        }
-        if !on_stack.insert(node) {
-            // Back-edge on the current path: contribute nothing (cycle cut).
+        if !visited.insert(node) {
+            // Already counted on this query (cycle back-edge or a second
+            // converging path) — contribute nothing.
             return ThroughputRate::zero();
         }
 
-        let demand = if matches!(node, GraphNode::Factory(_)) {
+        if matches!(node, GraphNode::Factory(_)) {
             // Terminal sink: the factory consumes this item; it does not relay it.
-            self.node_consumption
+            return self
+                .node_consumption
                 .get(&node)
                 .and_then(|c| c.get(&item_type))
                 .copied()
-                .unwrap_or_else(ThroughputRate::zero)
-        } else {
-            // Relay (router / storage / port): forward downstream demand. Iterate
-            // `self.edges` in Vec order for deterministic accumulation.
-            let mut total = ThroughputRate::zero();
-            for edge in &self.edges {
-                if edge.from == node {
-                    let d = self.downstream_demand_inner(edge.to, item_type, memo, on_stack);
-                    total = total.add(&d);
-                }
-            }
-            total
-        };
+                .unwrap_or_else(ThroughputRate::zero);
+        }
 
-        on_stack.remove(&node);
-        memo.insert(node, demand);
-        demand
+        // Relay (router / storage / port): forward downstream demand. Iterate
+        // `self.edges` in Vec order for deterministic accumulation.
+        let mut total = ThroughputRate::zero();
+        for edge in &self.edges {
+            if edge.from == node {
+                let d = self.downstream_demand_inner(edge.to, item_type, visited);
+                total = total.add(&d);
+            }
+        }
+        total
     }
 
     /// Validates router throughput: each router must have sufficient I/O capacity.
