@@ -9,6 +9,7 @@ mod logistics {
     mod belt_wake_events;
     mod dangling_belts;
     mod router_mutation;
+    mod router_priority_p0;
     mod router_topologies;
     mod stack_throughput;
     mod storage_buffering;

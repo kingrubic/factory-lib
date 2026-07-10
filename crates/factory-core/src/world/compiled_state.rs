@@ -157,6 +157,15 @@ pub enum DecompileReason {
     /// (they mutate factory configs directly, bypassing `commit_inner`).
     PowerTopologyChanged,
 
+    /// A raise of a slot-limit config cited by a priority output target in the
+    /// compiled segment. Slot limits are an anti-monotone eligibility input for
+    /// priority-bearing segments (a raise toward unlimited re-enters the
+    /// starvation regime the eligibility rules reject), and the raise applies at
+    /// the universe tier — bypassing the coarse `commit_inner` hook, like
+    /// `PowerTopologyChanged` — so it needs its own decompile hook on the
+    /// config-raise apply path.
+    SlotLimitConfigRaised,
+
     /// User or API explicitly requested decompilation.
     UserRequested,
 
@@ -200,6 +209,12 @@ impl std::fmt::Display for DecompileReason {
                 write!(
                     f,
                     "Power-network membership changed for the compiled segment"
+                )
+            }
+            DecompileReason::SlotLimitConfigRaised => {
+                write!(
+                    f,
+                    "A slot-limit config cited by a priority output target was raised"
                 )
             }
             DecompileReason::UserRequested => write!(f, "Decompilation requested by user"),

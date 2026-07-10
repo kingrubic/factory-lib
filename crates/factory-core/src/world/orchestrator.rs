@@ -2197,6 +2197,35 @@ impl Universe {
                 continue;
             }
 
+            // Config-raise decompile hook: slot limits are an anti-monotone
+            // eligibility input for a priority-bearing compiled segment — a
+            // raise toward unlimited re-enters the starvation regime the
+            // priority-router eligibility rules reject
+            // (`PriorityOutputUnbackpressured`), yet the raise applies at the
+            // universe tier and never touches `commit_inner`'s coarse hook. So
+            // decompile any compiled segment with a priority output whose target
+            // factory cites the raised config. Coarse is sound: raises are rare
+            // one-shot ops and a spurious decompile errs safe — the segment
+            // stays interpreted (legible via `SegmentDecompiled`) until the user
+            // re-compiles. The event drains through `compiled_segments`, which
+            // this decompile leaves populated for the next drain. This
+            // whole-segment borrow precedes the field-split blanket wake below.
+            if segment.is_compiled()
+                && segment.graph_edges().iter().any(|edge| {
+                    let (Some(from), Some(to)) = (edge.from.as_ref(), edge.to.as_ref()) else {
+                        return false;
+                    };
+                    from.kind() == super::graph::GraphConnectionKind::RouterPriorityOutput
+                        && matches!(
+                            to.node(),
+                            super::graph::GraphNode::Factory(fid)
+                                if segment.factory_arrays.slot_limit_config_id(fid) == id
+                        )
+                })
+            {
+                segment.decompile(super::compiled_state::DecompileReason::SlotLimitConfigRaised);
+            }
+
             // Blanket wake: every live factory and every live belt in the
             // affected segment. Disjoint field borrows (factories /
             // belt-sleep / cache are distinct fields) share the cache_tracking

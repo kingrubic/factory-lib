@@ -1929,7 +1929,8 @@ fn balance_accepts_demand_adaptive_split() {
             e,
             ValidationError::ProductionSurplus { .. }
                 | ValidationError::ProductionDeficit { .. }
-                | ValidationError::UnsupportedRouterMode { .. }
+                | ValidationError::PriorityBranchThroughputExceeded { .. }
+                | ValidationError::PriorityTargetContended { .. }
         )),
         "demand-adaptive round-robin split (3 → 1+2) must pass balance + router-mode, got: {:?}",
         errors
@@ -4169,5 +4170,802 @@ fn compiled_fluid_producer_loop_conservation() {
     assert_eq!(
         inv_a, inv_b,
         "net storage inventory must match compiled-vs-interpreted (producer-loop twin)"
+    );
+}
+
+// =============================================================================
+// Priority-router compile eligibility (the five-rule contract).
+//
+// Naming: PR_* item types; `pr_*` helpers. Each rejection shape is
+// constructed so exactly ONE of the five priority rules fires (readiness errors
+// coexist for un-primed shapes — they are orthogonal to the priority rules and
+// do not mask a priority-rule neuter). The compile-success / parity / D4 tests
+// prime clean shapes that fully compile.
+// =============================================================================
+
+use factory_core::world::CompileRejectionKind;
+
+const PR_X: ItemType = 11; // routed item
+const PR_Y: ItemType = 12; // one consumer output
+const PR_Z: ItemType = 13; // another consumer output
+
+/// Registry whose config 0 is a realistic finite slot limit (back-pressuring).
+fn pr_finite_reg() -> SlotLimitConfigRegistry {
+    let mut r = SlotLimitConfigRegistry::new();
+    r.add(SlotLimitConfig::new(64));
+    r
+}
+const PR_C0: SlotLimitConfigId = SlotLimitConfigId(0);
+
+fn pr_is_priority_kind(k: CompileRejectionKind) -> bool {
+    matches!(
+        k,
+        CompileRejectionKind::PriorityOutputSinkStarvation
+            | CompileRejectionKind::PriorityOutputUnbackpressured
+            | CompileRejectionKind::PriorityBranchThroughputExceeded
+            | CompileRejectionKind::PriorityTargetContended
+    )
+}
+
+/// Assert `expected` is the UNIQUE priority-rule error among `errs` (present,
+/// and no other priority rule fires). Readiness/balance errors are ignored.
+fn pr_assert_unique_priority_error(errs: &[ValidationError], expected: CompileRejectionKind) {
+    let priority: Vec<CompileRejectionKind> = errs
+        .iter()
+        .map(|e| e.rejection_kind())
+        .filter(|k| pr_is_priority_kind(*k))
+        .collect();
+    assert!(
+        priority.contains(&expected),
+        "expected {expected:?} among priority errors, got {priority:?} (all: {errs:?})"
+    );
+    assert!(
+        priority.iter().all(|k| *k == expected),
+        "no sibling priority rule may fire (per-rule uniqueness); got {priority:?}"
+    );
+}
+
+/// Assert NO priority-rule error is present (a shape the priority rules admit).
+fn pr_assert_no_priority_error(errs: &[ValidationError]) {
+    let priority: Vec<CompileRejectionKind> = errs
+        .iter()
+        .map(|e| e.rejection_kind())
+        .filter(|k| pr_is_priority_kind(*k))
+        .collect();
+    assert!(
+        priority.is_empty(),
+        "expected no priority error, got {priority:?}"
+    );
+}
+
+// ---- per-rule-unique rejection shapes -----------------------------------
+
+/// Sink-steal (unique): producer 0.5/t → R{ pri→storage, rr→C(0.5/t) }. The storage is a
+/// non-back-pressuring sink and C is a demanded sibling ⇒ sink starvation, and
+/// nothing else fires (rr branch ≤ cap; factory-free priority target ⇒ unbackpressured/contention
+/// N/A).
+#[test]
+fn priority_r1_sink_starvation_is_unique() {
+    let reg = pr_finite_reg();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            2,
+        ))
+        .storage(10_000, PR_C0)
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::storage(0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 1)
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(&errs, CompileRejectionKind::PriorityOutputSinkStarvation);
+}
+
+/// Sink starvation applies to output edges of EVERY port kind on a
+/// priority-bearing router: a router made priority-bearing by its INPUT, with a
+/// round-robin output to a storage beside a demanded round-robin consumer
+/// branch, must reject — the interpreted split routes half the flow into the
+/// non-back-pressuring storage (the consumer sustains ~half nominal) while the
+/// flow model attributes the storage branch zero, so compiled would certify
+/// nominal. Round-robin-ONLY routers keep the modeled baseline (the flow-model
+/// storage-share gap, tracked separately) — see the sibling test below.
+#[test]
+fn priority_bearing_rr_storage_sibling_rejects_sink_starvation() {
+    let reg = pr_finite_reg();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            2,
+        ))
+        .storage(10_000, PR_C0)
+        .storage(10_000, PR_C0)
+        // Priority INPUT is the only priority port — both outputs are
+        // round-robin. Pre-widening this shape passed every priority rule.
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::Priority,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::storage(0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 1)
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(&errs, CompileRejectionKind::PriorityOutputSinkStarvation);
+}
+
+/// The round-robin-only twin of the test above (zero priority ports) raises NO
+/// priority-rule error: round-robin routers with storage fan-out keep today's
+/// modeled baseline — the storage-share attribution gap is a flow-model issue
+/// scoped to round-robin routers, not a priority-eligibility concern.
+#[test]
+fn rr_only_router_storage_sibling_raises_no_priority_error() {
+    let reg = pr_finite_reg();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            2,
+        ))
+        .storage(10_000, PR_C0)
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::storage(0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 1)
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    let priority_kinds = [
+        CompileRejectionKind::PriorityOutputSinkStarvation,
+        CompileRejectionKind::PriorityOutputUnbackpressured,
+        CompileRejectionKind::PriorityBranchThroughputExceeded,
+        CompileRejectionKind::PriorityTargetContended,
+    ];
+    assert!(
+        errs.iter()
+            .all(|e| !priority_kinds.contains(&e.rejection_kind())),
+        "round-robin-only storage fan-out must not trip a priority rule: {errs:?}"
+    );
+}
+
+/// Unbackpressured (unique): clean splitter under an UNLIMITED registry, both branch demands ≤
+/// cap. The priority target's buffer is unlimited (no back-pressure) with a
+/// demanded sibling ⇒ unbackpressured.
+#[test]
+fn priority_r2_unbackpressured_is_unique() {
+    let (reg, _) = SlotLimitConfigRegistry::with_unlimited();
+    let seg = pr_unlimited_splitter(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(&errs, CompileRejectionKind::PriorityOutputUnbackpressured);
+}
+
+/// Per-item resolution: a registry whose DEFAULT is finite but whose flowing
+/// item is overridden to unlimited must still reject (checking only the default
+/// would false-accept the override).
+#[test]
+fn priority_r2_per_item_override_max_rejects() {
+    let mut reg = SlotLimitConfigRegistry::new();
+    let mut c = SlotLimitConfig::new(64);
+    c.set_for_item(PR_X, u16::MAX); // the flowing item is unlimited
+    reg.add(c);
+    let seg = pr_unlimited_splitter(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(&errs, CompileRejectionKind::PriorityOutputUnbackpressured);
+}
+
+/// Narrowness: default unlimited but the FLOWING item overridden finite ⇒
+/// back-pressured ⇒ the priority rules admit it (per-item resolution, not the
+/// default, is what the check reads).
+#[test]
+fn priority_r2_per_item_override_finite_is_admitted() {
+    let mut reg = SlotLimitConfigRegistry::new();
+    let mut c = SlotLimitConfig::new(u16::MAX);
+    c.set_for_item(PR_X, 64); // the flowing item is back-pressured
+    reg.add(c);
+    let seg = pr_unlimited_splitter(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_no_priority_error(&errs);
+}
+
+/// Narrowness: a single priority output with NO demanded sibling does not
+/// reject (there is nothing for the priority branch to starve).
+#[test]
+fn priority_r2_no_demanded_sibling_is_admitted() {
+    let (reg, _) = SlotLimitConfigRegistry::with_unlimited();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            2,
+        ))
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_no_priority_error(&errs);
+}
+
+/// Branch-over-cap (unique): a single priority output carrying 1/t,
+/// above the single-branch cap. No sibling (unbackpressured N/A), no convergence (contention N/A).
+#[test]
+fn priority_r4_branch_over_cap_is_unique() {
+    let reg = pr_finite_reg();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 1))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            1,
+        ))
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(
+        &errs,
+        CompileRejectionKind::PriorityBranchThroughputExceeded,
+    );
+}
+
+/// Branch-over-cap via a priority INPUT (the trigger-widening witness): a pri-in → rr-out
+/// passthrough carrying 1/t. The router is priority-bearing via its INPUT, so
+/// its output branch is still capped even though no priority OUTPUT exists.
+#[test]
+fn priority_r4_priority_input_passthrough_over_cap_is_unique() {
+    let reg = pr_finite_reg();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 1))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            1,
+        ))
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::Priority,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(
+        &errs,
+        CompileRejectionKind::PriorityBranchThroughputExceeded,
+    );
+}
+
+/// Target-contention (unique): consumer-form convergence. P1 → R{ pri→C2, rr→sibling }; P2 → C2
+/// directly. Another internal supplier (P2) converges on the priority target
+/// C2. Both branch flows ≤ cap (branch-cap passes), finite buffers (unbackpressured passes).
+#[test]
+fn priority_r5_target_contended_is_unique() {
+    let reg = pr_finite_reg();
+    let seg = pr_convergence_shape(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    pr_assert_unique_priority_error(&errs, CompileRejectionKind::PriorityTargetContended);
+}
+
+/// Narrowness for the sink-steal: a priority→storage with NO demanded sibling is not a
+/// starvation steal — it rejects on IMBALANCE (the unconsumed priority→storage
+/// flow is surplus), NOT `PriorityOutputSinkStarvation`.
+#[test]
+fn priority_r1_no_sibling_rejects_imbalance_not_starvation() {
+    let reg = pr_finite_reg();
+    let seg = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2))
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::storage(0),
+        ))
+        .build_with_registry(&reg);
+    let errs = validate_compilation_eligibility(&seg, &reg).errors;
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, ValidationError::ProductionSurplus { .. })),
+        "unconsumed priority→storage flow is a surplus, got: {errs:?}"
+    );
+    pr_assert_no_priority_error(&errs);
+}
+
+/// Clean splitter shared by the unbackpressured tests: producer 0.5/t → R{ pri→C1(0.25),
+/// rr→C2(0.25) }. Whether the unbackpressured check fires depends on `reg`'s slot limits.
+fn pr_unlimited_splitter(reg: &SlotLimitConfigRegistry) -> factory_core::world::Segment {
+    SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            4,
+        ))
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Z, 1)],
+            4,
+        ))
+        .storage(10_000, PR_C0)
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(1, 0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(2, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .connect_factory_to_storage(2, 1)
+        .build_with_registry(reg)
+}
+
+/// Convergence shape: two suppliers on the priority target C2.
+fn pr_convergence_shape(reg: &SlotLimitConfigRegistry) -> factory_core::world::Segment {
+    SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2)) // f0 P1 0.5/t
+        .factory(FactoryBuilder::source(PR_X, 1, 4)) // f1 P2 0.25/t
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Z, 1)],
+            2,
+        )) // f2 C2 0.5/t
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            4,
+        )) // f3 sibling 0.25/t
+        .storage(10_000, PR_C0)
+        .storage(10_000, PR_C0)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(2, 0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(3, 0),
+        ))
+        .edge(EdgeSpec::new(
+            Endpoint::factory(1),
+            Endpoint::factory_port(2, 0),
+        ))
+        .connect_factory_to_storage(2, 0)
+        .connect_factory_to_storage(3, 1)
+        .build_with_registry(reg)
+}
+
+// ---- parity + gate removal + config-raise decompile -------------------------------
+
+use super::super::common::{run_checked, with_segment};
+use factory_core::utils::builders::RouterPortSlot;
+use factory_core::world::mutation::SegmentMutationBatch;
+
+/// The cycle-5-aligned clean priority splitter (a common mid-cycle phase
+/// exists): producer 0.4/t (2 PR_X / 5t) → R{ (pri|rr)→C1(0.2/t), rr→C2(0.2/t) },
+/// finite buffers. Both branch demands ≤ cap, no convergence, back-pressured ⇒
+/// the priority rules admit it.
+fn pr_clean_splitter(
+    reg: &SlotLimitConfigRegistry,
+    c: SlotLimitConfigId,
+    pri: bool,
+) -> factory_core::world::Segment {
+    let k1 = if pri {
+        RouterPortKind::Priority
+    } else {
+        RouterPortKind::RoundRobin
+    };
+    SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 2)) // 0.5/t, one item per cycle (smooth)
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            4,
+        )) // 0.25/t
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Z, 1)],
+            4,
+        )) // 0.25/t
+        .storage(10_000, c)
+        .storage(10_000, c)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(0, k1, Endpoint::factory_port(1, 0)))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(2, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .connect_factory_to_storage(2, 1)
+        .build_with_registry(reg)
+}
+
+fn pr_total_inventory(seg: &factory_core::world::Segment) -> u32 {
+    seg.storages().iter().map(|st| st.total_item_count()).sum()
+}
+
+/// Parity for the admitted class. Over a steady window (no compile
+/// boundary inside it, so belt-residency transients cancel), the compiled
+/// priority splitter delivers the same storage delta as its interpreted twin
+/// AND its all-RR twin: compiled runs the executed factories at nominal, and in
+/// the admitted envelope the interpreted priority splitter delivers that same
+/// nominal rate — the equivalence compiled mode certifies. Its all-RR twin
+/// confirms priority behaves like round-robin here.
+#[test]
+fn priority_splitter_parity_compiled_interpreted_rr() {
+    let reg = pr_finite_reg();
+    let cfg = StackSizeConfig::default();
+    let mut compiled = pr_clean_splitter(&reg, PR_C0, true);
+    let mut interpreted = pr_clean_splitter(&reg, PR_C0, true);
+    let mut rr = pr_clean_splitter(&reg, PR_C0, false);
+
+    let step = |s: &mut factory_core::world::Segment, n: usize| {
+        for _ in 0..n {
+            s.prepare_sync_bitmaps();
+            s.run(&[], &cfg, &reg);
+        }
+    };
+
+    // Prime the compiled twin until compilable; prime the others the same #ticks.
+    let mut primed = 0usize;
+    for _ in 0..300 {
+        if compiled.can_compile(&reg).is_ok() {
+            break;
+        }
+        step(&mut compiled, 1);
+        primed += 1;
+    }
+    assert!(
+        compiled.can_compile(&reg).is_ok(),
+        "clean splitter must reach a compilable phase"
+    );
+    step(&mut interpreted, primed);
+    step(&mut rr, primed);
+    assert!(compiled.compile(&reg).is_ok());
+
+    // Warm all three well past the compile boundary AND past the interpreted
+    // priority twin's buffer-fill transient (its priority target fills to the
+    // slot limit before steady state — the equivalence claim is steady-state).
+    // Then measure a window entirely within steady state (a multiple of the
+    // cycle, no phase straddle). The compiled twin runs COMPILED throughout.
+    const WINDOW: usize = 500;
+    for s in [&mut compiled, &mut interpreted, &mut rr] {
+        step(s, 900);
+    }
+    let start = (
+        pr_total_inventory(&compiled),
+        pr_total_inventory(&interpreted),
+        pr_total_inventory(&rr),
+    );
+    for s in [&mut compiled, &mut interpreted, &mut rr] {
+        step(s, WINDOW);
+    }
+    assert!(
+        compiled.is_compiled(),
+        "compiled twin runs compiled across the window"
+    );
+    let dc = pr_total_inventory(&compiled) as i64 - start.0 as i64;
+    let di = pr_total_inventory(&interpreted) as i64 - start.1 as i64;
+    let dr = pr_total_inventory(&rr) as i64 - start.2 as i64;
+    assert!(di > 0, "the splitter must produce");
+    // 0.5/t nominal over the window; equal deltas within a tick of phase slack.
+    let tol = (WINDOW as i64) / 100 + 2;
+    assert!(
+        (dc - di).abs() <= tol,
+        "compiled delta {dc} must equal the interpreted priority twin {di} (steady state)"
+    );
+    assert!(
+        (dc - dr).abs() <= tol,
+        "compiled priority delta {dc} must equal its all-RR twin {dr}"
+    );
+}
+
+/// Builds a primed, COMPILED priority splitter in a universe. C1/C2 cite the
+/// returned finite config (so raising it exercises the config-raise hook).
+fn pr_compiled_priority_universe() -> (Universe, SegmentId, SlotLimitConfigId) {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let finite = universe.add_slot_limit_config(SlotLimitConfig::new(64));
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(PR_X, 2, 5))
+        .factory(
+            FactoryBuilder::processor(vec![(PR_X, 1)], vec![(PR_Y, 1)], 5)
+                .with_slot_limit_config(finite),
+        )
+        .factory(
+            FactoryBuilder::processor(vec![(PR_X, 1)], vec![(PR_Z, 1)], 5)
+                .with_slot_limit_config(finite),
+        )
+        .storage(10_000, finite)
+        .storage(10_000, finite)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(1, 0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(2, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .connect_factory_to_storage(2, 1)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+    pr_prime_and_compile(&mut universe, seg_id);
+    (universe, seg_id, finite)
+}
+
+/// Builds a primed, COMPILED all-round-robin twin (no priority ports) in a
+/// universe; C1/C2 cite the returned finite config.
+fn pr_compiled_rr_universe() -> (Universe, SegmentId, SlotLimitConfigId) {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let finite = universe.add_slot_limit_config(SlotLimitConfig::new(64));
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(PR_X, 2, 5))
+        .factory(
+            FactoryBuilder::processor(vec![(PR_X, 1)], vec![(PR_Y, 1)], 5)
+                .with_slot_limit_config(finite),
+        )
+        .factory(
+            FactoryBuilder::processor(vec![(PR_X, 1)], vec![(PR_Z, 1)], 5)
+                .with_slot_limit_config(finite),
+        )
+        .storage(10_000, finite)
+        .storage(10_000, finite)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(1, 0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(2, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .connect_factory_to_storage(2, 1)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+    pr_prime_and_compile(&mut universe, seg_id);
+    (universe, seg_id, finite)
+}
+
+fn pr_prime_and_compile(universe: &mut Universe, seg_id: SegmentId) {
+    let mut ok = false;
+    for _ in 0..300 {
+        if universe.segment_can_compile(seg_id).unwrap().is_ok() {
+            ok = true;
+            break;
+        }
+        run_checked(universe, seg_id, 1);
+    }
+    assert!(ok, "universe splitter must reach a compilable phase");
+    let mut batch = SegmentMutationBatch::new();
+    batch.compile_segment();
+    universe
+        .commit_segment_batch(seg_id, batch)
+        .unwrap()
+        .expect("compile must succeed");
+    assert!(with_segment(universe, seg_id, |s| s.is_compiled()));
+}
+
+/// The blanket priority-port gate is gone: a previously-rejected finite
+/// priority splitter compiles end-to-end through the facade + the wire op.
+#[test]
+fn previously_unsupported_priority_splitter_compiles_end_to_end() {
+    let (universe, seg_id, _cfg) = pr_compiled_priority_universe();
+    // pr_compiled_priority_universe already asserted can_compile Ok + the
+    // CompileSegment op succeeded + is_compiled; confirm the compiled state.
+    assert!(with_segment(&universe, seg_id, |s| s.is_compiled()));
+}
+
+/// A raise of a config a priority output target cites decompiles the
+/// compiled segment (`SlotLimitConfigRaised`), and a recompile then rejects as
+/// unbackpressured (the raised config is now unlimited for the flowing item).
+#[test]
+fn slot_limit_raise_decompiles_priority_segment_and_blocks_recompile() {
+    let (mut universe, seg_id, finite) = pr_compiled_priority_universe();
+    // Raise the cited config to unlimited (the D4 anti-monotone input) and run
+    // the config-raise consumer sweep (the hook lives inside it).
+    universe.set_slot_limit_config(finite, SlotLimitConfig::unlimited());
+    universe.wake_slot_limit_config_consumers(finite);
+
+    assert!(
+        !with_segment(&universe, seg_id, |s| s.is_compiled()),
+        "the raise must decompile the priority segment"
+    );
+    let events = universe.drain_segment_decompile_events();
+    assert!(
+        events
+            .iter()
+            .any(|(sid, r)| *sid == seg_id && *r == DecompileReason::SlotLimitConfigRaised),
+        "the decompile reason must be SlotLimitConfigRaised, got {events:?}"
+    );
+    // The now-unlimited config makes the priority target unbackpressured.
+    let errs = universe
+        .segment_can_compile(seg_id)
+        .unwrap()
+        .expect_err("recompile must reject after the raise");
+    assert!(
+        errs.iter()
+            .any(|e| e.rejection_kind() == CompileRejectionKind::PriorityOutputUnbackpressured),
+        "recompile must reject as unbackpressured, got {errs:?}"
+    );
+}
+
+/// An all-RR compiled segment is untouched by a config raise
+/// (raise-monotone-safe: no priority output, so the hook does not fire).
+#[test]
+fn slot_limit_raise_leaves_rr_only_segment_compiled() {
+    let (mut universe, seg_id, finite) = pr_compiled_rr_universe();
+    universe.set_slot_limit_config(finite, SlotLimitConfig::unlimited());
+    universe.wake_slot_limit_config_consumers(finite);
+    assert!(
+        with_segment(&universe, seg_id, |s| s.is_compiled()),
+        "an all-RR compiled segment must survive a config raise"
+    );
+    let events = universe.drain_segment_decompile_events();
+    assert!(
+        events.is_empty(),
+        "no decompile event expected, got {events:?}"
+    );
+}
+
+/// Invariance pin — a segment-tier config-id change (a non-exempt batch)
+/// decompiles a compiled priority segment via the existing coarse hook
+/// (`TopologyChanged`), independent of the config-raise hook.
+#[test]
+fn segment_config_id_change_decompiles_priority_segment() {
+    let (mut universe, seg_id, _finite) = pr_compiled_priority_universe();
+    let other = universe.add_slot_limit_config(SlotLimitConfig::new(128));
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_storage_slot_limit_config_id(factory_types::StorageId::new(0), other);
+    universe
+        .commit_segment_batch(seg_id, batch)
+        .unwrap()
+        .expect("config-id change applies");
+    assert!(
+        !with_segment(&universe, seg_id, |s| s.is_compiled()),
+        "a segment-tier config-id change must decompile via the coarse hook"
+    );
+    let events = universe.drain_segment_decompile_events();
+    assert!(
+        events
+            .iter()
+            .any(|(sid, r)| *sid == seg_id && *r == DecompileReason::TopologyChanged),
+        "reason must be TopologyChanged, got {events:?}"
+    );
+}
+
+/// Invariance pin — reassigning a router port to Priority on a compiled
+/// all-RR segment (gaining its first priority port) decompiles it via the
+/// coarse hook, so any recompile re-validates against the new port kinds.
+#[test]
+fn reassign_to_priority_decompiles_rr_segment() {
+    let (mut universe, seg_id, _finite) = pr_compiled_rr_universe();
+    // Belt 1 is R→C1 (a router output). Flip its port to Priority.
+    let mut batch = SegmentMutationBatch::new();
+    batch.reassign_router_port_kind(
+        factory_types::RouterId::new(0),
+        factory_types::BeltId::new(1),
+        RouterPortSlot::append(RouterPortKind::Priority),
+    );
+    universe
+        .commit_segment_batch(seg_id, batch)
+        .unwrap()
+        .expect("reassign applies");
+    assert!(
+        !with_segment(&universe, seg_id, |s| s.is_compiled()),
+        "gaining a priority port must decompile the compiled RR segment"
     );
 }

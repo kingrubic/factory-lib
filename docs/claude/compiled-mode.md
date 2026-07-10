@@ -102,8 +102,56 @@ anything the runtime cannot model**. Classification first, then the checks:
   not a rate source.
 - **Fan-out is demand-adaptive**: round-robin routers skip blocked outputs,
   so `produce 3 → consume 1 + consume 2` validates (component balance
-  3 == 3). Non-round-robin router modes reject (`UnsupportedRouterMode`,
-  → #220).
+  3 == 3).
+- **Priority-bearing routers are admitted across a measured envelope (#220)**,
+  not blanket-rejected. `validate_priority_router_eligibility` replaces the old
+  `UnsupportedRouterMode` gate with five rules (all iteration anchored on
+  edge/graph Vec order so the first wire-carried `CompileRejected` is
+  peer-identical). Any priority port of *either* direction makes a router
+  **priority-bearing**:
+  - **R1** `PriorityOutputSinkStarvation` — an output edge of **any port
+    kind** on a priority-bearing router targeting a storage while another
+    output has demand: a priority output steals the sink branch in both buffer
+    regimes, and a round-robin storage sibling absorbs real flow the model
+    attributes as zero (the same 2× under-delivery its all-round-robin twin
+    exhibits — but that twin is compilable *today*, whereas priority-bearing
+    routers are newly admitted here, so the admitted class must reject the
+    shape; round-robin-only routers keep the modeled baseline, tracked as the
+    flow-model storage-share issue).
+  - **R2** `PriorityOutputUnbackpressured` — a priority output to a factory
+    whose per-item slot limit is unlimited for a *flowing* item
+    (`SlotLimitConfig::get(item) == u16::MAX` — per-item, so an override is not
+    false-accepted) with a demanded sibling: no back-pressure ⇒ the
+    unlimited-buffer starvation regime.
+  - **R3** — a priority output to a logistics `Port` with a demanded sibling
+    reuses R2's variant (port back-pressure unmodeled; #221 owns the
+    relaxation).
+  - **R4** `PriorityBranchThroughputExceeded` — any output edge of a
+    priority-bearing router whose `assign_edge_flows` attribution exceeds one
+    item / `ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS` (= 2, named against the
+    post-routing belt wake at `current_tick + 1` in
+    `scalar_exec::run_router_buffer_scalar`). A priority *input* alone makes the
+    router priority-bearing, so a pri-in → rr-out passthrough is still capped.
+  - **R5** `PriorityTargetContended` — a priority output whose (non-storage)
+    target has another internal supplier converging on it: the second supplier
+    oscillates the target buffer near-full and the priority branch degrades.
+
+  The envelope is the measured-clean intersection — no convergence on priority
+  targets, every branch's demand ≤ the cap, and finite back-pressure:
+
+  | Regime (per `router_priority_p0.rs`) | Priority behaviour |
+  |---|---|
+  | Finite buffers, demand ≤ cap, no convergence | matches round-robin (admitted) |
+  | Unlimited buffer on a priority target | priority steals the sibling (R2 rejects) |
+  | Storage sink beside a demanded sibling on a priority-bearing router | priority-out steals it; an rr-out sibling silently absorbs half (R1, any output kind) |
+  | Another internal supplier on a priority target | oscillation degrades the branch (R5) |
+  | Any branch flow > 1 item / 2 ticks on a priority router | interpreted under-delivers (R4) |
+
+  The admitted-class equivalence is **steady-state**: a finite (or newly-raised)
+  slot limit re-opens a buffer-fill transient during which interpreted branch
+  rates dip; R4/R5 bound the divergent *sustained* shapes and the config-raise
+  hook (below) handles the raise case. Empirical grounding lives in
+  `router_priority_p0.rs` (interpreted-only steady-state fixtures).
 - **Per-edge demand-attributed belt capacity (#224)**: each belt must carry
   the rate that actually crosses it. `FlowGraph::assign_edge_flows` runs one
   flow model per item type — producing factories push their production onto
@@ -300,6 +348,7 @@ decompile wakes every frozen factory/router/belt at `current_tick + 1`
 | `StorageOverflow` | `run_compiled` apply pass (`DecompileAfterApply` — tick consumed, interpreted resumes next tick). **Unreachable since #225** — the plan-pass `can_accept_all` pre-check aborts first; retained as a hardened backstop |
 | `TopologyChanged` | the coarse `commit_inner` hook: any queued batch **not exclusively** in the exemption set (below) on a compiled segment, before the batch applies |
 | `PowerTopologyChanged` | the power-wire apply path: any op changing network membership of an entity in the segment (`AttachToPowerNode` / `DetachFromPower` via `sync_factory_network`, merges/splits via the two `remap_power_network` sites) — these bypass `commit_inner`, hence the dedicated hooks |
+| `SlotLimitConfigRaised` | the `SetSlotLimitConfig` apply arm's `wake_slot_limit_config_consumers` sweep (#220): a compiled segment with a priority output whose target factory cites the raised config. Like `PowerTopologyChanged`, the raise applies at the **universe tier** and bypasses `commit_inner`, so it needs its own hook — coarse (any priority-output citer, not a full re-validate) because raises are rare one-shot ops and a spurious decompile errs safe. Both peers run the same sweep, so it is deterministic by placement |
 | `UserRequested` | `SegmentOp::DecompileSegment` (the trailing compile-control category) |
 
 **The exemption set** — a batch consisting exclusively of
@@ -398,11 +447,13 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   model is v1 policy.
 - **#219** horizon v2 (output-fill symmetry, pre-check subsumption — hashed-
   state precondition recorded, incremental maintenance).
-- **#220** priority routers; **#221** slot-bank(`Port`)-fed executed
-  factories; **#230** executed factories with fluid I/O (`ExternalFluid*`
-  attribution, fluid pre-checks + horizon term — steam-generator segments;
-  the v2 follow-up to the landed #222 fluid coverage); **#228** cross-segment
-  compiled flow (split from #222; #210-gated).
+- **#221** slot-bank(`Port`)-fed executed factories (also relaxes #220's R3);
+  **#230** executed factories with fluid I/O (`ExternalFluid*` attribution,
+  fluid pre-checks + horizon term — steam-generator segments; the v2 follow-up
+  to the landed #222 fluid coverage); **#228** cross-segment compiled flow
+  (split from #222; #210-gated). #220 (priority routers) **landed** — the
+  five-rule envelope above; relaxing R4/R5 needs the #62 wake-cap work or
+  residual-demand modelling.
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
@@ -444,9 +495,19 @@ carried by the conservation twins, the fluid parity golden, and the
 snapshot roundtrip). Persistence:
 `factory-drone/tests/world/snapshot.rs` round-trip/resync (incl.
 save-while-compiled with fluid) + `world::segment::restore_tests`
-(corruption hard-fail incl. the fluid-detached flavor, crate-internal by
+(corruption hard-fail incl. the fluid-detached flavor + the #220
+config-raise-decompiles-so-restore-holds pin, crate-internal by
 necessity). Parity: `parity/compiled.rs` goldens (seq + par4) +
 `compiled_fluid_chain_{seq,par4}`.
+Priority routers (#220, same `compiled_mode.rs` file): per-rule-unique
+rejection shapes (`priority_r1..r5_*`, each tripping exactly one rule with a
+readiness co-error, all five neuter-verified), the R2 per-item-override
+bidirectional, the admitted-class steady-state parity twin
+(`priority_splitter_parity_compiled_interpreted_rr`), the `can_compile` +
+`CompileSegment` gate-removal end-to-end, and the config-raise / reassign /
+segment-config-id decompile pins. Empirical grounding: the interpreted-only
+`router_priority_p0.rs` steady-state fixtures + the cap-bounded merger /
+splitter extensions.
 
 ## Maintenance clause
 
@@ -466,7 +527,15 @@ Keep this doc current with the seams it names. In particular:
    legitimate saves and resyncs. The direct imperative fluid mutators are the
    guarded exception (`debug_assert_fluid_direct_not_compiled` — the
    legacy/test lane; production fluid mutations ride batches). A new direct
-   mutator on any eligibility input needs the same treatment.
+   mutator on any eligibility input needs the same treatment. **Slot-limit
+   configs are an *anti-monotone* eligibility input** since #220 (a raise
+   toward unlimited falsifies R2 — the sole slot-limit-reading rule; R3/port is
+   slot-limit-invariant, rejecting purely on the demanded-sibling predicate):
+   the raise applies at the universe tier and bypasses `commit_inner`, so it
+   decompiles via the `SlotLimitConfigRaised` hook (factory-target citers only)
+   in `wake_slot_limit_config_consumers`. Any new registry mutator (or a
+   future non-raise-only slot-limit op) must answer the same
+   "does this falsify a priority segment's eligibility?" question.
 4. **The two decompile paths' tick semantics** (`AbortBeforeApply` = same-tick
    interpreted re-run; `DecompileAfterApply` = tick consumed, no re-run) must
    not be merged; conflating them double-advances the tick.

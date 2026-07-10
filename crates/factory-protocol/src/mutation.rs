@@ -1986,6 +1986,36 @@ mod tests {
         ));
     }
 
+    /// The priority-router rejection kinds round-trip on the compile-reject wire
+    /// carrier (the four variants that replaced the old blanket router-mode
+    /// reject).
+    #[test]
+    fn priority_router_rejection_kinds_roundtrip() {
+        for kind in [
+            CompileRejectionKind::PriorityOutputSinkStarvation,
+            CompileRejectionKind::PriorityOutputUnbackpressured,
+            CompileRejectionKind::PriorityBranchThroughputExceeded,
+            CompileRejectionKind::PriorityTargetContended,
+        ] {
+            let info = OperationFailureInfo {
+                reason: "priority reject".into(),
+                is_dependency_failure: false,
+                detail: Some(SegmentMutationErrorKind::CompileRejected {
+                    first: kind,
+                    error_count: 1,
+                }),
+            };
+            let rt = roundtrip!(info, OperationFailureInfo);
+            match rt.detail {
+                Some(SegmentMutationErrorKind::CompileRejected { first, error_count }) => {
+                    assert_eq!(first, kind);
+                    assert_eq!(error_count, 1);
+                }
+                other => panic!("expected CompileRejected, got {other:?}"),
+            }
+        }
+    }
+
     /// End-to-end guard for the SOLE production scheduled-apply
     /// path. `apply_wire_segment_batch` is the shared server+client wire
     /// executor; it must drive core's commit under the SCHEDULED op-context

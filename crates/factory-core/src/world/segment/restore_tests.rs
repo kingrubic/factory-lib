@@ -11,8 +11,8 @@
 //! backstop only hard-fails under that feature (release trusts the bytes).
 
 use super::Segment;
-use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
-use crate::utils::builders::{FactoryBuilder, SegmentBuilder};
+use crate::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
+use crate::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder};
 use crate::world::Universe;
 use factory_spatial::WorldCoords;
 use factory_types::{FactoryId, FactoryRef, FluidType, ItemType, PowerNodeRef, SegmentId};
@@ -187,4 +187,102 @@ fn restored_fluid_detached_port_compiled_segment_hard_fails() {
     // `restored_eligible_fluid_compiled_segment_passes` twin proves the fixture
     // is eligible *before* the corruption, so this panic is caused by it.
     segment.debug_assert_restored_compiled_eligibility(&registry);
+}
+
+// Item types for the priority-router config-raise restore test.
+const PR_ROUTED: ItemType = 41;
+const PR_OUT_A: ItemType = 42;
+const PR_OUT_B: ItemType = 43;
+
+/// A slot-limit config raise that a compiled **priority** segment's output
+/// target cites decompiles it at the config-raise hook, so the segment restores
+/// as *interpreted* and the restore-eligibility backstop holds trivially.
+///
+/// NEUTER: disable the config-raise decompile hook in
+/// `wake_slot_limit_config_consumers` and the segment stays compiled with a
+/// now-unlimited (unbackpressured-ineligible) config — this `debug_assert_restored_compiled_eligibility`
+/// then hard-fails, exactly the corruption the hook prevents on a legitimate save.
+#[test]
+fn config_raise_decompiles_priority_segment_so_restore_holds() {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    // A finite (back-pressuring) config the priority targets cite. Raising it to
+    // unlimited is the anti-monotone input the D4 hook guards.
+    let finite = universe.add_slot_limit_config(SlotLimitConfig::new(64));
+
+    // producer 0.5/t → R{ pri→C1(0.25), rr→C2(0.25) }, cycle-5-aligned so a
+    // common mid-cycle phase exists; C1/C2 cite `finite`.
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(PR_ROUTED, 2, 5))
+        .factory(
+            FactoryBuilder::processor(vec![(PR_ROUTED, 1)], vec![(PR_OUT_A, 1)], 5)
+                .with_slot_limit_config(finite),
+        )
+        .factory(
+            FactoryBuilder::processor(vec![(PR_ROUTED, 1)], vec![(PR_OUT_B, 1)], 5)
+                .with_slot_limit_config(finite),
+        )
+        .storage(10_000, finite)
+        .storage(10_000, finite)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(1, 0),
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(2, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .connect_factory_to_storage(2, 1)
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, seg).unwrap();
+
+    // Prime the universe until the segment reaches a compilable phase.
+    let mut compilable = false;
+    for _ in 0..300 {
+        if universe.segment_can_compile(seg_id).unwrap().is_ok() {
+            compilable = true;
+            break;
+        }
+        universe.reset_per_tick_drain_counters();
+        universe.reset_per_tick_segment_drain_counters();
+        universe.prepare_sync_bitmaps_all();
+        universe.run_closed_tick_core_pre();
+        universe.run_closed_tick_core_wave();
+        universe.advance_tick();
+    }
+    assert!(
+        compilable,
+        "the priority splitter must reach a compilable phase"
+    );
+    {
+        let arc = universe.segment(seg_id).unwrap();
+        let mut guard = arc.lock().unwrap();
+        guard
+            .compile(universe.slot_limit_registry())
+            .expect("primed clean priority splitter must compile");
+        assert!(guard.is_compiled());
+    }
+
+    // Raise the cited config to unlimited and run the config-raise consumer sweep
+    // (the D4 hook lives inside it).
+    universe.set_slot_limit_config(finite, SlotLimitConfig::unlimited());
+    universe.wake_slot_limit_config_consumers(finite);
+
+    let arc = universe.segment(seg_id).unwrap();
+    let guard = arc.lock().unwrap();
+    assert!(
+        !guard.is_compiled(),
+        "the config-raise hook must decompile the priority segment"
+    );
+    // Interpreted ⇒ the backstop passes trivially. With the hook neutered the
+    // segment stays compiled + ineligible and this call hard-fails.
+    guard.debug_assert_restored_compiled_eligibility(universe.slot_limit_registry());
 }
