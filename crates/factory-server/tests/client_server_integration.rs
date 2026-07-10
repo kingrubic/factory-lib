@@ -27,7 +27,7 @@ use factory_addon_types::{decode_addon_frame, encode_addon_frame};
 use factory_drone::SPATIAL_ADDON_TAG;
 use factory_drone_protocol::SpatialTick;
 
-/// Item produced by the compile-test source factory (#217 P3 / T7).
+/// Item produced by the compile-test source factory.
 const COMPILE_TEST_PRODUCT: factory_types::ItemType = 3;
 /// Cycle length for the compile-test source. Long enough that the source stays
 /// mid-cycle (never completes, so it never lapses readiness or fills the
@@ -82,7 +82,7 @@ impl TestHarness {
 
     /// Like [`Self::with_min_apply_latency`] but seeds a **compile-eligible**
     /// segment — a mid-cycle-primeable unpowered source → roomy storage — in
-    /// place of the bare storage. Used by the #217 P3 (T7) lockstep-compile
+    /// place of the bare storage. Used by the lockstep-compile
     /// test, which drives `SegmentOp::CompileSegment` / `DecompileSegment`
     /// across the wire and asserts both peers stay byte-identical while
     /// compiled.
@@ -112,11 +112,11 @@ impl TestHarness {
     /// compile-eligible segment: a closed loop of two pure-fluid converters
     /// (WATER → STEAM and STEAM → WATER, `P == C == 20` on both networks).
     /// Both converters *cycle* — a fluid-out converter drives its own cycle —
-    /// so the demand the sustainability law counts is real (#233 rejects the
+    /// so the demand the sustainability law counts is real (rejects the
     /// old single inert-sink shape whose demand never materialized). Both are
     /// isolated graph nodes that classify *intermediate* (D4), so the harness
     /// keeps its robustness property: no executed factories whose mid-cycle
-    /// phase must align with the wire op's apply tick. Used by the #222 P3
+    /// phase must align with the wire op's apply tick. Used by the
     /// lockstep-fluid-compile test to assert both peers stay byte-identical
     /// (fluid networks + buffers + delivery counter ride the `Segment`
     /// archive → `state_hash`) while compiled and across the wire-driven
@@ -288,7 +288,7 @@ impl TestHarness {
 
     /// Like [`Self::tick`] but returns every client's per-tick
     /// [`ClientOutput`] (flattened across clients). The convergence invariant
-    /// still holds. Used by the #217 (T7) test to observe the pushed
+    /// still holds. Used by the (T7) test to observe the pushed
     /// `ClientOutput::SegmentDecompiled` the client emits from its mirror tick.
     fn tick_returning_client_outputs(&mut self) -> Vec<ClientOutput> {
         let server_outputs = self.server.force_tick();
@@ -563,7 +563,7 @@ fn mutation_propagates_to_all_clients() {
     assert_eq!(h.client_storage_count(1), 2);
 }
 
-/// #217 P3 (T7) — the client/server arm of the lockstep compile trigger. This
+/// the client/server arm of the lockstep compile trigger. This
 /// is *the* reason compiled mode needed a wire op: before it, only one peer
 /// could compile (test-only), silently diverging the hashed frozen SoA. Here
 /// the player-initiated `SegmentOp::CompileSegment` rides the wire as a normal
@@ -640,7 +640,7 @@ fn compiled_segment_wire_op_keeps_peers_in_lockstep() {
     );
 }
 
-/// #222 P3 — the fluid arm of the lockstep compile trigger. A fluid-touching
+/// the fluid arm of the lockstep compile trigger. A fluid-touching
 /// segment (a source-funded WATER converter) is compiled and decompiled via the
 /// wire ops, exactly like `compiled_segment_wire_op_keeps_peers_in_lockstep`,
 /// but now the frozen SoA that both peers must keep byte-identical includes the
@@ -713,7 +713,7 @@ fn compiled_fluid_segment_wire_op_keeps_peers_in_lockstep() {
     }
 }
 
-/// Regression (#217 review): a dedicated server must DRAIN its per-segment
+/// Regression (review): a dedicated server must DRAIN its per-segment
 /// decompile logs every tick, not leak them. The server is authoritative but
 /// has no local client, so it emits no `SegmentDecompiled` event — yet
 /// `Segment::decompile` still pushes a reason onto the per-segment log every
@@ -6603,7 +6603,7 @@ mod world_removal_cascade_wire_routing {
     pub(super) const SUPPLIER_INITIAL_ITEMS: u16 = 50;
     pub(super) const POWER_GEN: CompactPower = 5_000;
     /// Capacity + seeded charge of the flight owner's linked segment
-    /// power buffer (GH #191) — covers every round trip these fixtures
+    /// power buffer — covers every round trip these fixtures
     /// fly (~320 J per 80-distance Local round trip).
     pub(super) const TRIP_BUFFER_ENERGY: u32 = 10_000;
 
@@ -6716,7 +6716,7 @@ mod world_removal_cascade_wire_routing {
                 global_drones: DroneModeConfig::default(),
             },
         });
-        // GH #191: trip energy lives on a segment-local power buffer
+        // trip energy lives on a segment-local power buffer
         // linked as the station's `power_source` (charge seeded
         // directly; charge_rate 0 — no network charging in the fixture).
         batch.add_power_buffer(TRIP_BUFFER_ENERGY, 0);
@@ -6817,7 +6817,7 @@ mod world_removal_cascade_wire_routing {
 
         // The world-A power network feeds the supplier segment's factory;
         // the stations themselves no longer charge from a power network
-        // (GH #191 — trip energy is a linked segment power buffer).
+        // (trip energy is a linked segment power buffer).
         let (sup_node, _sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
 
         // Build the segment shells (station-empty); they are installed
@@ -6985,7 +6985,7 @@ mod world_removal_cascade_wire_routing {
         // genuine PUSH cross-world flight, not a degenerate case.
         // (Active flight may already be cleaned up if the apply ran
         // before we checked; lookup is best-effort. The registry is keyed by
-        // `CoreCorrelationId` since GH #145, so match by the (network,
+        // `CoreCorrelationId` since, so match by the (network,
         // flight) fields on the entry rather than the former tuple key.)
         if let Some(af) = server
             .spatial()
@@ -7488,7 +7488,7 @@ mod scheduler_pipeline_wire_lockstep {
 
     /// Adds a demander station that **owns `drones` local drones** → the
     /// PULL owner (it dispatches its own drone to fetch cargo). A charged
-    /// segment power buffer linked as its `power_source` (GH #191) backs
+    /// segment power buffer linked as its `power_source` backs
     /// the round-trip energy cost the PULL owner pays at dispatch.
     fn add_pull_demander_station(
         universe: &mut Universe,
@@ -7563,7 +7563,7 @@ mod scheduler_pipeline_wire_lockstep {
         let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
 
         // World-A power feeds the supplier factory; station trip energy is
-        // a linked segment power buffer (GH #191), not a power network.
+        // a linked segment power buffer, not a power network.
         let (sup_node, _sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
 
         // Supplier segment shell (factory + storage + belt) — reused from
@@ -9073,7 +9073,7 @@ mod multi_world_state_hash_tests {
     }
 
     // =========================================================================
-    // GH #143 P2 — universe config-registry wire ops end-to-end.
+    // universe config-registry wire ops end-to-end.
     //
     // The three `UniverseOp` config variants (`AddSlotLimitConfig`,
     // `SetSlotLimitConfig`, `SetStackSizeConfig`) ride the same server-origin
@@ -9525,11 +9525,11 @@ mod multi_world_state_hash_tests {
     }
 
     // =========================================================================
-    // GH #144 P2 — world/segment lifecycle wire ops end-to-end.
+    // world/segment lifecycle wire ops end-to-end.
     //
     // `UniverseOp::{AddWorld, AddWorldSegment}` ride the same server-origin
-    // universe-mutation lifecycle the #143 config ops (above) and `RemoveWorld`
-    // already exercise. These integration tests cover what the P1 unit +
+    // universe-mutation lifecycle the config ops (above) and `RemoveWorld`
+    // already exercise. These integration tests cover what the unit +
     // server-lockstep tests do not: the ops interleaved with real multi-world
     // segment traffic + mid-session subscription to a freshly-minted world (a);
     // in-flight replay to a late-joiner (b); uniform apply on an unsubscribed
@@ -9799,7 +9799,7 @@ mod multi_world_state_hash_tests {
     /// `AddWorldSegment` are both in flight receives them through the
     /// connect-time in-flight replay and applies each at the same tick as the
     /// server — the minted `WorldId`/`SegmentId` match, and the boot world's
-    /// hash never diverges across the applies. Mirrors the #143 (b) shape.
+    /// hash never diverges across the applies. Mirrors the (b) shape.
     /// (`AddWorldSegment` targets the existing boot world, since D3 rejects a
     /// segment op naming a still-pending world at schedule time — D2
     /// read-after-apply.)
@@ -9982,7 +9982,7 @@ mod multi_world_state_hash_tests {
         drive_to_apply(&mut server, &mut client, client_handle);
 
         // Next-mint parity via a subsequent universe op: both peers mint the
-        // same next `WorldId` (D4 — the determinism-bearing cursor stays in
+        // same next `WorldId` (the determinism-bearing cursor stays in
         // lockstep even though the client never subscribed).
         let next_world = WorldId(server.universe().world_count() as u16);
         let (_h, outs) = server
@@ -12933,7 +12933,7 @@ fn client_origin_ghost_configure_while_outbound_builds_new_spec_two_clients() {
 }
 
 // =============================================================================
-// GH #192 P1b — construction materials over the real wire
+// construction materials over the real wire
 // =============================================================================
 
 /// The construction-material vertical slice over the production wire (the
@@ -13297,7 +13297,7 @@ fn construction_material_bounce_recovery_and_late_join_over_wire() {
 }
 
 // =============================================================================
-// GH #145 — spatial-tier universe ops (drone-network / transport-cost
+// spatial-tier universe ops (drone-network / transport-cost
 // registry lifecycle) ride the server-origin scheduled lane. These exercise
 // the wire vehicle (`SpatialAddonScheduled::Universe`) + the full lifecycle:
 // schedule → broadcast → deterministic apply on both peers, connect-time /
@@ -13677,7 +13677,7 @@ mod spatial_universe_ops_tests {
 
     /// Drive the real client into a full resync (`awaiting_resync = true`) via
     /// the documented checksum-mismatch trigger — a `ReceiveTick` with a
-    /// deliberately-wrong `world_checksums` entry. Mirrors the #144 module's
+    /// deliberately-wrong `world_checksums` entry. Mirrors the module's
     /// `force_full_resync` (not visible from this module).
     fn force_full_resync(client: &mut NetworkedClient, world: WorldId) {
         let real = client
@@ -13703,7 +13703,7 @@ mod spatial_universe_ops_tests {
         );
     }
 
-    /// Full-resync straddle (the spatial sibling of the #144 universe-tier
+    /// Full-resync straddle (the spatial sibling of the universe-tier
     /// clear-then-rebuild): an op pending (not yet applied) at
     /// snapshot time is cleared then rebuilt from the full-resync replay and
     /// applies exactly once — handle-dedupe prevents a double-apply. The client

@@ -105,8 +105,8 @@ pub struct ClientServices {
     /// contents and cursor positions are discrete state with no sub-tick
     /// interpolation — read directly from the entry's snapshot.
     storage_caches: HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
-    /// Per-segment power-buffer caches with observation tracking (GH #191
-    /// P2a — the segment-tier battery/trip-energy render row).
+    /// Per-segment power-buffer caches with observation tracking
+    /// (the segment-tier battery/trip-energy render row).
     ///
     /// Power buffers are segment-local; population is gated on observation.
     /// Charge interpolates sub-tick via the satisfaction-scaled fill rate,
@@ -219,7 +219,7 @@ impl ClientServices {
     // === Spatial render projection ===
 
     /// The render half of the spatial client-addon: drone flights,
-    /// construction flights (#208), and observed segments' ghost projections.
+    /// construction flights, and observed segments' ghost projections.
     /// Read via [`RenderView`](crate::RenderView).
     pub fn spatial_render(&self) -> &SpatialRenderState {
         &self.spatial_render
@@ -227,7 +227,7 @@ impl ClientServices {
 
     /// Generation-gated Phase-2 publish of the whole spatial render half from
     /// the sim-half [`SpatialSim`](factory_drone::SpatialSim): the logistics
-    /// flight registry, the construction-flight registry (#208), and each
+    /// flight registry, the construction-flight registry, and each
     /// observed segment's ghost bucket. Each half is generation-gated, so idle
     /// ticks copy nothing. Called both at the `post_tick_sync` tail (primary)
     /// and as the post-sync late-publish (which catches sim-half mutations the
@@ -687,7 +687,7 @@ impl ClientServices {
             // both succeed. If stats fail transiently (mid-structural-op),
             // don't preserve a stale cache entry across prune_missing — the
             // next successful sync will rebuild it.
-            // Render freeze while compiled (#222 D9): `fluid_pool_rate_per_tick`
+            // Render freeze while compiled: `fluid_pool_rate_per_tick`
             // returns 0 for a compiled segment (the frozen fluid tick moves no
             // pool fluid), so the interpolation gauge stops while `pool_level`/
             // `capacity` (already frozen) hold. Self-heals at decompile. This
@@ -1854,7 +1854,7 @@ impl ClientServices {
         cache.sync_from_segment(&segment, slot_limit_registry, tick);
     }
 
-    // === Power Buffer Cache Operations (GH #191 P2a) ===
+    // === Power Buffer Cache Operations ===
 
     /// Returns a reference to the power-buffer cache for a segment.
     pub fn power_buffer_cache(

@@ -101,7 +101,7 @@ impl SyncFromSegment for FluidBufferCacheEntry {
         let fa = segment.factory_arrays();
         let fb = segment.fluid_buffers();
 
-        // Render freeze while compiled (#222 D9). A compiled segment skips the
+        // Render freeze while compiled. A compiled segment skips the
         // whole fluid tick — pools, satisfaction, and buffer levels are frozen
         // — so interpolation must stop: force every consumer fill-rate and
         // producer drain-rate to zero. Levels come from the D2-frozen reads

@@ -30,7 +30,7 @@ use factory_types::{
 
 use super::super::common::add_linked_power_buffer;
 
-/// Trip-energy backing for flight-owning stations (#191): every
+/// Trip-energy backing for flight-owning stations: every
 /// supplier/demander pair in this file sits at distinct positions, so a
 /// committed flight needs a linked charged segment power buffer on its
 /// OWNER station (PUSH: supplier; PULL: demander) or the commit gate
@@ -400,7 +400,7 @@ fn drone_transfers_items_between_segments() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network for segment 0's factories (stations no longer name a
-    // power network — trip energy rides linked segment buffers, #191).
+    // power network — trip energy rides linked segment buffers).
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
 
     // Create drone network
@@ -470,7 +470,7 @@ fn drone_transfers_items_between_segments() {
         demander_items
     );
 
-    // Verify the factories' power network is healthy (#191: stations no
+    // Verify the factories' power network is healthy (stations no
     // longer draw from a power network, so only segment 0's factory net
     // remains meaningful).
     assert_eq!(
@@ -1533,7 +1533,7 @@ fn supplier_drains_through_drone_pipeline() {
 // ============================================================================
 
 /// Tests graceful handling when station energy depletes during operations.
-/// (#191: the supplier's linked buffer is seeded with a small fixed 200 J
+/// (the supplier's linked buffer is seeded with a small fixed 200 J
 /// and never recharges — the depletion regime is literal now.)
 #[test]
 fn energy_depletion_mid_operation() {
@@ -2027,7 +2027,7 @@ fn production_to_drone_to_consumption_chain() {
 // ============================================================================
 
 /// Tests drone operations under a partially-provisioned energy backing.
-/// Pre-#191 this exercised reduced power-network satisfaction slowing the
+/// Pre-this exercised reduced power-network satisfaction slowing the
 /// station's recharge; stations no longer draw from a power network, so
 /// the nearest new-model counterpart is a moderately-charged linked
 /// buffer (500 J, no recharge): transfers still proceed while its fixed
@@ -2948,7 +2948,7 @@ fn build_no_drone_demander_segment(
         .expect("no-drone demander segment add should succeed");
 
     // Demander with NO drones - must rely on PUSH from supplier. Never a
-    // flight owner, so it needs no linked power buffer (#191): the PUSH
+    // flight owner, so it needs no linked power buffer: the PUSH
     // supplier pays the trip energy.
     let demander_config = SlotBankConfig::new(
         vec![SlotConfig::demand(item_type, 100)],

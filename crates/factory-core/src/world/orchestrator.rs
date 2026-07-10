@@ -101,14 +101,14 @@ pub enum AddSegmentError {
         factory_id: FactoryId,
         power_node_id: PowerNodeId,
     },
-    /// The segment-id space is exhausted (#211). `add_segment` would mint
+    /// The segment-id space is exhausted. `add_segment` would mint
     /// index `>= u16::MAX` (the `SegmentId::NONE` sentinel), or `insert_segment`
     /// supplied index `== u16::MAX`. The top `u16` slot is reserved as the
     /// `NONE` sentinel and can never name a live segment.
     IdSpaceExhausted,
     /// A detached `Segment` carried a container already over
     /// [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP) rows and
-    /// was rejected at attach (#211). Names the first over-cap family.
+    /// was rejected at attach. Names the first over-cap family.
     EntityCapExceeded { kind: EntityKind },
 }
 
@@ -149,10 +149,10 @@ impl std::fmt::Display for AddSegmentError {
 
 impl std::error::Error for AddSegmentError {}
 
-/// Error returned when adding a world fails (#144).
+/// Error returned when adding a world fails.
 ///
 /// The sole failure is world-id-space exhaustion — the mirror of the
-/// [`AddSegmentError::IdSpaceExhausted`] segment-mint guard (#211).
+/// [`AddSegmentError::IdSpaceExhausted`] segment-mint guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddWorldError {
     /// The world-id space is exhausted: the next auto-minted index would
@@ -256,7 +256,7 @@ pub struct World {
     pub(super) passive_consumer_arrays: super::power_api::PassiveConsumerArrays,
     pub(super) node_passive_consumers: BTreeMap<PowerNodeId, Vec<PassiveConsumerId>>,
     /// Node index for the segment-resident consumer-agnostic power buffers
-    /// (GH #191) — the `node_buffers` sibling, keyed to cross-segment
+    /// — the `node_buffers` sibling, keyed to cross-segment
     /// refs because the SoA rows live on segments. Maintained at
     /// attach/detach/node-removal + the segment-batch remove sweep; consumed
     /// by the network-split component walk.
@@ -433,7 +433,7 @@ pub struct Universe {
     /// Lives on `Universe` (not `World`) so that segments minted in different
     /// worlds get distinct IDs — `segment_to_world` keys must be globally unique.
     pub(super) next_segment: usize,
-    /// Index of segments currently in compiled mode (#227): the narrowed
+    /// Index of segments currently in compiled mode: the narrowed
     /// visit set for [`Universe::drain_segment_decompile_events`], replacing
     /// its all-segment per-tick sweep.
     ///
@@ -755,11 +755,11 @@ impl Universe {
             .expect("world-id space exhausted (65 535 live worlds)")
     }
 
-    /// Fallible mint (#144): the id-space-guarded primitive
+    /// Fallible mint: the id-space-guarded primitive
     /// [`Self::add_world`] delegates to, and the apply-time authority for
     /// `UniverseOp::AddWorld` (in `factory-protocol`).
     ///
-    /// Mirrors the #211 segment-mint guard ([`Self::add_segment`]'s
+    /// Mirrors the segment-mint guard ([`Self::add_segment`]'s
     /// `IdSpaceExhausted` arm): rejects an allocation whose index would
     /// collide with the [`WorldId::NONE`](factory_types::WorldId) sentinel
     /// (`u16::MAX`) rather than corrupting the id space. Every mint ingress
@@ -774,7 +774,7 @@ impl Universe {
     }
 
     /// Whether a fresh [`Self::add_world`] / [`Self::add_world_checked`] can
-    /// mint without colliding with the `WorldId::NONE` sentinel (#144).
+    /// mint without colliding with the `WorldId::NONE` sentinel.
     /// `false` at 65 535 live worlds. The server's schedule-time `AddWorld`
     /// validation reads this for a loud early error; the apply-time
     /// deterministic authority is [`Self::add_world_checked`].
@@ -839,7 +839,7 @@ impl Universe {
         let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
         for seg in &segments {
             self.segment_to_world.remove(seg);
-            // #227: the dropped world's segments leave the compiled index too.
+            // the dropped world's segments leave the compiled index too.
             self.compiled_segments.remove(seg);
             // The scheduler-facing `segment_spatial` entries are not
             // dropped here — the paired
@@ -883,7 +883,7 @@ impl Universe {
     /// Whether a world with `world_id` is present in the universe.
     ///
     /// The `UniverseOp::AddWorldSegment` apply arm (in `factory-protocol`)
-    /// re-checks this **before** `add_segment` (#144 D3): the target world
+    /// re-checks this **before** `add_segment`: the target world
     /// may have been removed in the schedule→apply window, and `add_segment`
     /// panics on a missing world. A miss maps to a deterministic no-op-warn
     /// on every peer.
@@ -903,13 +903,13 @@ impl Universe {
     /// segment creation rides `UniverseOp::AddWorldSegment` (in
     /// `factory-protocol`; topology) + the segment-tier op channel (content);
     /// the shared apply body pairs the spatial seed via
-    /// `ScheduledApplyHook::on_segment_added` (#144).
+    /// `ScheduledApplyHook::on_segment_added`.
     pub fn add_segment(
         &mut self,
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
-        // Entity-cap gate (#211): the next auto-minted index must stay
+        // Entity-cap gate: the next auto-minted index must stay
         // below `u16::MAX`, which is reserved as the `SegmentId::NONE`
         // sentinel. At `next_segment == u16::MAX` the `as u16` cast would mint
         // the sentinel (and the following add would wrap to index 0), so error
@@ -949,7 +949,7 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        // Entity-cap gate (#211): reject the reserved `SegmentId::NONE`
+        // Entity-cap gate: reject the reserved `SegmentId::NONE`
         // index (u16::MAX). Explicit ids arrive via restore / client resync;
         // installing a segment at the sentinel slot must be unrepresentable.
         // (`add_segment` already guards its auto-mint; this covers the explicit
@@ -957,7 +957,7 @@ impl Universe {
         if id.idx() == u16::MAX as usize {
             return Err(AddSegmentError::IdSpaceExhausted);
         }
-        // Entity-cap gate (#211): reject a detached `Segment` whose
+        // Entity-cap gate: reject a detached `Segment` whose
         // containers are already over the per-family cap — a `with_id`/`new`
         // caller supplied an over-cap `Vec`, or a corrupt restore. O(#families)
         // live-count reads; covers every route into a `Universe`, present and
@@ -1055,7 +1055,7 @@ impl Universe {
         w.segment_ids_cache.insert(id);
         // Update reverse index
         self.segment_to_world.insert(id, world_id);
-        // #227: an inserted segment can already carry `compiled_state`
+        // an inserted segment can already carry `compiled_state`
         // (clone/restore-built fixtures) — index it like the restore seams do.
         if inserted_compiled {
             self.compiled_segments.insert(id);
@@ -1112,7 +1112,7 @@ impl Universe {
             .flat_map(|(_, w)| w.segment_ids_cache.iter().copied())
     }
 
-    /// Drains every segment's per-tick decompile-event log (#217), returning a
+    /// Drains every segment's per-tick decompile-event log, returning a
     /// `(segment, reason)` for each compiled→interpreted flip since the last
     /// drain and leaving each log empty.
     ///
@@ -1125,7 +1125,7 @@ impl Universe {
     /// the power-topology hooks) cannot grow unbounded on the authoritative
     /// process. Every tick MUST call it exactly once.
     ///
-    /// Visits only the `compiled_segments` index (#227) — a segment can hold
+    /// Visits only the `compiled_segments` index — a segment can hold
     /// undrained events only if it has been compiled since the last drain,
     /// and every compile passes through the commit choke point that inserts
     /// it. Entries **self-clean** here: a visited segment that is no longer
@@ -1299,7 +1299,7 @@ impl Universe {
     /// [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP); `None` if
     /// the segment is unknown. Unlike the raw `*_count` accessors (which report
     /// the high-water length *including* tombstones), these are the live counts
-    /// the entity-cap contract (#211) measures headroom against —
+    /// the entity-cap contract measures headroom against —
     /// `counts.headroom(kind)` gives a family's remaining mint capacity.
     pub fn segment_entity_counts(&self, segment: SegmentId) -> Option<SegmentEntityCounts> {
         Some(
@@ -1310,7 +1310,7 @@ impl Universe {
         )
     }
 
-    /// Read-only compiled-mode eligibility check for `segment` (#217):
+    /// Read-only compiled-mode eligibility check for `segment`:
     /// `Some(Ok(()))` if the segment could compile right now, `Some(Err(errors))`
     /// with the full [`ValidationError`](super::validation::ValidationError) list
     /// if not, `None` if the segment isn't in this universe. The client-side
@@ -1452,7 +1452,7 @@ impl Universe {
     }
 
     /// Validates an external `PowerBufferRef` (a consumer-agnostic segment
-    /// power buffer, GH #191) against the per-slot generation sidecar in
+    /// power buffer) against the per-slot generation sidecar in
     /// the segment's `PowerBufferArrays`. Same contract as
     /// `Self::validate_storage_ref` (private sibling).
     ///
@@ -1914,7 +1914,7 @@ impl Universe {
     }
 
     // There is no `Universe`-level slot-bank energy accessor — a slot
-    // bank carries no core energy state (GH #191); trip energy lives on
+    // bank carries no core energy state; trip energy lives on
     // the linked segment `PowerBufferArrays` row
     // (`Segment::power_buffer_arrays`).
 
@@ -2128,7 +2128,7 @@ impl Universe {
     /// Wakes every factory and belt in each segment that references the
     /// slot-limit config `id` (via a live storage, a live factory output
     /// buffer, or a live slot bank citing it). The single side effect of a
-    /// `UniverseOp::SetSlotLimitConfig` apply (GH #143 D3).
+    /// `UniverseOp::SetSlotLimitConfig` apply.
     ///
     /// A raise that would unblock a **sleeping** producer — a factory
     /// stalled on a full output slot, a belt stalled feeding a
@@ -2234,7 +2234,7 @@ impl Universe {
     /// never changes and per-world `state_hash` diverges on the next
     /// evaluation that reads the config. Mid-session config changes MUST ride
     /// `UniverseOp::SetStackSizeConfig` (defined in `factory-protocol`) or
-    /// clients silently desync (GH #143).
+    /// clients silently desync.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
         self.stack_size_config = config;
     }
@@ -2260,7 +2260,7 @@ impl Universe {
     /// networked mode silently desyncs every connected client — their
     /// registry never grows the new id. Mid-session registry growth MUST
     /// ride `UniverseOp::AddSlotLimitConfig` (defined in `factory-protocol`)
-    /// or clients silently desync (GH #143).
+    /// or clients silently desync.
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.slot_limit_registry.add(config)
     }
@@ -2278,7 +2278,7 @@ impl Universe {
     /// of the config never changes and per-world `state_hash` diverges on
     /// the next evaluation that reads it. Mid-session config changes MUST
     /// ride `UniverseOp::SetSlotLimitConfig` (defined in `factory-protocol`;
-    /// raise-only in v1) or clients silently desync (GH #143).
+    /// raise-only in v1) or clients silently desync.
     pub fn set_slot_limit_config(
         &mut self,
         id: SlotLimitConfigId,
@@ -2426,7 +2426,7 @@ impl Universe {
             (result, seg.is_compiled())
         };
 
-        // Compiled-segment index maintenance (#227): every compile applies
+        // Compiled-segment index maintenance: every compile applies
         // inside a commit, so this choke point inserts. Deliberately NO
         // remove on the decompile direction (user op / coarse hook): the
         // decompile event is still sitting in the segment's log, and the
@@ -2539,7 +2539,7 @@ impl Universe {
             }
         }
         // Drop the world-side node-index entries for removed
-        // consumer-agnostic power buffers (GH #191). The displaced charging
+        // consumer-agnostic power buffers. The displaced charging
         // demand already rode `power_consumers_offline` above.
         for &(buffer_id, node_id) in &commit_result.removed_power_buffers {
             if node_id.is_none() {
@@ -2700,14 +2700,14 @@ impl Universe {
             }
         }
 
-        // Remove from the owning world + reverse index (+ the #227
+        // Remove from the owning world + reverse index (+ the
         // compiled-segment index — a dead id must not linger in the drain's
         // visit set).
         self.compiled_segments.remove(&segment);
         if let Some(w) = self.worlds.get_mut(world_id) {
             w.segments.remove(&segment);
             w.segment_ids_cache.remove(&segment);
-            // Sweep the world-side power-buffer node index (GH #191) of refs
+            // Sweep the world-side power-buffer node index of refs
             // into the removed segment. The buffers die with their segment,
             // but `node_segment_power_buffers` is world-level and serialized
             // in `WorldSnapshot`, so whole-segment teardown must prune it the
@@ -2759,7 +2759,7 @@ impl Universe {
     /// Runs the **consumer-free, `NetworkOutputs`-free** front half of the
     /// closed deterministic core tick:
     /// PHASE 1 power generation/satisfaction, per world. (Power-buffer
-    /// charging is no longer a `core_pre` phase — since #191 it runs at the
+    /// charging is no longer a `core_pre` phase — since it runs at the
     /// per-segment wave head in `prepare_and_run_segment`.) `pub`
     /// cross-crate phase seam — the
     /// external `SpatialSim` driver calls this; core cannot name
@@ -3020,14 +3020,14 @@ impl Universe {
         // segment.network_power_delivered from `networks`.
         segment.cache_network_state_from_refs(networks, current_tick);
 
-        // Consumer-agnostic power buffers (GH #191) charge at the wave
+        // Consumer-agnostic power buffers charge at the wave
         // head — after the substrate-effect apply (drains observable to
         // the same-tick fill), before `run()`. No wake arm. Disjoint
         // borrows: the fill reads the freshly cached satisfactions
         // while writing to `power_buffer_arrays`. This is the exact
         // position (and formula) the deleted slot-bank power-buffer fill
         // held, so charge trajectories are tick-identical across the
-        // #191 cutover.
+        // cutover.
         let satisfactions = &segment.network_satisfactions;
         segment
             .power_buffer_arrays
@@ -3158,7 +3158,7 @@ impl Universe {
     /// `SpatialSim::apply_spatial_universe_context`. The two appliers touch
     /// disjoint state, so apply order between them is immaterial.
     ///
-    /// **#144 D9 — authoritative world set**: the context's world list is
+    /// **— authoritative world set**: the context's world list is
     /// the authoritative membership, not merely a per-world coords update.
     /// Any locally-present world the context omits is **removed** (via the
     /// pure [`Self::remove_world_cache`] primitive — no station cascade;
@@ -3191,7 +3191,7 @@ impl Universe {
 
         // Capture the authoritative world-id set before consuming
         // `ctx.worlds`, so the removal pass below can drop every
-        // locally-present world the context omits (#144 D9).
+        // locally-present world the context omits.
         let ctx_world_ids: std::collections::BTreeSet<WorldId> =
             ctx.worlds.iter().map(|(id, _)| *id).collect();
 
@@ -3209,7 +3209,7 @@ impl Universe {
             }
         }
 
-        // #144 D9: remove every locally-present world absent from the
+        // remove every locally-present world absent from the
         // context. `remove_world_cache` is the cache-drop primitive (no
         // station cascade — the server already ran it; a client converges
         // flight state through the per-flight cancel wire) and scrubs the
@@ -3328,7 +3328,7 @@ impl Universe {
             .unwrap_or_default();
         for seg_id in &existing_segments {
             self.segment_to_world.remove(seg_id);
-            // #227: the replaced segments leave the compiled index; the
+            // the replaced segments leave the compiled index; the
             // bundle's segments re-enter below from their own compiled_state.
             self.compiled_segments.remove(seg_id);
         }
@@ -3380,7 +3380,7 @@ impl Universe {
             segment.rebuild_derived_state();
             // Late-join resync trusts the serialized `compiled_state`; under
             // `sanity-check` this hard-fails corrupt bytes rather than silently
-            // decompiling one peer (#217). No-op in release.
+            // decompiling one peer. No-op in release.
             segment.debug_assert_restored_compiled_eligibility(slot_limit_registry);
             if segment.is_compiled() {
                 restored_compiled.push(id);
@@ -3388,7 +3388,7 @@ impl Universe {
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
         }
-        // #227: index the bundle's compiled segments (world borrow ends
+        // index the bundle's compiled segments (world borrow ends
         // above; `compiled_segments` is a disjoint Universe field anyway).
         self.compiled_segments.extend(restored_compiled);
 
@@ -3454,14 +3454,14 @@ impl Universe {
         // Route each segment to its owning world via the persisted reverse
         // index. Rebuilds `World::segment_ids_cache` along the way.
         let segment_to_world = snapshot.segment_to_world;
-        // #227: rebuild the compiled-segment index from each segment's
+        // rebuild the compiled-segment index from each segment's
         // restored `compiled_state` (the index itself is never serialized).
         let mut compiled_segments: BTreeSet<SegmentId> = BTreeSet::new();
         for (id, mut segment) in snapshot.segments {
             segment.rebuild_derived_state();
             // Restore trusts the serialized `compiled_state`; under
             // `sanity-check` this hard-fails corrupt bytes rather than silently
-            // decompiling one peer (#217). No-op in release.
+            // decompiling one peer. No-op in release.
             segment.debug_assert_restored_compiled_eligibility(&snapshot.slot_limit_registry);
             if segment.is_compiled() {
                 compiled_segments.insert(id);
@@ -3534,7 +3534,7 @@ fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
 
 #[cfg(test)]
 mod compiled_segment_index_tests {
-    //! #227 — `Universe::compiled_segments` maintenance: population at the
+    //! `Universe::compiled_segments` maintenance: population at the
     //! commit choke point + the restore seams, self-clean at the drain
     //! (never at decompile time — the pending decompile event must survive
     //! until the next drain visits), teardown scrub.
@@ -5565,7 +5565,7 @@ mod world_power_sidecar_tests {
 
 #[cfg(test)]
 mod segment_id_cap_tests {
-    //! Entity-cap contract (#211): the universe segment-id lane.
+    //! Entity-cap contract: the universe segment-id lane.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
 
@@ -5599,7 +5599,7 @@ mod segment_id_cap_tests {
     #[test]
     fn insert_segment_rejects_none_sentinel_index() {
         // Index `u16::MAX` is the reserved `SegmentId::NONE` sentinel; an
-        // explicit insert must reject it (#211).
+        // explicit insert must reject it.
         let (mut universe, world) = universe_with_world();
         let seg = SegmentBuilder::new().build_for_world(&universe, world);
         let none_id = SegmentId::new(u16::MAX, 0);
@@ -5610,7 +5610,7 @@ mod segment_id_cap_tests {
 
 #[cfg(test)]
 mod slot_limit_config_ops_tests {
-    //! GH #143 — the universe config-registry wire-op mechanism (core half):
+    //! the universe config-registry wire-op mechanism (core half):
     //! the `wake_slot_limit_config_consumers` blanket wake (D3) and the three
     //! direct config mutators (previously zero-coverage at the `Universe`
     //! layer).
@@ -5821,7 +5821,7 @@ mod slot_limit_config_ops_tests {
 
 #[cfg(test)]
 mod world_lifecycle_144_tests {
-    //! #144 core mechanism: the `add_world` id-space guard (D3) + the D9
+    //! core mechanism: the `add_world` id-space guard (D3) + the D9
     //! world-set reconcile in `apply_universe_context`.
     use super::*;
     use crate::utils::builders::SegmentBuilder;

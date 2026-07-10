@@ -4,7 +4,7 @@
 //!
 //! Exercises reserve-at-commit (both ingress paths), the happy-path clear
 //! at `Withdraw`, cancel-lane release, the stale-cache over-commit
-//! wholesale drop (charge untouched — #191 replaced the commit-time
+//! wholesale drop (charge untouched — replaced the commit-time
 //! energy reserve/rollback with drain-at-dispatch), the external-removal
 //! guard, and the partial-subscription (absent supplier segment)
 //! distinction.
@@ -56,7 +56,7 @@ fn demander_item_count(universe: &Universe, demander_seg: SegmentId, slot_idx: u
 
 /// Two-segment pair (supplier slot 0 = supply, demander slot 0 = demand),
 /// supplier pre-seeded with `items` in slot 0 and a linked power buffer
-/// charged to 1000 J (#191).
+/// charged to 1000 J.
 fn setup_with_items(items: u16) -> (Universe, SpatialSim, SegmentId, SegmentId) {
     let (mut universe, spatial, supplier_seg, demander_seg, _power_source) =
         common::setup_two_segment_pair(1000, 8);
@@ -323,7 +323,7 @@ fn enqueue_outputs_reserves_in_batched_path() {
 /// A stale supplier cache can commit a flight against availability a
 /// belt has since drained. The checked reserve must DROP such a flight
 /// wholesale — no Withdraw/Deposit AND no queued `PowerBufferDrain`
-/// (#191: energy holds no core reservation; the drop happens before any
+/// (energy holds no core reservation; the drop happens before any
 /// substrate enqueue, so the buffer's charge is never touched — the
 /// new-model equivalent of the old "roll back the energy reserve").
 /// Modeled by seeding the supplier with FEWER items than the flight
@@ -430,7 +430,7 @@ fn external_remove_respects_reservation() {
 /// whose owner/demander (`src`) is present but whose supplier (`dst`) is
 /// absent: the outgoing reserve on the absent supplier is SKIPPED (not a
 /// rejection), so the flight's queued effects on the PRESENT owner — its
-/// trip-energy `PowerBufferDrain` (#191) — proceed and fire at dispatch.
+/// trip-energy `PowerBufferDrain` — proceed and fire at dispatch.
 #[test]
 fn partial_subscription_absent_supplier_no_reserve_no_reject() {
     // setup_two_segment_pair builds a buffer-backed supplier (seg0,
@@ -474,7 +474,7 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
     spatial.enqueue_flight_events(&universe, &flight);
     let after = common::buffer_charge(&universe, supplier_seg, owner_power_source.0);
 
-    // No commit-time charge movement (#191: charge moves only at
+    // No commit-time charge movement (charge moves only at
     // drain-apply; there is no reservation column to observe).
     assert_eq!(before, 1000);
     assert_eq!(

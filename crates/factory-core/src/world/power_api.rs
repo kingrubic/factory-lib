@@ -454,7 +454,7 @@ impl World {
                 }
             }
 
-            // Consumer-agnostic power-buffer charging demand (GH #191)
+            // Consumer-agnostic power-buffer charging demand
             for (network_id, demand) in seg.power_buffer_arrays().online_charging_demand() {
                 *expected_online_consumption.entry(network_id).or_default() += demand;
             }
@@ -490,10 +490,10 @@ impl World {
         // Skip dead networks (absorbed during merge, no nodes map to them).
         let live_networks = self.power_node_graph.all_networks();
 
-        // GH #191/#209 membership invariant: every live attached power
+        // membership invariant: every live attached power
         // buffer's cached network id must resolve to a live network. The
         // topology-rewrite sites keep this cache fresh; a stale id (the
-        // #209 class — a buffer stranded on an absorbed/reused network slot)
+        // class — a buffer stranded on an absorbed/reused network slot)
         // would charge silently from a gap slot rather than surface, so
         // assert it here to make a future regression a sanity-check failure.
         for segment_arc in self.segments.values() {
@@ -690,7 +690,7 @@ impl World {
             self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
         }
 
-        // Detach segment-resident consumer-agnostic power buffers (GH #191)
+        // Detach segment-resident consumer-agnostic power buffers
         // on this node before removal. Charge is retained locally; displaced
         // charging demand is reported offline on each buffer's cached
         // network.
@@ -805,7 +805,7 @@ impl World {
                 heir_network,
                 Some(&mut seg.cache_tracking),
             );
-            // Consumer-agnostic power buffers (GH #191): the same cached-
+            // Consumer-agnostic power buffers: the same cached-
             // network rewrite. The heir inherits the old network object's
             // counters, so flags stay put; split-off components are
             // retargeted heir → new in the per-component walk below.
@@ -863,7 +863,7 @@ impl World {
                 }
             }
 
-            // Segment-resident consumer-agnostic power buffers (GH #191) on
+            // Segment-resident consumer-agnostic power buffers on
             // moved nodes: retarget the cached network column (heir → new;
             // the pre-walk heir remap above rewrote old → heir) and move
             // their reported charge demand with the same bulk transfer —
@@ -1141,7 +1141,7 @@ impl World {
                 }
             }
 
-            // Segment-resident consumer-agnostic power buffers (GH #191) on
+            // Segment-resident consumer-agnostic power buffers on
             // moved nodes: retarget the cached network column to the
             // split-off network (`network_a` keeps its id, so unmoved
             // buffers' columns are already correct) and move their reported
@@ -1628,7 +1628,7 @@ impl World {
                 new_network,
                 Some(&mut seg.cache_tracking),
             );
-            // Consumer-agnostic power buffers (GH #191): the same cached-
+            // Consumer-agnostic power buffers: the same cached-
             // network rewrite. Reported demand transferred to the surviving
             // network's counters wholesale above, so flags stay put.
             seg.power_buffer_arrays
@@ -2317,7 +2317,7 @@ impl World {
         })
     }
 
-    /// Attaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// Attaches a segment-resident consumer-agnostic power buffer
     /// to a power node: validates the node against the graph, gates the
     /// caller's generation claim against the buffer's slot sidecar (the
     /// world-tier op applies ticks after acceptance — a removed-and-reused
@@ -2351,7 +2351,7 @@ impl World {
         // removed buffer whose slot has not been reused still matches. This
         // op applies ticks after acceptance (a segment-tier `RemovePowerBuffer`
         // can land in the window), so re-gate on liveness here: `node()` is
-        // `None` for a dead slot → `EntityNotFound`, never a panic (the #119
+        // `None` for a dead slot → `EntityNotFound`, never a panic (the
         // apply-time-ABA discipline, cf. `PowerBufferArrays::drain_checked`).
         if !arrays
             .node(buffer.local)
@@ -2369,7 +2369,7 @@ impl World {
         Ok(())
     }
 
-    /// Detaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// Detaches a segment-resident consumer-agnostic power buffer
     /// from its power node. The buffer retains its charge; displaced
     /// charging demand is reported offline on its cached network. Errors
     /// with [`PowerNodeError::EntityNotFound`] on a dead/stale claim and

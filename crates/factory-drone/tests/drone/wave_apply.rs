@@ -343,7 +343,7 @@ fn double_take_applied_port_withdraws_trips_assert() {
 /// `PowerBufferDrain` / `PortDeposit` AND the scheduler `Dispatch` /
 /// `Return` are all swept — neither queue applies anything, the
 /// outgoing item reservation is released, and the still-queued energy
-/// drain never debits the buffer (#191: energy holds no core
+/// drain never debits the buffer (energy holds no core
 /// reservation, so "release" = the swept drain leaving charge
 /// untouched).
 #[test]

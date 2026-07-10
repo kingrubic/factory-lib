@@ -2488,7 +2488,7 @@ fn cancel_building_window_closed_locks() {
 }
 
 // =============================================================================
-// Construction-flight render registry + ghost render generation (GH #208, S2).
+// Construction-flight render registry + ghost render generation (S2).
 //
 // The render registries are excluded from the determinism oracle (never
 // hashed / saved / wired); these tests pin population, the lifecycle flips,
@@ -2778,7 +2778,7 @@ fn dispatch_bumps_ghost_render_generation() {
 fn world_bundle_rebuild_skips_torn_down_ghost() {
     // Dispatch two ghosts, tear one ghost row down, then replay the world
     // bundle: the live-ghost flight rebuilds (dest present), the torn-down
-    // ghost's flight is skipped (the #208 best-effort degrade).
+    // ghost's flight is skipped (the best-effort degrade).
     let mut server = SpatialSim::new();
     let (mut su, world, segment) = build_universe_with_segment(&mut server);
     place_test_depot(&mut server, world, segment, 2);

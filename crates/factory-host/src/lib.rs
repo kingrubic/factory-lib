@@ -176,7 +176,7 @@ pub enum LocalClientEvent {
     /// The server completed a tick. Fires once per [`ListenHost::tick`]
     /// call on the normal path.
     TickCompleted { tick: Ticks },
-    /// A compiled segment reverted to interpreted execution this tick (#217) —
+    /// A compiled segment reverted to interpreted execution this tick —
     /// the listen-host mirror of networked
     /// `ClientOutput::SegmentDecompiled`. Drained from the shared universe's
     /// per-segment decompile logs after the authoritative tick; **no wire**
@@ -185,7 +185,7 @@ pub enum LocalClientEvent {
     /// `ConstructionDispatchAborted` / `CargoDropped`): those ride the
     /// per-client `SpatialTick` frame the authoritative encoder already built,
     /// while a decompile is a universe-resident side channel this arm drains
-    /// once. All are surfaced at the listen-host boundary — the #223 parity
+    /// once. All are surfaced at the listen-host boundary — the parity
     /// contract: the local client observes the same observational events a
     /// networked client does, so single-player UI feedback (a decompile's
     /// compile→revert→re-compile loop; a cargo drop; a build failure) is not
@@ -195,7 +195,7 @@ pub enum LocalClientEvent {
         reason: factory_core::world::DecompileReason,
     },
     /// A construction ghost's born-config build **failed** —
-    /// **observational** (#223 parity with networked
+    /// **observational** (parity with networked
     /// `ClientOutput::GhostBuildFailed`). The ghost is torn down by the
     /// unconditional handle-match teardown (for an `AddFailed`); this notifies
     /// the embedder so it can surface / re-place. Never a hashed effect.
@@ -206,8 +206,8 @@ pub enum LocalClientEvent {
         reason: factory_drone::GhostBuildFailureReason,
     },
     /// A construction drone's dispatch **aborted at the material pickup** —
-    /// **observational** (#223 parity with networked
-    /// `ClientOutput::ConstructionDispatchAborted`, GH #192 P1b). The ghost is
+    /// **observational** (parity with networked
+    /// `ClientOutput::ConstructionDispatchAborted`). The ghost is
     /// untouched: it fell back to `Intent` and rejoins the build queue for a
     /// later re-dispatch; the drone turns around and any debited lines fly home
     /// as deposit-backs. The state changes are replicated on every peer — this
@@ -218,7 +218,7 @@ pub enum LocalClientEvent {
         world: WorldId,
     },
     /// In-flight drone cargo left the simulation deterministically —
-    /// **observational** (#223 parity with networked
+    /// **observational** (parity with networked
     /// `ClientOutput::CargoDropped`). A PULL delivery bounced (the demander/home
     /// slot was retyped mid-flight), a PUSH carry-home redirect re-bounced, or a
     /// station was removed with cargo aboard; the addon drops the cargo rather
@@ -692,12 +692,12 @@ impl ListenHost {
     /// in-process event stream mirrors what a networked client would see.
     ///
     /// This is the single-player embedder path to fire config ops
-    /// (GH #143) through the same lockstep pipeline as networked mode —
+    /// through the same lockstep pipeline as networked mode —
     /// mid-session config changes MUST ride this (not the direct
     /// `set_slot_limit_config` / `set_stack_size_config` setters) or the
     /// local client's registry diverges from the authoritative server.
     ///
-    /// The same applies to mid-session **topology** growth (GH #144):
+    /// The same applies to mid-session **topology** growth:
     /// `UniverseOp::{AddWorld, AddWorldSegment}` ride this forwarder rather
     /// than the direct `Universe::add_world` / `ListenHost::add_segment`
     /// boot APIs. Both minted ids are **read-after-apply** — query the
@@ -730,7 +730,7 @@ impl ListenHost {
 
     /// Injects a server-origin scheduled spatial-tier **universe-scoped**
     /// mutation ([`SpatialUniverseOp`] — the drone-network / transport-cost
-    /// registry lifecycle, GH #145). Forwards to
+    /// registry lifecycle). Forwards to
     /// [`ServerSubsystem::schedule_server_spatial_universe_mutation`] and routes
     /// the resulting broadcast through the listen-host translator (which
     /// **swallows** it: the shared sim already scheduled + will apply the op, so
@@ -970,7 +970,7 @@ impl ListenHost {
     // ownership to gate gameplay mutations on). Gameplay mutations should
     // go through `server_view().process(ClientMutation { ... })` instead.
     //
-    // **Boot/setup only (GH #144 D8)**: these mutate the shared universe
+    // **Boot/setup only**: these mutate the shared universe
     // in-process, which is fine at boot (before the pipeline models a
     // networked peer). They are NOT the mid-session topology path — the
     // direct `Universe::add_world` and these `add_segment`/`insert_segment`
@@ -1082,7 +1082,7 @@ impl ListenHost {
     /// mid-session add MUST instead ride
     /// [`Self::schedule_server_universe_mutation`] with
     /// `UniverseOp::AddSlotLimitConfig` or the registry diverges from the
-    /// authoritative server (GH #143).
+    /// authoritative server.
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.client.add_slot_limit_config(config)
     }
@@ -1094,7 +1094,7 @@ impl ListenHost {
     /// mid-session change MUST instead ride
     /// [`Self::schedule_server_universe_mutation`] with
     /// `UniverseOp::SetSlotLimitConfig` (raise-only in v1) or the local
-    /// registry diverges from the authoritative server (GH #143).
+    /// registry diverges from the authoritative server.
     pub fn set_slot_limit_config(
         &mut self,
         id: SlotLimitConfigId,
@@ -1109,7 +1109,7 @@ impl ListenHost {
     /// mid-session change MUST instead ride
     /// [`Self::schedule_server_universe_mutation`] with
     /// `UniverseOp::SetStackSizeConfig` or the local config diverges from the
-    /// authoritative server (GH #143).
+    /// authoritative server.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
         self.client.set_stack_size_config(config)
     }
@@ -1475,7 +1475,7 @@ pub(crate) fn tick_sim_inner(
 
     let mut events = translate_server_outputs(server_out);
 
-    // Listen-host decompile arm (#217): drain the shared universe's
+    // Listen-host decompile arm: drain the shared universe's
     // per-segment decompile logs into `LocalClientEvent::SegmentDecompiled`
     // via the centralized `Universe` drain. The listen host runs the
     // authoritative tick over ONE shared universe (client == server,
@@ -1598,7 +1598,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     // `LocalClientEvent` sibling); the schedule already took
                     // effect in shared memory.
                     Ok(factory_drone::mutation::SpatialAddonScheduled::Ghost(_)) => {}
-                    // Server-origin spatial-universe op (GH #145): no
+                    // Server-origin spatial-universe op: no
                     // local-client submitter to ack + no separate wire mirror to
                     // apply against (shared sim). Schedule + apply have already
                     // taken effect in shared memory — the broadcast is swallowed,
@@ -1696,7 +1696,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // `SpatialTick` here.
             //
             // The same frame also carries the **ambient observational**
-            // family (#223 parity): `construction_events`
+            // family (parity): `construction_events`
             // (`GhostBuildFailed` / `DispatchAborted`) and `cargo_dropped`.
             // The authoritative tick staged and `encode_per_client_tick_frames`
             // drained these exactly once for every registered client

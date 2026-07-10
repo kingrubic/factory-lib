@@ -1,5 +1,5 @@
 //! Tests that a station's trip-energy power source — a network-attached
-//! segment power buffer (GH #191: the `PowerBufferArrays` row linked as
+//! segment power buffer (the `PowerBufferArrays` row linked as
 //! the station's `power_source`) — registers its charging as demand on
 //! the power network: online while filling, offline once full, and
 //! un-reported when the segment is removed.

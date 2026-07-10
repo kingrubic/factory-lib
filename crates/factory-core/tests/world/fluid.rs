@@ -400,7 +400,7 @@ fn remove_online_fluid_factory_decrements_rates() {
 /// Segment validation should reject compilation when an *executed* factory has
 /// fluid I/O. Here the factory is both a graph source and storage-touching, so
 /// it classifies executed — its fluid I/O would need real drain/fill machinery
-/// that v1 does not model (#222 D1). Intermediate fluid factories are admitted;
+/// that v1 does not model. Intermediate fluid factories are admitted;
 /// see the compiled_mode fluid-eligibility tests.
 #[test]
 fn compiled_mode_rejects_fluid_factories() {
@@ -2519,7 +2519,7 @@ fn fluid_brownout_reduces_factory_throughput() {
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
-        // (The raw rate add provisions matching pool capacity — the #229
+        // (The raw rate add provisions matching pool capacity — the
         // floor — so the granted flow transits the pool tick by tick.)
         universe
             .add_passive_production_to_network(fluid_net, 10)
@@ -4971,7 +4971,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
 }
 
 // =========================================================================
-// Pool-capacity maintenance across producer-vpc changes (GH #229)
+// Pool-capacity maintenance across producer-vpc changes
 // =========================================================================
 //
 // Producer attach registers the then-current `volume_per_cycle` into the
@@ -5155,16 +5155,16 @@ fn resize_fluid_shrink_sheds_pool_capacity() {
 }
 
 // =========================================================================
-// Zero-capacity mint guard + rate-frame conservation oracle (GH #231)
+// Zero-capacity mint guard + rate-frame conservation oracle
 // =========================================================================
 
-/// #231 regression: a zero-capacity network must starve its consumers, not
+/// regression: a zero-capacity network must starve its consumers, not
 /// sustain them on minted fluid. `pool <= pool_capacity` is invariant, so
 /// capacity 0 pins the pool at 0 and every deposit is discarded at the
 /// clamp; pre-fix, the surplus arm still granted `S/C >= FLUID_SCALE` from
 /// rates alone and consumers ran on fluid that never transited the pool.
 /// Zero capacity is unreachable via sanctioned paths (every rate/vpc
-/// registration provisions capacity — the #229 floor), so the fixture
+/// registration provisions capacity — the floor), so the fixture
 /// injects it with the raw `remove_tank_capacity` corruption tool.
 #[test]
 fn zero_capacity_network_starves_instead_of_minting() {
@@ -5198,7 +5198,7 @@ fn zero_capacity_network_starves_instead_of_minting() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     let net = universe.add_fluid_network(segment_id).unwrap();
-    // S == C == 10 mB/tick; the raw add provisions capacity 10 (#229 floor).
+    // S == C == 10 mB/tick; the raw add provisions capacity 10 (floor).
     universe.add_passive_production_to_network(net, 10).unwrap();
     universe
         .attach_fluid_input_to_network(FactoryRef::new(segment_id, FactoryId::new(0)), 0, net)
@@ -5258,7 +5258,7 @@ fn zero_capacity_network_starves_instead_of_minting() {
     );
 }
 
-/// #231 oracle: rate-frame fluid conservation on a sanctioned surplus
+/// oracle: rate-frame fluid conservation on a sanctioned surplus
 /// network — items produced can never consume more WATER than the source
 /// rate funded over the elapsed span (plus the initial pool stock). Pins
 /// the no-overdraw invariant the satisfaction/delivery machinery must

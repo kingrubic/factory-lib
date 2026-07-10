@@ -41,7 +41,7 @@ use factory_types::{DroneNetworkId, FlightId, SegmentId, Ticks};
 
 use crate::RenderTick;
 
-/// One replicated construction ghost, projected for rendering (GH #208).
+/// One replicated construction ghost, projected for rendering.
 /// Built from the sim-half [`GhostArrays`](factory_drone::GhostArrays) row of
 /// an **observed** segment (per-segment blanket observation via
 /// [`ObservationMut::observe_segment_ghosts`](crate::ObservationMut::observe_segment_ghosts)).
@@ -91,13 +91,13 @@ pub struct SpatialRenderState {
     /// was last rebuilt from. Equal to the live counter ⇒ nothing changed ⇒
     /// [`Self::publish_from`] is a no-op.
     published_flights_generation: u64,
-    /// Verbatim clones of the sim-half construction-flight registry (GH
-    /// #208), in `(WorldId, FlightId)` order.
+    /// Verbatim clones of the sim-half construction-flight registry,
+    /// in `(WorldId, FlightId)` order.
     construction_flights: Vec<ConstructionFlightRenderEntry>,
     /// The [`SpatialSim::construction_render_generation`] cursor
     /// [`Self::construction_flights`] was last rebuilt from.
     published_construction_generation: u64,
-    /// Per-**observed**-segment ghost projection buckets (GH #208). A segment
+    /// Per-**observed**-segment ghost projection buckets. A segment
     /// is present as a key iff it is observed for ghosts
     /// ([`Self::observe_segment_ghosts`]); each bucket rebuilds only when its
     /// per-segment [`SpatialSim::ghost_render_generation`] moves. Pruned
@@ -132,7 +132,7 @@ impl SpatialRenderState {
     }
 
     /// Generation-gated wholesale republish of the construction-flight
-    /// projection (#208) — the exact shape of [`Self::publish_flights_from`].
+    /// projection — the exact shape of [`Self::publish_flights_from`].
     fn publish_construction_flights_from(&mut self, spatial: &SpatialSim) {
         let generation = spatial.construction_render_generation();
         if generation == self.published_construction_generation {
@@ -144,7 +144,7 @@ impl SpatialRenderState {
         self.published_construction_generation = generation;
     }
 
-    /// Publishes the observed segments' ghost projection buckets (#208):
+    /// Publishes the observed segments' ghost projection buckets:
     /// **prune** buckets whose segment is no longer live (unconditional per
     /// pass, a lock-free map probe), then **rebuild** each survivor whose
     /// per-segment [`SpatialSim::ghost_render_generation`] moved (event-paced,
@@ -195,7 +195,7 @@ impl SpatialRenderState {
     }
 
     /// Iterates every projected flight in the sim half's deterministic
-    /// order (correlation-keyed since GH #145's registry re-key).
+    /// order (correlation-keyed since 's registry re-key).
     pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
         self.active_flights.iter()
     }
@@ -219,7 +219,7 @@ impl SpatialRenderState {
             .find(|af| af.flight.network_id == network_id && af.flight.flight_id == flight_id)
     }
 
-    /// Iterates every projected in-motion construction flight (#208), in
+    /// Iterates every projected in-motion construction flight, in
     /// `(WorldId, FlightId)` order.
     pub fn construction_flights(
         &self,
@@ -367,7 +367,7 @@ fn converted_position(
     }
 }
 
-/// Render-only interpolated position of a **construction** drone (GH #208) at
+/// Render-only interpolated position of a **construction** drone at
 /// `rt`, or `None` when it is not visibly in motion.
 ///
 /// - [`ConstructionFlightRenderStatus::Outbound`]: the dispatched
@@ -709,8 +709,8 @@ mod tests {
 
         let mut second = base_flight();
         second.flight_id = FlightId(1);
-        // Distinct `request_id` — the `active_flights` registry key since GH
-        // #145 (varying only `flight_id` would collide onto the same entry).
+        // Distinct `request_id` — the `active_flights` registry key
+        // (varying only `flight_id` would collide onto the same entry).
         second.request_id = RequestId::new(0, 0, 1);
         sim.upsert_active_flight(second); // mutation "after" the primary publish
         state.publish_from(&sim); // late-publish
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(state.active_flights().count(), 1);
     }
 
-    // === Construction-flight interpolation (#208) ===
+    // === Construction-flight interpolation ===
 
     use factory_core::world::ConstructionSpec;
     use factory_types::WorldId;

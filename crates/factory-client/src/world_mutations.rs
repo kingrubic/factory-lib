@@ -78,7 +78,7 @@ pub struct ClientRequestBookkeeping {
     /// [`crate::mutation_pump::apply_scheduled_ghost_mutations_impl`].
     pub scheduled_ghost: BTreeMap<Ticks, Vec<factory_drone::mutation::GhostMutationScheduled>>,
     /// Server-origin **spatial-tier universe-scoped** mutations scheduled for
-    /// future application, keyed by `apply_at_tick` (GH #145). Sibling of
+    /// future application, keyed by `apply_at_tick`. Sibling of
     /// [`Self::scheduled_universe_mutations`] for the spatial tier (the
     /// drone-network / transport-cost registry lifecycle,
     /// `factory_drone::mutation::SpatialUniverseOp`). Populated on receipt of

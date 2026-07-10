@@ -110,7 +110,7 @@ pub struct CorePort {
 /// [`crate::port::SegmentPortState::apply_port_reserve`] —
 /// never queued, so it has no variant here and (with no
 /// enqueue→apply window) no ABA stamp. The energy side has **no
-/// reservation at all** (GH #191): consumers hold their own
+/// reservation at all**: consumers hold their own
 /// reservation ledgers and the queued [`Self::PowerBufferDrain`] is
 /// generation-gated best-effort at apply.
 ///
@@ -128,7 +128,7 @@ pub struct CorePort {
 /// the supplier bank for `PortWithdraw`, the
 /// demander bank for `PortDeposit`. [`Self::PowerBufferDrain`] is
 /// **double**-generation-gated: the owner-bank stamp
-/// (`owner_generation`, the same #119 discipline) AND the buffer's own
+/// (`owner_generation`, the same discipline) AND the buffer's own
 /// [`PowerBufferGeneration`] claim — see the variant doc. The in-place
 /// reservation is applied under the live segment lock, so it has no
 /// ABA window and needs no stamp.
@@ -167,7 +167,7 @@ pub enum CoreEffect {
         qty: u16,
     },
     /// Drain `amount` from a segment-local consumer-agnostic power
-    /// buffer ([`crate::power::PowerBufferArrays`], GH #191) — the
+    /// buffer ([`crate::power::PowerBufferArrays`]) — the
     /// flight-tied trip-energy debit. **Generation-gated best-effort**:
     /// the wave-head apply
     /// ([`crate::world::Segment::apply_due_port_effects`]) no-ops
@@ -175,7 +175,7 @@ pub enum CoreEffect {
     /// (`PowerBufferArrays::drain_checked`). No wake, no dirty mark.
     /// Carried with [`EffectKind::EnergyWithdraw`].
     ///
-    /// The double gate (#119 discipline, #191 review r2):
+    /// The double gate (discipline, review r2):
     /// * `(owner, owner_generation)` — the flight's owner bank
     ///   (`flight.src.local` on `flight.src.segment`, where this
     ///   effect is bucketed under the co-segment constraint), stamped
@@ -218,7 +218,7 @@ pub enum CoreEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum EffectKind {
     /// Tag for [`CoreEffect::PowerBufferDrain`] (the flight-tied
-    /// trip-energy debit; the tag name predates the #191 buffer swap
+    /// trip-energy debit; the tag name predates the buffer swap
     /// and stays — the semantic is unchanged: energy leaves at
     /// dispatch).
     EnergyWithdraw,
@@ -255,7 +255,7 @@ impl EnqueuedEffect {
 /// only substrate concepts — `{port, bank_present, available,
 /// push_enabled, became_non_*}`. **No agent vocab**
 /// (no coordinates, no network_id, no agent counts, and — since
-/// GH #191 — no energy: bank trip energy is a consumer-composed
+/// no energy: bank trip energy is a consumer-composed
 /// join of the spatial `power_source` link with the segment
 /// `PowerBufferArrays` charge, made at `CapacityUpdate`/demand-gen
 /// build, not a substrate observable).

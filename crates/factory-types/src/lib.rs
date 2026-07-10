@@ -53,7 +53,7 @@ pub trait DenseId: Copy {
 }
 
 // =============================================================================
-// Segment-local entity capacity (#211)
+// Segment-local entity capacity
 // =============================================================================
 
 /// Number of **usable** segment-local slots per entity type per segment.
@@ -62,7 +62,7 @@ pub trait DenseId: Copy {
 /// sentinel across every `define_simple_id!`-generated type (see [`DenseId`]).
 /// That leaves indices `0..=65_534` — 65,535 concurrent entities of a given
 /// family in one segment — before the next append would mint the sentinel and
-/// then wrap. The entity-cap contract (#211) treats reaching this bound as a
+/// then wrap. The entity-cap contract treats reaching this bound as a
 /// loud, typed error on every id-minting path rather than silent corruption.
 ///
 /// Out of scope: `u32` id spaces (power/world ids, `SlotId`, drone-ghost
@@ -70,11 +70,11 @@ pub trait DenseId: Copy {
 pub const SEGMENT_LOCAL_ID_CAP: usize = u16::MAX as usize;
 
 /// Segment-local entity families that mint a `u16` id and are therefore subject
-/// to the [`SEGMENT_LOCAL_ID_CAP`] contract (#211).
+/// to the [`SEGMENT_LOCAL_ID_CAP`] contract.
 ///
 /// One variant per `u16`-id'd minting container in `factory-core`. Shared by the
 /// core capacity-exceeded error and its wire twin (a single leaf enum avoids a
-/// parallel wire type). Names use the post-#212 substrate vocabulary
+/// parallel wire type). Names use the post-substrate vocabulary
 /// (`SlotBank`/`Slot`), not the drone-consumer *station* vocabulary.
 #[derive(
     Debug,
@@ -126,7 +126,7 @@ impl EntityKind {
     /// Every `EntityKind` variant, in declaration order — the single source of
     /// truth for iterating the segment-local u16 families. The attach-time
     /// over-cap scan (`Segment::first_over_cap_container`) and its tests drive
-    /// off this instead of a hand-copied literal (#211 review D2). **A new
+    /// off this instead of a hand-copied literal (review D2). **A new
     /// variant must be added here.** The exhaustive `SegmentEntityCounts::get`
     /// match in `factory-core` is the compile-time backstop that forces the
     /// author to the cap machinery, where this list lives.
@@ -786,7 +786,7 @@ define_generation!(
 
 define_generation!(
     /// ABA-defense generation for `PowerBufferArrays` (`PowerBufferId`) —
-    /// the segment-local consumer-agnostic power buffer (GH #191).
+    /// the segment-local consumer-agnostic power buffer.
     ///
     /// Rides the wire on `SegmentOp::{RemovePowerBuffer, AttachPowerBuffer,
     /// DetachPowerBuffer, DrainPowerBuffer}` as a raw `u16` claimed
@@ -894,7 +894,7 @@ define_simple_id!(
     /// This is **currently unexposed** because no wire op cites a
     /// `WorldId` via a *cross-batch* ref. Three wire families consume a
     /// `WorldId` — `UniverseOp::RemoveWorld` and
-    /// `UniverseOp::AddWorldSegment` (#144, both server-origin) and the
+    /// `UniverseOp::AddWorldSegment` (both server-origin) and the
     /// client-origin power-topology world-mutation family
     /// (`WorldMutationRequest` / `WorldOp`, via
     /// `ServerInput::ClientPowerTopology`) — and **all are leaf consumers

@@ -857,8 +857,8 @@ pub fn generate_demand_requests(
     }
 }
 
-/// The station's advertised trip energy (GH #191): the linked
-/// co-segment power buffer's **physical charge** — the #191 semantic
+/// The station's advertised trip energy: the linked
+/// co-segment power buffer's **physical charge** — the semantic
 /// swap from the old post-reservation availability. Reservations left
 /// core entirely: the server-only commit ledger gates overcommit at
 /// flight commit, and the supplier cache's apply-tick anticipation
@@ -940,7 +940,7 @@ fn process_station_demand_requests(
     let skip_for_pull_recovery = !can_pull && owns_drones;
 
     // The advertised energy is the linked buffer's physical charge
-    // (see `station_advertised_energy` — the #191 semantic swap).
+    // (see `station_advertised_energy` — the semantic swap).
     let available_energy =
         station_advertised_energy(&spatial.station_index, power_buffer_arrays, station_id);
 
@@ -1192,7 +1192,7 @@ fn broadcast_station_capacity(
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
     // The capacity broadcast advertises the linked buffer's physical
-    // charge (see `station_advertised_energy` — the #191 semantic
+    // charge (see `station_advertised_energy` — the semantic
     // swap; overcommit is gated server-side at flight commit).
     let available_energy =
         station_advertised_energy(&spatial.station_index, power_buffer_arrays, station_id);
@@ -1274,7 +1274,7 @@ mod tests {
         // demand-gen reads (`network_id` / `coordinates`) resolve.
         // Drone-count config also rides on the spatial
         // index (`local_drones` / `global_drones` columns), not
-        // `SlotBankConfig`; the trip-energy `power_source` link (#191)
+        // `SlotBankConfig`; the trip-energy `power_source` link
         // does too.
         let station_id = port.add_slot_bank(segment_id(), config);
         spatial.station_index.add(
@@ -1285,7 +1285,7 @@ mod tests {
             DroneModeConfig::default(),
         );
 
-        // #191: a linked, charged segment power buffer backs the
+        // a linked, charged segment power buffer backs the
         // station's advertised trip energy.
         let buffer = power_buffer_arrays.add(10000, 1000);
         power_buffer_arrays.add_charge(buffer, 10000);
@@ -1587,7 +1587,7 @@ mod tests {
             DroneModeConfig::new(4),
             DroneModeConfig::default(),
         );
-        // #191: linked, charged segment power buffer.
+        // linked, charged segment power buffer.
         let buffer = power_buffer_arrays.add(10000, 1000);
         power_buffer_arrays.add_charge(buffer, 10000);
         let generation = power_buffer_arrays

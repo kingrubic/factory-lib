@@ -22,7 +22,7 @@ impl Segment {
     /// [`FluidBuffers::flush_consumers`] had just run — without mutating
     /// any state. Use this for observation/display.
     ///
-    /// **Compiled clamp (#222).** While the segment is compiled the whole fluid
+    /// **Compiled clamp.** While the segment is compiled the whole fluid
     /// layer is frozen. The per-tick `fluid_delivered` cache holds the
     /// pre-compile value on a live peer, but it is `#[rkyv(with = Skip)]`, so a
     /// segment restored *while compiled* rebuilds it empty (the cache is only

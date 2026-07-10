@@ -902,7 +902,7 @@ impl Storage {
     /// This is the cumulative counterpart to [`can_accept`](Self::can_accept):
     /// distinct item types pushed into one storage share its empty slots, so a
     /// per-item-type `can_accept` loop double-counts that shared headroom and
-    /// can accept a set that overflows in aggregate (#225). Cloning and
+    /// can accept a set that overflows in aggregate. Cloning and
     /// replaying [`push`](Self::push) reuses the exact fill logic (partial-stack
     /// merge, then filter-aware empty-slot placement, honouring stack limits and
     /// FIFO/LIFO mode), so the admission verdict can never drift from the
@@ -2312,7 +2312,7 @@ mod tests {
     }
 
     // =========================================================================
-    // can_accept_all (multi-item admission, #225)
+    // can_accept_all (multi-item admission)
     // =========================================================================
 
     /// The admission verdict must never drift from a real run of `push`: for
@@ -2384,7 +2384,7 @@ mod tests {
         }
     }
 
-    /// The #225 core: two item types pushed into one shared slot each pass a
+    /// The core: two item types pushed into one shared slot each pass a
     /// per-item `can_accept` (each counts the same empty slot as headroom), but
     /// the cumulative `can_accept_all` rejects — the second push has no slot.
     #[test]

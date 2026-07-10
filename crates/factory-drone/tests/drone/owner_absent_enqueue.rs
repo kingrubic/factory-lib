@@ -183,7 +183,7 @@ fn owner_absent_push_enqueues_held_demander_deposit() {
         dst_arrival_tick: dispatch + 2,
         return_tick: dispatch + 4,
         // Committed powered-flight stamp naming a buffer on the ABSENT
-        // owner segment (#191): the mirror can't dereference it, so the
+        // owner segment: the mirror can't dereference it, so the
         // owner-absent path skips the `PowerBufferDrain` enqueue — the
         // new-model analog of the skipped energy reserve.
         power_source: PowerBufferId::new(0),
@@ -253,7 +253,7 @@ fn owner_absent_pull_enqueues_held_supplier_withdraw() {
         dst_arrival_tick: dispatch + 2,
         return_tick: dispatch + 4,
         // Committed powered-flight stamp on the ABSENT owner segment
-        // (#191) — the drain enqueue is skipped there (see 6a).
+        // — the drain enqueue is skipped there (see 6a).
         power_source: PowerBufferId::new(0),
         power_source_generation: PowerBufferGeneration::ZERO,
     };
@@ -312,7 +312,7 @@ fn demander_mirror_applies_withdraw_bounce_sweep() {
         dst_arrival_tick: dispatch + 2,
         return_tick: dispatch + 4,
         // Committed powered-flight stamp on the ABSENT owner segment
-        // (#191) — the drain enqueue is skipped there (see 6a).
+        // — the drain enqueue is skipped there (see 6a).
         power_source: PowerBufferId::new(0),
         power_source_generation: PowerBufferGeneration::ZERO,
     };

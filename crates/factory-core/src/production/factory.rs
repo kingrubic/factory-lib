@@ -519,7 +519,7 @@ pub struct FluidBufferResizeResult {
     /// attached. Used by the caller to clean up FluidNetwork membership
     /// lists AND to shed the removed row's `pool_capacity` contribution
     /// (attach registered its then-current vpc; a shrink that only removed
-    /// membership left capacity overstated — #229).
+    /// membership left capacity overstated).
     pub removed_producer_networks: Vec<(FluidProducerId, FluidNetworkId, CompactFluidVolume)>,
     /// New consumer buffer IDs allocated (growing).
     pub new_consumers: Vec<FluidConsumerId>,
@@ -574,7 +574,7 @@ pub struct SetRecipeResult {
     /// registers the then-current vpc into the network's `pool_capacity`
     /// (the "a producer's output buffer is its one-cycle tank" rationale),
     /// so the apply wrapper must adjust `pool_capacity` by these deltas or
-    /// the stored value goes stale (#229). Covers in-place rewrites,
+    /// the stored value goes stale. Covers in-place rewrites,
     /// reactivations (`old == 0`), and deactivations (`new == 0`).
     /// `FactoryArrays` cannot apply them itself — it has no access to
     /// `fluid_networks`.
@@ -2260,7 +2260,7 @@ impl FactoryArrays {
                 });
             }
             // Capture network ID + current vpc before tombstoning clears them
-            // (the vpc is the row's live pool_capacity contribution, #229).
+            // (the vpc is the row's live pool_capacity contribution).
             if let Some(nid) = fluid_buffers.producer_network_id(pid) {
                 let vpc = fluid_buffers.producer_volume_per_cycle(pid);
                 result.removed_producer_networks.push((pid, nid, vpc));
@@ -2508,7 +2508,7 @@ impl FactoryArrays {
         // Update used producer buffers
         for (slot_idx, batch) in recipe.fluid_outputs.iter().enumerate() {
             let pid = self.fluid_producer_ids.get(idx)[slot_idx];
-            // #229: capture the pre-rewrite vpc (before the displacement
+            // capture the pre-rewrite vpc (before the displacement
             // path below zeroes it) so an attached row's in-place change
             // reaches the network's pool_capacity via the result deltas.
             let old_vpc = fluid_buffers.producer_volume_per_cycle(pid);
@@ -2549,7 +2549,7 @@ impl FactoryArrays {
         // Deactivate unused producer buffers
         for slot_idx in need_fluid_producers..have_fluid_producers {
             let pid = self.fluid_producer_ids.get(idx)[slot_idx];
-            // #229: deactivation zeroes the vpc in place while the row stays
+            // deactivation zeroes the vpc in place while the row stays
             // attached — the network's pool_capacity must shed the old
             // contribution.
             let old_vpc = fluid_buffers.producer_volume_per_cycle(pid);

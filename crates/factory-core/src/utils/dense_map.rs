@@ -625,7 +625,7 @@ mod tests {
         // WorldId is `u16`; `WorldId::NONE == u16::MAX`. Fill every usable
         // slot (indices 0..u16::MAX-1) and confirm `peek_next_index` reports
         // the sentinel index — exactly the boundary `Universe::can_add_world`
-        // rejects (#144). Zero-size values keep this cheap.
+        // rejects. Zero-size values keep this cheap.
         let mut map: DenseMap<factory_types::WorldId, ()> = DenseMap::new();
         for _ in 0..(u16::MAX as usize) {
             map.allocate(());

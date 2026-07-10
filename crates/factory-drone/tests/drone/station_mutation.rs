@@ -233,7 +233,7 @@ fn station_info_returns_correct_data() {
 
     let info = spatial.station_info(&universe, station_ref).unwrap();
 
-    // Config fields (#191: the station carries no energy fields — trip
+    // Config fields (the station carries no energy fields — trip
     // energy lives on the linked segment power buffer)
     assert_eq!(info.config.slots.len(), 2);
 
@@ -251,7 +251,7 @@ fn station_info_returns_correct_data() {
 }
 
 // =========================================================================
-// Mutation: SetStationPowerSource — the #191 trip-energy link. A
+// Mutation: SetStationPowerSource — the trip-energy link. A
 // station holds no energy of its own; it links a co-segment power
 // buffer, and an unlinked station advertises 0.
 // =========================================================================

@@ -94,7 +94,7 @@ impl SlotLimitConfig {
     /// item type, `self.get(item) >= old.get(item)`. Equal configs are a
     /// (degenerate) raise.
     ///
-    /// This is the v1 `UniverseOp::SetSlotLimitConfig` contract (GH #143):
+    /// This is the v1 `UniverseOp::SetSlotLimitConfig` contract:
     /// mid-session slot-limit changes may only raise limits, never shrink
     /// them. A shrink below a storage's live occupancy would trip the
     /// `sanity-check` occupancy assertions (`Storage::sanity_check`), whose
@@ -128,7 +128,7 @@ impl SlotLimitConfig {
     /// The constructors `debug_assert!(value > 0)`, so a zero can only reach
     /// here in a release build. A zero slot limit is not installable state
     /// (a storage that can hold nothing) — the `SetSlotLimitConfig` apply
-    /// arm no-ops on it as a release-build backstop (GH #143 D2).
+    /// arm no-ops on it as a release-build backstop.
     pub fn has_zero_value(&self) -> bool {
         self.default == 0 || self.per_item.iter().any(|&(_, limit)| limit == 0)
     }
@@ -220,7 +220,7 @@ impl StackSizeConfig {
     /// The constructors `debug_assert!(size > 0)`, so a zero can only reach
     /// here in a release build. A zero stack size sizes belt-emission
     /// batches to nothing — the `SetStackSizeConfig` apply arm no-ops on it
-    /// as a release-build backstop (GH #143 D2). Unlike slot limits, stack
+    /// as a release-build backstop. Unlike slot limits, stack
     /// size is otherwise unrestricted: a shrink only changes future pull
     /// batching and ties to no sanity assertion.
     pub fn has_zero_value(&self) -> bool {
@@ -396,7 +396,7 @@ mod tests {
     }
 
     // =========================================================================
-    // is_raise_of (GH #143 D2) Tests
+    // is_raise_of Tests
     // =========================================================================
 
     #[test]

@@ -1,4 +1,4 @@
-//! Construction-depot **material** behavior tests (GH #192 P1b).
+//! Construction-depot **material** behavior tests.
 //!
 //! Covers the consume-at-pickup material model on the P1a depot: the
 //! decider's material gate (+ in-scan slot budget), the shared post-wave
@@ -212,7 +212,7 @@ fn retype_slot(
 ) {
     let mut batch = SegmentMutationBatch::new();
     batch.set_slot_item_type(station.local, SlotId(slot), Some(item));
-    // Slot retypes are Scheduled-only (the #172 op-gate); the scheduled
+    // Slot retypes are Scheduled-only (the op-gate); the scheduled
     // paired commit is the between-tick position a wire retype applies at.
     spatial
         .commit_segment_batch_paired_scheduled(universe, station.segment, batch)
@@ -1201,7 +1201,7 @@ fn save_restore_mid_flight_then_cancel_deposits_back() {
 // Server ⇄ mirror: the two-position enqueue lockstep oracle
 // =========================================================================
 
-/// The two-position enqueue oracle (the #200 two-enqueue-path
+/// The two-position enqueue oracle (the two-enqueue-path
 /// discipline): the server's `post_core` dispatch-material step ⊕ the
 /// mirror's post-run construction ingest must produce byte-identical
 /// boundary state — through a full material lifecycle: dispatch +

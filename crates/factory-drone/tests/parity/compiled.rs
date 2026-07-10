@@ -1,9 +1,9 @@
-//! Compiled-mode parity scenario (#217 P4).
+//! Compiled-mode parity scenario.
 //!
 //! Locks the per-tick `state_hash` trajectory of a segment that is **compiled
 //! via the wire op mid-scenario, saved/restored mid-scenario, then run on** —
-//! so byte-identity of the whole compiled-mode feature is oracle-enforced from
-//! P4 on. With `compiled_state` now in the `Segment` rkyv archive (and therefore
+//! so byte-identity of the whole compiled-mode feature is oracle-enforced.
+//! With `compiled_state` now in the `Segment` rkyv archive (and therefore
 //! in `state_hash`), a future change that perturbs the compiled-state layout or
 //! its per-tick evolution — even one internally consistent enough to slip past
 //! the live save/restore comparisons in `world::snapshot` — surfaces here as a
@@ -150,7 +150,7 @@ fn is_compiled(universe: &Universe, seg_id: SegmentId) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Fluid-chain compiled scenario (#222 P3)
+// Fluid-chain compiled scenario
 // ---------------------------------------------------------------------------
 //
 // A boiler-style item chain with a WATER-coupled frozen intermediate

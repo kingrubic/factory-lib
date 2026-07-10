@@ -413,7 +413,7 @@ impl SegmentPortState {
     /// [`PortObservable`] projection for a slot —
     /// substrate-only fields, no agent vocab. The spatial-domain
     /// fields (`coordinates`, `network_id`, the available local/global
-    /// agent counts, and — since GH #191 — the bank's
+    /// agent counts, and — since — the bank's
     /// trip energy, joined from the spatial `power_source` link) are
     /// composed consumer-side by the
     /// spatial addon from its per-bank index when it builds a

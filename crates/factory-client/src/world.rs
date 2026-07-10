@@ -289,7 +289,7 @@ impl<'a> ClientWorldMut<'a> {
     // Segment lifecycle.
     // -------------------------------------------------------------------------
 
-    /// Client-mirror direct insert — boot/fixture API (#144 D8). In
+    /// Client-mirror direct insert — boot/fixture API. In
     /// networked mode the mirror's topology arrives on the lockstep wire
     /// (`UniverseOp::AddWorldSegment`, applied by the mutation pump); a
     /// direct mid-session insert exists only on this client and silently
@@ -300,7 +300,7 @@ impl<'a> ClientWorldMut<'a> {
     }
 
     /// Explicit-id sibling of [`Self::add_segment`] — same boot-fixture
-    /// contract (#144 D8): mid-session networked use silently diverges this
+    /// contract: mid-session networked use silently diverges this
     /// mirror; topology rides `UniverseOp::AddWorldSegment`.
     pub fn insert_segment(
         &mut self,
@@ -655,7 +655,7 @@ impl<'a> ClientWorldMut<'a> {
 /// **fluid tanks** (per-world caches keyed by tank-resolved network),
 /// **stations** (per-segment observation caches), **routers** (per-segment
 /// observation caches), **storages** (per-segment observation caches), and
-/// **segment power buffers** (per-segment observation caches, GH #191).
+/// **segment power buffers** (per-segment observation caches).
 /// Fluid nodes have no observation cache yet. The struct is `#[non_exhaustive]` so adding new
 /// kinds is backwards compatible — construct via `new()` /
 /// `with_factories()` / `with_belts()` / `with_stations()` /
@@ -697,7 +697,7 @@ pub struct ObservationSet {
     /// observation — segments with an empty observed list are not cached
     /// at all.
     pub storages: Vec<StorageRef>,
-    /// Segment power buffers to observe this frame (GH #191 P2a — a combat
+    /// Segment power buffers to observe this frame (a combat
     /// battery's charge bar). Refs whose segments belong to a different
     /// world are skipped silently. Sync is gated on observation — segments
     /// with an empty observed list are not cached at all.
@@ -1057,7 +1057,7 @@ impl<'a> ObservationMut<'a> {
         self.services.set_observed_belts(segment, &ids);
     }
 
-    /// Observes `segment`'s construction ghosts for rendering (GH #208) —
+    /// Observes `segment`'s construction ghosts for rendering —
     /// blanket per-segment, since the replicated ghost set mutates
     /// server-side with no local submit to gate per id. Eagerly populates
     /// the render bucket from the sim half, so the segment's ghosts are
@@ -1258,7 +1258,7 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Power-buffer observation (per-segment, GH #191 P2a).
+    // Power-buffer observation (per-segment).
     //
     // Segment power buffers (a combat battery, a station/depot trip-energy
     // foot) charge every tick while attached, so observed entries sync

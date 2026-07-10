@@ -19,7 +19,7 @@ pub struct ExternalOutput {
     /// Quantity produced per cycle.
     pub quantity: u16,
     /// Recipe output-product slot index this push maps to. Recorded so the
-    /// `StorageOverflow` decompile path — a hardened backstop since #225, made
+    /// `StorageOverflow` decompile path — a hardened backstop since, made
     /// unreachable by the plan-pass `Storage::can_accept_all` pre-check — can
     /// land any push remainder into the factory's own output buffer for that
     /// exact slot (an O(1), same-item-type-ambiguity-free lookup, unlike
@@ -52,7 +52,7 @@ pub struct ExternalInput {
 /// updates lazy-compute accounting per executed factory each tick, so the
 /// post-decompile state is already a valid interpreted resume point.
 ///
-/// **Persistence (#217).** This state rides the save blob and the
+/// **Persistence.** This state rides the save blob and the
 /// welcome/full-resync `Segment` snapshot via the rkyv derives below (it is no
 /// longer `Skip`ped on `Segment::compiled_state`). A restored compiled segment
 /// is trusted as-is — every invalidating change decompiles at its source, so a

@@ -333,7 +333,7 @@ pub enum SegmentOp {
         slot: SlotId,
         quantity: u16,
     },
-    /// Add a consumer-agnostic power buffer (GH #191), **unattached**
+    /// Add a consumer-agnostic power buffer, **unattached**
     /// (node attach is the world-tier `PowerTopologyOp::AttachPowerBuffer`
     /// — a segment batch cannot reference world-graph entities). Maps to
     /// `SegmentMutationBatch::add_power_buffer`.
@@ -348,7 +348,7 @@ pub enum SegmentOp {
     /// out-of-band consumer's energy debit (the energy analog of
     /// `StoragePull`; segment `Immediate` lane). `External` refs carry
     /// their generation claim into the **apply-time** gate (the
-    /// #119-class ABA defense — accept-time validation alone leaves a
+    /// Slot-reuse ABA defense — accept-time validation alone leaves a
     /// one-tick remove-and-reuse window). Clamps to the available
     /// charge; returns the drained amount via
     /// `OpResult::PowerBufferDrain`. Maps to
@@ -357,7 +357,7 @@ pub enum SegmentOp {
         buffer: PowerBufferIdRef,
         amount: CompactEnergy,
     },
-    /// Compile the target segment for optimized steady-state execution (#217).
+    /// Compile the target segment for optimized steady-state execution.
     /// Maps to `SegmentMutationBatch::compile_segment`. The
     /// user-initiated, replicated compile trigger — because it rides the wire
     /// as a normal scheduled segment op, both peers compile at the same apply
@@ -371,7 +371,7 @@ pub enum SegmentOp {
     /// structural mutations. Preview/detail is client-side — see
     /// `WorldRef::can_compile`.
     CompileSegment,
-    /// Decompile the target segment back to interpreted execution (#217),
+    /// Decompile the target segment back to interpreted execution,
     /// the user-initiated one-shot decompile → `DecompileReason::UserRequested`.
     /// Maps to `SegmentMutationBatch::decompile_segment`. A no-op on an
     /// already-interpreted segment. Applies last in its batch; Scheduled lane.
@@ -423,13 +423,13 @@ impl SegmentOp {
     ///   restructures nothing.
     ///
     /// - [`SegmentOp::DrainPowerBuffer`] — the combat consumer's *energy*
-    ///   debit (a turret draining its battery — a segment power buffer, GH
-    ///   #191), the energy analog of `StoragePull`: a best-effort
+    ///   debit (a turret draining its battery — a segment power buffer),
+    ///   the energy analog of `StoragePull`: a best-effort
     ///   clamp-at-apply debit, double-gated at apply (liveness + the
     ///   `External` ref's generation claim), never cancelled, reserves
     ///   nothing, restructures nothing. With it, both combat writes ride
     ///   this one segment lane; the world tier has no `Immediate` lane
-    ///   (GH #191 P2b retired it with its only op).
+    ///   (retired it with its only op).
     ///
     /// Widen this
     /// set only by re-running the §3.1 checklist for the new op.
@@ -729,7 +729,7 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             }
             SegmentOp::DrainPowerBuffer { buffer, amount } => {
                 // An `External` ref threads its generation claim into the
-                // apply-time gate (the #119-class defense — the accept→apply
+                // apply-time gate (the slot-reuse ABA defense — the accept→apply
                 // window is one tick, wide enough for a remove-and-reuse);
                 // a `Pending` ref names a buffer created in this very batch,
                 // so the fresh id drains ungated.

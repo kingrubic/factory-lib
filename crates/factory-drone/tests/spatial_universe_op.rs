@@ -1,5 +1,5 @@
 //! Apply-body tests for the spatial-tier universe-scoped op family
-//! ([`SpatialSim::apply_spatial_universe_op`], GH #145).
+//! ([`SpatialSim::apply_spatial_universe_op`]).
 //!
 //! These exercise the shared apply body directly — the single function both
 //! server and client run at `apply_at_tick` — so they cover the deterministic

@@ -32,7 +32,7 @@ use factory_types::{
 };
 
 /// The `CoreCorrelationId` (`request_id`) `sample_flight(fid, _, dst)` mints —
-/// the `active_flights` registry key since GH #145 (was `(network, fid)`).
+/// the `active_flights` registry key since (was `(network, fid)`).
 fn req(dst_seg: SegmentId, flight_id: FlightId) -> RequestId {
     RequestId::from_segment(dst_seg, flight_id.0)
 }
@@ -119,8 +119,8 @@ fn active_flights_register_lookup_and_iterate() {
 
     let entries: Vec<_> = spatial.active_flights().collect();
     assert_eq!(entries.len(), 2);
-    // Iteration order is `CoreCorrelationId`(`request_id`)-ascending since GH
-    // #145; here both flights share a demander segment so it tracks the sequence
+    // Iteration order is `CoreCorrelationId`(`request_id`)-ascending;
+    // here both flights share a demander segment so it tracks the sequence
     // number — flight_id 1 (seq 1) before 2 (seq 2).
     assert_eq!(entries[0].flight.flight_id, FlightId(1));
     assert_eq!(entries[1].flight.flight_id, FlightId(2));

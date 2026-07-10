@@ -495,7 +495,7 @@ pub enum ClientOutput {
         reason: factory_drone::GhostBuildFailureReason,
     },
     /// A construction drone's dispatch aborted at the material pickup —
-    /// **observational** (GH #192 P1b). The ghost itself is untouched: it
+    /// **observational**. The ghost itself is untouched: it
     /// fell back to `Intent` and rejoins the build queue for a later
     /// re-dispatch (a pickup line bounced on a re-typed depot slot, or
     /// the post-wave checked reserve lost the belt race); the drone turns
@@ -525,7 +525,7 @@ pub enum ClientOutput {
         item: factory_types::ItemType,
         qty: u16,
     },
-    /// A compiled segment reverted to interpreted execution this tick (#217).
+    /// A compiled segment reverted to interpreted execution this tick.
     /// **Observational, no wire** — every peer's own core computes its
     /// decompiles identically (a replicated compile trigger + deterministic
     /// runtime/mutation decompiles), so this is emitted locally from the
@@ -1386,7 +1386,7 @@ impl NetworkedClient {
     /// **Boot-fixture API.** This mutates only the *local* mirror. Calling it
     /// mid-session desyncs this client from the authoritative server — the
     /// value never rode the wire. Mid-session config changes are
-    /// server-driven via `UniverseOp::SetStackSizeConfig` (GH #143); the
+    /// server-driven via `UniverseOp::SetStackSizeConfig`; the
     /// wire apply updates this mirror in lockstep. Use this setter only at
     /// boot, before connecting.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
@@ -1398,7 +1398,7 @@ impl NetworkedClient {
     /// **Boot-fixture API.** This mutates only the *local* mirror. Calling it
     /// mid-session desyncs this client from the authoritative server.
     /// Mid-session registry growth is server-driven via
-    /// `UniverseOp::AddSlotLimitConfig` (GH #143). Use this setter only at
+    /// `UniverseOp::AddSlotLimitConfig`. Use this setter only at
     /// boot, before connecting.
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.host.universe_mut().add_slot_limit_config(config)
@@ -1415,7 +1415,7 @@ impl NetworkedClient {
     /// mid-session desyncs this client from the authoritative server — the
     /// value never rode the wire. Mid-session config changes are
     /// server-driven via `UniverseOp::SetSlotLimitConfig` (raise-only in v1;
-    /// GH #143); the wire apply updates this mirror in lockstep. Use this
+    ///); the wire apply updates this mirror in lockstep. Use this
     /// setter only at boot, before connecting.
     pub fn set_slot_limit_config(
         &mut self,
@@ -1629,7 +1629,7 @@ impl NetworkedClient {
                 self.sim_state.pending_cargo_dropped = None;
                 self.sim_state.ghost_add_handles.clear();
                 self.sim_state.pending_ghost_mapping_crosscheck.clear();
-                // #144 D10: clear the retained universe-mutation queue, then
+                // clear the retained universe-mutation queue, then
                 // let the buffered-input drain below rebuild it from the
                 // server's 2N pending replay (REPLACE posture — like every
                 // other slice at this seam). A universe op ingested BEFORE
@@ -1662,7 +1662,7 @@ impl NetworkedClient {
                 // hash-covered contract (their value-op refire wart is tracked
                 // as forward work, not addressed here).
                 self.sim_state.requests.scheduled_universe_mutations.clear();
-                // GH #145: clear the retained spatial-tier
+                // clear the retained spatial-tier
                 // universe-scoped queue too, then let the buffered-input drain
                 // below rebuild it from the server's full-resync replay (the
                 // same REPLACE posture, same reasoning as the universe tier
@@ -1764,7 +1764,7 @@ impl NetworkedClient {
 
     // === Drone Network Management ===
     //
-    // Foot-gun (GH #145): every mutator below writes ONLY this client's
+    // Foot-gun: every mutator below writes ONLY this client's
     // local mirror — no wire round-trip. They are boot-fixture / test
     // conveniences. Calling one mid-session on a networked client desyncs
     // the mirror silently and PERMANENTLY: drone-network / registry state
@@ -1774,7 +1774,7 @@ impl NetworkedClient {
 
     /// Adds a drone network **to the local mirror only** and returns its ID.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// **Foot-gun:** boot / single-player fixture only — see the
     /// section note above. The mid-session path is the server-origin
     /// `SpatialUniverseOp::AddDroneNetwork`.
     pub fn add_drone_network(&mut self) -> DroneNetworkId {
@@ -1784,7 +1784,7 @@ impl NetworkedClient {
     /// Registers a transport cost config **on the local mirror only** and
     /// returns its ID.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// **Foot-gun:** boot / single-player fixture only — see the
     /// section note above. The mid-session path is the server-origin
     /// `SpatialUniverseOp::AddTransportCostConfig`.
     pub fn add_transport_cost_config(
@@ -1800,7 +1800,7 @@ impl NetworkedClient {
     /// All networks sharing this config ID see the change immediately.
     /// Returns `true` if the ID was valid.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// **Foot-gun:** boot / single-player fixture only — see the
     /// section note above. The mid-session path is the server-origin
     /// `SpatialUniverseOp::SetTransportCostConfig` (the research-driven
     /// config-progression path).
@@ -1817,7 +1817,7 @@ impl NetworkedClient {
     ///
     /// Switches which config the network uses for cost calculations.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// **Foot-gun:** boot / single-player fixture only — see the
     /// section note above. The mid-session path is the server-origin
     /// `SpatialUniverseOp::SetDroneNetworkTransportCostConfig`.
     pub fn set_drone_network_transport_cost_config(
@@ -1832,7 +1832,7 @@ impl NetworkedClient {
     /// Adds a drone network with a specific transport cost config **to the
     /// local mirror only**.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only — see the
+    /// **Foot-gun:** boot / single-player fixture only — see the
     /// section note above. The mid-session path is the server-origin
     /// `SpatialUniverseOp::AddDroneNetwork`.
     pub fn add_drone_network_with_config(
@@ -2426,7 +2426,7 @@ pub fn tick_sim_inner(
         services,
         addons.spatial_mut(),
     );
-    // Spatial-tier universe-scoped ops (GH #145) apply immediately after the
+    // Spatial-tier universe-scoped ops apply immediately after the
     // core universe tier, before Segment — the pinned order Universe →
     // SpatialUniverse → Segment → SpatialSegment → Ghost → PowerTopology,
     // matching the server's `execute_tick_impl` exactly (load-bearing for
@@ -2709,7 +2709,7 @@ pub fn tick_sim_inner(
         }
     }
 
-    // Surface this tick's compiled→interpreted flips (#217). NO WIRE: the
+    // Surface this tick's compiled→interpreted flips. NO WIRE: the
     // mirror's own core computed these decompiles deterministically (a
     // replicated compile trigger + deterministic runtime/mutation triggers),
     // so the centralized drain emits exactly what the server observed. The
@@ -4171,7 +4171,7 @@ pub fn handle_universe_context_inner(
     // `sim_state.assigned_worlds` / `last_drone_apply_tick`. This
     // applier just consumes the core context.
     //
-    // #144 D9: `apply_universe_context` is now authoritative for the world
+    // `apply_universe_context` is now authoritative for the world
     // set — it drops every locally-present world the context omits and
     // returns their `RemovedWorldCache`s. A full resync that straddles a
     // `RemoveWorld` apply would otherwise keep a ghost world (the context
@@ -4216,7 +4216,7 @@ pub fn handle_universe_context_inner(
     // Wholesale-clear ghost-placement placeholders too.
     pending_ghost_constructions.clear();
 
-    // #144 D9 pairing: per world dropped by the world-set reconcile above,
+    // pairing: per world dropped by the world-set reconcile above,
     // scrub the addon-side spatial state + the per-world client bookkeeping.
     // Core already dropped each world's half in `apply_universe_context`, so
     // call the addon-side-only scrub — NOT `spatial.remove_world_cache`,
@@ -4810,8 +4810,8 @@ pub fn handle_universe_mutation_scheduled_inner(
     vec![]
 }
 
-/// Free-fn body for the spatial-tier universe-scoped scheduled broadcast (GH
-/// #145) — a `SpatialAddonScheduled::Universe` frame arriving via
+/// Free-fn body for the spatial-tier universe-scoped scheduled broadcast
+/// — a `SpatialAddonScheduled::Universe` frame arriving via
 /// [`ClientInput::ReceiveAddonScheduled`].
 ///
 /// Sibling of [`handle_universe_mutation_scheduled_inner`] for the spatial tier:
@@ -5302,7 +5302,7 @@ pub fn drain_pending_cancellations_sim_inner(
             continue;
         }
 
-        // Scan the spatial-tier universe-scoped queue (GH #145). Same contract
+        // Scan the spatial-tier universe-scoped queue. Same contract
         // as the ghost / spatial-segment blocks: `scheduled_spatial_universe` is
         // a sixth client-side queue driven through an apply pass
         // (`apply_scheduled_spatial_universe_mutations_impl` in `tick_sim`).
@@ -5442,7 +5442,7 @@ mod world_removal_tests {
     use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
     use factory_types::{SegmentId, WorldId};
 
-    /// #147 residual: now that the client power-topology pump indexes
+    /// residual: now that the client power-topology pump indexes
     /// `AppliedMappings::World` entries (see the sibling
     /// `mutation_pump::power_topology_pump_indexes_world_tier_handle_mappings`),
     /// the `RemoveWorld` cleanup arm in [`on_world_removed_inner`] that
@@ -5529,7 +5529,7 @@ mod world_removal_tests {
 
 #[cfg(test)]
 mod world_lifecycle_144_tests {
-    //! #144 client mechanism: the D9 world-set reconcile pairing at the
+    //! client mechanism: the D9 world-set reconcile pairing at the
     //! full-resync context-apply seam + the D10 retained-universe-queue
     //! clear-and-rebuild at `ResyncComplete { Full }`.
     use super::*;

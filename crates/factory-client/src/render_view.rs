@@ -136,7 +136,7 @@ impl<'a> RenderView<'a> {
     }
 
     /// Iterates the render projection of in-motion **construction** flights
-    /// (GH #208), in `(WorldId, FlightId)` order. The construction analog of
+    ///, in `(WorldId, FlightId)` order. The construction analog of
     /// [`Self::active_flights`] — a services-resident copy read without the
     /// sim lock. Interpolate a flight's position with
     /// [`construction_flight_position_at`](crate::construction_flight_position_at).
@@ -146,7 +146,7 @@ impl<'a> RenderView<'a> {
         self.services.spatial_render().construction_flights()
     }
 
-    /// The projected ghost entries for an **observed** `segment` (GH #208), or
+    /// The projected ghost entries for an **observed** `segment`, or
     /// `None` if the segment is not observed for ghosts. Observe a segment's
     /// ghosts blanket via
     /// [`ObservationMut::observe_segment_ghosts`](crate::ObservationMut::observe_segment_ghosts);
@@ -208,7 +208,7 @@ impl<'a> RenderView<'a> {
         self.services.storage_cache(segment)
     }
 
-    /// Per-segment power-buffer cache (GH #191): charge/capacity with
+    /// Per-segment power-buffer cache: charge/capacity with
     /// sub-tick fill interpolation for observed segment power buffers — a
     /// combat battery's charge bar.
     pub fn power_buffer_cache(

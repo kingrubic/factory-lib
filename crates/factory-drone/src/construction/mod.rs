@@ -49,7 +49,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// reserves the **pickup leg** — the deferred material pickup fires one tick
 /// after dispatch, and the arrival commit must land strictly after it so a
 /// bounced pickup's abort react (`post_core` of the pickup tick) always beats
-/// the arrival commit (`pre_core` of a strictly later tick). Uniform from P1a
+/// the arrival commit (`pre_core` of a strictly later tick). Uniform
 /// so the timing model doesn't shift when materials land.
 pub const MIN_CONSTRUCTION_TRAVEL_TICKS: Ticks = 2;
 
@@ -61,7 +61,7 @@ pub const MIN_CONSTRUCTION_TRAVEL_TICKS: Ticks = 2;
 pub const MAX_GHOST_MATERIAL_LINES: usize = 16;
 
 /// A ghost's full born-config payload: the core `Add*` target spec plus
-/// the construction **material bill** (GH #192 P1b, D5/D6).
+/// the construction **material bill**.
 ///
 /// The two halves live in their natural owners: `target` is a pure
 /// projection of core's own `SegmentOp::Add*` payload (core-homed
@@ -82,19 +82,19 @@ pub const MAX_GHOST_MATERIAL_LINES: usize = 16;
 /// exactly rather than as multisets.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct GhostSpec {
-    /// The born-config `Add*` target (core vocabulary, unchanged by P1b).
+    /// The born-config `Add*` target (core vocabulary).
     pub target: ConstructionSpec,
     /// The material bill: per line `(item, qty)`, resolved against the
     /// depot material station's typed demand slots by item type (first
-    /// matching slot index) at dispatch. Empty ⇒ a bill-less build (the
-    /// P1a behavior; no pickup leg side effects). Duplicate item types
+    /// matching slot index) at dispatch. Empty ⇒ a bill-less build (no
+    /// pickup leg side effects). Duplicate item types
     /// are allowed (they resolve to the same slot; reservations and
     /// withdraws stack).
     pub materials: Vec<(ItemType, u16)>,
 }
 
 impl GhostSpec {
-    /// A bill-less spec (the P1a shape): build `target` with no material
+    /// A bill-less spec: build `target` with no material
     /// pickup.
     pub fn new(target: ConstructionSpec) -> Self {
         Self {
@@ -127,7 +127,7 @@ impl From<ConstructionSpec> for GhostSpec {
 /// cancel sweep + the bounce-react partition), `slot` pins the
 /// deposit-back to the exact slot the pickup debited (a since-retyped
 /// slot then re-bounces the deposit-back into the one-hop `CargoDropped`
-/// drop, mirroring the #200 redirect discipline).
+/// drop, mirroring the redirect discipline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct MaterialLine {
     /// The line's substrate correlation — allocated from the material
@@ -537,8 +537,8 @@ pub enum ConstructionEvent {
         /// server-allocates / wire-carries / mirror-consumes pattern.
         material_correlations: Vec<CoreCorrelationId>,
     },
-    /// A construction drone's **dispatch aborted at pickup** (GH #192
-    /// P1b): one or more of the flight's material-pickup `PortWithdraw`s
+    /// A construction drone's **dispatch aborted at pickup**:
+    /// one or more of the flight's material-pickup `PortWithdraw`s
     /// **bounced** at the wave head (the resolved depot slot was re-typed
     /// inside the one-tick reserve→pickup window), so the trip cannot
     /// carry a full kit. The **ghost itself is untouched** — it falls
@@ -549,7 +549,7 @@ pub enum ConstructionEvent {
     /// `deposit_at_tick` (a since-retyped home slot re-bounces them into
     /// the one-hop observational `CargoDropped` drop).
     ///
-    /// **Self-contained + replicated with hashed effects** (the #200
+    /// **Self-contained + replicated with hashed effects** (the
     /// `BouncedRedeposit` style): every peer applies the identical flip +
     /// Intent-fallback + deposit-back enqueues from this event alone —
     /// mirrors never observe the bounce (they drain-and-discard their
@@ -582,7 +582,7 @@ pub enum ConstructionEvent {
         /// nothing). Empty when no line was debited, or when the
         /// material station died in the pickup window — the server then
         /// notifies via the observational `CargoDropped` instead (the
-        /// #202 aboard-gate discipline).
+        /// aboard-gate discipline).
         deposit_backs: Vec<MaterialDepositBack>,
     },
     /// A ghost's build started: the server scheduled the born-config
@@ -758,7 +758,7 @@ impl ConstructionDronePool {
 }
 
 /// A world's construction **depot** — the placed, powered building that
-/// holds and launches this world's construction drones (GH #192). **One per
+/// holds and launches this world's construction drones. **One per
 /// world** (relays are a deferred phase); stored per-world on
 /// [`ConstructionSubsystem`], so it rides the per-world `world_state_hash`,
 /// the resync bundle, and `SpatialSnapshot.construction` like the rest of
@@ -767,7 +767,7 @@ impl ConstructionDronePool {
 /// The depot **links** an embedder-created core entity by generation-stamped
 /// ref — it never creates one (the closed core never names "depot"): the
 /// private segment [`PowerBufferId`] in the depot's **anchor segment** is
-/// the depot's power foot (GH #191 P2a — the co-segment posture of the
+/// the depot's power foot (the co-segment posture of the
 /// station `power_source` link), charged by the grid in the core power
 /// phase and drained per trip at arrival. The embedder-owned invariant:
 /// nothing else drains a depot's buffer.
@@ -796,7 +796,7 @@ pub struct ConstructionDepot {
     pub power_buffer: PowerBufferId,
     /// The buffer's ABA generation stamp claimed at place time.
     pub power_buffer_generation: PowerBufferGeneration,
-    /// The depot's **material station** (GH #192 P1b): an embedder-created
+    /// The depot's **material station**: an embedder-created
     /// core station whose typed demand slots hold the build kits
     /// logistics/belts keep stocked — every bill line's pickup withdraw
     /// and deposit-back targets one of its slots. Linked by
@@ -836,7 +836,7 @@ impl ConstructionDepot {
 /// applied against its depot's buffer by the **embedder** at the post-wave
 /// pre-hash position (server: the construction bridge; client: the
 /// construction-event ingest) via the segment lock +
-/// `PowerBufferArrays::drain_checked` (GH #191 P2a).
+/// `PowerBufferArrays::drain_checked`.
 ///
 /// Composed on **both** peers by the ungated `pre_core` flight advance from
 /// replicated state only (the flight's stamped

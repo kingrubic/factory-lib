@@ -126,7 +126,7 @@ pub(super) struct BeltIoTopologyCacheEntry {
 /// Returned by `Segment::entity_counts`. Every field is a *live* count
 /// (tombstoned slots excluded) — unlike the raw `*_count()` accessors that
 /// report the high-water length. Use `headroom` to turn a count into the
-/// remaining mint capacity for the entity-cap contract (#211).
+/// remaining mint capacity for the entity-cap contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentEntityCounts {
     /// Live `FactoryArrays` rows.
@@ -182,7 +182,7 @@ impl SegmentEntityCounts {
 
     /// Returns the remaining mint capacity for a given `EntityKind` — how many
     /// more entities of that family this segment can hold before the
-    /// `SEGMENT_LOCAL_ID_CAP` contract (#211) rejects the next mint. Saturating,
+    /// `SEGMENT_LOCAL_ID_CAP` contract rejects the next mint. Saturating,
     /// so a (below-cap-unreachable) over-count yields `0` rather than wrapping.
     pub fn headroom(&self, kind: EntityKind) -> usize {
         self.cap.saturating_sub(self.get(kind))
@@ -225,7 +225,7 @@ pub struct Segment {
     pub(super) storages: StorageArrays,
     /// SoA router execution state (parallel arrays for hot-path performance).
     pub(super) router_arrays: RouterArrays,
-    /// Segment-local **consumer-agnostic** power buffers (GH #191): placeable
+    /// Segment-local **consumer-agnostic** power buffers: placeable
     /// energy stores charged ∝ satisfaction, drained by out-of-core consumers
     /// through generation-gated best-effort drains. No consumer identity, no
     /// reservation state in core. See `crate::power::power_buffer`.
@@ -618,7 +618,7 @@ pub struct Segment {
     /// State for compiled (mega-factory) execution mode.
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
     ///
-    /// **Persisted (#217).** Rides the save blob and the welcome/full-resync
+    /// **Persisted.** Rides the save blob and the welcome/full-resync
     /// `Segment` snapshot (rkyv-derived, NOT `Skip`ped) and is included in
     /// `PartialEq`/`state_hash` so peers must agree on compile status — a
     /// replicated compile trigger flips both peers at the same apply tick, and
@@ -627,7 +627,7 @@ pub struct Segment {
     /// `debug_assert_restored_compiled_eligibility`.
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 
-    /// Depletion horizon (#217): the earliest tick at which a finite
+    /// Depletion horizon: the earliest tick at which a finite
     /// `ExternalInput` storage could deplete and force a `SourceInputDepleted`
     /// decompile. `TICK_NEVER` when the segment is not compiled or has no
     /// external inputs. **Determinism-inert derived data** — recomputed at
@@ -640,7 +640,7 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     compiled_depletion_check_at: Ticks,
 
-    /// Per-tick decompile-event log (#217): every `decompile()` that
+    /// Per-tick decompile-event log: every `decompile()` that
     /// actually flips a compiled segment back to interpreted pushes its
     /// `DecompileReason` here. Both peers compute decompiles identically
     /// (replicated compile trigger + deterministic runtime/mutation
@@ -660,7 +660,7 @@ pub struct Segment {
     /// capacity persists across ticks. Stable-sorted by `StorageId` just before
     /// the 3a admission pre-check so each storage's pushes form a contiguous run
     /// still in apply order; `Storage::can_accept_all` then replays that run and
-    /// so cannot drift from the executor (#225 — a per-`(storage, item_type)`
+    /// so cannot drift from the executor (a per-`(storage, item_type)`
     /// check double-counts empty slots shared by distinct item types). Cleared
     /// at the start and end of each `run_compiled` call; meaningful only inside.
     #[rkyv(with = rkyv::with::Skip)]
@@ -762,7 +762,7 @@ impl PartialEq for Segment {
 
             // Fluid state — buffers AND networks. `fluid_networks` carries
             // conserved pool stock + the lazily-committed, tick-stamped delivery
-            // counter (rebased at decompile, #222); it rides the rkyv archive
+            // counter (rebased at decompile); it rides the rkyv archive
             // and therefore `state_hash`, so structural equality must cover it
             // too (else `assert_worlds_eq` is vacuous for the freeze/rebase).
             && self.fluid_buffers == other.fluid_buffers
@@ -773,7 +773,7 @@ impl PartialEq for Segment {
             // `SpatialSim.segment_spatial`).
             && self.port_state == other.port_state
 
-            // Compiled-mode state (#217): persisted + replicated, so peers
+            // Compiled-mode state: persisted + replicated, so peers
             // must agree on compile status. `CompiledSegmentState: PartialEq`.
             && self.compiled_state == other.compiled_state
 
@@ -789,9 +789,9 @@ impl PartialEq for Segment {
         // - slot_* maps (cached topology)
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
-        // - compiled_state is NOT skipped (#217) — persisted + replicated, compared above
-        // - compiled_depletion_check_at, sync_decompile_events (#217:
-        //   determinism-inert derived/per-tick data — recomputed/reproduced
+        // - compiled_state is NOT skipped — persisted + replicated, compared above
+        // - compiled_depletion_check_at, sync_decompile_events
+        //   (determinism-inert derived/per-tick data — recomputed/reproduced
         //   on both peers, never hashed or serialized; see their field docs)
     }
 }
@@ -812,7 +812,7 @@ impl Segment {
         connection_buffers: ConnectionBufferArrays,
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
-        // Entity-cap gate (#211): every caller-supplied collection must be
+        // Entity-cap gate: every caller-supplied collection must be
         // within the per-family cap. The `belt_sleep_arrays`/`storage_arrays`
         // append loops below (and the pre-built factory/router/buffer arrays)
         // would wrap past the `u16::MAX` `NONE` sentinel on an over-cap input,
@@ -1023,7 +1023,7 @@ impl Segment {
 
     /// Creates an empty, entity-free segment (default ID of 0).
     ///
-    /// The topology shell the `AddWorldSegment` apply arm inserts (#144, the
+    /// The topology shell the `AddWorldSegment` apply arm inserts (the
     /// payload-free topology op in `factory-protocol`): no belts / factories /
     /// routers / storages / connection buffers / graph edges — and,
     /// critically, no slot banks (banks carry spatial-owned state only the
@@ -1061,7 +1061,7 @@ impl Segment {
         // CacheTracking is reset to default; `prepare_sync_bitmaps` on
         // the next tick grows each bitmap to the right arena size.
         self.cache_tracking = CacheTracking::default();
-        // Compiled-mode sidecars (#217): `compiled_state` now rides the
+        // Compiled-mode sidecars: `compiled_state` now rides the
         // snapshot, so a deserialized segment may be compiled. The depletion
         // horizon is determinism-inert derived data (`Skip`ped, never
         // serialized), so recompute it from the restored external
@@ -1084,7 +1084,7 @@ impl Segment {
 
     /// Returns the factory-arena high-water length, **including tombstoned
     /// (removed-but-not-compacted) slots**. For the live count — and the
-    /// remaining entity-cap headroom (#211) — use
+    /// remaining entity-cap headroom — use
     /// `Segment::entity_counts().factory` (or `factory_arrays().alive_count()`).
     pub fn factory_count(&self) -> usize {
         self.factory_arrays.len()
@@ -1251,7 +1251,7 @@ impl Segment {
     /// `SEGMENT_LOCAL_ID_CAP`. Cold path (mutation/query only): reads each
     /// container's live count, skipping tombstoned slots.
     ///
-    /// Companion to the entity-cap contract (#211): `counts.headroom(kind)`
+    /// Companion to the entity-cap contract: `counts.headroom(kind)`
     /// gives the remaining mint capacity for a family. The raw `*_count()`
     /// accessors (e.g. `factory_count`) report the high-water length including
     /// tombstones and are unsuitable for headroom.
@@ -1280,7 +1280,7 @@ impl Segment {
     ///
     /// A count above the cap means the container minted an id `>=` the
     /// `NONE` sentinel (u16::MAX) — corruption. Used at the detached-segment
-    /// attach boundary (`Universe::insert_segment_internal`, #211) to reject
+    /// attach boundary (`Universe::insert_segment_internal`) to reject
     /// an over-cap `Segment` before it enters a `Universe`. Cold path;
     /// O(#families) live-count reads.
     pub(crate) fn first_over_cap_container(&self) -> Option<EntityKind> {
@@ -1334,7 +1334,7 @@ impl Segment {
     }
 
     /// Disjoint field-borrow of the port state plus the segment-local
-    /// consumer-agnostic power buffers (GH #191),
+    /// consumer-agnostic power buffers,
     /// segment id, and current tick — the inputs the `segment_state`
     /// consumer free fns take simultaneously. A single accessor performs
     /// the disjoint borrow core-side so a cross-crate caller can drive
@@ -1433,7 +1433,7 @@ impl Segment {
     ///
     /// Core-internal (`pub(crate)`): the only callers are the fluid segment
     /// helpers in `world::fluid_api`, which mint `FluidTankId`s under the
-    /// entity-cap gate (#211). Kept off the public surface so no external
+    /// entity-cap gate. Kept off the public surface so no external
     /// crate can reach `FluidTankArrays::add` outside a guarded ingress.
     pub(crate) fn fluid_tanks_mut(&mut self) -> &mut FluidTankArrays {
         &mut self.fluid_tanks
@@ -1448,7 +1448,7 @@ impl Segment {
     ///
     /// Core-internal (`pub(crate)`): see [`Self::fluid_tanks_mut`] — the only
     /// callers are the `world::fluid_api` segment helpers minting
-    /// `PassiveFluidSourceId`s under the entity-cap gate (#211).
+    /// `PassiveFluidSourceId`s under the entity-cap gate.
     pub(crate) fn fluid_sources_mut(&mut self) -> &mut PassiveFluidSourceArrays {
         &mut self.fluid_sources
     }
@@ -1465,7 +1465,7 @@ impl Segment {
 
     // No public `fluid_node_graph_mut`: it reached `FluidNodeGraph::add_node`
     // (a `u16` node/network mint) outside every guarded ingress and had zero
-    // callers anywhere (#211). Core code takes a disjoint field
+    // callers anywhere. Core code takes a disjoint field
     // borrow of `self.fluid_node_graph` directly; the sanctioned node-mint
     // ingress is `Segment::fluid_graph_add_node` (entity-cap gated).
 
@@ -1475,7 +1475,7 @@ impl Segment {
     /// Uses a disjoint field borrow so `FluidNetAlloc` can hold a mutable
     /// reference to `fluid_networks` while the graph mutates.
     ///
-    /// Entity-cap gated (#211): a node-add mints exactly one fluid node **and**
+    /// Entity-cap gated: a node-add mints exactly one fluid node **and**
     /// one singleton fluid network, so both caps are checked up front. The
     /// network side is pre-checked here (`Err(EntityKind::FluidNetwork)`) so the
     /// infallible allocator seam is never reached at the cap; the node side is
@@ -1506,7 +1506,7 @@ impl Segment {
     }
 
     /// Returns `true` if `fluid_networks` can materialize `n` more fluid
-    /// networks without minting the `u16::MAX` `NONE` sentinel (#211).
+    /// networks without minting the `u16::MAX` `NONE` sentinel.
     ///
     /// `DenseMap::len` is the live-entry count; free-list reuse means the exact
     /// available mint capacity is `SEGMENT_LOCAL_ID_CAP - len`, so
@@ -1593,8 +1593,8 @@ impl Segment {
     ///
     /// **Universe-resident segments must compile via a mutation commit**
     /// (`SegmentOp::CompileSegment` / `SegmentMutationBatch::compile_segment`
-    /// — the #217 contract): the commit choke point feeds the `Universe`
-    /// compiled-segment index (#227) that scopes the decompile-event drain.
+    /// — the contract): the commit choke point feeds the `Universe`
+    /// compiled-segment index that scopes the decompile-event drain.
     /// Calling this directly on a segment inside a `Universe` bypasses the
     /// index, and the segment's later decompile events would never surface.
     /// Direct calls are for standalone segments (tests, tooling) only.
@@ -1631,13 +1631,13 @@ impl Segment {
         };
 
         self.compiled_state = Some(compiled_state);
-        // Seed the depletion horizon (#217) from the just-captured
+        // Seed the depletion horizon from the just-captured
         // external inputs + current storage contents. Recomputed thereafter
         // on every storage mutation (the `mark_storage_dirty` poke) and at
         // the tail of each compiled tick's apply pass.
         self.recompute_compiled_depletion_horizon();
 
-        // Client render-freeze poke (#222 D9): compiled mode skips the fluid
+        // Client render-freeze poke: compiled mode skips the fluid
         // tick, so a fluid-bearing factory's buffer cache must stop
         // interpolating (fill/drain rate → 0). The buffer cache is
         // dirty-driven and compile bypasses the wake heap, so mark every
@@ -1680,7 +1680,7 @@ impl Segment {
         );
 
         // Record the decompile reason for the per-tick observability surface
-        // (#217). This is the single funnel every decompile site routes
+        //. This is the single funnel every decompile site routes
         // through (the coarse mutation hook, `run_compiled`'s runtime
         // triggers, the power-topology hook), so logging here structurally
         // covers all of them — no per-site plumbing, no missed site. Guarded
@@ -1693,7 +1693,7 @@ impl Segment {
         self.compiled_depletion_check_at = TICK_NEVER;
 
         // Rebase every owned fluid network's lazily-committed delivery counter
-        // across the frozen window `[compilation_tick, now]` (#222). Compiled
+        // across the frozen window `[compilation_tick, now]`. Compiled
         // mode skipped the whole fluid tick, so nothing was delivered during the
         // window — but the counter must be committed up to the compile tick
         // first (the un-committed pre-compile span is real fill owed to
@@ -1743,7 +1743,7 @@ impl Segment {
     }
 
     // =========================================================================
-    // Compiled-mode depletion horizon (#217) + decompile observability
+    // Compiled-mode depletion horizon + decompile observability
     // =========================================================================
 
     /// Absolute tick at which a single `ExternalInput` depletes: the
@@ -1836,7 +1836,7 @@ impl Segment {
         }
     }
 
-    /// This tick's decompile-event log (#217): the reasons for every
+    /// This tick's decompile-event log: the reasons for every
     /// compiled→interpreted flip since the last [`Self::take_decompile_events`]
     /// drain. Read-only; the consumer drains via `take_decompile_events`.
     pub fn decompile_events(&self) -> &[super::compiled_state::DecompileReason] {
@@ -1859,7 +1859,7 @@ impl Segment {
 
     /// Adds a slot bank to this segment and returns its global ID.
     ///
-    /// Pure port-endpoint add: since GH #191 a slot bank carries no core
+    /// Pure port-endpoint add: since a slot bank carries no core
     /// energy state — trip energy lives on a segment-local
     /// [`PowerBufferArrays`] row the spatial addon links via its
     /// per-bank `power_source` config (the slot-bank power-source wire
@@ -2039,7 +2039,7 @@ impl Segment {
         //    pre-check (3a) replays the whole per-storage push set so it sees
         //    shared-slot contention that per-entry checks miss — two outputs
         //    into one storage that each fit alone but overflow in aggregate
-        //    (#225) — while the drain side stays a simple per-key sum.
+        // — while the drain side stays a simple per-key sum.
         for &fid in executed_factories {
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
             // A factory completes a cycle this tick iff its remaining ticks
@@ -2090,7 +2090,7 @@ impl Segment {
         //     (preserving apply order within each storage), then replay each
         //     storage's push run against a clone via `can_accept_all`. A
         //     shared-slot overflow that distinct item types would each slip
-        //     past a per-item `can_accept` is caught here (#225), and replaying
+        //     past a per-item `can_accept` is caught here, and replaying
         //     apply order makes the verdict exact — it never false-accepts, so
         //     the apply-pass overflow arm below is a defence-in-depth backstop.
         self.compiled_push_sequence.sort_by_key(|&(sid, _, _)| sid);
@@ -2210,7 +2210,7 @@ impl Segment {
                         sid,
                     );
                     if overflow > 0 {
-                        // Defence-in-depth backstop (#225). The 3a pre-check now
+                        // Defence-in-depth backstop. The 3a pre-check now
                         // replays this exact per-storage push set via
                         // `can_accept_all` and aborts before apply if it would
                         // overflow, so this arm is unreachable in practice.
@@ -2287,7 +2287,7 @@ impl Segment {
             }
         }
 
-        // Refresh the depletion horizon (#217) from post-apply storage
+        // Refresh the depletion horizon from post-apply storage
         // contents. Pure drains keep the absolute horizon invariant, but a
         // completer that PUSHES into a storage another `ExternalInput` drains
         // (both externally attributed on the same storage) does move it, so
@@ -2697,8 +2697,8 @@ impl Segment {
     ///   (`reserved_incoming` vs `item_count`), so the
     ///   spatial-before-substrate order is state-equivalent.
     /// * `PowerBufferDrain` — **double**-generation-gated best-effort
-    ///   trip-energy debit (GH #191): the owner-bank ABA gate
-    ///   (`slot_bank_aba_ok`, the #119 removed-owner discipline — a
+    ///   trip-energy debit: the owner-bank ABA gate
+    ///   (`slot_bank_aba_ok`, the removed-owner discipline — a
     ///   killed flight's future-stamped cancel can lose the race to
     ///   the dispatch-tick drain, and the owner gate no-ops it), then
     ///   the buffer's own generation gate + clamp
@@ -2872,7 +2872,7 @@ impl Segment {
                     owner_generation,
                     amount,
                 } => {
-                    // Owner-bank ABA gate FIRST (the #119
+                    // Owner-bank ABA gate FIRST (the
                     // removed-owner discipline): removed-owner cancels
                     // are future-stamped (`removal +` the pipeline
                     // delay), so an owner removed after
@@ -3404,7 +3404,7 @@ impl Segment {
     pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
         self.cache_tracking
             .mark_storage_dirty(self.storages.len(), id);
-        // #217 depletion-horizon poke, colocated with the dirty mark:
+        // depletion-horizon poke, colocated with the dirty mark:
         // the set of seams that mutate a storage is exactly the set that
         // dirty-marks it, so every depositor/withdrawer (the exempt queued
         // ops, in-place immediate methods, future depositors) refreshes the
@@ -4251,7 +4251,7 @@ mod entity_cap_tests {
         )
     }
 
-    /// #211 S1 — `entity_counts` aggregates the per-container live counts, and
+    /// `entity_counts` aggregates the per-container live counts, and
     /// `SegmentEntityCounts::{get, headroom}` mirror the fields against the
     /// shared `SEGMENT_LOCAL_ID_CAP`. Populates a diverse subset directly (a
     /// pure count read), asserting untouched families stay zero so a mis-wired
@@ -4314,7 +4314,7 @@ mod entity_cap_tests {
         assert_eq!(counts.headroom(EntityKind::SlotBank), cap - 1);
     }
 
-    /// #211 — the detached-segment constructor rejects an
+    /// the detached-segment constructor rejects an
     /// over-cap caller-supplied collection with a loud release-mode `assert!`
     /// (not `debug_assert!`), firing at the corruption point before the append
     /// loop can wrap past the `NONE` sentinel.
@@ -4333,7 +4333,7 @@ mod entity_cap_tests {
         );
     }
 
-    /// #211 — a within-cap segment reports no over-cap family,
+    /// a within-cap segment reports no over-cap family,
     /// so the attach-time check (`insert_segment_internal`) passes it through.
     /// (The rejection path is a release-mode backstop — the append-branch
     /// `debug_assert!`s make an over-cap container unconstructable in a debug

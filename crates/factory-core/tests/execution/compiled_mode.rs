@@ -31,7 +31,7 @@ const PROCESSOR_CYCLE_TICKS: u16 = 5;
 
 /// Tick a segment `n` times at full power so its executed factories reach a
 /// mid-cycle steady state before compiling. The compiled-mode readiness
-/// contract (P1 / #217) rejects compiling over an executed factory sitting at
+/// contract (P1 /) rejects compiling over an executed factory sitting at
 /// `remaining == 0` (cycle start) — a freshly-built factory starts there — so
 /// every compile test must prime first.
 fn prime_for_compile(
@@ -111,7 +111,7 @@ fn single_source_factory_can_compile() {
     assert!(state.is_executed(FactoryId::new(0)));
 }
 
-/// Regression (#217 review): a segment that stays eligible after a factory is
+/// Regression (review): a segment that stays eligible after a factory is
 /// removed must still compile, and the dead slot must appear in neither
 /// classification vector.
 ///
@@ -1550,7 +1550,7 @@ fn ambiguous_external_io_rejected() {
 }
 
 /// An executed factory with an externally-attributed output side must have
-/// EVERY recipe output slot storage-wired (GH #226): an unwired sibling slot
+/// EVERY recipe output slot storage-wired: an unwired sibling slot
 /// has no internal edge (so `MixedExternalInternalIO` stays silent) and the
 /// external attribution excludes the whole production side from the balance
 /// domain (so `ProductionSurplus` stays silent) — yet `run_compiled` pushes
@@ -1611,7 +1611,7 @@ fn unwired_sibling_output_slot_rejected() {
     );
 }
 
-/// The input-side twin of `unwired_sibling_output_slot_rejected` (GH #226):
+/// The input-side twin of `unwired_sibling_output_slot_rejected`:
 /// an unwired input slot on a storage-fed factory escapes the balance domain
 /// the same way, and `run_compiled` drains only attributed slots — the
 /// missing input would be conjured from nothing every completed cycle.
@@ -1726,7 +1726,7 @@ fn conservation_through_compile_decompile_cycle() {
 }
 
 // =============================================================================
-// P1 (#217) core-conservation-hardening tests: T1–T5.
+// core-conservation-hardening tests: T1–T5.
 //
 // These exercise the hardened validator + runtime introduced by P1: real
 // frozen intermediates, exact per-component balance, resurrected
@@ -1958,7 +1958,7 @@ fn balance_accepts_demand_adaptive_split() {
     );
 }
 
-// #224 per-edge demand-attributed belt validation.
+// per-edge demand-attributed belt validation.
 //
 // Belt capacity is `speed / ITEM_SIZE` items/tick, and speed is a `u8`, so the
 // max belt capacity is 1 item/tick and a sub-`ITEM_SIZE` speed is a 0-capacity
@@ -1967,10 +1967,10 @@ fn balance_accepts_demand_adaptive_split() {
 const SLOW_BELT: BeltSpeed = 64; // 64 / 128 = 0 items/tick
 const BELT_LEN: BeltDistance = 128;
 
-/// #224 bidirectional twin of `balance_accepts_demand_adaptive_split`: the same
+/// bidirectional twin of `balance_accepts_demand_adaptive_split`: the same
 /// balanced `produce 3 → round-robin router → consume 1 + consume 2` fan-out,
 /// but the `consume 2` branch's router-OUTPUT belt is too slow for its
-/// demand-attributed flow. Pre-#224 a router-output belt was assigned a bogus
+/// demand-attributed flow. Pre-a router-output belt was assigned a bogus
 /// zero requirement (`total_production_at(Router) == 0`), so a belt-bottlenecked
 /// fan-out compiled and ran at nominal; the demand-attributed model now checks
 /// that branch against exactly its demand (2 items / 5 ticks).
@@ -2038,7 +2038,7 @@ fn belt_rejects_undersized_router_output_branch() {
     );
 }
 
-/// #224 fan-in mirror: two producers feed one round-robin router that feeds one
+/// fan-in mirror: two producers feed one round-robin router that feeds one
 /// consumer, with the larger producer's router-INPUT belt too slow. Each
 /// router-input belt carries its own producer's contribution (per producer, not
 /// the summed router throughput), so the starved branch is checked against 2/5,
@@ -2100,9 +2100,9 @@ fn belt_rejects_undersized_router_input_branch() {
     );
 }
 
-/// #224 chain through a router: `source → router → processor → storage`. The
+/// chain through a router: `source → router → processor → storage`. The
 /// router→processor belt is a router OUTPUT — under-speeding it rejects (the
-/// pre-#224 zero requirement would have let it slide), adequate belts accept.
+/// pre-zero requirement would have let it slide), adequate belts accept.
 #[test]
 fn belt_chain_through_router() {
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
@@ -2149,7 +2149,7 @@ fn belt_chain_through_router() {
     );
 }
 
-/// #224 flow assignment on a material cycle: a balanced 2-cycle (`A→B` on
+/// flow assignment on a material cycle: a balanced 2-cycle (`A→B` on
 /// RAW, `B→A` on MID) must not hang the validator, and — every belt carrying a
 /// sub-1/tick flow — must produce NO spurious belt error (the cycle is
 /// rejected for lacking a source/dest, not for belts). Factories are terminal
@@ -2188,7 +2188,7 @@ fn belt_cycle_is_visited_set_safe() {
     );
 }
 
-/// #224 review follow-up: one query's cycle cut must not leak into another
+/// review follow-up: one query's cycle cut must not leak into another
 /// query's demand (cross-query memo poisoning).
 ///
 /// Routers R and R2 both feed storage S; S feeds back into R; R also feeds
@@ -2197,7 +2197,7 @@ fn belt_cycle_is_visited_set_safe() {
 /// (its only outgoing edge points back at R). A cross-query memo caches that
 /// path-dependent 0, and the later P2→R2 query — which reaches S with R *not*
 /// an ancestor — reads it, understating demand(R2) to 0 and assigning the
-/// P2→R2 belt zero flow: a false accept the pre-#224 max-conservative model
+/// P2→R2 belt zero flow: a false accept the pre-max-conservative model
 /// would have rejected. The demand trace is query-local, so the P2→R2 edge
 /// must carry the unpoisoned `min(P2's 3/5 supply, F's 2/5 demand via
 /// S→R→F) = 2/5`, rejecting the 0-capacity belt.
@@ -2280,7 +2280,7 @@ fn belt_demand_trace_immune_to_cycle_cut_poisoning() {
 const OVERFLOW_ITEM_A: ItemType = 30;
 const OVERFLOW_ITEM_B: ItemType = 31;
 
-/// #225: two synchronized sources push distinct item types into one shared
+/// two synchronized sources push distinct item types into one shared
 /// storage slot. Each type passes a per-item output check, so the pre-fix code
 /// let the pair through to the apply pass and overflowed there; the strengthened
 /// 3a admission pre-check (`Storage::can_accept_all`) now catches the aggregate
@@ -2366,10 +2366,10 @@ fn shared_slot_overflow_aborts_before_apply_and_conserves() {
     );
 }
 
-/// #225 compounding case: the frozen output buffer that would catch an
+/// compounding case: the frozen output buffer that would catch an
 /// apply-pass overflow is itself full (bounded stack limit + pre-seeded to the
 /// limit), so the pre-fix apply path drops the remainder — the exact release
-/// silent-loss #225 names. Post-fix the strengthened 3a pre-check aborts before
+/// silent-loss names. Post-fix the strengthened 3a pre-check aborts before
 /// apply, so the buffer-landing arm is never reached. (Under the neuter, apply
 /// runs and the full buffer forces a nonzero leftover — the `debug_assert`
 /// fires; see the report's neuter check.)
@@ -2405,7 +2405,7 @@ fn shared_slot_overflow_never_reaches_buffer_landing_arm() {
     tick_unpowered(&mut segment, &config, &registry, 2);
 
     // Fill factory 1's output buffer to the stack limit, so an apply-pass
-    // remainder would have nowhere to land (the compounding half of #225).
+    // remainder would have nowhere to land (the compounding half of).
     {
         let mut m = segment.begin_mutation();
         m.factory_buffer_push(
@@ -2474,7 +2474,7 @@ fn compile_rejects_unprimed_executed_factory() {
     );
 }
 
-/// Power-online clause (#217 post-landing review): a power-consuming
+/// Power-online clause: a power-consuming
 /// intermediate that is idle-but-startable (inputs staged in its buffer,
 /// never started) is OFFLINE, so compiling would freeze its demand OUT of the
 /// network accumulators for the whole compiled window — reject with
@@ -2786,7 +2786,7 @@ fn power_topology_split_decompiles() {
 }
 
 // =============================================================================
-// P2 (#217) lifecycle-plumbing tests: T6.
+// lifecycle-plumbing tests: T6.
 //
 // Decompile-hook narrowing, the depletion horizon, and the per-tick
 // decompile-event observability surface. Compiled mode is
@@ -2993,7 +2993,7 @@ fn horizon_reached_forces_source_input_depleted() {
     );
 }
 
-/// #217 P3 — the commit-path compile/decompile ops + the `can_compile` facade.
+/// the commit-path compile/decompile ops + the `can_compile` facade.
 /// Un-primed: `Universe::segment_can_compile` reports ineligible and a committed
 /// `CompileSegment` fails per-op with `MutationError::CompileRejected` (the
 /// compact R2 mirror). Primed: both report eligible and the op compiles; a
@@ -3074,7 +3074,7 @@ fn compile_op_commit_path_rejects_ineligible_and_succeeds_primed() {
     assert!(!with_segment(&universe, seg, |s| s.is_compiled()));
 }
 
-/// #217 P3 — the compile op applies STRICTLY LAST in its batch, after the
+/// the compile op applies STRICTLY LAST in its batch, after the
 /// coarse decompile hook and every mutation. On an already-compiled segment, a
 /// `[AddStorage, CompileSegment]` batch must end **compiled** with a
 /// `TopologyChanged` decompile logged: the coarse hook decompiles (before the
@@ -3132,7 +3132,7 @@ fn compile_op_applies_last_after_the_coarse_decompile_hook() {
 }
 
 // ============================================================================
-// Fluid compilation eligibility (#222)
+// Fluid compilation eligibility
 // ============================================================================
 //
 // v1 admits *intermediate* fluid factories on rate-sustainable, fully-satisfied,
@@ -3143,7 +3143,7 @@ fn compile_op_applies_last_after_the_coarse_decompile_hook() {
 // minimal intermediate-fluid segment (no item chain, no power). These validate
 // the validator's reading of static config/network state; they do not exercise
 // runtime consumption (an item-recipe-free factory never wakes — a pre-existing
-// wake gap, out of #222 scope). The D2 counter-freeze test uses a real,
+// wake gap, out of scope). The D2 counter-freeze test uses a real,
 // item-driven consumer chain (the realistic boiler case). Every reject test has
 // an exoneration twin (a paired accept), per the non-vacuous-test discipline.
 
@@ -3174,7 +3174,7 @@ fn fluid_universe() -> (Universe, WorldId, PowerNodeRef, SlotLimitConfigId) {
 /// A factory with a fluid input and *nothing else* — no item I/O, no fluid
 /// output. Such a factory never cycles at runtime (nothing drives its cycle),
 /// so its config demand is fictional and the eligibility law counts it as
-/// ZERO effective drain (#233). Kept only for the tests that pin exactly that
+/// ZERO effective drain. Kept only for the tests that pin exactly that
 /// rejection (and the detached-port test, where cycling is irrelevant).
 fn inert_fluid_sink(fluid: FluidType, vpc: u16, capacity: u16) -> FactoryBuilder {
     FactoryBuilder::processor(vec![], vec![], CONV_TPC).with_fluid_input(fluid, vpc, capacity)
@@ -3183,7 +3183,7 @@ fn inert_fluid_sink(fluid: FluidType, vpc: u16, capacity: u16) -> FactoryBuilder
 /// Appends a *cycling* fluid consumer to `builder`: an item-driven
 /// intermediate (`item_base` → `item_base + 1`, plus the fluid input) fed by
 /// an item source and drained by an item sink, so the declared fluid demand
-/// is real at runtime — the shape the #233 effective-demand law requires of a
+/// is real at runtime — the shape the effective-demand law requires of a
 /// compile-eligible fluid consumer. Appends three factories starting at
 /// `first_idx` (which the caller must supply as the number of factories
 /// already added); the fluid-consuming intermediate is `first_idx + 1`.
@@ -3272,11 +3272,11 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
     );
 }
 
-/// #233 regression: an *inert* fluid sink (fluid input, no item I/O, no fluid
+/// regression: an *inert* fluid sink (fluid input, no item I/O, no fluid
 /// output) never cycles, so its config demand is fictional — a network whose
 /// config *looks* balanced (`S == config C`) has real net inflow and must
 /// reject. This exact fixture compiled before the effective-demand law (it
-/// was the pre-#233 accept fixture) while its interpreted pool filled at
+/// was the pre-accept fixture) while its interpreted pool filled at
 /// +20 mB/tick against a frozen compiled pool.
 #[test]
 fn compiled_fluid_inert_sink_fictional_demand_rejects() {
@@ -3312,10 +3312,10 @@ fn compiled_fluid_inert_sink_fictional_demand_rejects() {
     );
 }
 
-/// #233 regression (activity gate): a passive source filling a tank with no
+/// regression (activity gate): a passive source filling a tank with no
 /// consumers at all — no fluid factory anywhere — is net inflow and must
 /// reject: interpreted fills the pool to capacity while compiled freezes it.
-/// Pre-#233 the law only ran when `P > 0` or `config C > 0`, so this shape
+/// Pre-the law only ran when `P > 0` or `config C > 0`, so this shape
 /// compiled. The segment carries a minimal item chain so the reject is
 /// attributable to the fluid law, not an empty-segment artifact.
 #[test]
@@ -3620,7 +3620,7 @@ fn compiled_fluid_producer_deficit_rejects() {
 /// buffer is its one-cycle tank; a source contributes its rate — fluid_api.rs),
 /// so the stored value normally meets the floor. But it can drift below: an
 /// in-place recipe `vpc`-grow does not restamp the port's capacity contribution
-/// (the substrate-staleness class filed as #229). Here we force the stored value
+/// (the substrate-staleness class filed as). Here we force the stored value
 /// below the floor directly with `remove_tank_capacity`, keeping the coverage
 /// substrate-bug-independent — the point is that the floor rejects a network
 /// whose stored buffering cannot carry its inflow. Twin:
@@ -3767,7 +3767,7 @@ fn compiled_fluid_executed_generator_rejects() {
 // --- D2: delivery-counter freeze (two-sided) -------------------------------
 
 /// The lazily-committed fluid delivery counter must be rebased across a compiled
-/// freeze window (#222 D2). Uses a realistic item-driven boiler chain so the
+/// freeze window. Uses a realistic item-driven boiler chain so the
 /// intermediate actively consumes WATER.
 ///
 /// The load-bearing oracle is the **exact counter equality** at decompile:
@@ -3887,7 +3887,7 @@ fn compiled_fluid_delivery_counter_rebased_across_freeze() {
     );
 }
 
-// --- Conservation twins (#222 P3) ------------------------------------------
+// --- Conservation twins ------------------------------------------
 //
 // The load-bearing oracle: an item chain whose frozen intermediate is
 // fluid-coupled produces byte-identical NET ITEM INVENTORY whether run

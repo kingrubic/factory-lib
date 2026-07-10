@@ -584,7 +584,7 @@ pub(crate) fn apply_scheduled_universe_mutations_impl(
 }
 
 /// Drain server-origin spatial-tier **universe-scoped** mutations scheduled to
-/// apply at the next tick boundary (GH #145). Spatial sibling of
+/// apply at the next tick boundary. Spatial sibling of
 /// [`apply_scheduled_universe_mutations_impl`], slotted immediately after it in
 /// `tick_sim` so the apply order is Universe → SpatialUniverse → … — matching
 /// the server's `execute_tick_impl` exactly.
@@ -730,11 +730,11 @@ mod tests {
         assert!(mappings.contains_key(&h));
     }
 
-    /// #147 residual: the power-topology pump must index the applied
+    /// residual: the power-topology pump must index the applied
     /// world-tier id mappings into the shared `handle_mappings` mirror,
     /// exactly as the server's `apply_pending_power_topology_impl` does
     /// (`index_transition_applied` with `AppliedMappings::World`). The
-    /// pre-#147 client discarded `result.id_mappings`, so this entry never
+    /// pre-client discarded `result.id_mappings`, so this entry never
     /// appeared and the `RemoveWorld` cleanup arm for world entries was
     /// dead code. Sibling of the server-side round-trip test in
     /// `factory-server` (`client_server_integration`).

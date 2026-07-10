@@ -9,7 +9,7 @@
 //! The "turret" is modelled as two pieces of ordinary substrate state — and,
 //! crucially, **neither is a drone station**:
 //!   * a STORAGE container = the ammo magazine, and
-//!   * a segment POWER BUFFER = the battery (GH #191 — the consumer-agnostic
+//!   * a segment POWER BUFFER = the battery (the consumer-agnostic
 //!     segment primitive). Power buffers charge from network satisfaction at
 //!     the **same priority as factories** and are drained by external code
 //!     via the API — exactly a turret's local battery. (Accumulators /
@@ -19,7 +19,7 @@
 //! Each shot debits one ammo item (`SegmentOp::StoragePull`) and
 //! `SHOT_ENERGY` joules from the battery (`SegmentOp::DrainPowerBuffer` —
 //! the energy analog), both `LatencyClass::Immediate`. With the battery
-//! segment-resident (GH #191 P2a), the turret's two writes ride **one**
+//! segment-resident, the turret's two writes ride **one**
 //! segment batch on the `IMMEDIATE_APPLY_LATENCY` lane rather than the
 //! reconfiguration floor.
 //!
@@ -56,7 +56,7 @@ struct MockTurret {
     /// The battery (a segment power buffer co-resident with the magazine).
     battery: PowerBufferRef,
     /// The battery's generation claim (created once, never removed — the
-    /// drain op re-gates it at apply, the #119-class defense).
+    /// drain op re-gates it at apply, the slot-reuse ABA defense).
     battery_generation: PowerBufferGeneration,
 }
 
@@ -147,7 +147,7 @@ fn build_turret_world(
     let storage = StorageRef::new(segment_id, StorageId::new(0));
 
     // The battery: a segment power buffer co-resident with the magazine,
-    // charging at the same priority as factories (GH #191). capacity ==
+    // charging at the same priority as factories. capacity ==
     // charge_rate == energy ⇒ it tops out at exactly `energy` after one
     // satisfied tick.
     let mut batch = SegmentMutationBatch::new();
@@ -332,7 +332,7 @@ fn out_of_band_turret_consumes_deterministically() {
 
 /// Test 2 — the two latency lanes end-to-end. The combat consumer's two
 /// writes (ammo pull + battery drain) compose into **one** segment batch
-/// (GH #191 P2a — the battery is segment-resident) that applies at
+/// (the battery is segment-resident) that applies at
 /// `current + IMMEDIATE_APPLY_LATENCY`. A structural world op
 /// (`AddPowerNode`) keeps the reconfiguration floor. The fast and slow
 /// floors must differ — that's the whole point of the split.

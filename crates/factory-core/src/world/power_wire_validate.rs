@@ -147,7 +147,7 @@ struct ProjectedState {
     gen_attach: HashMap<ProjectedEntity<PassiveGeneratorId>, AttachState>,
     buf_attach: HashMap<ProjectedEntity<EnergyBufferId>, AttachState>,
     con_attach: HashMap<ProjectedEntity<PassiveConsumerId>, AttachState>,
-    // Segment-resident consumer-agnostic power buffers (GH #191):
+    // Segment-resident consumer-agnostic power buffers:
     // external-only refs (their lifecycle lives in segment batches), so
     // keyed by the cross-segment ref directly.
     seg_pb_attach: HashMap<PowerBufferRef, AttachState>,

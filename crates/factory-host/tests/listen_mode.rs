@@ -283,7 +283,7 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
     assert_eq!(listen.current_tick(), start + 3);
 }
 
-/// Server-origin universe-tier config op (GH #143) through the listen-host
+/// Server-origin universe-tier config op through the listen-host
 /// `schedule_server_universe_mutation` forwarder: a `SetSlotLimitConfig`
 /// raise schedules, lands at `apply_at_tick`, and the shared registry reads
 /// back the raised value. Exercises the D6 host forwarder + the shared
@@ -330,7 +330,7 @@ fn listen_mode_schedule_server_universe_mutation_config_op_applies() {
     );
 }
 
-/// #144 listen-mode smoke: the payload-free `AddWorldSegment` topology op
+/// listen-mode smoke: the payload-free `AddWorldSegment` topology op
 /// through the `schedule_server_universe_mutation` forwarder applies in
 /// shared memory, mints a read-after-apply `SegmentId`, and the local client
 /// (subscribed to the world) can then submit a gameplay mutation against the
@@ -346,7 +346,7 @@ fn listen_mode_add_world_segment_wire_op_applies_and_local_client_can_mutate() {
     // Monotonic cursor → the AddWorldSegment mint's index is `next_segment`.
     let minted = SegmentId::new(listen.universe().next_segment() as u16, 0);
 
-    // Schedule the topology op through the #143 forwarder (the #144 path).
+    // Schedule the topology op through the forwarder (the path).
     let (_handle, _events) = listen
         .schedule_server_universe_mutation(
             UniverseOp::AddWorldSegment {
@@ -402,7 +402,7 @@ fn listen_mode_add_world_segment_wire_op_applies_and_local_client_can_mutate() {
     );
 }
 
-/// GH #145 listen-mode: spatial-tier universe-scoped ops
+/// listen-mode: spatial-tier universe-scoped ops
 /// (`SpatialUniverseOp`) through the `schedule_server_spatial_universe_mutation`
 /// forwarder apply once in shared memory (the broadcast is swallowed by the
 /// translator — no double-apply), and the minted ids are read-after-apply.
@@ -635,15 +635,15 @@ fn listen_mode_local_client_stays_live_across_long_run() {
     );
 }
 
-/// #217 — the listen-host decompile-observability arm. A compiled segment
+/// the listen-host decompile-observability arm. A compiled segment
 /// reverts to interpreted when a non-exempt scheduled mutation applies (the
 /// server's coarse decompile hook fires inside `force_tick`, BEFORE
 /// `prepare_sync_bitmaps`), and the reason surfaces as a
 /// `LocalClientEvent::SegmentDecompiled` on the applying tick. This
 /// non-vacuously exercises the ordering-hazard handling: the per-segment
 /// decompile log survives the prepare-clear and is drained after the
-/// authoritative tick. Compiled mode is test-only in P2 (no wire op until P3),
-/// so the compile is driven by reaching into the shared universe directly.
+/// authoritative tick. Compiled mode here has no wire op, so the compile is
+/// driven by reaching into the shared universe directly.
 #[test]
 fn listen_mode_compiled_segment_decompile_surfaces_event() {
     use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -670,7 +670,7 @@ fn listen_mode_compiled_segment_decompile_surfaces_event() {
     // Prime the source to mid-cycle over the authoritative loopback, then
     // compile via the sanctioned scheduled op. (A raw `Segment::compile` on
     // a universe-resident segment would bypass the commit choke point that
-    // feeds the #227 compiled-segment index, and the decompile-event drain
+    // feeds the compiled-segment index, and the decompile-event drain
     // visits only indexed segments — production compiles always ride a
     // commit.) The prime count keeps the op's apply tick off the source's
     // 5-tick cycle boundary, as compile readiness requires.
@@ -727,10 +727,10 @@ fn listen_mode_compiled_segment_decompile_surfaces_event() {
     assert!(!arc.lock().unwrap().is_compiled());
 }
 
-/// #217 P3 (T7) — the listen-host arm of the lockstep compile trigger. Drives
+/// the listen-host arm of the lockstep compile trigger. Drives
 /// compile AND decompile through the **wire op** (`SegmentOp::CompileSegment` /
 /// `DecompileSegment`) submitted as a normal client mutation, rather than
-/// reaching into the universe (as the P2 test above had to before the wire op
+/// reaching into the universe (as the test above had to before the wire op
 /// existed). Asserts the segment compiles at the op's apply tick and that a
 /// wire-driven `DecompileSegment` surfaces as
 /// `LocalClientEvent::SegmentDecompiled { UserRequested }` — the one-shot D2
@@ -816,7 +816,7 @@ fn listen_mode_compile_and_decompile_via_wire_op() {
     );
 }
 
-/// #222 P3 — the listen-host arm of the lockstep FLUID compile trigger. Mirrors
+/// the listen-host arm of the lockstep FLUID compile trigger. Mirrors
 /// `listen_mode_compile_and_decompile_via_wire_op` but the compiled segment is
 /// a source-funded WATER converter, so the frozen state both peers keep in
 /// lockstep now includes the fluid networks, buffer rows, and the delivery
@@ -838,7 +838,7 @@ fn listen_mode_compile_and_decompile_fluid_via_wire_op() {
 
     // A closed loop of two pure-fluid converters (WATER → STEAM and
     // STEAM → WATER, `P == C == 20` on both networks). Both converters cycle
-    // — a fluid-out converter drives its own cycle — so the demand the #233
+    // — a fluid-out converter drives its own cycle — so the demand the
     // effective-demand law counts is real, and both classify intermediate
     // (isolated graph nodes, D4). No executed factory whose mid-cycle phase
     // must align with the apply tick, so it compiles robustly.
@@ -1830,7 +1830,7 @@ fn listen_mode_restore_spatial_snapshot_rejects_subfloor_delay() {
 }
 
 // =========================================================================
-// #223 S1 — ambient observational-event parity (listen-host mirror of the
+// ambient observational-event parity (listen-host mirror of the
 // networked `ClientOutput` family: GhostBuildFailed / DispatchAborted /
 // CargoDropped). Each event rides the local client's per-tick `SpatialTick`
 // frame (built authoritatively by `encode_per_client_tick_frames` for the
@@ -1892,7 +1892,7 @@ fn place_depot(
     );
 }
 
-/// #223 S1-T2 — the listen-host parity arm for `GhostBuildFailed`. A ghost
+/// the listen-host parity arm for `GhostBuildFailed`. A ghost
 /// whose born-config `Add` fails per-op (a Belt to a non-existent router)
 /// surfaces `LocalClientEvent::GhostBuildFailed { AddFailed }` — the
 /// single-player mirror of the networked `ClientOutput::GhostBuildFailed`
@@ -2063,7 +2063,7 @@ fn setup_material_station(
     factory_client::factory_types::SlotBankRef::new(segment, SlotBankId::new(0))
 }
 
-/// #223 S1-T3 — the listen-host parity arm for `ConstructionDispatchAborted`,
+/// the listen-host parity arm for `ConstructionDispatchAborted`,
 /// AND the D2 verification that a material-step abort reaches the local
 /// `SpatialTick` frame's `construction_events` (rather than the networked
 /// recompute site, which is unreachable in listen-host: the authoritative
@@ -2180,7 +2180,7 @@ fn listen_mode_construction_dispatch_aborted_surfaces_event() {
     );
 }
 
-/// #223 S1-T1 — the listen-host parity arm for `CargoDropped`. A construction
+/// the listen-host parity arm for `CargoDropped`. A construction
 /// drone picks up its material kit, then the depot's **material station is
 /// removed** while the kit is aboard and the ghost is **cancelled**: the
 /// cancel's aboard-gate reads the owner identity as gone and notifies via an

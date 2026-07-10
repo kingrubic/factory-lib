@@ -1,4 +1,4 @@
-//! Restore-time compiled-eligibility corruption tests (#217).
+//! Restore-time compiled-eligibility corruption tests.
 //!
 //! These synthesize a **corrupt-but-compiled** segment — a state unreachable
 //! through the public API, because that unreachability *is* the safety
@@ -59,7 +59,7 @@ fn restored_eligible_compiled_segment_passes() {
 /// restart to a full cycle — so it only arises from corrupt bytes) must
 /// **hard-fail** the restore backstop rather than silently decompile one peer
 /// (a late-joiner decompiling while the live server stays compiled is itself an
-/// instant hash divergence; #217).
+/// instant hash divergence).
 #[test]
 #[should_panic(expected = "ineligible")]
 fn restored_ineligible_compiled_segment_hard_fails() {
@@ -72,19 +72,19 @@ fn restored_ineligible_compiled_segment_hard_fails() {
     segment.debug_assert_restored_compiled_eligibility(&registry);
 }
 
-/// Build + prime + compile a closed-loop fluid converter segment (#222): two
+/// Build + prime + compile a closed-loop fluid converter segment: two
 /// power-free pure-fluid converters (WATER → STEAM and STEAM → WATER; no item
 /// I/O → both classify *intermediate*, D4) on two networks each balanced at
 /// exactly `P == C` (D3). Both converters *cycle* (a fluid-out converter
-/// drives its own cycle), so the demand the #233 effective-demand law counts
-/// is real — the pre-#233 single inert-sink fixture no longer compiles. The
+/// drives its own cycle), so the demand the effective-demand law counts
+/// is real — the pre-single inert-sink fixture no longer compiles. The
 /// compiled `Segment` is cloned out of the universe so the corruption tests
 /// own it, mirroring `compiled_source_segment`.
 fn compiled_fluid_segment() -> (Segment, SlotLimitConfigRegistry) {
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
     // The converters are power-free, but the tick's power phase must be
-    // well-formed — a passive generator keeps it so (mirrors the P1 fluid
+    // well-formed — a passive generator keeps it so (mirrors the fluid
     // fixtures in `tests/execution/compiled_mode.rs`).
     let power_node = PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
     let generator = universe
@@ -157,7 +157,7 @@ fn compiled_fluid_segment() -> (Segment, SlotLimitConfigRegistry) {
 }
 
 /// A well-formed compiled *fluid* segment passes the restore-eligibility
-/// backstop — proves the now-fluid-aware validator (#222) does not
+/// backstop — proves the now-fluid-aware validator does not
 /// false-positive on a genuinely eligible fluid segment (the exoneration twin
 /// for the detached-port corruption below).
 #[test]
@@ -169,9 +169,9 @@ fn restored_eligible_fluid_compiled_segment_passes() {
 /// A compiled fluid segment whose intermediate consumer's fluid buffer row has
 /// been forced *detached* (`network_id = NONE`) — a D5 `FluidPortDetached`
 /// violation that every sanctioned mutation decompiles at its source (coarse
-/// hook / the #222 D8 direct-mutator debug-asserts), so it only arises from
+/// hook / the direct-mutator debug-asserts), so it only arises from
 /// corrupt save/resync bytes — must **hard-fail** the restore backstop rather
-/// than silently decompile one peer (#217/#222).
+/// than silently decompile one peer.
 #[test]
 #[should_panic(expected = "FluidPortDetached")]
 fn restored_fluid_detached_port_compiled_segment_hard_fails() {

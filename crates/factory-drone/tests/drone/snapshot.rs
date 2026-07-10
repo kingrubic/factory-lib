@@ -170,7 +170,7 @@ fn build_supplier_segment(
         .expect("supplier segment present")
         .expect("supplier station add should commit");
 
-    // #191: charged linked trip-energy buffer (also exercises the
+    // charged linked trip-energy buffer (also exercises the
     // power-buffer arrays across the snapshot round-trip).
     add_linked_power_buffer(core, spatial, seg_id, SlotBankId::new(0), 1000, 1000);
 
@@ -223,7 +223,7 @@ fn build_demander_segment(
         .expect("demander segment present")
         .expect("demander station adds should commit");
 
-    // #191: the demanders own the PULL drones — back each with a
+    // the demanders own the PULL drones — back each with a
     // charged linked trip-energy buffer.
     for i in 0..demand_items.len() {
         add_linked_power_buffer(core, spatial, seg_id, SlotBankId::new(i as u16), 1000, 1000);

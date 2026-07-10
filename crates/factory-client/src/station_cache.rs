@@ -56,10 +56,10 @@ impl StationCacheEntry {
         &self.info.config
     }
 
-    // There are no energy accessors (GH #191): a station carries no
+    // There are no energy accessors: a station carries no
     // core energy state — trip energy lives on the linked segment
     // `PowerBufferArrays` row (render surfaces for buffer charge are
-    // the #191 P2 entity-cache work, combat's battery).
+    // the entity-cache work, combat's battery).
 
     pub fn slots(&self) -> &[SlotInfo] {
         &self.info.slots

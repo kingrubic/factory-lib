@@ -57,7 +57,7 @@ use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 /// the spatial-owned `coordinates` / `network_id` and drone counts.
 /// Built by [`SpatialSim::station_info`].
 ///
-/// Carries no energy fields (GH #191): station trip energy lives on
+/// Carries no energy fields: station trip energy lives on
 /// the linked segment `PowerBufferArrays` row, read through the
 /// spatial `power_source` link, not on the station.
 #[derive(Debug, Clone, Default)]
@@ -419,7 +419,7 @@ fn resolve_bill_slots(config: &SlotBankConfig, bill: &[(ItemType, u16)]) -> Opti
 }
 
 /// The construction decider's per-ghost **material gate** (server,
-/// `pre_core`, GH #192 P1b): every bill line's resolved demand slot must
+/// `pre_core`): every bill line's resolved demand slot must
 /// cover its `qty` out of boundary `available_to_supply` minus this
 /// scan's `running` same-tick debits (two same-tick dispatches cannot
 /// double-count one slot — the materials analog of the power budget).
@@ -598,7 +598,7 @@ fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
 ///
 /// Not part of the determinism oracle: the parent
 /// [`SpatialSim::active_flights`] field rides the `SpatialSnapshot` SAVE
-/// (GH #234, so a restored server keeps its bounce-react lookup) but is
+/// (so a restored server keeps its bounce-react lookup) but is
 /// dropped from `state_hash` via `SpatialSnapshot::into_hashable`, so
 /// render-only state stays out of every `state_hash` / `world_state_hash`.
 /// After a resync it is also re-populated organically as the next tick's
@@ -654,7 +654,7 @@ pub enum FlightStatus {
 }
 
 /// Universe-level render-only entry tracking one in-motion **construction**
-/// drone (GH #208) — the construction analog of [`ActiveFlight`], keyed
+/// drone — the construction analog of [`ActiveFlight`], keyed
 /// `(WorldId, FlightId)` in [`SpatialSim::active_construction_flights`].
 ///
 /// Populated at each rendering peer's own construction-event apply seam with
@@ -722,7 +722,7 @@ impl ConstructionFlightRenderEntry {
 /// * `Returning` — turned around **early** (a pickup-bounce abort or a cancel
 ///   recall); `return_tick` was re-stamped to the symmetric turn-around and
 ///   the drone retraces from the turn point.
-/// * `Terminated` — the depot was torn down mid-flight (the #208 "vanish");
+/// * `Terminated` — the depot was torn down mid-flight (the "vanish");
 ///   the embedder collapses the trail from its own last-drawn state (a
 ///   purely-visual fly-home is declined — no schedule data backs it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -866,7 +866,7 @@ pub struct SpatialSim {
     /// (`== FlightInfo.request_id`, globally unique per flight — NOT the former
     /// `(network_id, flight_id)`, whose network-local `FlightId` would let a
     /// re-minted network's first flights collide with a still-flying old-network
-    /// row after `RemoveDroneNetwork`/re-add, GH #145).
+    /// row after `RemoveDroneNetwork`/re-add).
     ///
     /// **Not "render-only" in the load-bearing sense.** On the **server** it is
     /// the live correlation→flight lookup the mid-flight bounce reactions read
@@ -876,7 +876,7 @@ pub struct SpatialSim {
     /// `remove_drone_network` deliberately does NOT scrub it. It rides the
     /// `SpatialSnapshot` SAVE too, so a server restored mid-flight keeps that
     /// lookup instead of phantom-depositing a straddling flight's cargo
-    /// (GH #234). "Render-only" is true only in the hash sense: it is dropped
+    ///. "Render-only" is true only in the hash sense: it is dropped
     /// from `state_hash` (via `SpatialSnapshot::into_hashable`) and never enters
     /// `world_state_hash` / the wire checksum, so it stays out of every
     /// determinism hash (re-populated organically from the next tick's
@@ -896,8 +896,8 @@ pub struct SpatialSim {
     /// determinism oracle. The render-projection contract lives in
     /// `docs/claude/overlay.md`.
     flights_render_generation: u64,
-    /// Render-only registry of in-motion construction-drone flights (GH
-    /// #208), keyed `(WorldId, FlightId)` (FlightId is per-world). The
+    /// Render-only registry of in-motion construction-drone flights,
+    /// keyed `(WorldId, FlightId)` (FlightId is per-world). The
     /// construction analog of [`Self::active_flights`], populated at each
     /// peer's own construction-event apply seam. `BTreeMap` for a stable
     /// render iteration order frame-to-frame. Omitted from `spatial_snapshot`
@@ -910,7 +910,7 @@ pub struct SpatialSim {
     /// contract).
     construction_render_generation: u64,
     /// Per-segment monotonic render-only publish cursors for each segment's
-    /// ghost SoA (GH #208 ghost projection). A client's Phase-2 render
+    /// ghost SoA (ghost projection). A client's Phase-2 render
     /// publish rebuilds an observed segment's ghost bucket only when its
     /// cursor moved — per-segment granularity (a blueprint-paste segment
     /// republishes alone, a 1000-ghost segment doesn't re-clone on unrelated
@@ -1140,7 +1140,7 @@ pub struct SpatialSim {
     /// ([`Self::rebuild_construction_power_ledger`]), which is why the stamp
     /// lives on the hashed flight row.
     construction_power_ledger: BTreeMap<WorldId, CompactEnergy>,
-    /// **Server-only** logistics trip-energy ledger (GH #191):
+    /// **Server-only** logistics trip-energy ledger:
     /// `(owner segment, power buffer) -> correlation -> (drain apply
     /// tick, amount)` — one entry per committed, not-yet-applied
     /// `PowerBufferDrain`. The flight-commit gate
@@ -1395,7 +1395,7 @@ impl SpatialSim {
     /// `DenseMap::allocate` and bumps `drone_network_generations` on slot
     /// reuse. Keeps `network_config_ids` in strict lockstep.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// **Foot-gun:** boot / single-player fixture only. Mid-session
     /// in networked mode a new network for a mid-session-added world's logistics
     /// must ride the scheduled `SpatialUniverseOp::AddDroneNetwork`
     /// (read-after-apply id — query after `apply_at_tick`) or every mirror
@@ -1461,7 +1461,7 @@ impl SpatialSim {
     /// Registers a default `TransportCostConfig` in the registry and creates
     /// a network referencing it. Convenient for tests and simple setups.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only — this
+    /// **Foot-gun:** boot / single-player fixture only — this
     /// no-arg convenience gets **no wire op** (it composes two registry+network
     /// mutations). Mid-session in networked mode, game logic composes a
     /// scheduled `SpatialUniverseOp::AddTransportCostConfig` → (after it applies)
@@ -1530,7 +1530,7 @@ impl SpatialSim {
     /// generation gate for `SpatialUniverseOp::{SetDroneNetworkTransportCostConfig,
     /// RemoveDroneNetwork}`.
     ///
-    /// `NotFound` covers a freed slot (post-`RemoveDroneNetwork`, GH #145);
+    /// `NotFound` covers a freed slot (post-`RemoveDroneNetwork`);
     /// `Mismatch` covers a remove→re-add that re-minted the slot with a bumped
     /// generation while a stale op still names the old occupant. Both are
     /// no-op-warn verdicts at the apply arm.
@@ -1559,8 +1559,8 @@ impl SpatialSim {
     // =========================================================================
 
     /// Iterates every currently active flight in deterministic
-    /// [`CoreCorrelationId`] (`request_id`) order — the registry's key since GH
-    /// #145 (was `(network_id, flight_id)`).
+    /// [`CoreCorrelationId`] (`request_id`) order — the registry's key
+    /// (was `(network_id, flight_id)`).
     ///
     /// Render-only; the per-segment apply queue and the
     /// authoritative `flight_arrays` on each network drive simulation
@@ -1680,7 +1680,7 @@ impl SpatialSim {
     }
 
     /// Outstanding committed-but-not-yet-applied trip energy against one
-    /// power buffer (GH #191): Σ over the buffer's
+    /// power buffer: Σ over the buffer's
     /// [`Self::power_drain_ledger`] entries, widened to `u64` so the sum
     /// cannot overflow the commit gate's comparison.
     fn power_ledger_outstanding(&self, segment: SegmentId, buffer: PowerBufferId) -> u64 {
@@ -1895,7 +1895,7 @@ impl SpatialSim {
                 .get(&world)
                 .copied()
                 .unwrap_or(0);
-            // Generation-gated segment read (GH #191 P2a): a removed (or
+            // Generation-gated segment read: a removed (or
             // removed-and-reused) buffer slot reads as 0 charge, so the
             // depot degrades to unpowered — only zero-energy trips pass —
             // instead of budgeting against an unrelated occupant. The
@@ -1997,7 +1997,7 @@ impl SpatialSim {
                     .unwrap_or(false);
                 debug_assert!(set, "coords read above proved the row live");
                 // Ghost state Intent → Construction changed a rendered field
-                // (#208). Disjoint-field bump — `depot` borrows
+                //. Disjoint-field bump — `depot` borrows
                 // `self.construction` across this scan.
                 Self::bump_ghost_render_generation_in(
                     &mut self.ghost_render_generations,
@@ -2021,7 +2021,7 @@ impl SpatialSim {
                         material_correlations: Vec::new(),
                     },
                 );
-                // Open the render-only construction-flight entry (#208),
+                // Open the render-only construction-flight entry,
                 // identical to `mirror_apply_ghost_dispatched`'s
                 // `open_construction_flight_render`. Direct disjoint-field
                 // writes rather than that `&mut self` helper: `depot` borrows
@@ -2223,7 +2223,7 @@ impl SpatialSim {
         let Some((depot, orphans)) = self.construction.remove_depot(world) else {
             return false;
         };
-        // Mark the world's render entries Terminated (#208 "vanish"): the
+        // Mark the world's render entries Terminated ("vanish"): the
         // depot's flights were just dropped from the SoA, so the renderer
         // collapses their trails. Entries ride the normal margin sweep.
         self.terminate_construction_flight_render(world);
@@ -2409,7 +2409,7 @@ impl SpatialSim {
                 .set_state(ghost_id.sequence, GhostState::Construction { flight });
         }
         self.bump_ghost_render_generation(ghost_id.originating_segment());
-        // Open the render-only construction-flight entry (#208), byte-identical
+        // Open the render-only construction-flight entry, byte-identical
         // to the server decider's: `origin` reads the (replicated) depot coords
         // rather than the dropped wire `origin` (same value on every peer), and
         // `dest` reads the just-flipped ghost row's coords.
@@ -2548,7 +2548,7 @@ impl SpatialSim {
             let lines = self.construction.flight_material_lines(world, flight);
             if let Some(energy) = self.construction.turn_around(world, flight, now) {
                 self.release_construction_power(world, energy);
-                // Flip the render entry (#208) to Returning at the symmetric
+                // Flip the render entry to Returning at the symmetric
                 // turn-around tick the SoA just stamped — before `remove_ghost`
                 // below tears the ghost row down (the render entry outlives it).
                 if let Some(new_return) = self.construction.flight_return_tick(world, flight) {
@@ -2590,7 +2590,7 @@ impl SpatialSim {
     }
 
     /// Applies one dispatched flight's **material side effects** at the
-    /// shared post-wave position (GH #192 P1b, the wave-position rule's
+    /// shared post-wave position (the wave-position rule's
     /// material row): the server in its `post_core` dispatch-material step
     /// (`run_dispatch_material_effects`, private), every client mirror at
     /// its construction-event ingest (post-run) — so the core-state
@@ -2764,7 +2764,7 @@ impl SpatialSim {
     /// the pending `GhostDispatched` events the bridge broadcasts.
     ///
     /// Position is load-bearing: after the logistics reacts (a
-    /// same-bucket pickup enqueues after a #200 redirect — every mirror
+    /// same-bucket pickup enqueues after a redirect — every mirror
     /// replays that order via its pre-run drone ingest / post-run
     /// construction ingest split) and before the construction
     /// pickup-bounce react (same-bucket deposit-backs land after
@@ -2820,7 +2820,7 @@ impl SpatialSim {
     /// any hashed-state touch (the standing determinism rule); a
     /// multi-line kit bouncing several lines in one drain aborts once
     /// (lines grouped per flight). Deposit-backs are gated on the owner
-    /// identity (the #202 aboard-gate): material station alive per the
+    /// identity (the aboard-gate): material station alive per the
     /// depot's place-time claim → recover; gone/reused → the
     /// observational `CargoDropped` (merged + re-sorted into this tick's
     /// wire vector; the logistics react already assigned it).
@@ -2882,7 +2882,7 @@ impl SpatialSim {
             let deposit_at_tick = tick_later(return_tick, current_tick.wrapping_add(1));
             let mseg = depot.material_station.segment;
             let mstation = depot.material_station.local;
-            // Owner-identity gate for the debited lines (the #202
+            // Owner-identity gate for the debited lines (the
             // aboard-gate discipline).
             let live_generation = core
                 .segment_arc(mseg)
@@ -2931,7 +2931,7 @@ impl SpatialSim {
                 deposit_backs,
             };
             // Apply locally through the SAME path every mirror's ingest
-            // uses, then stage for the bridge broadcast (the #200
+            // uses, then stage for the bridge broadcast (the
             // sweep-locally-then-broadcast pattern).
             self.apply_dispatch_aborted(core, &event);
             self.last_construction_outputs.aborts.push(event);
@@ -2980,7 +2980,7 @@ impl SpatialSim {
             flipped,
             "DispatchAborted on a non-Outbound flight {flight:?}"
         );
-        // Mirror the flip into the render entry (#208): early turn-around at
+        // Mirror the flip into the render entry: early turn-around at
         // the absolute wire `return_tick`. Both peers apply this event, so
         // both entries flip identically.
         if flipped {
@@ -3067,7 +3067,7 @@ impl SpatialSim {
     /// * **All-debited** (the kit is aboard): enqueue the full bill back
     ///   at the exact slots the pickup debited, keyed
     ///   `tick_later(return_tick, now + 1)`, gated on the owner identity
-    ///   (the #202 aboard-gate): material station alive per the depot's
+    ///   (the aboard-gate): material station alive per the depot's
     ///   place-time claim → deposit-backs (a since-retyped slot
     ///   re-bounces them into the one-hop observational drop); gone /
     ///   reused → the server stages per-line `CargoDropped` instead
@@ -3176,7 +3176,7 @@ impl SpatialSim {
             }
             None => {
                 // Owner gone/reused while the kit is aboard — notify,
-                // never donate (#202). Server-only observational staging;
+                // never donate. Server-only observational staging;
                 // the react drains + sorts it into this tick's
                 // `cargo_dropped` wire vector (the pre-tick cancel apply
                 // and the pre_core reconcile both precede this tick's
@@ -3285,7 +3285,7 @@ impl SpatialSim {
             })
             .unwrap_or(false);
         if reconfigured {
-            // The spec (a rendered field) changed (#208).
+            // The spec (a rendered field) changed.
             self.bump_ghost_render_generation(ghost_id.originating_segment());
         }
         reconfigured
@@ -3324,7 +3324,7 @@ impl SpatialSim {
             })
             .unwrap_or(false);
         if transitioned {
-            // Ghost state Construction → Building changed a rendered field (#208).
+            // Ghost state Construction → Building changed a rendered field.
             self.bump_ghost_render_generation(ghost_id.originating_segment());
         }
         transitioned
@@ -3395,9 +3395,9 @@ impl SpatialSim {
     /// client's Phase-2 projection rebuilds. The shared install seam for BOTH
     /// [`Self::apply_spatial_snapshot`] (SAVE) and
     /// [`Self::apply_spatial_universe_context`] (resync) — a single loop so the
-    /// two restore paths cannot drift (the drift that opened GH #234). Never
+    /// two restore paths cannot drift (the drift that opened). Never
     /// reads any `DroneNetwork`, so a flight whose owning network was removed
-    /// pre-save (GH #145) installs fine.
+    /// pre-save installs fine.
     fn install_active_flights(&mut self, flights: Vec<ActiveFlight>) {
         self.active_flights.clear();
         for entry in flights {
@@ -3460,7 +3460,7 @@ impl SpatialSim {
     }
 
     // =========================================================================
-    // construction-flight render registry + ghost render generations (GH #208)
+    // construction-flight render registry + ghost render generations
     // =========================================================================
 
     /// Trail-fade grace: a completed flight's render entry survives this many
@@ -3561,7 +3561,7 @@ impl SpatialSim {
     }
 
     /// Marks every render entry of `world` `Terminated` (depot teardown —
-    /// the #208 "vanish"). The entries then ride the normal margin sweep;
+    /// the "vanish"). The entries then ride the normal margin sweep;
     /// `factory_client::construction_flight_position_at` returns `None` for a
     /// `Terminated` entry so the embedder collapses the trail.
     fn terminate_construction_flight_render(&mut self, world: WorldId) {
@@ -3606,7 +3606,7 @@ impl SpatialSim {
 
     /// Rebuilds `world`'s construction-flight render entries from the
     /// installed sim-half rows (the per-world resync REPLACE). Best-effort
-    /// (the #208 degrade): a flight whose ghost row is already torn down has
+    /// (the degrade): a flight whose ghost row is already torn down has
     /// no `dest` and is **skipped** — never fabricate coordinates. Always
     /// bumps the cursor (a wholesale REPLACE the client must re-publish
     /// from). `origin` = the depot coords; `dest` = the ghost row coords;
@@ -3683,7 +3683,7 @@ impl SpatialSim {
 
 impl SpatialSim {
     // There is no `reserve_flight_energy` / `release_flight_energy`
-    // pair anymore (GH #191): core holds no energy reservation state.
+    // pair anymore: core holds no energy reservation state.
     // The server's flight commit gates `charge − ledger ≥ cost` against
     // the live `PowerBufferArrays` charge + the server-only
     // `power_drain_ledger` (`enqueue_outputs` Pass 1), and the only
@@ -3767,7 +3767,7 @@ impl SpatialSim {
     ///
     /// Callers MUST run this **before** committing/stamping a flight so an
     /// invalid-target flight is rejected before dispatch — before the
-    /// consumer-side trip-energy stamp + power-drain ledger entry (GH #191)
+    /// consumer-side trip-energy stamp + power-drain ledger entry
     /// that a then-dropped flight would otherwise orphan. `is_valid`
     /// provides the true liveness guarantee that a bounds-only
     /// `generation()` read cannot (`generation()` returns `Some` for a
@@ -3956,7 +3956,7 @@ impl SpatialSim {
 
         // Capture the owner station's generation under the owner
         // segment lock (there is no energy reservation to take here
-        // since GH #191 — the server's commit gate + ledger own
+        // since — the server's commit gate + ledger own
         // overcommit prevention, and this per-flight path consumes the
         // flight's already-committed carried stamp). Used by the
         // spatial-side `Dispatch` + `Return` events further
@@ -4059,7 +4059,7 @@ impl SpatialSim {
         //    `CAPACITY_BROADCAST_INTERVAL`): drop the flight wholesale
         //    (no substrate/spatial enqueue, no `active_flights` upsert;
         //    nothing to roll back — energy holds no core reservation
-        //    since GH #191).
+        //    since).
         if let Some(supplier_arc) = core.segment_arc(supplier_seg) {
             let outcome = {
                 let mut supplier = supplier_arc.lock().expect("segment lock poisoned");
@@ -4553,7 +4553,7 @@ impl SpatialSim {
             // — so the `active_flights` shared borrow ends before the `&mut
             // self` field writes after the loop). The server holds every
             // flight; the registry entry survives until `return_tick` (+
-            // margin). Since GH #145 the registry is keyed by the unique
+            // margin). Since the registry is keyed by the unique
             // `CoreCorrelationId`, so this is a direct O(log n) lookup.
             let redirect = self
                 .active_flights
@@ -5036,7 +5036,7 @@ impl SpatialSim {
                         match ee.effect {
                             // A swept (unfired) `PowerBufferDrain`: no
                             // core state to undo (nothing was reserved
-                            // — GH #191), only the server-only ledger
+                            //), only the server-only ledger
                             // entry to drop so the commit gate stops
                             // double-counting the killed flight.
                             // Collected here, dropped after the lock
@@ -5952,7 +5952,7 @@ impl SpatialSim {
     /// the config cannot be cancelled mid-flight. Logged but not
     /// rejected.
     ///
-    /// **Foot-gun (GH #145):** a direct call is a **boot / single-player
+    /// **Foot-gun:** a direct call is a **boot / single-player
     /// fixture** path. Mid-session in networked mode, register configs via the
     /// scheduled `SpatialUniverseOp::AddTransportCostConfig`
     /// (`ServerSubsystem::schedule_server_spatial_universe_mutation` /
@@ -5973,7 +5973,7 @@ impl SpatialSim {
     /// Returns `true` if the ID was valid, `false` otherwise.
     /// Soft-validation matches [`Self::add_transport_cost_config`].
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// **Foot-gun:** boot / single-player fixture only. Mid-session
     /// in networked mode use the scheduled
     /// `SpatialUniverseOp::SetTransportCostConfig` (the research-driven config
     /// progression path) or every mirror's registry diverges.
@@ -6016,7 +6016,7 @@ impl SpatialSim {
     /// This switches which config the network uses for cost calculations.
     /// Useful for upgrading a specific network to a faster config.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// **Foot-gun:** boot / single-player fixture only. Mid-session
     /// in networked mode use the scheduled
     /// `SpatialUniverseOp::SetDroneNetworkTransportCostConfig` (which also gates
     /// the network ref with the wire-ABA generation) or every mirror diverges.
@@ -6040,7 +6040,7 @@ impl SpatialSim {
         self.network_config_ids.insert(network_id, config_id);
     }
 
-    /// Removes drone network `id` (GH #145 — the backing method behind
+    /// Removes drone network `id` (the backing method behind
     /// [`crate::mutation::SpatialUniverseOp::RemoveDroneNetwork`]). Runs the
     /// removal recipe in two phases.
     ///
@@ -6079,7 +6079,7 @@ impl SpatialSim {
     /// `AddDroneNetwork` reuse (`DroneNetAlloc::allocate`) — the wire-ABA
     /// generation gate.
     ///
-    /// **Foot-gun (GH #145):** boot / single-player fixture only. Mid-session
+    /// **Foot-gun:** boot / single-player fixture only. Mid-session
     /// in networked mode remove a network via the scheduled
     /// `SpatialUniverseOp::RemoveDroneNetwork` (which gates the ref with the
     /// wire-ABA generation) or every mirror diverges.
@@ -6197,7 +6197,7 @@ impl SpatialSim {
     /// lockstep cache (universe-universal state — shipped unfiltered in
     /// `SpatialUniverseContext` and op-maintained after), so it reads back
     /// identically on every peer that received the same op stream. `pub` for
-    /// the #145 lifecycle-parity integration tests.
+    /// the lifecycle-parity integration tests.
     pub fn drone_network_config_id(
         &self,
         network_id: DroneNetworkId,
@@ -6206,7 +6206,7 @@ impl SpatialSim {
     }
 
     /// Applies one server-origin [`SpatialUniverseOp`](crate::mutation::SpatialUniverseOp)
-    /// (GH #145) — the single apply body **both** peers run at the replicated
+    /// — the single apply body **both** peers run at the replicated
     /// `apply_at_tick` for lockstep determinism (the drone-tier analog of
     /// `factory_protocol::mutation::apply_universe_op`; no `ScheduledApplyHook`
     /// seam because the op's home crate — `factory-drone` — *is* the addon
@@ -6275,7 +6275,7 @@ impl SpatialSim {
                     );
                     return;
                 }
-                // Id-space guard (mirrors the #144 `AddWorld` apply's guard;
+                // Id-space guard (mirrors the `AddWorld` apply's guard;
                 // one comparison): reject a mint whose index would collide
                 // with the `DroneNetworkId::NONE` sentinel rather than
                 // corrupting the id space. A reused free-list slot is always
@@ -7013,7 +7013,7 @@ impl SpatialSim {
                 rejected_flights.insert(flight.request_id);
             }
         }
-        // Pass 1 — the power-source commit gate (GH #191) + the
+        // Pass 1 — the power-source commit gate + the
         // owner-generation capture, bucketed by owner (`src`) segment
         // (the energy payer in both directions), flights in original
         // order; one spatial + one segment lock per unique owner
@@ -7033,7 +7033,7 @@ impl SpatialSim {
         //    later same-batch commits against the same buffer see it.
         //    Fail (link `None`/generation-dead, or insufficient
         //    uncommitted charge) ⇒ reject through the existing
-        //    rejected-flight path, QUIETLY: unlike the pre-#191 core
+        //    rejected-flight path, QUIETLY: unlike the pre-core
         //    reserve, mid-window decreases are legal (the
         //    `Immediate`-lane `DrainPowerBuffer` op and a second
         //    drone network sharing the buffer can both spend charge
@@ -7266,7 +7266,7 @@ impl SpatialSim {
         // whose outgoing reserve failed (rare stale-cache over-commit),
         // so a dropped flight's committed energy stops gating later
         // commits. No segment lock needed (nothing was reserved in
-        // core — GH #191); the rejected flight enqueues no drain and
+        // core); the rejected flight enqueues no drain and
         // is retained out of the wire batch, its Pass-1 wire stamp
         // never leaving this function.
         for &flight in &item_reserve_failed {
@@ -7743,7 +7743,7 @@ impl SpatialSim {
             // field is the complete pipeline state.
             pending_scheduler_outputs: self.pending_outputs.clone(),
             construction: self.construction.clone(),
-            // The in-flight registry (GH #234) — captured exactly as
+            // The in-flight registry — captured exactly as
             // `spatial_universe_context` captures `active_flights_projection`.
             // It rides the SAVE but is dropped from `state_hash` (see
             // `SpatialSnapshot::into_hashable`), so hashing stays unchanged.
@@ -7831,7 +7831,7 @@ impl SpatialSim {
         // than carrying it on the wire (see the field-level rustdoc on
         // `SpatialUniverseContext::drone_networks` for the rationale).
         //
-        // **Free-list-faithful install (GH #145).** Rebuild into a FRESH
+        // **Free-list-faithful install.** Rebuild into a FRESH
         // `DenseMap` (never in-place `clear()` + `insert()`): `clear()` empties
         // the free list while keeping capacity, and a below-capacity `insert()`
         // only removes free-list entries, so an in-place rebuild after a
@@ -7863,7 +7863,7 @@ impl SpatialSim {
         // the server believed was in flight at snapshot time. The cancellation
         // apply path tolerates a missing entry (see `apply_demand_expired`), so
         // a partial projection from a per-client filter is safe. Shared install
-        // seam with `apply_spatial_snapshot` (GH #234).
+        // seam with `apply_spatial_snapshot`.
         self.install_active_flights(spatial.active_flights_projection);
 
         // REPLACE-apply the cross-segment construction state:
@@ -7874,14 +7874,14 @@ impl SpatialSim {
         self.rebuild_construction_power_ledger();
         // The universe context carries no per-segment ghost coords (they ride
         // the per-world bundles that follow in the resync stream), so the
-        // construction-flight render registry (#208) can't rebuild `dest`
+        // construction-flight render registry can't rebuild `dest`
         // here — clear the stale entries + bump; each per-world
         // `apply_spatial_world_bundle` repopulates from its installed ghosts.
         self.active_construction_flights.clear();
         self.bump_construction_render_generation();
         // The logistics trip-energy ledger rebuilds the same way — from
         // the stamped `DroneNetwork` flight rows just installed, never
-        // the live `power_source` link (GH #191).
+        // the live `power_source` link.
         self.rebuild_power_drain_ledger();
     }
 
@@ -7988,7 +7988,7 @@ impl SpatialSim {
             construction_build_time,
             construction_transport_cost,
         );
-        // Rebuild this world's construction-flight render registry (#208)
+        // Rebuild this world's construction-flight render registry
         // from the just-installed flights + ghost coords (best-effort: a
         // return-leg flight whose ghost row is already torn down is skipped),
         // and bump each installed segment's ghost render cursor so the client
@@ -8025,7 +8025,7 @@ impl SpatialSim {
         // TRAILING freed hole the fresh rebuild (shrunk to max-occupied+1)
         // would otherwise drop — otherwise the first post-restore add trips the
         // `DroneNetAlloc` sidecar==capacity debug-assert and mints a different
-        // id than a non-restored peer (GH #145).
+        // id than a non-restored peer.
         drone_networks.grow_capacity_to(drone_network_generations.len());
         self.drone_networks = drone_networks;
         self.network_config_ids = network_config_ids;
@@ -8052,14 +8052,14 @@ impl SpatialSim {
         self.segment_spatial = segment_spatial;
 
         // Restore the in-flight registry so a server resumed mid-flight keeps
-        // its bounce-react demander lookup (GH #234) — shared install seam with
+        // its bounce-react demander lookup — shared install seam with
         // `apply_spatial_universe_context`.
         self.install_active_flights(spatial.active_flights);
 
         // REPLACE-apply the cross-segment construction state. The
         // server-only power ledgers rebuild from the durable flights
         // (construction: Σ Outbound stamps; logistics: the stamped
-        // flight rows — GH #191).
+        // flight rows).
         self.construction = spatial.construction;
         self.rebuild_construction_power_ledger();
         self.rebuild_power_drain_ledger();
@@ -8273,7 +8273,7 @@ impl crate::composition::AddonSave for SpatialSim {
         // the `active_flights` registry rides the SAVE but is runtime-only and
         // MUST stay out of every state hash (a server and a client-mirror hold
         // legitimately different registries; folding it in would false-desync).
-        // The projection mirrors the pre-#234 snapshot fields 1:1, so this hash
+        // The projection mirrors the pre-snapshot fields 1:1, so this hash
         // is byte-identical to before — the parity `state_traj` goldens hold.
         let bytes =
             rkyv::to_bytes::<rkyv::rancor::Error>(&self.spatial_snapshot(core).into_hashable())
@@ -8318,7 +8318,7 @@ impl crate::composition::ScheduledApplyHook for SpatialSim {
     }
 
     fn on_segment_added(&mut self, _core: &Universe, segment_id: SegmentId) {
-        // #144: the `AddWorldSegment` apply arm inserted an empty core
+        // the `AddWorldSegment` apply arm inserted an empty core
         // segment; seed the paired per-segment `SegmentSpatialState` with
         // the registered id — the same owner-boundary seed every other
         // creation path uses (`add_segment` / `ListenHost::add_segment` /
@@ -8851,7 +8851,7 @@ impl SpatialSim {
         Ok(())
     }
 
-    /// Write a station's trip-energy `power_source` link (GH #191).
+    /// Write a station's trip-energy `power_source` link.
     /// Called by [`crate::mutation::apply_wire_spatial_segment_batch`]
     /// (the `SetStationPowerSource` arm) AFTER station-ref, co-segment,
     /// and buffer-ref validation — this seam encapsulates the private
@@ -8867,7 +8867,7 @@ impl SpatialSim {
     /// re-linked sleeping station is picked up by the demand-gen timed
     /// retry (≤ one `CAPACITY_BROADCAST_INTERVAL` + 1), and keeping the
     /// op wake-free keeps scenario setups out of the wake-trace parity
-    /// oracle (any wake diff across the #191 cutover is a regression
+    /// oracle (any wake diff across the cutover is a regression
     /// signal, so config ops must not mint new wakes).
     ///
     /// Lock order mirrors the drone-count seam: segment (liveness
@@ -8952,7 +8952,7 @@ impl SpatialSim {
     /// `debug_assert` enforces it. Add stations via
     /// [`Self::commit_segment_batch_paired`] after attachment.
     ///
-    /// Boot/setup API (#144 D8): mid-session use in networked mode silently
+    /// Boot/setup API: mid-session use in networked mode silently
     /// desyncs every connected client — topology growth rides
     /// `UniverseOp::AddWorldSegment` on the lockstep wire (whose apply arm
     /// seeds the same spatial state via `on_segment_added`).
@@ -8973,7 +8973,7 @@ impl SpatialSim {
     /// seed (using the registered `id`, as in [`Self::add_segment`]).
     ///
     /// Pass a **station-empty** `Segment` — see
-    /// [`Self::add_segment`], including its #144 D8 boot-fixture contract
+    /// [`Self::add_segment`], including its boot-fixture contract
     /// (mid-session networked use desyncs; ride `UniverseOp::AddWorldSegment`).
     pub fn insert_segment(
         &mut self,
@@ -9199,7 +9199,7 @@ impl SpatialSim {
     /// drone-network + surviving-segment demand-gen caches for the removed
     /// segments.
     ///
-    /// The #144 D9 full-resync world-set reconcile uses this: core's
+    /// The full-resync world-set reconcile uses this: core's
     /// `apply_universe_context` is authoritative for the world set and
     /// already removed the absent worlds (returning their caches), so
     /// re-calling `core.remove_world_cache` would return `None` and skip the
@@ -9231,7 +9231,7 @@ impl SpatialSim {
         // pool/build-time (the stale-WorldId-reuse hazard). World-keyed, so
         // independent of the segment scrubs below.
         self.construction.remove_world(world_id);
-        // Drop this world's construction-flight render entries (#208): unlike
+        // Drop this world's construction-flight render entries: unlike
         // logistics flights there is no per-flight cancel wire to converge
         // through, so this scrub-site drop is the primary path.
         self.drop_construction_flight_render_for_world(world_id);
@@ -9386,7 +9386,7 @@ impl crate::composition::Addon for SpatialSim {
         //     the server-only decider runs.)
         self.last_construction_outputs = ConstructionOutputs::default();
         // (b′) Retire strictly-past logistics trip-energy ledger
-        //      entries (GH #191) BEFORE Section 2's `enqueue_outputs`
+        //      entries BEFORE Section 2's `enqueue_outputs`
         //      reads the ledger in its commit gates — a drain that
         //      applied at its own tick's wave head is now reflected in
         //      the live charge. Mirror no-op (empty ledger).
@@ -9679,7 +9679,7 @@ impl crate::composition::Addon for SpatialSim {
         // -- drone: auto-cleanup of completed flights — keep the render
         // registries bounded across long sessions. Margin gives renderers
         // a few ticks of grace for the trail to fade. Both the logistics
-        // and construction (#208) render registries share the margin.
+        // and construction render registries share the margin.
         self.cleanup_completed_flights(current_tick, Self::ACTIVE_FLIGHT_RENDER_MARGIN);
         self.cleanup_construction_flight_render(current_tick, Self::ACTIVE_FLIGHT_RENDER_MARGIN);
 
@@ -9961,7 +9961,7 @@ impl crate::composition::Addon for SpatialSim {
         // sink empty); it applies the wire op in its drone-outputs ingest.
         if collect_bounces {
             // Partition the withdraw-bounce log by ownership BEFORE the
-            // logistics `active_flights` lookup (GH #192 P1b): a
+            // logistics `active_flights` lookup: a
             // correlation owned by a live construction flight's material
             // lines is a **pickup bounce** (construction react below);
             // everything else falls through to logistics unchanged, whose

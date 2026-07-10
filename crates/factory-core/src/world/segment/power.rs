@@ -12,13 +12,13 @@ use super::Segment;
 
 impl Segment {
     /// Returns a reference to the segment's consumer-agnostic power buffers
-    /// (GH #191).
+    ///.
     pub fn power_buffer_arrays(&self) -> &PowerBufferArrays {
         &self.power_buffer_arrays
     }
 
     /// Returns a mutable reference to the segment's consumer-agnostic power
-    /// buffers (GH #191).
+    /// buffers.
     pub fn power_buffer_arrays_mut(&mut self) -> &mut PowerBufferArrays {
         &mut self.power_buffer_arrays
     }

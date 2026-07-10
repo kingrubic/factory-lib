@@ -479,7 +479,7 @@ impl ConcurrentNetworkedClient {
                             current_tick,
                         )
                     }
-                    // GH #145: the server-origin spatial-universe arm is
+                    // the server-origin spatial-universe arm is
                     // sim-mutex only (touches `sim_state.requests`, no services).
                     factory_drone::mutation::SpatialAddonScheduled::Universe(s) => {
                         let mut sim = self.sim.lock();

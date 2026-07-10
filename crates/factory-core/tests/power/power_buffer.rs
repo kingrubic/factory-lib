@@ -1,6 +1,6 @@
-//! Tests for the segment-resident consumer-agnostic power buffers (GH #191):
+//! Tests for the segment-resident consumer-agnostic power buffers:
 //! lifecycle through the mutation API, the world-tier attach/detach, the
-//! generation-gated drain, and the #209 regression pair (network merge/split
+//! generation-gated drain, and the regression pair (network merge/split
 //! membership — the node-derived model stations lack).
 
 use super::super::common::tick_core;
@@ -192,7 +192,7 @@ fn drain_rides_the_immediate_lane() {
 }
 
 // =========================================================================
-// The #119-class apply-time gate: a removed-and-reused slot must not fund
+// The slot-reuse ABA apply-time gate: a removed-and-reused slot must not fund
 // a stale consumer's drain. Two commits force the slot reuse.
 // =========================================================================
 
@@ -266,7 +266,7 @@ fn stale_generation_drain_skips_reused_slot() {
 /// segment tier — so a remove can land between accept and apply, leaving the
 /// slot dead with its generation un-bumped (`remove` does not bump; only
 /// reuse does). The generation gate alone is liveness-blind, so the apply
-/// re-gates on liveness. Regression for the #191 review.
+/// re-gates on liveness. Regression for the review.
 #[test]
 fn attach_detach_on_removed_slot_errs_not_panics() {
     use factory_core::power::PowerNodeError;
@@ -323,7 +323,7 @@ fn wire_validation_rejects_stale_ref_at_ingress() {
 }
 
 // =========================================================================
-// The #209 regression pair: membership follows power-topology rewrites.
+// The regression pair: membership follows power-topology rewrites.
 // (Station buffers hold a raw add-time network id and starve after a
 // merge; the node-derived model must keep charging.)
 // =========================================================================

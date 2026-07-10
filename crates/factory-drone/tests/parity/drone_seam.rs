@@ -733,7 +733,7 @@ fn ghost_place_build_parallel4() {
     run_ghost_place_build(4, "ghost_place_build_par4");
 }
 
-/// The construction-material bill lifecycle parity (GH #192 P1b): a
+/// The construction-material bill lifecycle parity: a
 /// bill-carrying ghost dispatches from a material-linked depot, its first
 /// pickup **bounces** on a scheduled slot retype (abort react: flight
 /// turn-around + `Intent` fallback), the slot is fixed and the ghost

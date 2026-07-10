@@ -1,6 +1,6 @@
-//! Integration tests for the GH #191 trip-energy model: flights spend
+//! Integration tests for the trip-energy model: flights spend
 //! from a segment-local power buffer linked as the owner station's
-//! `power_source`. (The file name predates #191 — there is no core
+//! `power_source`. (The file name predates — there is no core
 //! energy-reservation column anymore; "reservation" now means the
 //! server-private commit ledger.) The contract this file pins:
 //!
@@ -141,7 +141,7 @@ fn push_cancel(
 /// Commit → dispatch happy path: the buffer's physical charge is
 /// UNCHANGED from flight commit through the tick before dispatch, and
 /// the full `energy_cost` leaves exactly at the dispatch-apply (the
-/// wave head of `dispatch_tick`). The pre-#191 "available drops at
+/// wave head of `dispatch_tick`). The pre-"available drops at
 /// commit" observable is gone — committed-but-undrained energy is
 /// server-private ledger state with no core column.
 #[test]
@@ -446,7 +446,7 @@ fn overcommit_rejected_at_commit_not_at_charge() {
 /// trip energy: the commit gate rejects the powered PULL quietly
 /// (link `None` → reject; the old fixture's never-charging
 /// `power_network_id: None` parity), and the far supplier's buffer is
-/// never touched. Replaces the pre-#191 `apply_port_energy_reserve`
+/// never touched. Replaces the pre-`apply_port_energy_reserve`
 /// abort-at-enqueue coverage.
 #[test]
 fn pull_flight_against_unlinked_owner_rejected_at_commit() {
@@ -575,7 +575,7 @@ fn converted_disposition_retains_queued_drain() {
 ///
 /// * **stale buffer generation** — the stamped buffer row is removed
 ///   and re-added (two-commit split so the freelist reuses the slot
-///   with a bumped generation, the #119 lesson) → the drain no-ops
+///   with a bumped generation, the lesson) → the drain no-ops
 ///   against the new occupant;
 /// * **replaced owner station** — the owner station's slot is reused
 ///   (generation bump) while the buffer stays live; the synthetic

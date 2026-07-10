@@ -94,13 +94,13 @@ pub const DRONE_HELPER_ENERGY_PER_TICK: u64 = 100;
 /// The segment is attached through [`SpatialSim::add_segment`] and the
 /// station is added via [`SpatialSim::commit_segment_batch_paired`] —
 /// the helper returns the assigned [`SegmentId`].
-/// Backs a just-committed station with the pre-#191 default charging
+/// Backs a just-committed station with the pre-default charging
 /// behavior: a linked segment power buffer (given capacity, the old
 /// station-config default 100 J/tick charge rate) **attached to
 /// the scenario's power node** — it charges from the network exactly as
 /// the deleted station energy buffer did (same fractional-accumulator
 /// formula, same wave-head fill position, same online-demand
-/// transitions), so scenario dispatch timing carries across the #191
+/// transitions), so scenario dispatch timing carries across the
 /// cutover. Starts at charge 0, like the old buffer.
 pub fn back_station_with_charging_buffer(
     spatial: &mut SpatialSim,
@@ -206,7 +206,7 @@ pub fn build_drone_supplier_segment(
         vec![SlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     );
-    let _ = power_net; // stations no longer name power networks (#191)
+    let _ = power_net; // stations no longer name power networks
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
@@ -225,7 +225,7 @@ pub fn build_drone_supplier_segment(
         .expect("supplier segment present")
         .expect("supplier station add should commit");
     let (station, _) = cr.added_slot_banks[0].expect("station add is infallible");
-    // #191: the old 1000-capacity station energy buffer becomes a
+    // the old 1000-capacity station energy buffer becomes a
     // linked charging segment buffer on the scenario's power node.
     back_station_with_charging_buffer(spatial, core, world, seg_id, station, power_node, 1000);
 
@@ -317,7 +317,7 @@ pub fn build_drone_demander_segment_with_drones(
         .expect("demander segment present")
         .expect("demander station add should commit");
     let (station, _) = cr.added_slot_banks[0].expect("station add is infallible");
-    // #191: the demander pays PULL trip energy — back it with a
+    // the demander pays PULL trip energy — back it with a
     // charging buffer on the scenario network, resolved to that
     // network's (deterministically lowest) node since the builder
     // signature carries only the network ref.
@@ -421,7 +421,7 @@ pub fn build_drone_push_supplier_segment(
         vec![SlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     );
-    let _ = power_net; // stations no longer name power networks (#191)
+    let _ = power_net; // stations no longer name power networks
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_slot_bank(SlotBankSpec {
         config: supplier_config,
@@ -440,7 +440,7 @@ pub fn build_drone_push_supplier_segment(
         .expect("push supplier segment present")
         .expect("push supplier station add should commit");
     let (station, _) = cr.added_slot_banks[0].expect("station add is infallible");
-    // #191: the PUSH owner pays trip energy — the old 10_000-capacity
+    // the PUSH owner pays trip energy — the old 10_000-capacity
     // station buffer becomes a linked charging segment buffer.
     back_station_with_charging_buffer(spatial, core, world, seg_id, station, power_node, 10_000);
 
@@ -485,7 +485,7 @@ pub fn build_drone_zero_drone_demander_segment(
         vec![SlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     );
-    let _ = power_net; // the station itself no longer names a power network (#191)
+    let _ = power_net; // the station itself no longer names a power network
     let mut batch = SegmentMutationBatch::new();
     batch.add_slot_bank(SlotBankSpec {
         config: demander_config,
@@ -519,7 +519,7 @@ pub fn build_drone_zero_drone_demander_segment(
 /// Builds a minimal two-segment topology: a supplier station (slot 0) on
 /// segment 0 and a demander station (slot 0) on segment 1, both attached to
 /// the same drone network. `supplier_energy` sizes a linked segment power
-/// buffer (GH #191) whose charge is seeded directly (bypassing network
+/// buffer whose charge is seeded directly (bypassing network
 /// charging); `supplier_drones` seeds the supplier's local drone reservoir.
 /// Returns the universe + spatial sim, the supplier/demander segment ids,
 /// and the supplier's linked `(PowerBufferId, PowerBufferGeneration)` claim
@@ -644,7 +644,7 @@ fn setup_two_segment_pair_impl(
         debug_assert_eq!(created, drone_net, "deterministic first-network id");
     }
 
-    // #191: back the supplier with a linked segment power buffer,
+    // back the supplier with a linked segment power buffer,
     // charge seeded directly (bypassing network charging).
     let power_source = add_linked_power_buffer(
         &mut universe,
@@ -664,7 +664,7 @@ fn setup_two_segment_pair_impl(
     )
 }
 
-/// Composes the #191 trip-energy backing for a station: commits an
+/// Composes the trip-energy backing for a station: commits an
 /// `AddPowerBuffer` (`capacity`, charge_rate 0 — tests seed charge
 /// directly instead of wiring a power network), seeds `charge` via
 /// `PowerBufferArrays::add_charge`, and links it as `station`'s
@@ -730,14 +730,14 @@ pub fn synthetic_flight(
         dispatch_tick,
         dst_arrival_tick: dispatch_tick + delivery_offset,
         return_tick: dispatch_tick + delivery_offset + 2,
-        // Unstamped (#191): no drain is enqueued for this flight. Tests
+        // Unstamped: no drain is enqueued for this flight. Tests
         // exercising the trip-energy drain use `synthetic_powered_flight`.
         power_source: PowerBufferId::NONE,
         power_source_generation: PowerBufferGeneration::ZERO,
     }
 }
 
-/// [`synthetic_flight`] with a committed drain stamp (#191): the
+/// [`synthetic_flight`] with a committed drain stamp: the
 /// per-flight ingress enqueues a `PowerBufferDrain` of `energy_cost`
 /// against `power_source` at `dispatch_tick`, exactly as a
 /// server-committed powered flight would carry.
@@ -767,7 +767,7 @@ pub fn synthetic_powered_flight(
     }
 }
 
-/// Reads a segment power buffer's physical charge (#191: there is no
+/// Reads a segment power buffer's physical charge (there is no
 /// core reservation column — committed-but-undrained trip energy is
 /// server-private ledger state, observable only through commit
 /// accept/reject; charge moves at drain-apply).

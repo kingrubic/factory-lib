@@ -123,7 +123,7 @@ impl ThroughputRate {
 
     /// Saturating subtraction: `max(self - other, 0)` as a rational.
     ///
-    /// The demand-attributed belt-flow assignment (#224) uses this to track a
+    /// The demand-attributed belt-flow assignment uses this to track a
     /// producer's / router's *remaining* supply as it fills its outgoing edges
     /// demand-first. Mirrors [`Self::add`]'s common-denominator + overflow
     /// fallback so the two stay representation-consistent.
@@ -257,7 +257,7 @@ pub enum ValidationError {
         cycle_sccs: Vec<Vec<NodeId>>,
     },
     /// An executed factory with an externally-attributed input side has a
-    /// recipe input slot with no edge at all (#226). Such a slot escapes the
+    /// recipe input slot with no edge at all. Such a slot escapes the
     /// mixed-I/O check (no internal edge) and the balance domain (the whole
     /// side is excluded once any slot is externally attributed), yet
     /// `run_compiled` drains only attributed slots — the unwired input would
@@ -270,7 +270,7 @@ pub enum ValidationError {
         available: Vec<(ItemType, u32)>,
     },
     /// An executed factory with an externally-attributed output side has a
-    /// recipe output slot with no edge at all (#226) — the mirror of
+    /// recipe output slot with no edge at all — the mirror of
     /// [`Self::InsufficientInputConnections`]: `run_compiled` pushes only
     /// attributed slots, so the unwired output would be silently dropped
     /// every completed cycle.
@@ -514,7 +514,7 @@ pub enum ValidationError {
 /// user-initiated `CompileSegment` op that fails apply-time eligibility
 /// validation can report *why* in one compact discriminant without shipping the
 /// heavy `ValidationError` payload (node lists, rate pairs, factory vecs) across
-/// the wire (#217). The client's read-only `can_compile`
+/// the wire. The client's read-only `can_compile`
 /// pre-submit validator (`WorldRef::can_compile`) still returns the full
 /// `Vec<ValidationError>` for UI detail; only the on-the-wire per-op failure is
 /// compacted.
@@ -554,7 +554,7 @@ impl ValidationError {
     /// The compact wire-mirror [`CompileRejectionKind`] of this error
     /// (discriminant only). Used to build
     /// [`MutationError::CompileRejected`](crate::world::mutation::MutationError::CompileRejected)
-    /// from the first error a failed compile produced (#217).
+    /// from the first error a failed compile produced.
     pub fn rejection_kind(&self) -> CompileRejectionKind {
         match self {
             Self::NoSourceNodes { .. } => CompileRejectionKind::NoSourceNodes,
@@ -1287,11 +1287,11 @@ pub fn compute_lcm_cycle(ticks_per_cycle: impl Iterator<Item = u16>) -> Ticks {
 
 impl FlowGraph {
     /// Validates belt throughput: each belt must carry its demand-attributed
-    /// flow (#224).
+    /// flow.
     ///
     /// A single flow model assigns each edge the rate that actually crosses it,
     /// then checks that rate against the belt's capacity. Router-output edges no
-    /// longer read a bogus zero requirement (the pre-#224 gap that let a
+    /// longer read a bogus zero requirement (the pre-gap that let a
     /// belt-bottlenecked fan-out compile and run at nominal): a round-robin
     /// router's incoming flow is split **demand-adaptively** across its outputs,
     /// so an undersized branch belt is caught against exactly its branch's
@@ -1317,7 +1317,7 @@ impl FlowGraph {
     }
 
     /// Assigns each edge the rate of items that crosses it — the demand-attributed
-    /// per-edge flow model behind the belt-throughput check (#224).
+    /// per-edge flow model behind the belt-throughput check.
     ///
     /// Two passes per item type (item types are drawn from `node_production` and
     /// iterated in a **sorted** set so accumulation never depends on `HashMap`
@@ -1337,7 +1337,7 @@ impl FlowGraph {
     ///
     /// Factory→storage edges are external outputs: the storage absorbs the whole
     /// product every cycle, so they carry the factory's total production (there is
-    /// no per-item downstream demand to attribute, and this matches the pre-#224
+    /// no per-item downstream demand to attribute, and this matches the pre-
     /// requirement for these edges). Storage-sourced edges (external inputs) keep
     /// carrying an unassigned zero, as before.
     fn assign_edge_flows(&self) -> Vec<ThroughputRate> {
@@ -2030,8 +2030,8 @@ pub fn validate_compilation_eligibility(
     //        factory (under-determined recipe-quantity attribution);
     //      - multiple external storage edges feeding the same factory slot
     //        (ambiguous storage→recipe-item mapping);
-    //      - an unwired recipe slot on an externally-attributed side (#226:
-    //        the runtime would drop the output / conjure the input, and the
+    //      - an unwired recipe slot on an externally-attributed side
+    //        (the runtime would drop the output / conjure the input, and the
     //        balance check below excludes the whole attributed side).
     //    `Port` edges are treated as internal here: compiled mode does
     //    not yet drain/fill slots, so a slot-fed executed
@@ -2069,14 +2069,14 @@ pub fn validate_compilation_eligibility(
     //    contributions would silently stop accruing.
     errors.extend(validate_no_research_intermediates(segment, &executed_set));
 
-    // 7. Fluid guards (#222): v1 freezes the whole fluid layer, which is
+    // 7. Fluid guards: v1 freezes the whole fluid layer, which is
     //    observationally sound only for intermediate fluid factories on
     //    rate-sustainable, fully-satisfied, adequately-buffered networks.
     //      - D1: an executed factory with fluid I/O rejects (its fluid flows
     //        would need real drain/fill machinery — the v2 follow-up).
     //      - D3: per-network sustainability law (exact `vpc/tpc` rationals,
     //        against *effective* demand — inert no-output consumers count
-    //        zero, #233) + static pool-capacity floor for producer-fed
+    //        zero) + static pool-capacity floor for producer-fed
     //        networks.
     //      - D5: every consumer-bearing network must be at full satisfaction,
     //        and every live fluid buffer row must be attached to a network.
@@ -2110,7 +2110,7 @@ pub fn validate_compilation_eligibility(
 ///     feed the same factory slot;
 ///   - emits `InsufficientInputConnections` / `InsufficientOutputConnections`
 ///     if an externally-attributed side leaves a sibling recipe slot with no
-///     edge at all (#226) — the runtime materializes external I/O only for
+///     edge at all — the runtime materializes external I/O only for
 ///     attributed slots, and external attribution excludes the whole side
 ///     from the balance domain, so nothing else would catch the unwired slot;
 ///   - otherwise records each external storage edge in the I/O map keyed by
@@ -2284,7 +2284,7 @@ fn validate_and_build_external_io(
                 });
         }
 
-        // Connection-completeness (#226): once a side is *externally*
+        // Connection-completeness: once a side is *externally*
         // attributed, every recipe slot on that side must carry its own
         // storage edge. An unwired sibling slot escapes every other gate —
         // it has no internal edge (that would have been
@@ -2374,7 +2374,7 @@ fn validate_single_power_network(
 
 /// Validates that every factory is ready for compiled execution.
 ///
-/// Two tiers (`#211`-style eligibility rejection, not a runtime gate):
+/// Two tiers (eligibility rejection, not a runtime gate):
 ///
 /// - **Executed factories** (they *run* in compiled mode) must be strictly
 ///   mid-cycle (`remaining > 0`) with no pending emission. An executed factory
@@ -2529,7 +2529,7 @@ fn is_pure_fluid_converter(segment: &Segment, fid: FactoryId) -> bool {
     }
 }
 
-/// Fluid-layer compilation guards (#222): the D1 executed-fluid reject, the D3
+/// Fluid-layer compilation guards: the D1 executed-fluid reject, the D3
 /// per-network sustainability law + pool-capacity floor, and the D5
 /// satisfaction + detached-port readiness checks.
 ///
@@ -2539,7 +2539,7 @@ fn is_pure_fluid_converter(segment: &Segment, fid: FactoryId) -> bool {
 /// *intermediate* on a network whose rates would have sustained every consumer
 /// at nominal forever. These guards enforce exactly that.
 ///
-/// The law compares inflow against **effective** demand (#233): an inert
+/// The law compares inflow against **effective** demand: an inert
 /// consumer (fluid input, no item I/O, no fluid outputs) never cycles at
 /// runtime, so its config demand is excluded — and any network with net flow
 /// (`S + P != effective C`, including source-only pool-fill) rejects.
@@ -2588,7 +2588,7 @@ fn validate_fluid_networks(
         let tpc = factory_arrays.ticks_per_cycle(fid) as u64;
         let mut factory_detached = false;
 
-        // Effective demand (#233): a consumer row on an *inert* factory — a
+        // Effective demand: a consumer row on an *inert* factory — a
         // pure-fluid converter with no fluid outputs, i.e. a fluid input and
         // nothing else — contributes ZERO drain. Nothing ever drives such a
         // factory's cycle (item arrivals wake item-recipe factories; fluid-out
@@ -2688,7 +2688,7 @@ fn validate_fluid_networks(
         // S = Σ passive-source rates (mB/tick, exact integer → rate/1).
         let s = ThroughputRate::items_per_tick(network.passive_production() as u64);
 
-        // Unified sustainability law (#233): ANY fluid activity on the
+        // Unified sustainability law: ANY fluid activity on the
         // network — inflow (passive sources + producers) or *effective*
         // consumer demand (`c` excludes inert consumers, see the accumulation
         // loop) — must balance EXACTLY: `S + P == C`. Surplus is not benign —

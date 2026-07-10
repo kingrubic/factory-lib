@@ -504,7 +504,7 @@ fn apply_passive_consumer_op(
 }
 
 /// Applies the segment-resident consumer-agnostic power-buffer attachment
-/// ops (GH #191). The buffer ref is external-only (its lifecycle lives in
+/// ops. The buffer ref is external-only (its lifecycle lives in
 /// segment batches), so there is no pending table to consult; the node ref
 /// resolves against this batch's `AddPowerNode`s like every other
 /// attachment. The World methods gate the caller's generation claim at

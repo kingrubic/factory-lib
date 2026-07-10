@@ -123,7 +123,7 @@ pub enum FluidNodeError {
     AlreadyDetached,
     /// A fluid mint (node, singleton/split network, tank, or source) would
     /// exceed [`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP) for
-    /// the named family — the segment-local id space is full (#211). Surfaced
+    /// the named family — the segment-local id space is full. Surfaced
     /// by the direct fluid APIs; the wire/batch path carries the equivalent
     /// `MutationError::EntityCapExceeded` instead.
     EntityCapExceeded {
@@ -253,7 +253,7 @@ impl FluidNodeGraph {
     /// Returns `None` when the node id space is exhausted
     /// ([`SEGMENT_LOCAL_ID_CAP`](factory_types::SEGMENT_LOCAL_ID_CAP) live
     /// nodes, empty free list) — the node mint is checked **before** `alloc`
-    /// runs, so a cap-hit mints neither a node nor a network (#211, zero
+    /// runs, so a cap-hit mints neither a node nor a network (zero
     /// partial materialization). Sanctioned ingresses pre-check
     /// [`Self::has_capacity`] and map `None` to a typed entity-cap error; the
     /// network side is pre-checked separately by the caller (the allocator seam
@@ -288,7 +288,7 @@ impl FluidNodeGraph {
     ///
     /// Returns `None` at the id-space cap (`next_node_id == SEGMENT_LOCAL_ID_CAP`
     /// with an empty free list): the next fresh mint's index would be the
-    /// `u16::MAX` `NONE` sentinel and then wrap. The typed fallibility (#211)
+    /// `u16::MAX` `NONE` sentinel and then wrap. The typed fallibility
     /// replaces the former `.expect()` panic — the mint is now propagated as
     /// `None` up through [`Self::add_node`] to the guarded ingresses.
     fn reuse_or_mint_node(&mut self) -> Option<FluidNodeId> {
@@ -313,7 +313,7 @@ impl FluidNodeGraph {
     ///
     /// This is the single-mint predicate the sanctioned node-add ingresses
     /// pre-check; [`Self::add_node`] itself now returns `None` at the cap
-    /// (#211), so this predicate and the mint agree by construction.
+    ///, so this predicate and the mint agree by construction.
     #[inline]
     pub fn has_capacity(&self) -> bool {
         !self.node_free_list.is_empty() || self.next_node_id < factory_types::SEGMENT_LOCAL_ID_CAP
@@ -324,7 +324,7 @@ impl FluidNodeGraph {
     /// exact available capacity is `SEGMENT_LOCAL_ID_CAP - alive_node_count`, so
     /// `alive + n <= cap` is the exact multi-mint gate (mirrors
     /// `has_capacity` at `n == 1`). Used by `connect_factory_fluid_ports`,
-    /// which mints two implicit nodes up front (#211).
+    /// which mints two implicit nodes up front.
     #[inline]
     pub fn has_capacity_for(&self, n: usize) -> bool {
         self.alive_node_count() + n <= factory_types::SEGMENT_LOCAL_ID_CAP
@@ -334,7 +334,7 @@ impl FluidNodeGraph {
     /// absent or a singleton). This is the upper bound on the fresh networks a
     /// [`Self::remove_node`] of `node_id` can materialize — one per surviving
     /// connected component — used by the entity-cap pre-check on the remove arm
-    /// (#211).
+    ///.
     #[inline]
     pub fn node_degree(&self, node_id: FluidNodeId) -> usize {
         self.nodes
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn mint_returns_none_when_id_space_exhausted() {
-        // Typed fallibility (#211): at the id-space cap a fresh node mint
+        // Typed fallibility: at the id-space cap a fresh node mint
         // returns `None` instead of the former `.expect()` panic — the next
         // index would be the `u16::MAX` NONE sentinel and then wrap.
         let mut graph = FluidNodeGraph::new();

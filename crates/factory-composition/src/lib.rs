@@ -56,7 +56,7 @@
 //! state it touches (station slot reservations, the drone reservoir,
 //! spatial queues, `active_flights`, the station-dirty bitmap):
 //! `core_pre` only updates power networks (generation/satisfaction).
-//! Since #191 it neither fills power buffers (charging moved to the
+//! Since it neither fills power buffers (charging moved to the
 //! per-segment wave head, `prepare_and_run_segment`) nor holds any
 //! reservation state, and its sole read of the per-segment
 //! `PowerBufferArrays` is `is_charging_online` (via `sanity_check_power`,
@@ -336,7 +336,7 @@ pub trait ScheduledApplyHook {
     ) -> Option<factory_core::world::RemovedWorldCache>;
 
     /// A segment was just added to `core` by the `AddWorldSegment` apply
-    /// arm (#144, the payload-free topology op in `factory-protocol`), with
+    /// arm (the payload-free topology op in `factory-protocol`), with
     /// its post-registration `SegmentId`. The addon seeds its paired
     /// per-segment state here — the owner-boundary seed every other
     /// segment-creation path already performs (the `on_world_removed`

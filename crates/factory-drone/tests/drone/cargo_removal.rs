@@ -398,7 +398,7 @@ fn pull_owner_removed_returning_drops_cargo() {
     assert!(universe.current_tick() < flight.return_tick);
 
     remove_station0(&mut universe, &mut spatial, demander_seg);
-    spatial.tick(&mut universe); // react drains the P1 CargoDropped
+    spatial.tick(&mut universe); // react drains the CargoDropped
     let drops = spatial.take_cargo_dropped();
     assert_eq!(drops.len(), 1, "C: the lost home delivery is notified");
     assert_eq!(drops[0].correlation, flight.request_id);

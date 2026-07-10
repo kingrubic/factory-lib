@@ -1,5 +1,5 @@
-//! Drone-flight-level integration tests for `RemoveDroneNetwork` (GH #145 —
-//! the demand-expiry sweep + drop recipe), driven at the `SpatialSim` level so
+//! Drone-flight-level integration tests for `RemoveDroneNetwork`
+//! (the demand-expiry sweep + drop recipe), driven at the `SpatialSim` level so
 //! the demand-expiry sweep, the class-2 enqueue suppression, and the
 //! in-flight-completes-untouched claim are exercised against a REAL scheduled
 //! flight (not a synthetic wire injection).

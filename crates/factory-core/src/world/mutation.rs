@@ -179,7 +179,7 @@ pending_id!(
 
 pending_id!(
     /// Pending power buffer ID for a consumer-agnostic power buffer
-    /// (GH #191) that will be created on commit.
+    /// that will be created on commit.
     ///
     /// See [`PendingFactoryId`] for sizing rationale.
     PendingPowerBufferId
@@ -404,7 +404,7 @@ id_ref!(
 );
 
 id_ref!(
-    /// Reference to a consumer-agnostic power buffer (GH #191): either an
+    /// Reference to a consumer-agnostic power buffer: either an
     /// existing one, or a buffer being added earlier in the same mutation
     /// batch.
     PowerBufferIdRef, PowerBufferId, PendingPowerBufferId, PowerBufferGeneration
@@ -535,7 +535,7 @@ builder_ref!(
 );
 
 builder_ref!(
-    /// Builder-side reference to a consumer-agnostic power buffer (GH #191).
+    /// Builder-side reference to a consumer-agnostic power buffer.
     /// Paired with [`PowerBufferIdRef`] on the wire.
     BuilderPowerBufferRef, PowerBufferIdRef, PowerBufferId, PendingPowerBufferId
 );
@@ -1196,8 +1196,8 @@ pub enum MutationError {
     FluidTankDependencyFailed { pending: PendingFluidTankId },
     /// A tank / fluid-port connect / passive-source attach referenced a
     /// [`PendingFluidNodeId`] whose `AddFluidNode` op failed earlier in the same
-    /// batch. `AddFluidNode` became fallible in the entity-cap workstream (#211
-    /// — the fluid-node or singleton-network cap), so a same-batch dependent must
+    /// batch. `AddFluidNode` became fallible in the entity-cap workstream
+    /// (the fluid-node or singleton-network cap), so a same-batch dependent must
     /// cascade as [`FailureKind::DependencyFailed`] rather than silently skip.
     /// Mirrors [`Self::FluidTankDependencyFailed`].
     FluidNodeDependencyFailed { pending: PendingFluidNodeId },
@@ -1210,7 +1210,7 @@ pub enum MutationError {
     ReconfigRequiresScheduling { bank: SlotBankId, slot: SlotId },
     /// An add op would mint a segment-local id past
     /// [`SEGMENT_LOCAL_ID_CAP`] for the
-    /// named [`EntityKind`] family (#211). Segment-local ids are `u16` with
+    /// named [`EntityKind`] family. Segment-local ids are `u16` with
     /// `u16::MAX` reserved as the `NONE` sentinel, so a family caps at 65,535
     /// live entities per segment; the next mint would collide with the sentinel
     /// and then wrap. Raised **before any mutation** by the `commit_inner` arm
@@ -1219,7 +1219,7 @@ pub enum MutationError {
     /// multi-mint arm (`AddFactory`, `AddRouter`, `AddEdge`, resize) `kind`
     /// names the **binding** family — the one that ran out of headroom first.
     EntityCapExceeded { kind: EntityKind },
-    /// A user-initiated `CompileSegment` op (#217) failed apply-time
+    /// A user-initiated `CompileSegment` op failed apply-time
     /// eligibility validation. Surfaced per-op (best-effort commit) via
     /// `operation_failures` / `OperationFailureInfo.detail`; the rest of the
     /// batch applies. Carries a **compact mirror** of the failure:
@@ -1363,7 +1363,7 @@ impl std::fmt::Display for MutationError {
 impl std::error::Error for MutationError {}
 
 // =============================================================================
-// Entity-cap gate (#211)
+// Entity-cap gate
 // =============================================================================
 
 /// Rejects a **single** mint when the container is at
@@ -1403,7 +1403,7 @@ fn require_capacity_for(
 
 /// Maps a `FluidNodeError` surfaced by a fluid segment helper onto a
 /// `MutationError`, **promoting** the entity-cap variant to the top-level
-/// [`MutationError::EntityCapExceeded`] (#211) so it rides the wire as a
+/// [`MutationError::EntityCapExceeded`] so it rides the wire as a
 /// structured cap failure (populating `OperationFailureInfo::detail`) rather
 /// than being buried inside `FluidNodeOperationFailed`. Every other fluid error
 /// stays wrapped. Used by the fluid arms whose mint lives inside a helper that
@@ -1671,7 +1671,7 @@ pub struct CommitResult {
     /// the typed `SlotBankGeneration` captured at allocation; lowered to
     /// `u16` at the wire boundary.
     pub added_slot_banks: Vec<Option<(SlotBankId, SlotBankGeneration)>>,
-    /// Per-position results for queued `AddPowerBuffer` ops (GH #191). See
+    /// Per-position results for queued `AddPowerBuffer` ops. See
     /// [`Self::added_factories`] for the shape rationale.
     pub added_power_buffers: Vec<Option<(PowerBufferId, PowerBufferGeneration)>>,
     /// Per-position results for queued `AddFluidNode` ops. The second tuple
@@ -1688,7 +1688,7 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_consumption).
     /// The caller (Universe) should call `report_consumer_offline` for each.
     pub power_consumers_offline: Vec<(PowerNetworkId, Power)>,
-    /// Consumer-agnostic power buffers removed by this batch (GH #191),
+    /// Consumer-agnostic power buffers removed by this batch,
     /// with the node each was attached to at removal (`NONE` = unattached).
     /// The caller (Universe) drops each buffer's world-side
     /// `node_segment_power_buffers` index entry (displaced charging demand
@@ -2181,7 +2181,7 @@ pub struct RouterSpec {
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotBankSpec {
     /// Slot-bank configuration (slots, slot-limit-config-id). No energy
-    /// fields (GH #191): trip energy is a segment `PowerBufferArrays`
+    /// fields: trip energy is a segment `PowerBufferArrays`
     /// row the embedder composes (`AddPowerBuffer` + world-tier attach)
     /// and links via the spatial power-source op.
     pub config: SlotBankConfig,
@@ -2219,7 +2219,7 @@ pub(crate) enum PendingOperation {
         pending_id: PendingRouterId,
         spec: RouterSpec,
     },
-    /// Add a new consumer-agnostic power buffer (GH #191), unattached
+    /// Add a new consumer-agnostic power buffer, unattached
     /// (`network_ids = NONE`; node attach is the world-tier
     /// `PowerTopologyOp::AttachPowerBuffer`).
     AddPowerBuffer {
@@ -2249,12 +2249,12 @@ pub(crate) enum PendingOperation {
     },
     /// Remove a belt.
     RemoveBelt { belt: BuilderBeltRef },
-    /// Remove a consumer-agnostic power buffer (GH #191). Displaced charging
+    /// Remove a consumer-agnostic power buffer. Displaced charging
     /// demand rides `CommitResult::power_consumers_offline`; the removed id
     /// rides `CommitResult::removed_power_buffers` so the Universe wrapper
     /// can drop the world-side node-index entry.
     RemovePowerBuffer { buffer: BuilderPowerBufferRef },
-    /// Best-effort drain of a consumer-agnostic power buffer (GH #191) —
+    /// Best-effort drain of a consumer-agnostic power buffer —
     /// the out-of-band consumer's energy debit (segment `Immediate` lane).
     /// Clamps to available charge; writes the drained amount via
     /// `OpResult::PowerBufferDrain`.
@@ -2554,7 +2554,7 @@ pub(crate) enum PendingOperation {
         slot: SlotId,
         quantity: u16,
     },
-    /// Compile this segment for optimized steady-state execution (#217).
+    /// Compile this segment for optimized steady-state execution.
     /// The user-initiated, replicated compile trigger. Applies **strictly last
     /// in its batch** (a trailing category in `categorize_operations`) so it
     /// validates against post-mutation topology; on failure it fails per-op with
@@ -2563,7 +2563,7 @@ pub(crate) enum PendingOperation {
     /// pending-ref and does not participate in the coarse decompile hook's
     /// invalidation decision.
     CompileSegment,
-    /// Decompile this segment back to interpreted execution (#217), the
+    /// Decompile this segment back to interpreted execution, the
     /// user-initiated one-shot decompile → [`DecompileReason::UserRequested`].
     /// Applies last in its batch (same trailing category); a no-op on an
     /// already-interpreted segment. Like `CompileSegment` it is exempt from the
@@ -3097,7 +3097,7 @@ impl SegmentMutationBatch {
         result.op_results.resize_with(self.pending.len(), || None);
         let mut failures = Vec::new();
 
-        // Coarse decompile hook (#217): a queued mutation on a compiled
+        // Coarse decompile hook: a queued mutation on a compiled
         // segment decompiles before applying — the compiled snapshot captures
         // topology + external-I/O attribution, and add/remove/recipe/edge/
         // power-graph ops can invalidate any of it; recompiling on the next
@@ -3125,7 +3125,7 @@ impl SegmentMutationBatch {
         // and are covered by the same fresh-read argument.
         //
         // The compile-control ops (`CompileSegment` / `DecompileSegment`,
-        // #217) are ALSO exempt here — not because they're harmless like
+        //) are ALSO exempt here — not because they're harmless like
         // the exempt set, but because they are handled by the trailing compile
         // category below, which owns the compiled↔interpreted transition and
         // its reason. Letting this hook fire for them would clobber a
@@ -3166,7 +3166,7 @@ impl SegmentMutationBatch {
         // `RemoveTank { Pending(p) }` surfaces as `DependencyFailed` via
         // `tank_ref_dep_failed` instead of silently returning `Ok(())`.
         let mut failed_fluid_tanks: HashSet<PendingFluidTankId> = HashSet::new();
-        // #211: `AddFluidNode` is fallible (node / singleton-network cap). A
+        // `AddFluidNode` is fallible (node / singleton-network cap). A
         // cap-failed node leaves its pending id unresolved, so a same-batch
         // tank / fluid-port connect / passive-source attach that references it
         // must cascade as `DependencyFailed` (via `fluid_node_ref_dep_failed`)
@@ -3228,7 +3228,7 @@ impl SegmentMutationBatch {
             result.added_power_buffers[pending_id.0 as usize] = Some((id, generation));
         }
         for (op_index, pending_id) in ops.fluid_node_adds {
-            // #211: a cap-failed node-add leaves its pending id unresolved.
+            // a cap-failed node-add leaves its pending id unresolved.
             // Record it so same-batch dependents (tank / fluid-port connect /
             // passive-source attach) cascade as `DependencyFailed` instead of
             // silently skipping (review C4).
@@ -3238,7 +3238,7 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, pending_id, node, capacity) in ops.tank_adds {
-            // #211 (review C4): `AddFluidNode` is now fallible (node / network
+            // (review C4): `AddFluidNode` is now fallible (node / network
             // cap). If this tank's node ref is a same-batch pending node whose
             // add failed, cascade as `DependencyFailed` — otherwise
             // `apply_tank_add` silently skips (unresolved ref → `Ok(())`) and
@@ -3281,7 +3281,7 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, source_ref, node_ref) in ops.fluid_source_attaches {
-            // #211 (review C4): cascade if the target node's add failed.
+            // (review C4): cascade if the target node's add failed.
             if let Some(dep_error) = fluid_node_ref_dep_failed(&node_ref, &failed_fluid_nodes) {
                 push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
@@ -3329,7 +3329,7 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_input_connects {
-            // #211 (review C4): cascade if EITHER the factory or the junction
+            // (review C4): cascade if EITHER the factory or the junction
             // node's add failed earlier in the batch.
             if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories)
                 .or_else(|| fluid_node_ref_dep_failed(&node, &failed_fluid_nodes))
@@ -3344,7 +3344,7 @@ impl SegmentMutationBatch {
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_output_connects {
-            // #211 (review C4): cascade if EITHER the factory or the junction
+            // (review C4): cascade if EITHER the factory or the junction
             // node's add failed earlier in the batch.
             if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories)
                 .or_else(|| fluid_node_ref_dep_failed(&node, &failed_fluid_nodes))
@@ -3697,9 +3697,9 @@ impl SegmentMutationBatch {
                 }
             }
         }
-        // Power-buffer drains (GH #191) — apply in **wire order** within the
+        // Power-buffer drains — apply in **wire order** within the
         // bin. `External` wire refs carry an apply-time generation claim
-        // (the #119-class gate: a slot removed and reused between the
+        // (the slot-reuse ABA gate: a slot removed and reused between the
         // consumer's stamp and this apply must not fund the debit);
         // builder-side / pending refs drain best-effort on the fresh id.
         // Always writes the result slot (0 for a dead/stale buffer) so
@@ -3784,7 +3784,7 @@ impl SegmentMutationBatch {
             }
             apply_removal(segment, removal_op, &mut result);
         }
-        // Power-buffer removals (GH #191) — after the add phase like every
+        // Power-buffer removals — after the add phase like every
         // removal. Adds are infallible, so there is no dep-failure set;
         // an unresolvable pending ref (or an already-dead id) silently
         // skips, mirroring the resolve → is_valid shape. Displaced charging
@@ -3964,7 +3964,7 @@ impl SegmentMutationBatch {
             }
         }
 
-        // Trailing compiled-mode control category (#217). Compile/decompile
+        // Trailing compiled-mode control category. Compile/decompile
         // apply STRICTLY LAST — after every mutation above — so a
         // mutate-then-compile batch validates + freezes against post-mutation
         // topology (the intuitive one-shot semantics). Applied BEFORE
@@ -4128,7 +4128,7 @@ impl SegmentMutationBatch {
         id
     }
 
-    /// Queues a consumer-agnostic power buffer (GH #191) to be added,
+    /// Queues a consumer-agnostic power buffer to be added,
     /// **unattached** (`network_ids = NONE` — it never charges until the
     /// world-tier `PowerTopologyOp::AttachPowerBuffer` attaches it to a
     /// power node). Returns a [`PendingPowerBufferId`] that later ops in the
@@ -4150,7 +4150,7 @@ impl SegmentMutationBatch {
         id
     }
 
-    /// Queues a consumer-agnostic power buffer removal (GH #191). Displaced
+    /// Queues a consumer-agnostic power buffer removal. Displaced
     /// charging demand is reported offline by the commit wrapper; consumers'
     /// stale generation-stamped claims decay to no-op drains.
     pub fn remove_power_buffer(&mut self, buffer: impl Into<BuilderPowerBufferRef>) -> &mut Self {
@@ -4160,7 +4160,7 @@ impl SegmentMutationBatch {
         self
     }
 
-    /// Queues a best-effort power-buffer drain (GH #191) — the out-of-band
+    /// Queues a best-effort power-buffer drain — the out-of-band
     /// consumer's energy debit. Clamps to the available charge and writes
     /// the drained amount via `OpResult::PowerBufferDrain`. No apply-time
     /// generation gate — in-process callers hold a fresh id; the wire path
@@ -4182,7 +4182,7 @@ impl SegmentMutationBatch {
     /// [`Self::drain_power_buffer`] with an apply-time generation gate — the
     /// wire-ingress variant (`SegmentOp::DrainPowerBuffer` with an
     /// `External` ref). If the claim mismatches the live slot at apply, the
-    /// drain no-ops (the #119-class defense: a removed-and-reused slot must
+    /// drain no-ops (the slot-reuse ABA defense: a removed-and-reused slot must
     /// not fund a stale consumer's debit).
     pub(crate) fn drain_power_buffer_claimed(
         &mut self,
@@ -5036,7 +5036,7 @@ impl SegmentMutationBatch {
     }
 
     // =========================================================================
-    // Compiled-mode control (#217)
+    // Compiled-mode control
     // =========================================================================
 
     /// Queues a request to compile this segment for optimized steady-state
@@ -5211,7 +5211,7 @@ struct CategorizedOps {
     /// Filled in wire order; commit_inner iterates in that order. See
     /// `SlotItemOp` doc.
     slot_item_ops: Vec<(usize, SlotItemOp)>,
-    /// Consumer-agnostic power buffer ops (GH #191): adds run in the add
+    /// Consumer-agnostic power buffer ops: adds run in the add
     /// phase, removals after, drains in wire order at the consolidated
     /// item-op position.
     power_buffer_adds: Vec<(usize, PendingPowerBufferId, CompactEnergy, CompactPower)>,
@@ -5222,7 +5222,7 @@ struct CategorizedOps {
         Option<PowerBufferGeneration>,
         CompactEnergy,
     )>,
-    /// Compiled-mode control ops (#217). Applied **strictly last**, after
+    /// Compiled-mode control ops. Applied **strictly last**, after
     /// every mutation category, so a mutate-then-compile batch compiles against
     /// post-mutation topology.
     compile_control: Vec<(usize, CompileControlOp)>,
@@ -5804,7 +5804,7 @@ fn add_storage_to_segment(
 
 /// Adds a slot bank to the segment.
 ///
-/// Mints exactly one `SlotBankId` — the `u16` bank row (#211/#212: the bank row
+/// Mints exactly one `SlotBankId` — the `u16` bank row (the bank row
 /// is `u16` and cap-subject; its per-bank `SlotId`s are `u32` and exempt). The
 /// per-bank slot connection buffers are minted later by edge/reconnect endpoint
 /// resolution, not here, and `spec.seed` (the opaque `factory_spatial::
@@ -5846,7 +5846,7 @@ fn add_fluid_node_to_segment(
     pending_id: PendingFluidNodeId,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    // Entity-cap gate (#211): a node-add mints exactly one fluid node
+    // Entity-cap gate: a node-add mints exactly one fluid node
     // plus its singleton fluid network. `fluid_graph_add_node` pre-checks both
     // caps and mints nothing on failure, naming the family that ran out (the
     // network side is an arm-level headroom bound; the node side is the fallible
@@ -5888,7 +5888,7 @@ fn apply_fluid_node_removal(
         // semantics for unresolvable pending refs.
         return Ok(());
     };
-    // Entity-cap gate (#211): removing a node that bridges its neighbours
+    // Entity-cap gate: removing a node that bridges its neighbours
     // re-mints one fresh network per surviving connected component — at most
     // `degree(node)` of them (component recompute). The freed old network is not
     // credited (conservative pre-mutation bound), and the infallible
@@ -5942,7 +5942,7 @@ fn apply_fluid_node_disconnect(
     ) else {
         return Ok(());
     };
-    // Entity-cap gate (#211): a disconnect that splits the network re-mints
+    // Entity-cap gate: a disconnect that splits the network re-mints
     // exactly ONE fresh network for the split-off component (the other keeps the
     // original id); a no-op disconnect mints nothing. `disconnect_nodes`
     // confirms the exact bound of 1, tighter than a conservative
@@ -5972,7 +5972,7 @@ fn apply_tank_add(
     let Some(node_id) = node.resolve(&result.added_fluid_nodes) else {
         return Ok(());
     };
-    // Entity-cap gate (#211): AddTank mints one `FluidTankId`.
+    // Entity-cap gate: AddTank mints one `FluidTankId`.
     require_capacity(segment.fluid_tanks().has_capacity(), EntityKind::FluidTank)?;
     let (tank_id, generation) =
         super::fluid_api::add_tank_to_segment(segment, node_id, capacity)
@@ -6012,7 +6012,7 @@ fn apply_passive_fluid_source_add(
     rate: FluidRate,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    // Entity-cap gate (#211): AddPassiveFluidSource mints one
+    // Entity-cap gate: AddPassiveFluidSource mints one
     // `PassiveFluidSourceId`.
     require_capacity(
         segment.fluid_sources().has_capacity(),
@@ -6100,7 +6100,7 @@ fn apply_fluid_port_input_connect(
     ) else {
         return Ok(());
     };
-    // The implicit-node mint inside the helper is entity-cap gated (#211);
+    // The implicit-node mint inside the helper is entity-cap gated;
     // promote a cap failure to the top-level `EntityCapExceeded` so it rides the
     // wire structured (zero partial materialization is guaranteed by
     // `fluid_graph_add_node` checking before it mints).
@@ -6121,7 +6121,7 @@ fn apply_fluid_port_input_disconnect(
     let Some(factory_id) = factory.resolve(&result.added_factories) else {
         return Ok(());
     };
-    // Entity-cap gate (#211 review C3): removing the implicit node that hosts
+    // Entity-cap gate (review C3): removing the implicit node that hosts
     // this port recomputes components and mints up to `node_degree` fresh
     // networks BEFORE freeing the old one (mint-before-free, same as
     // `RemoveFluidNode` — which is already gated). Pre-check that headroom; if
@@ -6159,7 +6159,7 @@ fn apply_fluid_port_output_connect(
         return Ok(());
     };
     // See `apply_fluid_port_input_connect`: promote the implicit-node cap
-    // failure (#211) so it surfaces structured on the wire.
+    // failure so it surfaces structured on the wire.
     let connection =
         super::fluid_api::connect_fluid_output_to_segment(segment, factory_id, port, node_id)
             .map_err(fluid_node_error_to_mutation)?;
@@ -6177,7 +6177,7 @@ fn apply_fluid_port_output_disconnect(
     let Some(factory_id) = factory.resolve(&result.added_factories) else {
         return Ok(());
     };
-    // Entity-cap gate (#211 review C3): see `apply_fluid_port_input_disconnect`
+    // Entity-cap gate (review C3): see `apply_fluid_port_input_disconnect`
     // — removing the implicit node mints up to `node_degree` fresh networks
     // before freeing the old one.
     if let Some(implicit_node) =
@@ -6436,7 +6436,7 @@ fn apply_resize_factory_buffers_inner(
     target_outputs: usize,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    // Entity-cap gate (#211): a grow appends one connection buffer per added
+    // Entity-cap gate: a grow appends one connection buffer per added
     // input/output slot. Inputs and outputs share ONE `connection_buffers` pool,
     // and `resize_buffers` executes shrink-in → grow-in → shrink-out → grow-out
     // — so the input grow appends BEFORE the output shrink frees. Crediting the
@@ -6624,7 +6624,7 @@ fn apply_resize_fluid_buffers_inner(
     for (pid, nid, vpc) in &r.removed_producer_networks {
         if let Some(network) = segment.fluid_networks.get_mut(*nid) {
             network.remove_producer(*pid);
-            // #229: shed the removed row's pool_capacity contribution
+            // shed the removed row's pool_capacity contribution
             // (attach registered its then-current vpc; membership-only
             // removal left the stored capacity overstated). The clamp
             // inside `remove_tank_capacity` handles any displaced level.
@@ -6666,7 +6666,7 @@ fn apply_set_factory_recipe_inner(
             source,
         })?;
 
-    // #229: keep pool_capacity current across in-place vpc changes on
+    // keep pool_capacity current across in-place vpc changes on
     // attached producer rows (rewrite / reactivation / deactivation).
     // Attach registered the then-current vpc; the *rate* half of the
     // bookkeeping re-establishes itself via the offline-report +
@@ -7941,7 +7941,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            // No power bookkeeping (GH #191): a slot bank carries no core
+            // No power bookkeeping: a slot bank carries no core
             // energy state — its trip-energy buffer is an independent
             // segment `PowerBufferArrays` row with its own lifecycle
             // (the spatial `power_source` link generation-decays).
@@ -8406,7 +8406,7 @@ fn tank_ref_dep_failed(
 
 /// Returns a [`MutationError::FluidNodeDependencyFailed`] if `r` is a pending
 /// fluid-node ref whose `AddFluidNode` op failed earlier in the same batch
-/// (#211 — `AddFluidNode` became fallible at the node/network cap). Mirrors
+/// (`AddFluidNode` became fallible at the node/network cap). Mirrors
 /// [`tank_ref_dep_failed`]; used by the tank / fluid-port connect /
 /// passive-source attach loops so a dependent surfaces as
 /// [`FailureKind::DependencyFailed`] rather than silently skipping.
@@ -8961,7 +8961,7 @@ fn slot_attached_buffers(
 /// For factories, uses the pre-allocated buffer at the given `index`.
 /// For other node types, allocates a new buffer on demand.
 ///
-/// **Keep [`node_buffer_mints`] in sync (#211 review D4):** it is the read-only
+/// **Keep [`node_buffer_mints`] in sync (review D4):** it is the read-only
 /// pre-mint predictor the entity-cap edge/reconnect gate counts with. If the
 /// per-node-kind mint decision here changes, update that predictor too — an
 /// under-count is only caught by the append `debug_assert!` (debug-only), an
@@ -9200,7 +9200,7 @@ enum RemovalOp {
     Belt(BuilderBeltRef),
 }
 
-/// Internal enum for the trailing compiled-mode control category (#217).
+/// Internal enum for the trailing compiled-mode control category.
 /// Compile/decompile apply strictly last in a batch so a mutate-then-compile
 /// batch compiles against post-mutation topology.
 #[derive(Debug, Clone, Copy)]
@@ -11438,7 +11438,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Entity-cap contract (#211): commit_inner arm gates + gate arithmetic.
+    // Entity-cap contract: commit_inner arm gates + gate arithmetic.
     // =========================================================================
 
     /// Fills `segment.storages` to exactly `SEGMENT_LOCAL_ID_CAP` live rows via
@@ -11608,7 +11608,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Entity-cap contract (#211): standalone fluid arm gates.
+    // Entity-cap contract: standalone fluid arm gates.
     // =========================================================================
 
     /// Fills `segment.fluid_networks` to exactly `SEGMENT_LOCAL_ID_CAP` live
@@ -11787,7 +11787,7 @@ mod tests {
         // typed at apply rather than wrapping the id space (the failed `Add`
         // then tears the ghost down via the handle-match teardown, surfacing an
         // observational `GhostBuildFailed`). This is the core guard the
-        // construction bridge relies on (#211).
+        // construction bridge relies on.
         let cap = SEGMENT_LOCAL_ID_CAP;
         let mut segment = empty_segment();
         fill_storages_to_cap(&mut segment);
@@ -11820,7 +11820,7 @@ mod tests {
 
     #[test]
     fn entity_cap_resize_gate_rejects_input_grow_at_pool_cap_despite_output_shrink() {
-        // #211 review C1: inputs and outputs share ONE `connection_buffers` pool,
+        // review C1: inputs and outputs share ONE `connection_buffers` pool,
         // and `resize_buffers` grows inputs BEFORE freeing shrunk outputs. A
         // resize that grows inputs by k while shrinking outputs by k has a net
         // delta of 0 but a transient peak of +k — at the pool cap it must be
@@ -11856,7 +11856,7 @@ mod tests {
 
     #[test]
     fn entity_cap_port_disconnect_rejects_at_network_cap() {
-        // #211 review C3: disconnecting a factory fluid port removes the implicit
+        // review C3: disconnecting a factory fluid port removes the implicit
         // node hosting it; `remove_node` recomputes components and mints a fresh
         // network BEFORE freeing the old one. At the network cap that transient
         // mint must be gated — the `RemoveFluidNode` twin was gated but these
@@ -11900,7 +11900,7 @@ mod tests {
 
     #[test]
     fn entity_cap_failed_node_add_cascades_to_dependent_tank() {
-        // #211 review C4: `AddFluidNode` is fallible (node / network cap). A
+        // review C4: `AddFluidNode` is fallible (node / network cap). A
         // same-batch `AddTank` referencing the failed pending node must cascade
         // as `DependencyFailed` (`FluidNodeDependencyFailed`), NOT silently drop
         // — a silent drop would leave no `operation_failures` entry AND trip the

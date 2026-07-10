@@ -1,4 +1,4 @@
-//! GH #191 P1b — the flight-commit power gate, the server-only
+//! the flight-commit power gate, the server-only
 //! trip-energy ledger, and the carried drain stamp.
 //!
 //! The seam under test: `SpatialSim::enqueue_outputs` Pass 1 reads the
@@ -351,7 +351,7 @@ fn restore_rebuilds_ledger_from_stamps() {
     );
 }
 
-/// Recall inside the window (the #120-symmetric cancel lane): the
+/// Recall inside the window (the symmetric cancel lane): the
 /// still-queued drain is swept, the ledger entry drops, charge never
 /// moves, and the full charge is immediately re-spendable.
 #[test]

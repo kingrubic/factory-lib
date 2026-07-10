@@ -589,7 +589,7 @@ impl DroneNetwork {
     /// Emits an `AgedOut` [`CancelOp`] (`flight: None`) for **every** pending
     /// (un-scheduled) demand — the network-removal analog of
     /// [`Self::expire_old_demands`] with no age threshold (the whole network is
-    /// going away, GH #145). Each cancel releases the demander's
+    /// going away). Each cancel releases the demander's
     /// `pending_request` + `reserved_incoming` and wakes the station on apply
     /// (both peers), so the reservation ledger this family exists to clear does
     /// not leak when the network vanishes.
@@ -970,7 +970,7 @@ impl DroneNetwork {
             dst_arrival_tick,
             return_tick,
             // The scheduler/cache path carries energy as a VALUE only —
-            // buffer identity never enters the cache (#191 §4). The
+            // buffer identity never enters the cache (§4). The
             // drain target is stamped at the server's flight commit
             // (`enqueue_outputs` Pass 1) from ONE authoritative read of
             // the live `power_source` link, replacing these
@@ -1000,13 +1000,13 @@ impl DroneNetwork {
         // cache.
         if direction == FlightDirection::Push {
             // The supplier reservoir decrement lands at the Dispatch
-            // apply (`dispatch_tick`), and — since #191 — so does the
+            // apply (`dispatch_tick`), and — since — so does the
             // energy debit: the physical `PowerBufferDrain` fires at
             // the dispatch-apply tick, and broadcasts between commit
             // and apply carry still-undrained physical charge, so the
             // debit's anticipation clock must be raised to the APPLY
             // tick or those broadcasts would resurrect the debited
-            // energy. (Pre-#191 the enqueue-tick stamp was correct
+            // energy. (Pre-the enqueue-tick stamp was correct
             // only because the in-place core reserve made
             // post-enqueue broadcasts already-net.)
             supplier_cache.decrement_drone_availability(
@@ -1101,7 +1101,7 @@ impl DroneNetwork {
     }
 
     /// Stamps the committed trip-energy drain target onto a flight row
-    /// (GH #191) — the `FlightArrays::stamp_power_source`
+    /// — the `FlightArrays::stamp_power_source`
     /// forward. Sole caller: the server's flight commit
     /// (`SpatialSim::enqueue_outputs` Pass 1); guarded by a
     /// `request_id` match like [`Self::retire_rejected_flight`] so a
@@ -1140,7 +1140,7 @@ impl DroneNetwork {
         }
     }
 
-    /// Ledger-rebuild projection forward (GH #191) — see
+    /// Ledger-rebuild projection forward — see
     /// `FlightArrays::power_ledger_entries`.
     pub fn power_ledger_entries(
         &self,
@@ -1444,7 +1444,7 @@ mod tests {
             "supplier energy decremented"
         );
 
-        // Snapshot stamped 2: stale for BOTH clocks since #191 — the
+        // Snapshot stamped 2: stale for BOTH clocks since — the
         // energy debit is stamped at the drain's APPLY tick
         // (dispatch 6), because a between-commit-and-apply broadcast
         // carries still-undrained physical charge and must not

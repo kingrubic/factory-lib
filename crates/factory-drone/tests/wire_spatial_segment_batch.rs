@@ -402,7 +402,7 @@ fn apply_wire_spatial_tombstoned_station_via_wire_is_stale_ref() {
 }
 
 // =============================================================================
-// Direct-seam: D1 post-Phase-7 review — tombstoned / missing target
+// Direct-seam: tombstoned / missing target
 // returns `DroneError::StationNotFound`. The pre-fix behavior silently
 // returned `Ok(())`; the wire pipeline would record no failure and the
 // client overlay would diverge from server state. Returning a typed
@@ -419,7 +419,7 @@ fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_t
     let (universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     // Don't add any station — invoke the seam directly with an
     // out-of-range SlotBankId. The R2-S1 internal is_valid guard must
-    // surface a typed StationNotFound (D1 post-Phase-7 review).
+    // surface a typed StationNotFound.
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
@@ -449,7 +449,7 @@ fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_t
 }
 
 // =============================================================================
-// Direct-seam: C3 post-Phase-7 review — `Add(c)` returns
+// Direct-seam: `Add(c)` returns
 // `DroneCountOverflow` rather than wrapping `u16`. Pre-fix the wire
 // pipeline could supply `Add(u16::MAX)` and silently wrap to a small
 // total; the conservation invariant `available + in_flight ==
@@ -479,7 +479,7 @@ fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
 }
 
 // =============================================================================
-// Direct-seam: C2 post-Phase-7 review — a player `Set` / `Remove` that
+// Direct-seam: a player `Set` / `Remove` that
 // would drop the total below `in_flight + pending_dispatches` returns
 // a typed error. Pre-fix the seam used `in_flight` alone as the floor,
 // so a player Remove in the [T_decide, dispatch_tick) window could

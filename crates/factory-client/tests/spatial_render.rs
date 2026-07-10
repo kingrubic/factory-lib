@@ -127,7 +127,7 @@ fn status_flip_then_tick_reflects_in_projection() {
 }
 
 // =============================================================================
-// Construction flights + ghost projection (GH #208, S2): the Phase-2 publish
+// Construction flights + ghost projection (S2): the Phase-2 publish
 // seam + the world-facade observation, read back through `RenderView`.
 // =============================================================================
 

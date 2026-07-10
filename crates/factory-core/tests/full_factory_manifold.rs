@@ -361,7 +361,7 @@ fn test_multi_stage_processing_chain() {
     // (which pushes to storage) is an executed exit, `FINAL` is external output
     // excluded from the internal balance, and `RAW`/`INTERMEDIATE` balance
     // exactly. The only thing blocking compilation of this freshly-built
-    // (un-primed) chain is the P1 readiness contract: its factories sit at
+    // (un-primed) chain is the readiness contract: its factories sit at
     // cycle start (`remaining == 0`). Assert exactly that — no throughput,
     // balance, or structural rejection sneaks in.
     let registry = test_registry();

@@ -303,7 +303,7 @@ impl FluidConsumerBufferArrays {
     /// The single-value companion to [`level_flushed`](Self::level_flushed): the
     /// caller supplies the owning network's cumulative delivered counter
     /// directly instead of a whole segment-wide array. Used by the compiled
-    /// observation clamp (#222), which evaluates the counter at the compile tick
+    /// observation clamp, which evaluates the counter at the compile tick
     /// rather than reading the per-tick cache.
     pub fn level_flushed_with(&self, id: FluidConsumerId, delivered: u64) -> CompactFluidVolume {
         let i = id.idx();
@@ -1142,7 +1142,7 @@ impl FluidBuffers {
 
     /// Flushed consumer level against an explicit network `delivered` value.
     /// Companion to [`consumer_level_flushed`](Self::consumer_level_flushed);
-    /// used by the compiled observation clamp (#222).
+    /// used by the compiled observation clamp.
     pub fn consumer_level_flushed_with(
         &self,
         id: FluidConsumerId,

@@ -66,8 +66,8 @@ use crate::{ConstructionDepot, ConstructionDronePool, GhostId, GhostSpec, GhostS
 /// Spatial-tier player mutation wire op family. **External-only refs**
 /// — no Pending / cross-batch ref variant.
 ///
-/// Variants: [`Self::SetStationDroneCount`] (the #108 original) and
-/// [`Self::SetStationPowerSource`] (the GH #191 trip-energy link).
+/// Variants: [`Self::SetStationDroneCount`] (the original) and
+/// [`Self::SetStationPowerSource`] (the trip-energy link).
 /// Future spatial wire ops (e.g. if construction drones gain a player
 /// command flow) would join this enum.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub enum SpatialSegmentOp {
         change: DroneCountChange,
     },
     /// Link (or clear, via `source: None`) a station's trip-energy
-    /// source: a segment-local core power buffer (GH #191). The link is
+    /// source: a segment-local core power buffer. The link is
     /// spatial-owned per-station config
     /// (`SegmentStationSpatialIndex.power_source_*`), consumed by the
     /// dispatch energy gate, the capacity/demand energy advertisement,
@@ -93,7 +93,7 @@ pub enum SpatialSegmentOp {
     /// advertises 0 energy and powered dispatches gate-fail — parity
     /// with the old never-charging `None`-network station.
     ///
-    /// **Co-segment constraint** (#191 §4, review-forced): the buffer
+    /// **Co-segment constraint** (§4, review-forced): the buffer
     /// must live in the station's OWN segment — the request's
     /// `segment_id`. A `source.segment` naming any other segment is a
     /// per-op `PowerSourceNotCoSegment` failure. Buffer liveness + ABA
@@ -543,7 +543,7 @@ pub fn apply_wire_spatial_segment_batch(
                 let validated_source = match source {
                     None => None,
                     Some(src) => {
-                        // Co-segment constraint (#191 §4): the linked
+                        // Co-segment constraint (§4): the linked
                         // buffer must live in the station's own segment
                         // — it keeps the drain bucketed to
                         // `flight.src.segment`, inside the existing
@@ -725,7 +725,7 @@ pub enum GhostOp {
     /// Carries no ghost ref (like `SetConstructionCapacity`); spatial-tier, so
     /// `factory_protocol::PROTOCOL_VERSION` is untouched.
     SetConstructionBuildTime { ticks: Ticks },
-    /// Place this world's construction **depot** (GH #192) — the placed,
+    /// Place this world's construction **depot** — the placed,
     /// powered building that holds + launches the world's construction
     /// drones. **One per world**: a second place is a per-op
     /// `DepotAlreadyPlaced` failure. The op **links** an embedder-created
@@ -742,7 +742,7 @@ pub enum GhostOp {
         /// The depot's position — every construction flight's origin.
         coords: GlobalPosition,
         /// The private segment power buffer backing dispatch
-        /// (embedder-created; GH #191 P2a). **Co-segment constraint**: the
+        /// (embedder-created). **Co-segment constraint**: the
         /// ref's `segment` must equal the op's `segment` field — the
         /// depot's power foot lives in its anchor segment, the same
         /// posture as [`SpatialSegmentOp::SetStationPowerSource`]. Buffer
@@ -750,7 +750,7 @@ pub enum GhostOp {
         /// drain re-checks the claim via the segment `drain_checked` gate.
         power_source: PowerSourceWireRef,
         /// The depot's material station (embedder-created; its typed
-        /// demand slots hold the build kits — GH #192 P1b). Validated at
+        /// demand slots hold the build kits). Validated at
         /// apply like the buffer ref (segment-in-world + liveness + ABA
         /// generation) unless it is the
         /// [`ConstructionDepot::NO_MATERIAL_STATION`] sentinel — an
@@ -914,11 +914,11 @@ pub struct AppliedGhostOutcome {
 }
 
 // =============================================================================
-// SpatialUniverseOp — the spatial-tier UNIVERSE-scoped wire IR (GH #145)
+// SpatialUniverseOp — the spatial-tier UNIVERSE-scoped wire IR
 // =============================================================================
 
 /// Spatial-tier **universe-scoped** mutation wire op family — the drone-network
-/// and transport-cost registry lifecycle (GH #145). **Server-origin only**
+/// and transport-cost registry lifecycle. **Server-origin only**
 /// (there is no `SpatialAddonRequest`/`SpatialAddonRejected` arm): the family
 /// mirrors the core `factory_protocol::mutation::UniverseOp` posture — player
 /// intent flows through embedder channels, server game logic decides, and the
@@ -950,9 +950,9 @@ pub enum SpatialUniverseOp {
     /// and is **read-after-apply** on every peer (registries seed in lockstep
     /// from `SpatialUniverseContext` and receive the identical op stream ⇒
     /// identical id; never carried on the wire). No side effects — nothing
-    /// sleeps on transport cost. Shape mirrors the #143 `AddSlotLimitConfig`.
+    /// sleeps on transport cost. Shape mirrors the `AddSlotLimitConfig`.
     AddTransportCostConfig { config: TransportCostConfig },
-    /// Replace the [`TransportCostConfig`] at `id`. **Unrestricted** (the #143
+    /// Replace the [`TransportCostConfig`] at `id`. **Unrestricted** (the
     /// `SetStackSizeConfig` argument transfers: a config change only alters
     /// *future* trip-cost computations, read fresh per scheduling pass; nothing
     /// sleeps on it, so no wake sweep). Apply re-checks bounds — an out-of-range
@@ -969,7 +969,7 @@ pub enum SpatialUniverseOp {
     /// occupancy + free set are universe-universal (context-shipped +
     /// op-maintained) state. Apply re-checks the config id is in bounds (else
     /// the next scheduler pass panics on `registry.get`) + the id-space guard.
-    /// Shape mirrors the #144 `AddWorld`.
+    /// Shape mirrors the `AddWorld`.
     AddDroneNetwork {
         transport_cost_config_id: TransportCostConfigId,
     },
@@ -985,7 +985,7 @@ pub enum SpatialUniverseOp {
         generation: u16,
         config_id: TransportCostConfigId,
     },
-    /// Remove drone network `network_id` (GH #145). The
+    /// Remove drone network `network_id`. The
     /// `{network_id, generation}` pair is the wire-ABA generation gate (a
     /// stale/missing ref is a no-op-warn on both peers). Apply runs the removal
     /// recipe: a **server-only** demand-expiry sweep (a `DemandExpired` cancel
@@ -1039,7 +1039,7 @@ impl factory_types::ScheduledMutation for SpatialUniverseMutationScheduled {
 // multiple message types under one tag ⇒ the payload must be self-describing.
 // These thin wrappers are the discriminator; the **applied** payload does not
 // wrap (it rides a distinct typed `SpatialTick::ghost_mutations_applied` field;
-// the server-origin universe family has no applied beacon — GH #145).
+// the server-origin universe family has no applied beacon).
 
 /// The tag-0 addon-frame **request** payload: the spatial-segment family or the
 /// ghost family. Decoded by the server's `handle_client_addon_mutation`.
@@ -1055,7 +1055,7 @@ pub enum SpatialAddonRequest {
 pub enum SpatialAddonScheduled {
     Segment(SpatialSegmentMutationScheduled),
     Ghost(GhostMutationScheduled),
-    /// Server-origin universe-scoped spatial op (GH #145). No `Request`/
+    /// Server-origin universe-scoped spatial op. No `Request`/
     /// `Rejected` sibling arms (the family has no client-intent path).
     Universe(SpatialUniverseMutationScheduled),
 }
@@ -1686,7 +1686,7 @@ pub fn apply_wire_ghost_batch_at<H: GhostHandleMappingLookup>(
                     ));
                     continue;
                 }
-                // Co-segment constraint (#191 §4): the depot's power foot
+                // Co-segment constraint (§4): the depot's power foot
                 // must live in its anchor segment — it keeps every arrival
                 // drain bucketed to a segment whose death also kills the
                 // depot (no third-segment drain escapes the orphan

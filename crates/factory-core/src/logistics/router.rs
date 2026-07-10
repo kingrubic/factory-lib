@@ -774,7 +774,7 @@ impl RouterArrays {
 
     /// Read-only peek: whether a pre-allocated buffer is available for a router
     /// port (i.e. the next `claim_preallocated_buffer` would return `Some`
-    /// without minting). The entity-cap gate (#211) uses this to count, without
+    /// without minting). The entity-cap gate uses this to count, without
     /// side effects, whether a belt connecting to this port will mint a fresh
     /// stack connection buffer.
     pub(crate) fn has_preallocated_buffer(&self, router_id: RouterId, port: RouterPort) -> bool {

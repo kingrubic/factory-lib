@@ -76,7 +76,7 @@ pub enum PassiveConsumerIdRef {
 }
 
 /// Wire reference to a **segment-resident** consumer-agnostic power buffer
-/// (GH #191) named from a world-tier op. External-only by construction: the
+/// named from a world-tier op. External-only by construction: the
 /// buffer lives in a *segment* batch's id space, so a world batch cannot
 /// name a pending one — place the buffer first
 /// (`SegmentOp::AddPowerBuffer`), then attach it from a world batch.
@@ -211,7 +211,7 @@ pub enum PowerTopologyOp {
     },
 
     // -------------------------------------------------------------------------
-    // Segment-resident consumer-agnostic power buffer attachment (GH #191).
+    // Segment-resident consumer-agnostic power buffer attachment.
     // Lifecycle (`Add`/`Remove`) and the best-effort drain are **segment**
     // ops (`SegmentOp::{AddPowerBuffer, RemovePowerBuffer,
     // DrainPowerBuffer}`); only the node attachment lives on the world tier,
@@ -234,7 +234,7 @@ pub enum PowerTopologyOp {
 // Note: `PowerTopologyOp` has no `latency_class` — every world-tier op is
 // `Scheduled` (restructures the network; the conservative default). The
 // world tier's `Immediate` lane retired with its only op
-// (`DrainActivePowerBuffer`, GH #191 P2b: the combat battery drain moved to
+// (`DrainActivePowerBuffer`,: the combat battery drain moved to
 // the segment tier's `SegmentOp::DrainPowerBuffer`). A future world-tier
 // `Immediate` op re-derives its lane from the §3.1 checklist in
 // `docs/claude/out-of-band-consumers.md`.

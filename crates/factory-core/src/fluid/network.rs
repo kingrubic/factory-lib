@@ -16,10 +16,10 @@
 //!    / consumption` — **uncapped**, may exceed `FLUID_SCALE`. This drives demand-
 //!    proportional surplus delivery: consumers fill above their demand rate in
 //!    proportion to their share of total demand. The grant is funded by the
-//!    capacity-provisioning floor (#229: every rate/vpc-registering path
+//!    capacity-provisioning floor (every rate/vpc-registering path
 //!    provisions `pool_capacity ≥` its rate, so one tick of granted flow fits
 //!    the transit pool); a **zero-capacity** network grants 0 instead — it can
-//!    transit nothing, and a rate-based grant would mint (#231).
+//!    transit nothing, and a rate-based grant would mint.
 //!
 //! # Satisfaction Oscillation in Surplus Networks
 //!
@@ -443,7 +443,7 @@ impl FluidNetwork {
     }
 
     /// Rebases the lazily-committed delivery counter across a compiled freeze
-    /// window `[compile_tick, now]` (#222 D2).
+    /// window `[compile_tick, now]`.
     ///
     /// The delivery counter is committed only inside `recalculate_satisfaction`
     /// (at rate changes), so in the steady state compiled mode targets — nothing
@@ -778,7 +778,7 @@ impl FluidNetwork {
             self.last_delivery_tick = self.current_tick;
         }
 
-        // #231 guard: a ZERO-capacity network can transit nothing —
+        // guard: a ZERO-capacity network can transit nothing —
         // `pool <= pool_capacity` is invariant, so capacity 0 pins the pool
         // at 0 and every deposit (passive inflow and producer alike) is
         // discarded at the `update_pool` clamp. ANY rate-based grant here
@@ -787,7 +787,7 @@ impl FluidNetwork {
         // physically transits, unbounded — the pool never crosses the empty
         // boundary that would force a re-decision. Unreachable via
         // sanctioned paths: every rate/vpc-registering path provisions
-        // `pool_capacity >= its rate` (the #229-maintained floor), which is
+        // `pool_capacity >= its rate` (the maintained pool-capacity floor), which is
         // also what funds the uncapped grant below (one tick of S + P
         // always fits the transit pool). Raw `remove_tank_capacity`
         // corruption therefore degrades to starvation instead of minting.
@@ -812,8 +812,8 @@ impl FluidNetwork {
             // Satisfaction > FLUID_SCALE lets the delivery counter fill consumers
             // above their demand rate, proportional to (prod/cons).
             //
-            // The grant is funded by the capacity-provisioning floor (#229,
-            // asserted zero-capacity-free above) plus ProductionOnline's
+            // The grant is funded by the capacity-provisioning floor
+            // (asserted zero-capacity-free above) plus ProductionOnline's
             // deposit guarantee (it is only reported after a cycle
             // completion, when fluid has actually landed).
             self.current_satisfaction = (total_prod * FLUID_SCALE) / total_cons;
@@ -976,7 +976,7 @@ mod tests {
     fn production_only_network_has_full_satisfaction() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(100);
-        network.add_tank_capacity(100); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(100); // the provisioning floor
         network.update(1);
         assert_eq!(network.satisfaction(), FLUID_SCALE);
     }
@@ -999,7 +999,7 @@ mod tests {
     fn balanced_production_consumption_full_satisfaction() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(100);
-        network.add_tank_capacity(100); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(100); // the provisioning floor
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(1);
         assert_eq!(network.satisfaction(), FLUID_SCALE);
@@ -1009,7 +1009,7 @@ mod tests {
     fn excess_production_uncapped() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(200);
-        network.add_tank_capacity(200); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(200); // the provisioning floor
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(1);
         // Satisfaction is uncapped: 200/100 = 2x delivery rate
@@ -1020,7 +1020,7 @@ mod tests {
     fn brownout_when_pool_empty_and_underproducing() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(50);
-        network.add_tank_capacity(50); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(50); // the provisioning floor
         network.report_consumption_online(100 * FLUID_SCALE);
         // Pool starts empty; one tick of inflow (50) stays below one tick of
         // consumption (100), so the near-empty brownout arm engages.
@@ -1225,7 +1225,7 @@ mod tests {
         assert_eq!(network.satisfaction(), 0);
 
         network.add_passive_source(100);
-        network.add_tank_capacity(100); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(100); // the provisioning floor
         network.update(2);
         assert_eq!(network.satisfaction(), FLUID_SCALE);
         assert!(network.satisfaction_increased());
@@ -1235,7 +1235,7 @@ mod tests {
     fn no_spurious_wake_when_satisfaction_stable() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(100);
-        network.add_tank_capacity(100); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(100); // the provisioning floor
         network.report_consumption_online(100 * FLUID_SCALE);
 
         network.update(1);
@@ -1254,7 +1254,7 @@ mod tests {
     fn fluid_delivered_accumulates_correctly() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(100);
-        network.add_tank_capacity(100); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(100); // the provisioning floor
         network.report_consumption_online(100 * FLUID_SCALE);
 
         network.update(0);
@@ -1272,7 +1272,7 @@ mod tests {
     fn fluid_delivered_flushes_on_satisfaction_change() {
         let mut network = FluidNetwork::new();
         // No passive production — only online, so pool stays empty. Capacity
-        // mirrors the producer-vpc provisioning floor (#229/#231).
+        // mirrors the producer-vpc provisioning floor.
         network.add_tank_capacity(100);
         network.report_production_online(100 * FLUID_SCALE);
         network.report_consumption_online(100 * FLUID_SCALE);
@@ -1825,7 +1825,7 @@ mod tests {
     fn pool_rate_per_tick_brownout_balances_at_zero() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(50);
-        network.add_tank_capacity(50); // the provisioning floor (#229/#231)
+        network.add_tank_capacity(50); // the provisioning floor
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(1);
 

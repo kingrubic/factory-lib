@@ -1605,7 +1605,7 @@ fn snapshot_multi_world_determinism() {
 }
 
 // =========================================================================
-// Compiled-Mode Persistence (#217 P4 — T8 save path)
+// Compiled-Mode Persistence (T8 save path)
 // =========================================================================
 
 /// Locks a compiled segment's live depletion horizon + compile status.
@@ -1621,7 +1621,7 @@ fn segment_compiled_horizon(
 /// Builds an unpowered pure converter — `storage(RAW) → proc(RAW→FIN) →
 /// storage(FIN)` — as the sole segment of a bare world, driven by a drone-free
 /// `SpatialSim`. The storage-fed input gives it a **finite** depletion horizon,
-/// so the restore-time horizon recompute (#217) is non-vacuously exercised.
+/// so the restore-time horizon recompute is non-vacuously exercised.
 fn build_converter_world(initial_raw: u16) -> (Universe, SpatialSim, factory_types::SegmentId) {
     const RAW: factory_types::ItemType = 20;
     const FIN: factory_types::ItemType = 23;
@@ -1753,7 +1753,7 @@ fn compiled_segment_survives_snapshot_roundtrip() {
     );
 }
 
-/// #222 P3 — the FLUID arm of T8. A compiled boiler chain (item source →
+/// the FLUID arm of T8. A compiled boiler chain (item source →
 /// WATER-consuming frozen intermediate → item exit → storage, source-funded
 /// WATER network) survives snapshot → rkyv → `from_snapshot` **still compiled**,
 /// with the fluid networks / buffer rows / lazily-committed delivery counter

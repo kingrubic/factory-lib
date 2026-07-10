@@ -190,7 +190,7 @@ impl<'a> WorldRef<'a> {
 
     /// Live (non-tombstoned) entity counts for `segment` — one per
     /// [`EntityKind`](factory_types::EntityKind) family plus the shared cap
-    /// (#211); `None` if the segment isn't in this world. Unlike the raw
+    ///; `None` if the segment isn't in this world. Unlike the raw
     /// `*_count` accessors above (which include tombstones), these are the live
     /// counts headroom is measured against: `counts.headroom(kind)` gives a
     /// family's remaining mint capacity, so an embedder can pre-check a build
@@ -203,7 +203,7 @@ impl<'a> WorldRef<'a> {
         self.universe.segment_entity_counts(segment)
     }
 
-    /// Read-only compiled-mode eligibility preview for `segment` (#217):
+    /// Read-only compiled-mode eligibility preview for `segment`:
     /// `Some(Ok(()))` if the segment could compile right now, `Some(Err(errors))`
     /// with the full [`ValidationError`](super::validation::ValidationError) list
     /// otherwise, `None` if the segment isn't in this world. The pre-submit
@@ -321,7 +321,7 @@ impl<'a> WorldRef<'a> {
     // `factory_drone::SpatialSim` (the consumer crate).
 
     // There is no slot-bank energy-level accessor on `WorldRef`: a slot
-    // bank carries no core energy state (GH #191) — read the linked
+    // bank carries no core energy state — read the linked
     // segment `PowerBufferArrays` row's charge instead.
 
     // There is no per-bank consumer-count accessor on `WorldRef`:
@@ -452,7 +452,7 @@ impl<'a> WorldRef<'a> {
     }
 
     /// Current charge of a segment-resident consumer-agnostic power buffer
-    /// (GH #191) — the out-of-band consumer's snapshot read (a combat
+    /// — the out-of-band consumer's snapshot read (a combat
     /// battery's "can I fire" check). `None` when the ref's segment is not
     /// in this world, the segment is gone, or the buffer slot is dead.
     pub fn power_buffer_charge(&self, buffer: PowerBufferRef) -> Option<CompactEnergy> {
@@ -703,7 +703,7 @@ impl<'a> WorldMut<'a> {
     // Segment lifecycle.
     // -------------------------------------------------------------------------
 
-    /// Boot/setup API — see [`Universe::add_segment`] (#144 D8): mid-session
+    /// Boot/setup API — see [`Universe::add_segment`]: mid-session
     /// use in networked mode silently desyncs clients; topology growth rides
     /// `UniverseOp::AddWorldSegment` on the lockstep wire.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
@@ -711,7 +711,7 @@ impl<'a> WorldMut<'a> {
     }
 
     /// Explicit-id sibling of [`Self::add_segment`] — same boot-fixture
-    /// contract (#144 D8).
+    /// contract.
     pub fn insert_segment(
         &mut self,
         id: SegmentId,
@@ -973,7 +973,7 @@ impl<'a> WorldMut<'a> {
     // Power entity attachment — segment-resident power buffer.
     // -------------------------------------------------------------------------
 
-    /// Attaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// Attaches a segment-resident consumer-agnostic power buffer
     /// to a power node. See
     /// [`World::attach_power_buffer`](crate::world::World::attach_power_buffer)
     /// for the generation-claim contract.
@@ -988,7 +988,7 @@ impl<'a> WorldMut<'a> {
             .attach_power_buffer(buffer, claimed_generation, local)
     }
 
-    /// Detaches a segment-resident consumer-agnostic power buffer (GH #191)
+    /// Detaches a segment-resident consumer-agnostic power buffer
     /// from its node. See
     /// [`World::detach_power_buffer`](crate::world::World::detach_power_buffer).
     pub fn detach_power_buffer(

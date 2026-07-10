@@ -123,7 +123,7 @@ fn station_wake_at_tick(
 }
 
 /// Supply station spec with configurable push and drones. The
-/// `power_network` param is vestigial (#191: stations no longer name a
+/// `power_network` param is vestigial (stations no longer name a
 /// power network — trip energy comes from a linked segment power
 /// buffer, see [`link_charged_buffer`]); kept so call sites read
 /// unchanged.
@@ -149,7 +149,7 @@ fn supply_station_spec(
 }
 
 /// Demand station spec with configurable min_batch and drones. The
-/// `power_network` param is vestigial (#191, see [`supply_station_spec`]).
+/// `power_network` param is vestigial (see [`supply_station_spec`]).
 fn demand_station_spec(
     item: ItemType,
     capacity: u16,
@@ -173,7 +173,7 @@ fn demand_station_spec(
 }
 
 /// Links a fresh pre-charged (10 kJ) segment power buffer to `station`
-/// on `seg` — the #191 trip-energy backing every station in the old
+/// on `seg` — the trip-energy backing every station in the old
 /// fixture got from its 10 kJ / 1 kW-charging station buffer. Real
 /// scheduled flights gate on the linked buffer's charge at commit, so
 /// tests that need the scheduler to dispatch must link one.

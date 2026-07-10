@@ -159,7 +159,7 @@ fn build_push_supplier_segment(
         .expect("supplier segment present")
         .expect("supplier station add should commit");
 
-    // #191: the PUSH owner pays the trip energy — back the supplier with
+    // the PUSH owner pays the trip energy — back the supplier with
     // a charged linked segment power buffer.
     add_linked_power_buffer(core, spatial, seg_id, SlotBankId::new(0), 10_000, 10_000);
 
@@ -192,7 +192,7 @@ fn build_demander_segment(
         .add_segment(core, world, segment)
         .expect("demander segment add should succeed");
 
-    // #191: no linked power buffer — the demander owns no drones (PUSH
+    // no linked power buffer — the demander owns no drones (PUSH
     // receiver only; the supplier pays the trip energy).
     let demander_config =
         SlotBankConfig::new(vec![SlotConfig::demand(ITEM_X, 100)], SlotLimitConfigId(0));

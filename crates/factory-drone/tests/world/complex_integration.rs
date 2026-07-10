@@ -126,7 +126,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
             .unwrap()
             .unwrap();
-        // #191: trip energy lives on a linked segment power buffer
+        // trip energy lives on a linked segment power buffer
         // (charge seeded directly; the factory's power outage is
         // orthogonal to the station's flight energy).
         add_linked_power_buffer(
@@ -169,7 +169,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
             .unwrap()
             .unwrap();
-        // #191: the demander owns the PULL flights' drones, so it pays
+        // the demander owns the PULL flights' drones, so it pays
         // the trip energy — back it with a charged buffer too.
         add_linked_power_buffer(
             &mut universe,
@@ -568,7 +568,7 @@ fn battery_and_drone_station_share_power_network() {
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add a supplier station to the segment, backed by a segment power
-    // buffer charging at 50W from the shared network (#191: the station's
+    // buffer charging at 50W from the shared network (the station's
     // energy buffer is now a network-attached `PowerBufferArrays` row
     // linked as the station's `power_source` — it still competes with
     // the factory and the world battery for the network's energy).
@@ -1650,7 +1650,7 @@ fn three_segment_drone_relay_chain() {
             .commit_segment_batch_paired(&mut universe, seg0_id, batch)
             .unwrap()
             .unwrap();
-        // #191: charged trip-energy buffer for the hop-1 PUSH side.
+        // charged trip-energy buffer for the hop-1 PUSH side.
         add_linked_power_buffer(
             &mut universe,
             &mut spatial,
@@ -1705,7 +1705,7 @@ fn three_segment_drone_relay_chain() {
             .commit_segment_batch_paired(&mut universe, seg1_id, batch)
             .unwrap()
             .unwrap();
-        // #191: charged trip-energy buffers for both relay-point stations
+        // charged trip-energy buffers for both relay-point stations
         // (the demander pays hop-1 PULLs, the supplier hop-2 PUSHes).
         add_linked_power_buffer(
             &mut universe,
@@ -1755,7 +1755,7 @@ fn three_segment_drone_relay_chain() {
             .commit_segment_batch_paired(&mut universe, seg2_id, batch)
             .unwrap()
             .unwrap();
-        // #191: charged trip-energy buffer for the hop-2 PULL side.
+        // charged trip-energy buffer for the hop-2 PULL side.
         add_linked_power_buffer(
             &mut universe,
             &mut spatial,
@@ -1901,7 +1901,7 @@ fn router_splits_items_to_drone_supplier_station() {
         .build_for_world(&universe, world);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
-    // Add a station to receive items that accumulate in S1 (#191: no
+    // Add a station to receive items that accumulate in S1 (no
     // trip-energy buffer needed — it is the network's only station, so
     // no flights are ever scheduled).
     {

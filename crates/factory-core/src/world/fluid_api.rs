@@ -43,7 +43,7 @@ fn validate_fluid_port_index(port_index: usize) -> Result<u8, FluidNodeError> {
     u8::try_from(port_index).map_err(|_| FluidNodeError::PortIndexOutOfRange)
 }
 
-/// Debug tripwire (#222 D8) for the direct imperative fluid mutators that lock a
+/// Debug tripwire for the direct imperative fluid mutators that lock a
 /// segment and mutate fluid state in place instead of routing through
 /// `SegmentMutationBatch` + `commit_segment_batch`.
 ///
@@ -80,7 +80,7 @@ fn expect_fluid_node_error(e: super::mutation::CommitFailures, op: &'static str)
         .unwrap_or_else(|| panic!("expected a Direct failure from {op}, got {e:?}"));
     match &failure.error {
         super::mutation::MutationError::FluidNodeOperationFailed { source } => source.clone(),
-        // Entity-cap failures (#211) ride the wire/batch path as the top-level
+        // Entity-cap failures ride the wire/batch path as the top-level
         // `EntityCapExceeded`, not wrapped in `FluidNodeOperationFailed`; the
         // direct fluid APIs that funnel through `commit_inner` re-surface it as
         // the fluid-local cap error so their `Result<_, FluidNodeError>` callers
@@ -1352,7 +1352,7 @@ pub(super) fn connect_fluid_input_to_segment(
         return Err(FluidNodeError::NodeNotFound(junction));
     }
 
-    // Entity-cap gate (#211): the implicit node this connect mints
+    // Entity-cap gate: the implicit node this connect mints
     // (node + singleton network). `fluid_graph_add_node` checks both caps and
     // mints nothing on failure — no partial implicit node leaks.
     let (implicit_node, implicit_network) = segment
@@ -1437,7 +1437,7 @@ pub(super) fn connect_fluid_output_to_segment(
         return Err(FluidNodeError::NodeNotFound(junction));
     }
 
-    // Entity-cap gate (#211): the implicit node this connect mints
+    // Entity-cap gate: the implicit node this connect mints
     // (node + singleton network); mints nothing on cap failure.
     let (implicit_node, implicit_network) = segment
         .fluid_graph_add_node()
@@ -1629,7 +1629,7 @@ impl Universe {
             .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        // Entity-cap gate (#211): a standalone network mint that
+        // Entity-cap gate: a standalone network mint that
         // bypasses `commit_inner`. Pre-check headroom so `allocate_fluid_network`
         // never mints the `NONE` sentinel.
         if !segment.fluid_networks_have_headroom(1) {
@@ -1650,7 +1650,7 @@ impl Universe {
         network: FluidNetwork,
         segment_id: SegmentId,
     ) -> Result<(), InsertError<FluidNetworkId>> {
-        // Entity-cap gate (#211): reject an id
+        // Entity-cap gate: reject an id
         // at or past the cap — index `u16::MAX` is the reserved `NONE` sentinel
         // and must never be installed as a live network (mirrors
         // `insert_segment`'s sentinel check). Explicit ids arrive via client sync /
@@ -1962,7 +1962,7 @@ impl Universe {
         let commit = self
             .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
-            // #211: the `AddFluidNode` arm is fallible (node/network cap), so a
+            // the `AddFluidNode` arm is fallible (node/network cap), so a
             // cap failure must surface as `FluidNodeError::EntityCapExceeded`,
             // not panic — mirrors every sibling shim (`add_tank`, `remove_node`,
             // …). `expect_fluid_node_error` maps the top-level `EntityCapExceeded`.
@@ -2504,7 +2504,7 @@ impl Universe {
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         debug_assert_fluid_direct_not_compiled(&segment, "connect_factory_fluid_ports");
 
-        // Entity-cap gate (#211): this convenience wrapper bypasses
+        // Entity-cap gate: this convenience wrapper bypasses
         // `commit_inner` and mints TWO implicit nodes + TWO singleton networks
         // before merging. Pre-check the FULL mint set up front so a cap failure
         // returns cleanly with ZERO partial materialization (rather than
@@ -2647,7 +2647,7 @@ impl Universe {
         let segment_arc = self.segment_arc(network.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let net = segment.fluid_network(network.local)?;
-        // Render freeze while compiled (#222 D9): the frozen fluid tick moves no
+        // Render freeze while compiled: the frozen fluid tick moves no
         // pool fluid, so the interpolation rate is 0. Both render callers (this
         // and `fluid_network_stats`) already lock the segment, so gating here —
         // under the same lock — spares the client pool-cache sync a redundant
@@ -2793,7 +2793,7 @@ impl Universe {
     /// **Raw adjustment, no backing entity** (fixture/scenario tooling —
     /// production capacity normally rides `add_tank` / the attach paths).
     /// Untracked capacity sits *above* the sanity-check 6c conservation
-    /// floor (#229), so raw adds are audit-safe; raw *removals* below the
+    /// floor, so raw adds are audit-safe; raw *removals* below the
     /// tracked floor trip the audit on the next checked tick.
     pub fn add_tank_capacity(
         &mut self,
@@ -2817,7 +2817,7 @@ impl Universe {
     /// **Raw adjustment, no backing entity** — see
     /// [`Self::add_tank_capacity`]. Removing below the entity-tracked floor
     /// (Σ attached producer vpc + Σ source rate + Σ tank capacity) leaves
-    /// the network failing the sanity-check 6c audit (#229); tests use
+    /// the network failing the sanity-check 6c audit; tests use
     /// exactly that to inject stored-capacity corruption.
     pub fn remove_tank_capacity(
         &mut self,
@@ -3101,7 +3101,7 @@ mod sidecar_tests {
     }
 
     // =========================================================================
-    // Entity-cap contract (#211): direct fluid-API (bypass-commit) gates.
+    // Entity-cap contract: direct fluid-API (bypass-commit) gates.
     // =========================================================================
 
     /// Fills `seg_id`'s fluid networks to exactly `n` rows via the pub(crate)
@@ -3130,7 +3130,7 @@ mod sidecar_tests {
 
     #[test]
     fn add_fluid_node_rejects_at_cap_without_panicking() {
-        // #211 review C2: `AddFluidNode` became fallible (node / network cap), so
+        // review C2: `AddFluidNode` became fallible (node / network cap), so
         // the direct `Universe::add_fluid_node` must return the typed cap error,
         // not the old `.unwrap_or_else(|e| panic!(..))` that fired once the arm
         // could fail. (At network cap, `fluid_graph_add_node` reports the network
@@ -3149,7 +3149,7 @@ mod sidecar_tests {
     #[test]
     fn insert_fluid_network_rejects_none_sentinel_id() {
         // Index `u16::MAX` is the reserved `NONE` sentinel — an explicit-id
-        // install must reject it (#211).
+        // install must reject it.
         let (mut universe, seg_id) = make_world_with_segment();
         let none_id = FluidNetworkId(u16::MAX);
         let err = universe

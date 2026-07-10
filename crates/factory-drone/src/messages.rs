@@ -144,7 +144,7 @@ pub struct FlightInfo {
     pub dst_arrival_tick: Ticks,
     /// Tick at which the drone arrives back at `src`.
     pub return_tick: Ticks,
-    /// The committed trip-energy drain target (GH #191): the power
+    /// The committed trip-energy drain target: the power
     /// buffer in the owner's segment (`src.segment` — the co-segment
     /// constraint) that `energy_cost` drains from at `dispatch_tick`.
     /// Stamped ONCE by the server's flight commit from ONE
@@ -196,7 +196,7 @@ pub struct CapacityUpdate {
     /// Number of global drones available at this station.
     pub available_global_drones: u16,
     /// Trip energy available to this station: the linked segment power
-    /// buffer's **physical charge** (GH #191 — an unlinked/stale link
+    /// buffer's **physical charge** (an unlinked/stale link
     /// advertises 0; overcommit is gated server-side at flight commit).
     pub available_energy: CompactEnergy,
 }
@@ -250,7 +250,7 @@ pub struct DemandRequest {
     /// Mirrors `available_local_drones` for the global-drone channel.
     pub available_global_drones: u16,
     /// Trip energy available to the demander: its linked segment power
-    /// buffer's **physical charge** (GH #191).
+    /// buffer's **physical charge**.
     pub available_energy: CompactEnergy,
 }
 

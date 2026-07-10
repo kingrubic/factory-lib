@@ -112,17 +112,17 @@ pub struct SpatialSnapshot {
     /// `react_to_deposit_bounces` recover the demander + deliver tick from it,
     /// and a straddling flight's paired `PortDeposit` rides the core
     /// `effect_apply_queue` save — so an empty registry after restore would
-    /// skip the withdraw-bounce sweep and fabricate cargo (GH #234). The
+    /// skip the withdraw-bounce sweep and fabricate cargo. The
     /// self-contained `ActiveFlight` values install with **no** `DroneNetwork`
     /// lookup, so a flight whose owning network was removed pre-save (the
-    /// GH #145 constraint) restores intact.
+    /// constraint) restores intact.
     ///
     /// **Runtime-only in the hash sense.** `SpatialSim::state_hash` serializes
     /// only the `SpatialSnapshotHashable` projection (`Self::into_hashable`
     /// drops this field), so the registry stays out of every `state_hash` /
     /// determinism oracle — a server and a client-mirror hold legitimately
     /// different registries, and the projection is byte-identical to the
-    /// pre-#234 hash. It still rides the SAVE (via `AddonSave::save`) and every
+    /// pre-hash. It still rides the SAVE (via `AddonSave::save`) and every
     /// direct `apply_spatial_snapshot` restore. Empty for a snapshot with no
     /// in-flight drones.
     pub active_flights: Vec<ActiveFlight>,
@@ -135,9 +135,9 @@ pub struct SpatialSnapshot {
 /// [`SpatialSnapshot::into_hashable`]), not the full snapshot, so the in-flight
 /// registry — which a server and a client-mirror legitimately hold differently
 /// — stays out of every `state_hash` while still riding the SAVE on the parent
-/// [`SpatialSnapshot`] (GH #234). Its fields mirror `SpatialSnapshot`'s
+/// [`SpatialSnapshot`]. Its fields mirror `SpatialSnapshot`'s
 /// non-`active_flights` fields 1:1 (same types, same order), so the projected
-/// hash is **byte-identical** to the pre-#234 `hash(SpatialSnapshot)` — the
+/// hash is **byte-identical** to the pre-`hash(SpatialSnapshot)` — the
 /// parity `state_traj` goldens hold. Serialize-only (it is never deserialized):
 /// no `Clone` / `Deserialize` derive.
 #[derive(Archive, RkyvSerialize)]
@@ -155,7 +155,7 @@ pub(crate) struct SpatialSnapshotHashable {
 impl SpatialSnapshot {
     /// Consumes the snapshot and returns its determinism-hashed projection
     /// ([`SpatialSnapshotHashable`]) — every field except the runtime-only
-    /// `active_flights` registry (GH #234).
+    /// `active_flights` registry.
     ///
     /// The exhaustive destructure below is a **compile-time drift guard**: a
     /// new `SpatialSnapshot` field will fail to compile here until it is

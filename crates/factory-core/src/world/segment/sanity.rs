@@ -112,7 +112,7 @@ impl Segment {
             }
         }
 
-        // 6c. Pool-capacity conservation floor (#229): the stored
+        // 6c. Pool-capacity conservation floor: the stored
         //     `pool_capacity` must cover the attach-registered contributions
         //     at their CURRENT values — Σ volume_per_cycle over attached
         //     producer rows (a producer's output buffer is its one-cycle
@@ -129,7 +129,7 @@ impl Segment {
         //     backing entity (fixture/scenario tooling), so untracked
         //     capacity above the floor is legal. Understatement is what the
         //     one-cycle-tank rationale (and the D3 compile floor's premise)
-        //     cannot tolerate — the overstatement half of the #229 class is
+        //     cannot tolerate — the overstatement half of the class is
         //     pinned by the per-path regression tests instead.
         {
             use factory_types::FluidEntityId;
@@ -299,7 +299,7 @@ impl Segment {
                 }
             }
 
-            // 11e. Fluid coherence (#222). The fluid-aware eligibility validator
+            // 11e. Fluid coherence. The fluid-aware eligibility validator
             //      (`validate_fluid_networks`) enforced at compile that (D1) no
             //      *executed* factory carries fluid I/O — its fluid flows would
             //      need real drain/fill machinery `run_compiled` lacks — and
@@ -353,7 +353,7 @@ impl Segment {
     #[inline]
     pub fn sanity_check(&self, _slot_limit_registry: &SlotLimitConfigRegistry) {}
 
-    /// Restore-time corruption backstop (#217). A serialized compiled
+    /// Restore-time corruption backstop. A serialized compiled
     /// segment must still be eligible **by construction**: every change that
     /// would invalidate eligibility decompiles at its source (the coarse
     /// mutation hook, `run_compiled`'s runtime pre-checks, the power-topology

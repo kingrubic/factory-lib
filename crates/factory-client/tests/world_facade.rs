@@ -101,7 +101,7 @@ fn station_ref_from_other_world_returns_none() {
     // `WorldRef` has no `station_info` /
     // `station_coords` (`coordinates`/`network_id`
     // live in `factory_drone`), and no station energy accessor since
-    // GH #191 (a station carries no core energy state).
+    // (a station carries no core energy state).
     // `station_count` is the surviving per-world station-scoped
     // accessor — it carries the
     // cross-world `contains_segment` guard, so world A's segment
@@ -1302,7 +1302,7 @@ fn fluid_network_pool_interpolates_fill() {
     );
 }
 
-/// #222 D9 — a compiled segment must freeze the factory-keyed
+/// a compiled segment must freeze the factory-keyed
 /// `FluidBufferCacheEntry` (consumer fill / producer drain): compiled mode skips
 /// the whole fluid tick, so any residual interpolation rate renders phantom
 /// motion. The compile apply marks fluid-bearing factories dirty in
@@ -1313,9 +1313,9 @@ fn fluid_network_pool_interpolates_fill() {
 /// the frozen arm.
 ///
 /// The per-world `FluidNetworkPoolCacheEntry` gauge is deliberately NOT asserted
-/// here: after #222's balance-law fix a compile-eligible network is rate-steady
+/// here: after 's balance-law fix a compile-eligible network is rate-steady
 /// (`S + P == C` ⇒ `pool_rate_per_tick == 0`), so its gauge is flat in every
-/// mode and its "freeze" is a no-op — and since #233 (effective-demand law) the
+/// mode and its "freeze" is a no-op — and since (effective-demand law) the
 /// old moving-pool fixture (a recipe-less fluid sink whose demand never
 /// materializes) does not compile at all. The pool freeze lives in
 /// `fluid_pool_rate_per_tick` (returns 0 while compiled) as defensive cover.
@@ -1331,7 +1331,7 @@ fn compiled_segment_freezes_fluid_buffer_render_cache() {
     let world = WorldId(0);
 
     // A closed loop of two pure-fluid converters (WATER → STEAM and
-    // STEAM → WATER, `P == C == 20` on both networks — the #233
+    // STEAM → WATER, `P == C == 20` on both networks — the
     // effective-demand law needs consumers that actually cycle, and a
     // fluid-out converter drives its own cycle). Both are isolated graph
     // nodes that classify *intermediate*, so the two-factory segment is

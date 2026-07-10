@@ -260,7 +260,7 @@ fn add_station_with_drones(
         .commit_segment_batch_paired(universe, seg_id, batch)
         .expect("segment exists")
         .expect("station commit");
-    // #191: charged linked trip-energy buffer (the station is the
+    // charged linked trip-energy buffer (the station is the
     // segment's only one, so its id is 0).
     add_linked_power_buffer(
         universe,

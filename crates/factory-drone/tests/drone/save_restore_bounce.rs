@@ -1,4 +1,4 @@
-//! Regression coverage for GH #234 — the in-flight `active_flights` registry
+//! Regression coverage for the in-flight `active_flights` registry
 //! must survive a save/restore so a **server** restored mid-flight keeps the
 //! bounce-react demander lookup instead of phantom-depositing a straddling
 //! flight's cargo.
@@ -11,7 +11,7 @@
 //!   `debug_assert!(false)` (panic in debug; the deposit phantom-deposits in
 //!   release);
 //! * a **deposit** bounce silently took the unknown-flight DROP arm instead of
-//!   the #200 carry-home/drop taxonomy.
+//!   the carry-home/drop taxonomy.
 //!
 //! These tests save mid-leg through the `to_save_bytes`/`from_save_bytes` path,
 //! then force each bounce on the restored server. They are bidirectional by
@@ -148,7 +148,7 @@ fn tick_to(universe: &mut Universe, spatial: &mut SpatialSim, target: u32) {
 // --- case 1: round-trip presence -----------------------------------------
 
 /// A distance-based PULL flight saved mid-leg (pickup in the future) restores
-/// with its `active_flights` entry intact — pre-#234 the registry came back
+/// with its `active_flights` entry intact — pre-the registry came back
 /// empty. The render generation bumps off a fresh sim's 0, proving the projection
 /// rebuilds on the install.
 #[test]
@@ -191,9 +191,9 @@ fn active_flight_survives_save_restore_round_trip() {
 // --- case 2: withdraw-bounce arm (bidirectional by construction) ----------
 
 /// Restore mid-leg, then re-type the supplier before the drone arrives so the
-/// PULL withdraw bounces at the far supplier. Post-#234 the restored registry
+/// PULL withdraw bounces at the far supplier. Post-the restored registry
 /// lets `react_to_withdraw_bounces` recover the demander and sweep the paired
-/// home deposit — no phantom. Pre-#234 the registry is empty: the react hits its
+/// home deposit — no phantom. Pre-the registry is empty: the react hits its
 /// lookup-miss `debug_assert!(false)` (debug panic) and skips the sweep (release
 /// phantom-deposits 7 at the demander).
 #[test]
@@ -214,7 +214,7 @@ fn withdraw_bounce_sweeps_home_deposit_after_restore_no_phantom() {
 
     // Save mid-leg (before the far pickup at t0+9), then restore. (No early
     // presence assert: the point is that the withdraw bounce at t0+9 must find
-    // the restored flight — pre-#234 it hits `react_to_withdraw_bounces`'
+    // the restored flight — pre-it hits `react_to_withdraw_bounces`'
     // lookup-miss `debug_assert!(false)` right here in debug.)
     tick_to(&mut universe, &mut spatial, t0 + 4);
     let blob = spatial.to_save_bytes(&universe).expect("save mid-leg");
@@ -225,7 +225,7 @@ fn withdraw_bounce_sweeps_home_deposit_after_restore_no_phantom() {
     // the withdraw will bounce at t0+9.
     retype_slot0(&mut universe, &mut spatial, supplier_seg, ITEM_B);
 
-    // Tick past the home-deposit (return) tick: post-#234 the sweep fired.
+    // Tick past the home-deposit (return) tick: post-the sweep fired.
     tick_to(&mut universe, &mut spatial, t0 + 17 + 2);
 
     assert_eq!(
@@ -249,9 +249,9 @@ fn withdraw_bounce_sweeps_home_deposit_after_restore_no_phantom() {
 // --- case 3: deposit-bounce arm ------------------------------------------
 
 /// Restore mid-leg, then re-type the DEMANDER before delivery so the PUSH
-/// deposit bounces at the far demander. Post-#234 the restored registry routes
-/// the bounce through the #200 taxonomy — a carry-home `BouncedRedeposit` to the
-/// owner/supplier — NOT the unknown-flight DROP arm. Pre-#234 the empty registry
+/// deposit bounces at the far demander. Post-the restored registry routes
+/// the bounce through the taxonomy — a carry-home `BouncedRedeposit` to the
+/// owner/supplier — NOT the unknown-flight DROP arm. Pre-the empty registry
 /// makes the react drop (a `CargoDropped`) and emit no redirect.
 #[test]
 fn deposit_bounce_carries_home_after_restore_not_unknown_flight() {
@@ -284,7 +284,7 @@ fn deposit_bounce_carries_home_after_restore_not_unknown_flight() {
 
     // Re-type the demander before delivery → the deposit bounces at t0+9. (No
     // early presence assert: the point is that the deposit bounce must find the
-    // restored flight and take the #200 carry-home arm — pre-#234 the empty
+    // restored flight and take the carry-home arm — pre-the empty
     // registry silently routes it to the unknown-flight DROP arm instead.)
     retype_slot0(&mut universe, &mut spatial, demander_seg, ITEM_B);
 
@@ -320,13 +320,13 @@ fn deposit_bounce_carries_home_after_restore_not_unknown_flight() {
     );
 }
 
-// --- case 4: the #145 constraint (flight outlives its removed network) ----
+// --- case 4: the constraint (flight outlives its removed network) ----
 
 /// Remove the flight's owning drone network WHILE it is airborne (the flight
-/// outlives its `DroneNetwork`, GH #145), save with the network gone, restore.
+/// outlives its `DroneNetwork`), save with the network gone, restore.
 /// The self-contained `ActiveFlight` restores with NO network lookup (there is
 /// none), and the pre-enqueued deposit still fires: cargo lands and the render
-/// row self-cleans. Pre-#234 the restored registry is empty (the row is lost).
+/// row self-cleans. Pre-the restored registry is empty (the row is lost).
 #[test]
 fn flight_outliving_removed_network_survives_restore_and_completes() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _power_source) =

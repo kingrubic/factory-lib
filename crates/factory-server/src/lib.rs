@@ -594,8 +594,8 @@ enum HandleFamily {
     /// allocator with the other families; the discriminator routes
     /// `cancel_scheduled` + disconnect cleanup to `pending_ghost_mutations`.
     Ghost,
-    /// Spatial-tier **universe-scoped** mutation lifecycle (GH #145,
-    /// server-origin only). Holds the handle for entries in
+    /// Spatial-tier **universe-scoped** mutation lifecycle
+    /// (server-origin only). Holds the handle for entries in
     /// `pending_spatial_universe_mutations` and the corresponding cancel
     /// transition. Shares the single handle allocator with the other families;
     /// the discriminator routes `cancel_scheduled` to
@@ -713,7 +713,7 @@ struct ScheduledUniverseMutation {
 }
 
 /// A spatial-tier **universe-scoped** mutation accepted by the server and
-/// awaiting apply (GH #145). Server-origin only — no `originator` field
+/// awaiting apply. Server-origin only — no `originator` field
 /// (mirrors [`ScheduledUniverseMutation`]). The wire payload is reshipped
 /// verbatim inside a tag-0 [`ServerOutput::BroadcastAddonScheduled`] frame
 /// (`SpatialAddonScheduled::Universe`) on broadcast + connect-time / full-resync
@@ -818,7 +818,7 @@ pub enum ScheduleError {
     /// phase that installs at creator-resolve time may lift this.
     CrossBatchReconfigUnsupported { segment: SegmentId },
     /// A [`UniverseOp::SetSlotLimitConfig`] failed schedule-time validation
-    /// against the *current* registry (GH #143 D2). The `reason` distinguishes
+    /// against the *current* registry. The `reason` distinguishes
     /// the two causes: the target `id` is out of the registry's bounds
     /// ([`InvalidSlotLimitConfigReason::IdOutOfBounds`]), or `config` is not a
     /// per-item raise of the current value
@@ -839,7 +839,7 @@ pub enum ScheduleError {
     },
     /// A [`UniverseOp::AddWorld`] can't mint: the world-id space is
     /// exhausted (65 535 live worlds — the next index would collide with
-    /// `WorldId::NONE`). Schedule-time best-effort UX (GH #144 D3); the
+    /// `WorldId::NONE`). Schedule-time best-effort UX; the
     /// apply-time authority is `Universe::add_world_checked`, which no-ops
     /// with a warn on the same condition. Astronomically unlikely (worlds
     /// are planets/dimensions), but every mint ingress is covered.
@@ -848,7 +848,7 @@ pub enum ScheduleError {
     WorldIdSpaceExhausted,
     /// A [`SpatialUniverseOp`](factory_drone::mutation::SpatialUniverseOp)
     /// naming a transport-cost config `id` failed schedule-time validation:
-    /// `id` is out of the `transport_cost_registry`'s bounds (GH #145). Raised
+    /// `id` is out of the `transport_cost_registry`'s bounds. Raised
     /// for `SetTransportCostConfig`, `AddDroneNetwork` (the network would name
     /// a nonexistent config), and `SetDroneNetworkTransportCostConfig`.
     ///
@@ -860,7 +860,7 @@ pub enum ScheduleError {
     },
     /// A [`SpatialUniverseOp::SetDroneNetworkTransportCostConfig`](factory_drone::mutation::SpatialUniverseOp::SetDroneNetworkTransportCostConfig)
     /// named a drone network that is missing or whose `generation` is stale (the
-    /// wire-ABA generation gate; GH #145). Best-effort UX — apply-time re-validates
+    /// wire-ABA generation gate). Best-effort UX — apply-time re-validates
     /// via `SpatialSim::validate_drone_network_ref` and no-op-warns on a race.
     StaleDroneNetworkRef {
         network_id: factory_types::DroneNetworkId,
@@ -985,7 +985,7 @@ pub struct ServerSubsystem {
     /// client's `assigned_worlds`).
     pending_ghost_mutations: BTreeMap<Ticks, Vec<ScheduledGhostMutation>>,
     /// Spatial-tier **universe-scoped** mutations queued for future application,
-    /// keyed by apply tick (GH #145). Server-origin only; parallel to
+    /// keyed by apply tick. Server-origin only; parallel to
     /// [`Self::pending_universe_mutations`] for the spatial tier. Drained in the
     /// pre-tick slot via `apply_pending_spatial_universe_mutations_impl`,
     /// slotted immediately after the core universe tier so the apply order is:
@@ -1021,7 +1021,7 @@ pub struct ServerSubsystem {
     /// keeps this single fixed floor untouched, so its guard holds. The
     /// `Immediate` lane ([`IMMEDIATE_APPLY_LATENCY`], via
     /// [`segment_batch_floor`] on the segment tier — the world tier has no
-    /// `Immediate` lane since GH #191 P2b) is a **second *fixed* lane** — not
+    /// `Immediate` lane since) is a **second *fixed* lane** — not
     /// a variable/RTT floor — so schedule-order=apply-order still holds
     /// *within* each lane. Cross-lane reordering is safe because every
     /// `Immediate` op (`StoragePull`/`StoragePushStacks`/`DrainPowerBuffer`)
@@ -1476,7 +1476,7 @@ fn segment_batch_floor(ops: &[SegmentOp], scheduled_floor: Ticks) -> Ticks {
 // The world tier has no `world_batch_floor` sibling: every `PowerTopologyOp`
 // restructures the network and is `Scheduled`, so world batches take the
 // scheduled floor unconditionally. The world-tier `Immediate` lane retired
-// with its only op (`DrainActivePowerBuffer`, GH #191 P2b — the combat
+// with its only op (`DrainActivePowerBuffer`, — the combat
 // battery drain now rides `segment_batch_floor` as `SegmentOp::
 // DrainPowerBuffer`). A future world-tier `Immediate` op re-derives its lane
 // from the §3.1 checklist in `docs/claude/out-of-band-consumers.md`.
@@ -1825,7 +1825,7 @@ impl DedicatedServer {
     }
 
     /// Drains and discards this tick's compiled→interpreted decompile logs
-    /// (#217). A dedicated server is authoritative but has no local client, so
+    ///. A dedicated server is authoritative but has no local client, so
     /// it emits no `SegmentDecompiled` event — each networked client recomputes
     /// its own decompiles deterministically from the mirror tick. The
     /// per-segment logs (fed by `run_compiled`, the coarse `commit_inner` hook,
@@ -1946,7 +1946,7 @@ impl DedicatedServer {
 
     /// Injects a server-origin scheduled spatial-tier **universe-scoped**
     /// mutation ([`SpatialUniverseOp`](factory_drone::mutation::SpatialUniverseOp) —
-    /// the drone-network / transport-cost registry lifecycle, GH #145). Forwards
+    /// the drone-network / transport-cost registry lifecycle). Forwards
     /// to [`ServerSubsystem::schedule_server_spatial_universe_mutation`]; see
     /// there for the full contract. Minted ids (`AddTransportCostConfig`,
     /// `AddDroneNetwork`) are **read-after-apply** — query
@@ -2223,7 +2223,7 @@ impl ServerSubsystem {
         let current = universe.current_tick();
         // Every world-power-topology op restructures the network, so world
         // batches take the scheduled floor unconditionally (no world-tier
-        // `Immediate` lane since GH #191 P2b). The caller-requested `delay`
+        // `Immediate` lane since). The caller-requested `delay`
         // still wins when larger (an upper layer may deliberately schedule
         // further out).
         let floor = self.effective_floor();
@@ -2322,7 +2322,7 @@ impl ServerSubsystem {
                 Some(_) => {}
             }
         }
-        // #144 D3 schedule-time validation (best-effort UX; apply-time is the
+        // schedule-time validation (best-effort UX; apply-time is the
         // deterministic authority that no-op-warns on a raced violation):
         // - `AddWorldSegment` names a world that must exist. A world could be
         //   removed between schedule and apply (a `RemoveWorld` in the
@@ -2389,7 +2389,7 @@ impl ServerSubsystem {
     }
 
     /// Spatial-tier sibling of [`Self::schedule_server_universe_mutation`] for
-    /// the drone-network / transport-cost registry lifecycle (GH #145).
+    /// the drone-network / transport-cost registry lifecycle.
     ///
     /// Server-origin only (no client-request path — upper-layer game rules own
     /// when a `SpatialUniverseOp` fires: research-driven config progression, a
@@ -2946,7 +2946,7 @@ impl ServerSubsystem {
                 recipients_for_world(self, entry.owning_world)
             }
             HandleFamily::SpatialUniverse => {
-                // Spatial-tier universe-scoped cancellation (GH #145). Every
+                // Spatial-tier universe-scoped cancellation. Every
                 // connected client observes universe-scoped spatial ops, so the
                 // cancel broadcast fans out universally too — same recipient
                 // policy as the `Universe` arm and the schedule path.
@@ -3682,7 +3682,7 @@ fn handle_client_connected_impl(
         }
     }
     // Ship in-flight spatial-tier universe-scoped mutations to the late-joiner
-    // too (GH #145) — the same rationale as the universe-tier replay above: an
+    // too — the same rationale as the universe-tier replay above: an
     // op scheduled before the connect but applied after would otherwise land on
     // the server only, silently diverging the mirror's drone-network / registry
     // state. Reshipped as the tag-0 addon frame the client already routes.
@@ -4035,9 +4035,9 @@ fn handle_client_request_resync_impl(
             }
         }
         // Full resync only: reship in-flight spatial-tier universe-scoped
-        // mutations (GH #145), sibling to the universe-tier replay above. The
+        // mutations, sibling to the universe-tier replay above. The
         // client's Full-resync branch clears `scheduled_spatial_universe` before
-        // the buffered-input drain rebuilds it (the #144 clear-then-rebuild
+        // the buffered-input drain rebuilds it (the clear-then-rebuild
         // posture); handle-
         // dedupe in `handle_spatial_universe_mutation_scheduled_inner` makes a
         // re-emit for a before-T_snap op that also rode the buffered stream
@@ -4509,7 +4509,7 @@ fn handle_client_power_topology_impl(
     let current = universe.current_tick();
     // World mutations always take the full reconfiguration floor — every
     // `PowerTopologyOp` restructures the network; the world tier has no
-    // `Immediate` lane (GH #191 P2b retired it with its only op).
+    // `Immediate` lane (retired it with its only op).
     let apply_at_tick = current + server.effective_floor();
 
     let handle = server.allocate_handle();
@@ -5159,7 +5159,7 @@ fn apply_pending_universe_mutations_impl(
 }
 
 /// Drain `pending_spatial_universe_mutations[apply_tick]` and apply each entry
-/// deterministically (GH #145). Spatial-tier sibling of
+/// deterministically. Spatial-tier sibling of
 /// [`apply_pending_universe_mutations_impl`]; slotted immediately after it (and
 /// before the segment / spatial-segment / ghost / power-topology drains) so the
 /// apply order is Universe → SpatialUniverse → … on both peers.
@@ -5551,7 +5551,7 @@ fn execute_tick_impl(
         side_effect_outputs: universe_side_effect_outputs,
     } = apply_pending_universe_mutations_impl(universe, server, addons.spatial_mut());
 
-    // Spatial-tier universe-scoped ops (GH #145) apply immediately after the
+    // Spatial-tier universe-scoped ops apply immediately after the
     // core universe tier and before every segment / world drain — the pinned
     // order is Universe → SpatialUniverse → Segment → SpatialSegment → Ghost →
     // PowerTopology (core-first tier layering; both peers identical). No op in
@@ -5625,7 +5625,7 @@ fn execute_tick_impl(
     let current = universe.current_tick();
 
     // Apply this tick's due construction power drains — the server half of
-    // the both-peer synchronous arrival drain (GH #192). The ungated
+    // the both-peer synchronous arrival drain. The ungated
     // `pre_core` flight advance composed them from replicated state (the
     // flight's stamped `reserved_energy` + the depot row); applying them
     // here — post-run, before the per-world checksums — matches the client's
@@ -6981,7 +6981,7 @@ mod tests {
         // writeback) + `DrainPowerBuffer` (the combat battery drain, asserted
         // in factory-core's power_buffer tests). Everything else stays
         // Scheduled. The world tier has no latency classification — every
-        // `PowerTopologyOp` takes the scheduled floor (GH #191 P2b).
+        // `PowerTopologyOp` takes the scheduled floor.
         assert_eq!(immediate_pull_op().latency_class(), LatencyClass::Immediate);
         assert_eq!(immediate_push_op().latency_class(), LatencyClass::Immediate);
         assert_eq!(scheduled_op().latency_class(), LatencyClass::Scheduled);
@@ -10694,7 +10694,7 @@ mod tests {
     }
 
     // =========================================================================
-    // UniverseOp::{AddWorld, AddWorldSegment}  (#144)
+    // UniverseOp::{AddWorld, AddWorldSegment}
     // =========================================================================
 
     #[test]

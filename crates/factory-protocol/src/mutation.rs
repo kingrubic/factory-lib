@@ -333,7 +333,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             OperationFailureInfo {
                 reason: failure.error.to_string(),
                 is_dependency_failure: failure.kind == FailureKind::DependencyFailed,
-                // Structured detail for a cap failure (#211); `None` for every
+                // Structured detail for a cap failure; `None` for every
                 // other error, including the dependency-cascade victims of a
                 // cap-failed op (their `failure.error` is the dependency miss,
                 // not the cap).
@@ -550,9 +550,9 @@ pub struct OperationFailureInfo {
     /// Whether this was a direct failure or cascaded from a dependency.
     pub is_dependency_failure: bool,
     /// Structured error kind, when one is available. Populated today for
-    /// [`SegmentMutationErrorKind::EntityCapExceeded`] (#211) — so an embedder's
+    /// [`SegmentMutationErrorKind::EntityCapExceeded`] — so an embedder's
     /// entity-limit UI can read the `EntityKind` without parsing `reason` — and
-    /// [`SegmentMutationErrorKind::CompileRejected`] (#217) — the compact
+    /// [`SegmentMutationErrorKind::CompileRejected`] — the compact
     /// first-error-kind + count of a rejected `CompileSegment`; every other
     /// failure producer leaves this `None`. A dependency-cascade victim of a
     /// cap-failed op keeps `None` — its own error is the dependency miss, not
@@ -562,8 +562,8 @@ pub struct OperationFailureInfo {
 
 /// Maps a core [`MutationError`] to the structured wire detail carried on
 /// [`OperationFailureInfo::detail`]. Two errors have a structured wire twin
-/// today: [`MutationError::EntityCapExceeded`] (#211) and
-/// [`MutationError::CompileRejected`] (#217); every other error surfaces
+/// today: [`MutationError::EntityCapExceeded`] and
+/// [`MutationError::CompileRejected`]; every other error surfaces
 /// through the human-readable `reason` alone, so this returns `None` for them.
 fn operation_failure_detail(error: &MutationError) -> Option<SegmentMutationErrorKind> {
     match error {
@@ -614,7 +614,7 @@ pub struct SegmentIdMappings {
     /// per-slot generation; used by `{Remove,Attach,Detach}PassiveFluidSource`
     /// wire ops that cite the generation on `External` refs.
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
-    /// Consumer-agnostic power-buffer id mappings (GH #191). The third
+    /// Consumer-agnostic power-buffer id mappings. The third
     /// tuple element is the per-slot generation; clients record it and
     /// supply it back on `PowerBufferIdRef::External` refs (and on the
     /// world-tier `PowerTopologyOp::{Attach,Detach}PowerBuffer` claims).
@@ -742,7 +742,7 @@ pub enum UniverseOp {
     /// client.
     RemoveWorld { world_id: factory_types::WorldId },
     /// Replace the slot-limit config at `id` in the universe registry
-    /// (GH #143). The consumer is server-side game logic changing storage
+    ///. The consumer is server-side game logic changing storage
     /// slot limits mid-session (the classic progression case: research
     /// raises limits); it also closes the silent-desync foot-gun the direct
     /// [`factory_core::world::Universe::set_slot_limit_config`] boot API is
@@ -766,7 +766,7 @@ pub enum UniverseOp {
         config: factory_core::logistics::SlotLimitConfig,
     },
     /// Append a new slot-limit config to the universe registry, minting a
-    /// fresh [`factory_types::SlotLimitConfigId`] (GH #143).
+    /// fresh [`factory_types::SlotLimitConfigId`].
     ///
     /// **Deterministic mint, read-after-apply**: the minted id is
     /// `registry.len()` at apply. Every peer applies the same ordered op
@@ -783,7 +783,7 @@ pub enum UniverseOp {
     AddSlotLimitConfig {
         config: factory_core::logistics::SlotLimitConfig,
     },
-    /// Replace the universe-wide output stack-size config (GH #143). Closes
+    /// Replace the universe-wide output stack-size config. Closes
     /// the same networked-mode desync foot-gun as
     /// [`factory_core::world::Universe::set_stack_size_config`].
     ///
@@ -801,13 +801,13 @@ pub enum UniverseOp {
         config: factory_core::logistics::StackSizeConfig,
     },
     /// Add a new **empty** world to the universe, minting a fresh
-    /// [`factory_types::WorldId`] (GH #144). Makes the op stream the
+    /// [`factory_types::WorldId`]. Makes the op stream the
     /// steady-state topology channel: welcome-time `UniverseContext` is the
     /// boot snapshot; ops announce everything after — so a mid-session new
     /// world (a planet/dimension unlock, procedural expansion) reaches
     /// connected clients instead of being reachable only via reconnect.
     ///
-    /// **Deterministic mint, read-after-apply** (#143 D4 contract): the id
+    /// **Deterministic mint, read-after-apply** (contract): the id
     /// is [`factory_core::world::Universe::add_world_checked`]'s allocation —
     /// `DenseMap`'s lowest-free index, else `worlds.len()` — identical on
     /// every peer because each applies the same ordered op stream against a
@@ -831,7 +831,7 @@ pub enum UniverseOp {
         coords: factory_spatial::WorldCoords,
     },
     /// Add a new **empty** segment (topology shell) to `world_id`, minting a
-    /// fresh [`factory_types::SegmentId`] (GH #144).
+    /// fresh [`factory_types::SegmentId`].
     ///
     /// **Payload-free by design**: the op creates
     /// only *topology* — the apply arm constructs the empty
@@ -1042,14 +1042,14 @@ pub fn apply_universe_op(
             UniverseOpOutcome { world_removed }
         }
         // Slot-limit config replace. Apply-time is the deterministic
-        // authority (#143 D2): re-validate against the registry AT APPLY
+        // authority: re-validate against the registry AT APPLY
         // — bounds, non-zero, raise-only — because a pending earlier
         // `SetSlotLimitConfig` can move the value after the schedule-time
         // check. On any violation, no-op with a warn identically on both
-        // peers (#143 D5 — the universe tier has no `Cancelled` escalation;
+        // peers (the universe tier has no `Cancelled` escalation;
         // the precedent `UpdateResearchBlocked` self-drops the same way).
         //
-        // The `wake_slot_limit_config_consumers` sweep (#143 D3) runs on
+        // The `wake_slot_limit_config_consumers` sweep runs on
         // both peers via this shared body, so the wake set is identical at
         // the same tick — the one side effect of the op.
         UniverseOp::SetSlotLimitConfig { id, config } => {
@@ -1078,7 +1078,7 @@ pub fn apply_universe_op(
             }
             UniverseOpOutcome::default()
         }
-        // Pure append (#143 D2/D4): mints `registry.len()` as the id,
+        // Pure append: mints `registry.len()` as the id,
         // identical on every peer. No validation, no wake (nothing cites the
         // new id yet). The minted id is intentionally not echoed on the wire
         // — callers read it back from the registry after `apply_at_tick`.
@@ -1098,7 +1098,7 @@ pub fn apply_universe_op(
             let _id = universe.add_slot_limit_config(config);
             UniverseOpOutcome::default()
         }
-        // Stack-size config replace (#143 D2). Unrestricted (no raise
+        // Stack-size config replace. Unrestricted (no raise
         // constraint, no wake — stack size sizes pull batches, it never
         // *blocks*). The zero-value defense is the last line before install:
         // the constructors' `debug_assert!(size > 0)` is not enforced in
@@ -1113,12 +1113,12 @@ pub fn apply_universe_op(
             }
             UniverseOpOutcome::default()
         }
-        // Add an empty world (#144 D1/D2). Deterministic read-after-apply
+        // Add an empty world. Deterministic read-after-apply
         // mint via `add_world_checked` (the id-space-guarded primitive). The
         // apply reads only universe-universal state (the worlds map), so the
         // verdict is uniform on every peer (the D3 uniformity rule). The only
         // failure is world-id-space exhaustion → no-op-warn identically on
-        // both peers (#143 D5; no `Cancelled` escalation). No spatial hook:
+        // both peers (no `Cancelled` escalation). No spatial hook:
         // the world-position datum lives in core `World.geometry`, installed
         // by `add_world_checked` on every peer (D7).
         UniverseOp::AddWorld { coords } => {
@@ -1133,7 +1133,7 @@ pub fn apply_universe_op(
             }
             UniverseOpOutcome::default()
         }
-        // Add an empty segment shell to `world_id` (#144 D1/D3/D7). Step
+        // Add an empty segment shell to `world_id`. Step
         // order is load-bearing (see the §7 executor pitfall): (1) re-check
         // world existence — the world may have been removed in the
         // schedule→apply window, and `add_segment` panics on a missing world;
@@ -1296,7 +1296,7 @@ pub enum SegmentMutationErrorKind {
     MutationFailed { reason: String },
     /// An add op would mint a segment-local id past the per-family cap
     /// (`factory_types::SEGMENT_LOCAL_ID_CAP` = 65,535 — `u16::MAX` is the
-    /// `NONE` sentinel) for the named [`EntityKind`] family (#211). The
+    /// `NONE` sentinel) for the named [`EntityKind`] family. The
     /// structured form of the per-op apply failure a full segment produces:
     /// carried on [`OperationFailureInfo::detail`] (the actual apply-time
     /// path), and available as a whole-request rejection kind for embedders
@@ -1304,7 +1304,7 @@ pub enum SegmentMutationErrorKind {
     /// build client-side before submitting. `kind` names the *binding* family
     /// for a multi-mint op (the first to run out of headroom).
     EntityCapExceeded { kind: EntityKind },
-    /// A user-initiated `SegmentOp::CompileSegment` (#217) failed
+    /// A user-initiated `SegmentOp::CompileSegment` failed
     /// apply-time eligibility validation. The structured form of the per-op
     /// apply failure a rejected compile produces: carried on
     /// [`OperationFailureInfo::detail`] (the actual apply-time path). A
@@ -1664,7 +1664,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Universe-tier op roundtrips (GH #143 — closing the discovered gap:
+    // Universe-tier op roundtrips (closing the discovered gap:
     // previously only the segment tier had rkyv roundtrip coverage)
     // =========================================================================
 
@@ -1917,7 +1917,7 @@ mod tests {
         }
     }
 
-    /// The entity-cap contract's structured wire surface (#211): the core→wire
+    /// The entity-cap contract's structured wire surface: the core→wire
     /// `operation_failure_detail` mapping populates `OperationFailureInfo.detail`
     /// only for `EntityCapExceeded`, and both the field and the reject-enum
     /// variant survive an rkyv round-trip carrying their `EntityKind`.
@@ -1953,7 +1953,7 @@ mod tests {
         assert!(!rt.is_dependency_failure);
     }
 
-    /// The compiled-mode reject contract's structured wire surface (#217):
+    /// The compiled-mode reject contract's structured wire surface:
     /// `operation_failure_detail` maps `MutationError::CompileRejected` to the
     /// compact `SegmentMutationErrorKind::CompileRejected` (first kind + count),
     /// and both survive an rkyv round-trip on `OperationFailureInfo.detail`.

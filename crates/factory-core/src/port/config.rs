@@ -216,7 +216,7 @@ impl SlotConfig {
 /// (the local + global agent counts, in the transport mode-config) lives
 /// on the consumer's per-segment spatial index (closed-core
 /// boundary), and so does the trip-energy `power_source` link
-/// (GH #191 — a bank carries no core energy state; trip energy is a
+/// (a bank carries no core energy state; trip energy is a
 /// segment `PowerBufferArrays` row the spatial addon links). `SlotBankConfig`
 /// carries only the substrate fields that core's per-tick simulation
 /// reads (slots — port logic; slot-limit config id — port logic).
@@ -247,5 +247,5 @@ impl SlotBankConfig {
     // wire-spec's builders instead — the wire-spec carries the
     // spatial-side agent-count fields directly. Likewise no energy
     // builders: link a segment power buffer via the spatial
-    // power-source op instead (GH #191).
+    // power-source op instead.
 }

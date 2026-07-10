@@ -64,14 +64,14 @@ pub struct StationMeta {
     /// apply, `enqueue_tick + drone_pipeline_delay`).
     pub drones_modified_tick: Ticks,
     /// Energy available at this station: the linked power buffer's
-    /// **physical charge** (GH #191 — reservations left core; the
+    /// **physical charge** (reservations left core; the
     /// server-only commit ledger gates overcommit).
     pub available_energy: CompactEnergy,
     /// Anticipation clock for `available_energy`: snapshot ingests stamp
     /// the generation tick; `decrement_energy_reserve` raises it to the
     /// drain's **apply tick** (`dispatch_tick`) — broadcasts between
     /// commit and apply carry still-undrained physical charge and must
-    /// not resurrect the committed debit (#191: pre-cutover the
+    /// not resurrect the committed debit (pre-cutover the
     /// enqueue-tick stamp sufficed only because the in-place core
     /// reserve made post-enqueue broadcasts already-net).
     pub energy_modified_tick: Ticks,

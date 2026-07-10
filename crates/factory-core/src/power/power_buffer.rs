@@ -1,14 +1,14 @@
-//! Segment-local, consumer-agnostic power buffers (GH #191).
+//! Segment-local, consumer-agnostic power buffers.
 //!
 //! A `PowerBufferArrays` row is a placeable energy store that charges from its
 //! power network ∝ satisfaction each tick and is drained by **consumers
 //! outside the core** (the consumer addon's flight trips, an out-of-band combat
 //! battery) through generation-gated best-effort drains. The core holds **no
 //! reservation state** for these buffers — reserve/consume/release protocols
-//! live consumer-side (the #192 ledger + stamped-drain pattern).
+//! live consumer-side (the ledger + stamped-drain pattern).
 //!
 //! Unlike the deleted slot-bank-bound power-buffer type (which this
-//! type replaced in #191 P1b), a row carries no
+//! type replaced in), a row carries no
 //! consumer identity and no wake machinery: charging is self-contained, and
 //! liveness questions belong to the consumer that owns the drain schedule.
 //!
@@ -19,7 +19,7 @@
 //! consulted at wire ingress via `Universe::validate_power_buffer_ref` and
 //! re-gated at apply by [`PowerBufferArrays::drain_checked`] (the drain is
 //! deferred-keyed by consumers, so apply-time ABA defense is load-bearing —
-//! the #119 slot-bank-generation-gate discipline).
+//! the slot-bank-generation-gate discipline).
 //!
 //! The hand-rolled [`PowerBufferArrays::add`] and the
 //! [`PowerBufferArrays::remove`] → macro-emitted `mark_removed` paths are the
@@ -76,7 +76,7 @@ pub struct DisplacedNetwork {
 ///
 /// The prior slot-bank fill this fill inherited its
 /// formula + wave-head position from was deleted with the slot-bank
-/// mechanism in #191 P1b — this is now the only per-tick buffer charge
+/// mechanism in — this is now the only per-tick buffer charge
 /// path.
 #[derive(Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PowerBufferArrays {
@@ -334,7 +334,7 @@ impl PowerBufferArrays {
     }
 
     /// Generation-gated best-effort drain — the apply-time ABA defense for
-    /// deferred-keyed consumer drains (the #119 slot-bank-generation-gate
+    /// deferred-keyed consumer drains (the slot-bank-generation-gate
     /// discipline). If
     /// `claimed_generation` does not match the live slot generation (the
     /// buffer was removed, or removed and the slot reused, between the
@@ -426,9 +426,9 @@ impl PowerBufferArrays {
     }
 
     /// Cached network ids for every live **attached** row (non-`NONE`
-    /// network). The #209 membership invariant walked by
+    /// network). The membership invariant walked by
     /// `World::sanity_check_power`: each must resolve to a live network —
-    /// a stale cached id (the #209 class) would otherwise charge silently
+    /// a stale cached id (the class) would otherwise charge silently
     /// from a reused/gap network slot.
     #[cfg(feature = "sanity-check")]
     pub fn attached_networks(&self) -> impl Iterator<Item = PowerNetworkId> + '_ {

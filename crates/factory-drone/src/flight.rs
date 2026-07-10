@@ -221,7 +221,7 @@ pub struct FlightArrays {
     network_ids: Vec<DroneNetworkId>,
     /// Transport mode used for this flight (Local or Global).
     transport_modes: Vec<TransportMode>,
-    /// The committed trip-energy drain target (GH #191): the power
+    /// The committed trip-energy drain target: the power
     /// buffer in the owner's segment this flight's `reserved_energy`
     /// drains from at dispatch. `PowerBufferId::NONE` = unpowered trip.
     /// Written by the server's flight commit
@@ -348,7 +348,7 @@ impl FlightArrays {
     }
 
     /// Stamps the committed trip-energy drain target onto a flight row
-    /// (GH #191). Sole caller: the server's flight commit
+    ///. Sole caller: the server's flight commit
     /// (`SpatialSim::enqueue_outputs` Pass 1), after the power gate
     /// passes — one authoritative read of the live `power_source` link
     /// at the commit position, never re-derived later.
@@ -368,7 +368,7 @@ impl FlightArrays {
         self.reserved_energies[idx] = reserved_energy;
     }
 
-    /// Ledger-rebuild projection (GH #191): every active,
+    /// Ledger-rebuild projection: every active,
     /// still-`Outbound` flight with a stamped (non-`NONE`) drain
     /// target, as `(request_id, owner_segment, buffer, amount,
     /// dispatch_tick)` — `dispatch_tick` is derived as

@@ -1,4 +1,4 @@
-//! Construction-depot behavior tests (GH #192 P1a).
+//! Construction-depot behavior tests.
 //!
 //! Covers the depot half of the construction subsystem: the place/remove
 //! wire ops + their validation, the no-depot dispatch gate, distance-based
@@ -35,7 +35,7 @@ fn build_universe_with_segment(spatial: &mut SpatialSim) -> (Universe, WorldId, 
     (universe, world, segment_id)
 }
 
-/// A powered segment buffer in `segment` (the depot's anchor — GH #191
+/// A powered segment buffer in `segment` (the depot's anchor —
 /// P2a): node + passive generator (ample) + an `AddPowerBuffer` batch +
 /// world-tier attach, so the core power phase charges it
 /// `charge_rate`/tick at 100% satisfaction. Returns the `(id, generation)`
@@ -206,7 +206,7 @@ fn depot_wire_ops_validate_and_apply() {
     assert!(spatial.construction_depot(world).is_none());
 
     // A buffer outside the depot's anchor segment rejects the place (the
-    // co-segment constraint — GH #191 P2a).
+    // co-segment constraint).
     let outcome = apply_wire_ghost_batch(
         &universe,
         &mut spatial,

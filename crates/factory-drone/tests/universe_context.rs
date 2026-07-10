@@ -69,7 +69,7 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
     };
     // `upsert_active_flight` inserts `ActiveFlight { flight, status:
     // FlightStatus::Active }` keyed by `CoreCorrelationId` (`request_id`, the
-    // registry key since GH #145) — the public-API equivalent of the prior
+    // registry key since) — the public-API equivalent of the prior
     // direct `active_flights.insert` now that the registry is private on
     // `SpatialSim`.
     spatial.upsert_active_flight(flight);

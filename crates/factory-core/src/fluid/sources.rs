@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(sources.total_rate_on_nodes(&nodes), 300);
     }
 
-    /// #211 S1 — the `has_capacity` truth table against the real
+    /// the `has_capacity` truth table against the real
     /// `SEGMENT_LOCAL_ID_CAP` boundary, including the free-list-reuse-at-cap
     /// invariant (pitfall #5: reuse must never be gated) and the guarantee that
     /// no minted id ever equals the `NONE` sentinel. `PassiveFluidSourceArrays`

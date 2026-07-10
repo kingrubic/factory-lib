@@ -74,7 +74,7 @@ fn add_demander_segment(
 }
 
 /// One supplier-station segment + one demander-station segment (each
-/// backed by a pre-charged linked power buffer, GH #191), wired to one
+/// backed by a pre-charged linked power buffer), wired to one
 /// drone network — the minimal real
 /// demand→decide→enqueue→dispatch cycle. `mirror` builds the
 /// scheduler-off client variant of the SAME construction sequence
@@ -949,7 +949,7 @@ fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip
 /// and return it for row retirement. (The validity class shares this
 /// exact composition path but is a debug-FATAL tripwire under the
 /// sanity-check gate — its dev-loud `debug_assert!` fires before
-/// composition. The #191 power-source commit gate also rejects
+/// composition. The power-source commit gate also rejects
 /// quietly; its coverage lives in `tests/power/energy_reservation.rs`.)
 #[test]
 fn outgoing_cargo_rejection_composes_flagged_cancel() {

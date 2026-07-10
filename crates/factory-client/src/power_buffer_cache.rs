@@ -1,5 +1,5 @@
 //! Segment power-buffer observation caching for efficient rendering
-//! (GH #191).
+//!.
 //!
 //! Provides [`PowerBufferCacheEntry`] for caching **segment** power-buffer
 //! state (the consumer-agnostic `PowerBufferArrays` row — a combat

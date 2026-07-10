@@ -868,7 +868,7 @@ fn drone_logistics_end_to_end() {
             local,
         }
     };
-    // #191: charged trip-energy buffer (distance-50 round trips cost 200).
+    // charged trip-energy buffer (distance-50 round trips cost 200).
     add_linked_power_buffer(
         &mut universe,
         &mut spatial,
@@ -910,7 +910,7 @@ fn drone_logistics_end_to_end() {
             local,
         }
     };
-    // #191: the demander pays for its PULL flights' trip energy.
+    // the demander pays for its PULL flights' trip energy.
     add_linked_power_buffer(
         &mut universe,
         &mut spatial,
@@ -1523,7 +1523,7 @@ fn setup_supplier_demander() -> (
         }
     };
     super::super::common::slot_add_items_via_queue(&mut universe, supplier_ref, SlotId(0), 50);
-    // #191: charged trip-energy buffers for both stations (distance-50
+    // charged trip-energy buffers for both stations (distance-50
     // round trips cost 200; the removal-regression tests need a flight
     // to actually dispatch).
     add_linked_power_buffer(

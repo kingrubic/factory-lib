@@ -31,7 +31,7 @@
 //!   invariant holds). The conservation invariant
 //!   `available + in_flight == drone_count` is the spatial-side
 //!   `sanity_check_against_is_alive` assertion.
-//! * `power_source_buffers` / `power_source_generations` (the GH #191
+//! * `power_source_buffers` / `power_source_generations` (the
 //!   trip-energy link: a co-segment core `PowerBufferId` + its ABA
 //!   generation claim) — **spatial-owned-mutable**; written by
 //!   `set_power_source` (the `SetStationPowerSource` wire op),
@@ -78,7 +78,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// * `local_drones_config` / `global_drones_config` — per-mode
 ///   drone-count config; spatial-owned-mutable; the
 ///   conservation invariant's RHS.
-/// * `power_source_buffers` / `power_source_generations` — the GH #191
+/// * `power_source_buffers` / `power_source_generations` — the
 ///   co-segment trip-energy link; spatial-owned-mutable.
 ///
 /// Lockstep invariant: `len() == port_state.slot_banks().len()`.
@@ -117,7 +117,7 @@ pub struct SegmentStationSpatialIndex {
     /// Global drone-count config (the conservation invariant's RHS for
     /// the Global mode). Mirrored by `set_drone_count`.
     global_drones_config: Vec<DroneModeConfig>,
-    /// The station's linked trip-energy source (GH #191): a
+    /// The station's linked trip-energy source: a
     /// [`PowerBufferId`] in the station's OWN segment — the co-segment
     /// constraint is validated at `SetStationPowerSource` apply, so the
     /// segment half of the ref is implicit (the station's segment).

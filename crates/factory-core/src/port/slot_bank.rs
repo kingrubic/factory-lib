@@ -731,7 +731,7 @@ pub struct SlotBankArrays {
     // the consumer crate's per-segment spatial index (closed-core
     // boundary) — only the spatial
     // scheduler reads them; core's deterministic tick never does. The
-    // per-bank trip-energy link (`power_source_*`, GH #191) lives
+    // per-bank trip-energy link (`power_source_*`) lives
     // there too — a bank carries no core energy state.
 
     // === COLD PATH (configuration) ===
@@ -980,7 +980,7 @@ impl SlotBankArrays {
     // the consumer crate's per-segment spatial index.
     // The reservoir is consumer-domain; only the spatial
     // scheduler touches it. The per-bank trip-energy link
-    // (`power_source_*`, GH #191) lives there too.
+    // (`power_source_*`) lives there too.
 
     /// Returns the global slot-bank ID.
     #[inline]
@@ -1222,7 +1222,7 @@ impl SlotBankArrays {
     /// equals the raw count), but not always: a construction depot's
     /// material bank reserves its **demand** slots outgoing for the
     /// one-boundary reserve→pickup window of each dispatched build kit
-    /// (GH #192 P1b) — and on the cancel/deposit-back path that
+    /// — and on the cancel/deposit-back path that
     /// reservation is boundary-visible. The clamp is what keeps a
     /// player-issued removal in that window from draining a committed
     /// kit.
@@ -1705,7 +1705,7 @@ mod tests {
         assert_eq!(arrays.len(), 2);
     }
 
-    /// #211 S1 — `SlotBankArrays` is a `u16`-id'd (`SlotBankId`) family, so it is
+    /// `SlotBankArrays` is a `u16`-id'd (`SlotBankId`) family, so it is
     /// subject to the entity cap (the *bank* id is `u16`; only the per-bank
     /// `SlotId` is the `u32`, cap-exempt id). Exercises
     /// `has_capacity`/`alive_count` across add → remove → free-list reuse.

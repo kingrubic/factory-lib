@@ -19,8 +19,8 @@ use factory_types::{
 use super::super::common::add_linked_power_buffer;
 
 /// Trip-energy backing shared by every flight-owning station in this file
-/// (#191): capacity and seeded charge for the station-linked segment power
-/// buffer (the pre-#191 specs carried a 10 kJ station energy buffer).
+///: capacity and seeded charge for the station-linked segment power
+/// buffer (the pre-specs carried a 10 kJ station energy buffer).
 const STATION_BUFFER_ENERGY: u32 = 10_000;
 
 const ITEM_A: ItemType = 1;
@@ -162,7 +162,7 @@ fn station_wake_at_tick(
 }
 
 /// Supply station spec with pre-configured drones. Trip energy is a
-/// linked segment power buffer added separately (#191) — see
+/// linked segment power buffer added separately — see
 /// `STATION_BUFFER_ENERGY`.
 fn supply_station_spec(item: ItemType, capacity: u16, drones: u16) -> SlotBankSpec {
     SlotBankSpec {
@@ -180,7 +180,7 @@ fn supply_station_spec(item: ItemType, capacity: u16, drones: u16) -> SlotBankSp
 }
 
 /// Demand station spec with configurable min_batch and drones. Trip
-/// energy is a linked segment power buffer added separately (#191).
+/// energy is a linked segment power buffer added separately.
 fn demand_station_spec(item: ItemType, capacity: u16, min_batch: u16, drones: u16) -> SlotBankSpec {
     SlotBankSpec {
         config: SlotBankConfig::new(
