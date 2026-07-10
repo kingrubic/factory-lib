@@ -8,11 +8,13 @@ use super::super::common::{BeltOrderChecker, tick_core};
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::FactorySpec;
-use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
+use factory_core::world::validation::{
+    ThroughputRate, ValidationError, validate_compilation_eligibility,
+};
 use factory_core::world::{DecompileReason, Universe};
 use factory_types::{
-    FactoryId, FactoryRef, FluidType, ItemBatch, ItemType, PowerNodeRef, SegmentId,
-    SlotLimitConfigId, WorldId,
+    BeltDistance, BeltSpeed, FactoryId, FactoryRef, FluidType, ItemBatch, ItemType, PowerNodeRef,
+    SegmentId, SlotLimitConfigId, WorldId,
 };
 
 // Item type constants
@@ -1950,6 +1952,234 @@ fn balance_accepts_demand_adaptive_split() {
             .iter()
             .any(|e| matches!(e, ValidationError::ProductionSurplus { .. })),
         "under-consumed split (3 → 1+1) must reject with ProductionSurplus, got: {:?}",
+        errors
+    );
+}
+
+// #224 per-edge demand-attributed belt validation.
+//
+// Belt capacity is `speed / ITEM_SIZE` items/tick, and speed is a `u8`, so the
+// max belt capacity is 1 item/tick and a sub-`ITEM_SIZE` speed is a 0-capacity
+// belt. With sub-1/tick branch rates the only way to under-provision a single
+// branch is a 0-capacity belt — that is what `SLOW_BELT` builds.
+const SLOW_BELT: BeltSpeed = 64; // 64 / 128 = 0 items/tick
+const BELT_LEN: BeltDistance = 128;
+
+/// #224 bidirectional twin of `balance_accepts_demand_adaptive_split`: the same
+/// balanced `produce 3 → round-robin router → consume 1 + consume 2` fan-out,
+/// but the `consume 2` branch's router-OUTPUT belt is too slow for its
+/// demand-attributed flow. Pre-#224 a router-output belt was assigned a bogus
+/// zero requirement (`total_production_at(Router) == 0`), so a belt-bottlenecked
+/// fan-out compiled and ran at nominal; the demand-attributed model now checks
+/// that branch against exactly its demand (2 items / 5 ticks).
+#[test]
+fn belt_rejects_undersized_router_output_branch() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    // out (factory 2, demand 2/5) fed by a 0-capacity router-output belt.
+    let starved = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 3, PROCESSOR_CYCLE_TICKS)) // 0
+        .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS)) // 1
+        .factory(FactoryBuilder::sink(vec![(RAW, 2)], PROCESSOR_CYCLE_TICKS)) // 2
+        .edge(EdgeSpec::factory_to_router_rr(0, 0)) // source → router (full speed)
+        .edge(EdgeSpec::router_rr_to_factory(0, 1)) // router → consume-1 (full speed)
+        .edge(EdgeSpec::router_rr_to_factory(0, 2).with_belt(BELT_LEN, SLOW_BELT)) // starved branch
+        .build();
+
+    let errors = validate_compilation_eligibility(&starved, &registry).errors;
+    let (required, capacity) = errors
+        .iter()
+        .find_map(|e| match e {
+            ValidationError::BeltSpeedInsufficient {
+                required, capacity, ..
+            } => Some((*required, *capacity)),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "undersized router-output belt must reject with BeltSpeedInsufficient, got: {:?}",
+                errors
+            )
+        });
+    // Demand-adaptive, not even split: the branch carries EXACTLY consume-2's
+    // demand (2/5), not an even (1+2)/2 = 1.5/5. Assert both directions of
+    // rational equality so an even-split model (1.5/5) would fail here.
+    let branch_demand = ThroughputRate::new(2, PROCESSOR_CYCLE_TICKS as u64);
+    assert!(
+        required.can_satisfy(&branch_demand) && branch_demand.can_satisfy(&required),
+        "router-output flow must be demand-adaptive (2/5), got required {:?}",
+        required
+    );
+    assert_eq!(capacity.items, 0, "the starved branch belt is 0-capacity");
+
+    // Adequate belts (all full speed) → no belt error, i.e. exactly the
+    // acceptance of `balance_accepts_demand_adaptive_split`.
+    let adequate = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 3, PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::sink(vec![(RAW, 2)], PROCESSOR_CYCLE_TICKS))
+        .balancer(
+            [Endpoint::factory(0)],
+            0,
+            [Endpoint::factory(1), Endpoint::factory(2)],
+        )
+        .build();
+    let errors = validate_compilation_eligibility(&adequate, &registry).errors;
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+        "adequate belts must not produce a belt error, got: {:?}",
+        errors
+    );
+}
+
+/// #224 fan-in mirror: two producers feed one round-robin router that feeds one
+/// consumer, with the larger producer's router-INPUT belt too slow. Each
+/// router-input belt carries its own producer's contribution (per producer, not
+/// the summed router throughput), so the starved branch is checked against 2/5,
+/// not 3/5.
+#[test]
+fn belt_rejects_undersized_router_input_branch() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    // p0 (2/5) and p1 (1/5) → router → consumer (3/5); p0's input belt starved.
+    let starved = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 2, PROCESSOR_CYCLE_TICKS)) // 0
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS)) // 1
+        .factory(FactoryBuilder::sink(vec![(RAW, 3)], PROCESSOR_CYCLE_TICKS)) // 2
+        .edge(EdgeSpec::factory_to_router_rr(0, 0).with_belt(BELT_LEN, SLOW_BELT)) // starved
+        .edge(EdgeSpec::factory_to_router_rr(1, 0)) // full speed
+        .edge(EdgeSpec::router_rr_to_factory(0, 2)) // full speed
+        .build();
+
+    let errors = validate_compilation_eligibility(&starved, &registry).errors;
+    let required = errors
+        .iter()
+        .find_map(|e| match e {
+            ValidationError::BeltSpeedInsufficient { required, .. } => Some(*required),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "undersized router-input belt must reject with BeltSpeedInsufficient, got: {:?}",
+                errors
+            )
+        });
+    // Per-producer attribution: p0's input belt carries p0's OWN rate (2/5),
+    // not the router's summed 3/5 throughput.
+    let p0_rate = ThroughputRate::new(2, PROCESSOR_CYCLE_TICKS as u64);
+    assert!(
+        required.can_satisfy(&p0_rate) && p0_rate.can_satisfy(&required),
+        "router-input belt must carry its producer's rate (2/5), got {:?}",
+        required
+    );
+
+    // Adequate belts → no belt error.
+    let adequate = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(RAW, 2, PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+        .factory(FactoryBuilder::sink(vec![(RAW, 3)], PROCESSOR_CYCLE_TICKS))
+        .edge(EdgeSpec::factory_to_router_rr(0, 0))
+        .edge(EdgeSpec::factory_to_router_rr(1, 0))
+        .edge(EdgeSpec::router_rr_to_factory(0, 2))
+        .build();
+    let errors = validate_compilation_eligibility(&adequate, &registry).errors;
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+        "adequate belts must not produce a belt error, got: {:?}",
+        errors
+    );
+}
+
+/// #224 chain through a router: `source → router → processor → storage`. The
+/// router→processor belt is a router OUTPUT — under-speeding it rejects (the
+/// pre-#224 zero requirement would have let it slide), adequate belts accept.
+#[test]
+fn belt_chain_through_router() {
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    let build = |slow_out: bool| {
+        let router_out = if slow_out {
+            EdgeSpec::router_rr_to_factory(0, 1).with_belt(BELT_LEN, SLOW_BELT)
+        } else {
+            EdgeSpec::router_rr_to_factory(0, 1)
+        };
+        SegmentBuilder::new()
+            .with_id(SegmentId::new(0, 0))
+            .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS)) // 0
+            .factory(FactoryBuilder::processor(
+                vec![(RAW, 1)],
+                vec![(MID, 1)],
+                PROCESSOR_CYCLE_TICKS,
+            )) // 1
+            .storage(1000, cfg)
+            .edge(EdgeSpec::factory_to_router_rr(0, 0)) // source → router
+            .edge(router_out) // router → processor
+            .connect_factory_to_storage(1, 0) // processor → storage
+            .build()
+    };
+
+    let starved = build(true);
+    let errors = validate_compilation_eligibility(&starved, &registry).errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+        "under-speeding the router→processor belt must reject, got: {:?}",
+        errors
+    );
+
+    let adequate = build(false);
+    let errors = validate_compilation_eligibility(&adequate, &registry).errors;
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+        "adequate belts must not produce a belt error, got: {:?}",
+        errors
+    );
+}
+
+/// #224 the demand tracer is cycle-safe: a balanced material 2-cycle (`A→B` on
+/// RAW, `B→A` on MID) must not hang the flow assignment, and — every belt
+/// carrying a sub-1/tick flow — must produce NO spurious belt error (the cycle
+/// is rejected for lacking a source/dest, not for belts). If the visited-set
+/// discipline were dropped the reverse-demand trace would recurse without bound.
+#[test]
+fn belt_cycle_is_visited_set_safe() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        // A: MID → RAW ; B: RAW → MID. A→B carries RAW, B→A carries MID.
+        .factory(FactoryBuilder::processor(
+            vec![(MID, 1)],
+            vec![(RAW, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        )) // 0 = A
+        .factory(FactoryBuilder::processor(
+            vec![(RAW, 1)],
+            vec![(MID, 1)],
+            PROCESSOR_CYCLE_TICKS,
+        )) // 1 = B
+        .connect_factories(0, 0, 1, 0) // A.RAW → B
+        .connect_factories(1, 0, 0, 0) // B.MID → A
+        .build();
+
+    // Terminates (no hang) and attributes each edge its 1/5 flow, well under the
+    // 1/tick belts → no belt error.
+    let errors = validate_compilation_eligibility(&segment, &registry).errors;
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+        "a balanced material cycle on adequate belts must not produce a belt error, got: {:?}",
         errors
     );
 }

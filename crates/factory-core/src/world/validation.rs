@@ -121,6 +121,53 @@ impl ThroughputRate {
         }
     }
 
+    /// Saturating subtraction: `max(self - other, 0)` as a rational.
+    ///
+    /// The demand-attributed belt-flow assignment (#224) uses this to track a
+    /// producer's / router's *remaining* supply as it fills its outgoing edges
+    /// demand-first. Mirrors [`Self::add`]'s common-denominator + overflow
+    /// fallback so the two stay representation-consistent.
+    pub fn saturating_sub(&self, other: &Self) -> Self {
+        if other.items == 0 {
+            return *self;
+        }
+        if self.items == 0 {
+            return Self::zero();
+        }
+        let a = self.simplify();
+        let b = other.simplify();
+        // a/b - c/d = (a*d - c*b) / (b*d), clamped at 0.
+        let new_per_ticks = match a.per_ticks.checked_mul(b.per_ticks) {
+            Some(v) => v,
+            None => {
+                // Overflow: keep the denominator reasonable, same shape as `add`.
+                let scale = (a.per_ticks.max(b.per_ticks) / 1000).max(1);
+                let scaled_a = Self {
+                    items: a.items,
+                    per_ticks: a.per_ticks / scale,
+                };
+                let scaled_b = Self {
+                    items: b.items,
+                    per_ticks: b.per_ticks / scale,
+                };
+                return scaled_a.saturating_sub(&scaled_b);
+            }
+        };
+        let term1 = a.items.saturating_mul(b.per_ticks);
+        let term2 = b.items.saturating_mul(a.per_ticks);
+        // Saturating at 0: an assigned split never exceeds the remaining supply,
+        // but clamp defensively so an over-subtraction can never wrap.
+        let new_items = term1.saturating_sub(term2);
+        if new_items == 0 {
+            return Self::zero();
+        }
+        Self {
+            items: new_items,
+            per_ticks: new_per_ticks,
+        }
+        .simplify()
+    }
+
     /// Simplifies the rate by dividing by GCD.
     pub fn simplify(&self) -> Self {
         if self.items == 0 || self.per_ticks == 0 {
@@ -1239,32 +1286,217 @@ pub fn compute_lcm_cycle(ticks_per_cycle: impl Iterator<Item = u16>) -> Ticks {
 // =============================================================================
 
 impl FlowGraph {
-    /// Validates belt throughput: each belt must have capacity >= required throughput.
+    /// Validates belt throughput: each belt must carry its demand-attributed
+    /// flow (#224).
     ///
-    /// For each edge, the belt's capacity must be >= the production rate of
-    /// all upstream producers that flow through this belt.
+    /// A single flow model assigns each edge the rate that actually crosses it,
+    /// then checks that rate against the belt's capacity. Router-output edges no
+    /// longer read a bogus zero requirement (the pre-#224 gap that let a
+    /// belt-bottlenecked fan-out compile and run at nominal): a round-robin
+    /// router's incoming flow is split **demand-adaptively** across its outputs,
+    /// so an undersized branch belt is caught against exactly its branch's
+    /// demand. See `assign_edge_flows`.
+    ///
+    /// Iterates `self.edges` in Vec order — the first `BeltSpeedInsufficient`
+    /// rides the wire in `CompileRejected`, so error order must not depend on
+    /// `HashMap` iteration.
     pub fn validate_belt_throughput(&self) -> Vec<ValidationError> {
+        let flow = self.assign_edge_flows();
         let mut errors = Vec::new();
-
-        for edge in &self.edges {
-            // For a belt from A to B, the required throughput is the production
-            // rate of A (for items that flow to B) divided proportionally across
-            // A's output edges.
-            //
-            // Simplified approach: if source has production, all of it flows through
-            // this belt (conservative - could be split across multiple outputs).
-            let upstream_rate = self.total_production_at(edge.from);
-
-            if !edge.throughput_capacity.can_satisfy(&upstream_rate) {
+        for (i, edge) in self.edges.iter().enumerate() {
+            let required = flow[i];
+            if !edge.throughput_capacity.can_satisfy(&required) {
                 errors.push(ValidationError::BeltSpeedInsufficient {
                     belt: edge.belt,
-                    required: upstream_rate,
+                    required,
                     capacity: edge.throughput_capacity,
                 });
             }
         }
-
         errors
+    }
+
+    /// Assigns each edge the rate of items that crosses it — the demand-attributed
+    /// per-edge flow model behind the belt-throughput check (#224).
+    ///
+    /// Two passes per item type (item types are drawn from `node_production` and
+    /// iterated in a **sorted** set so accumulation never depends on `HashMap`
+    /// order; all edge/node iteration is in `self.edges` / `self.nodes` Vec order):
+    ///
+    /// 1. **Producing factories push** their production onto their internal
+    ///    outgoing edges (to factories / routers / ports), filling each edge up
+    ///    to its downstream demand ([`Self::downstream_demand`]) in edge order and
+    ///    carrying the remainder to the next edge. This sets every router-incoming
+    ///    edge (router→router is forbidden, so a router is only ever fed by
+    ///    non-routers).
+    /// 2. **Routers split** their now-known incoming flow across their outgoing
+    ///    edges the same demand-adaptive way — each output takes
+    ///    `min(remaining, its downstream demand)`. Round-robin routers back-pressure
+    ///    a filled branch and spill to the next, so demand-adaptive (not even) is
+    ///    the faithful model; priority routers are pre-rejected (`#220`).
+    ///
+    /// Factory→storage edges are external outputs: the storage absorbs the whole
+    /// product every cycle, so they carry the factory's total production (there is
+    /// no per-item downstream demand to attribute, and this matches the pre-#224
+    /// requirement for these edges). Storage-sourced edges (external inputs) keep
+    /// carrying an unassigned zero, as before.
+    fn assign_edge_flows(&self) -> Vec<ThroughputRate> {
+        let mut flow = vec![ThroughputRate::zero(); self.edges.len()];
+
+        // The flow carriers: every item some node produces. BTreeSet so the
+        // outer accumulation order is deterministic (`node_production` is a
+        // `HashMap`).
+        let mut items: BTreeSet<ItemType> = BTreeSet::new();
+        for rates in self.node_production.values() {
+            items.extend(rates.keys().copied());
+        }
+
+        for &item_type in &items {
+            // Demand memo is per-item (keyed by node); the cross-item running
+            // total lives in `flow`, and a per-item scratch keeps a router's
+            // phase-2 incoming sum reading only *this* item's phase-1 flow.
+            let mut memo: HashMap<GraphNode, ThroughputRate> = HashMap::new();
+            let mut flow_x = vec![ThroughputRate::zero(); self.edges.len()];
+
+            // Pass 1: producing factories push onto internal outgoing edges.
+            for &node in &self.nodes {
+                if !matches!(node, GraphNode::Factory(_)) {
+                    continue;
+                }
+                let production = self
+                    .node_production
+                    .get(&node)
+                    .and_then(|p| p.get(&item_type))
+                    .copied()
+                    .unwrap_or_else(ThroughputRate::zero);
+                if production.items == 0 {
+                    continue;
+                }
+                self.distribute_demand_adaptive(
+                    node,
+                    production,
+                    item_type,
+                    &mut flow_x,
+                    &mut memo,
+                );
+            }
+
+            // Pass 2: routers split their incoming flow onto their outgoing edges.
+            for &node in &self.nodes {
+                if !matches!(node, GraphNode::Router(_)) {
+                    continue;
+                }
+                let mut incoming = ThroughputRate::zero();
+                for (i, edge) in self.edges.iter().enumerate() {
+                    if edge.to == node {
+                        incoming = incoming.add(&flow_x[i]);
+                    }
+                }
+                self.distribute_demand_adaptive(node, incoming, item_type, &mut flow_x, &mut memo);
+            }
+
+            for (total, x) in flow.iter_mut().zip(flow_x.iter()) {
+                *total = total.add(x);
+            }
+        }
+
+        // External-output edges: an executed factory pushes its whole product to
+        // storage every cycle (no per-item downstream demand to attribute).
+        for (i, edge) in self.edges.iter().enumerate() {
+            if matches!(edge.from, GraphNode::Factory(_))
+                && matches!(edge.to, GraphNode::Storage(_))
+            {
+                flow[i] = self.total_production_at(edge.from);
+            }
+        }
+
+        flow
+    }
+
+    /// Distributes `supply` of `item_type` from `node` across its outgoing edges,
+    /// demand-first: each edge takes `min(remaining, downstream demand)` in
+    /// `self.edges` Vec order, and the remainder flows to the next edge. Storage
+    /// targets (external outputs) are skipped here — they are attributed at the
+    /// source rate in [`Self::assign_edge_flows`].
+    fn distribute_demand_adaptive(
+        &self,
+        node: GraphNode,
+        supply: ThroughputRate,
+        item_type: ItemType,
+        flow_x: &mut [ThroughputRate],
+        memo: &mut HashMap<GraphNode, ThroughputRate>,
+    ) {
+        let mut remaining = supply;
+        for (i, edge) in self.edges.iter().enumerate() {
+            if edge.from != node {
+                continue;
+            }
+            if matches!(edge.to, GraphNode::Storage(_)) {
+                continue;
+            }
+            let demand = self.downstream_demand(edge.to, item_type, memo);
+            let assigned = remaining.min(&demand);
+            flow_x[i] = flow_x[i].add(&assigned);
+            remaining = remaining.saturating_sub(&assigned);
+        }
+    }
+
+    /// Demand a node draws for `item_type` looking downstream — the memoized,
+    /// cycle-safe structural mirror of [`Self::trace_upstream_production_inner`].
+    ///
+    /// A factory *consumes* the item (a terminal sink — its outputs are other
+    /// item types with their own demand trace), so it contributes exactly its
+    /// `node_consumption` and does not relay. Every other node (router, storage,
+    /// port) *relays*: it forwards the sum of its outgoing targets' demand. The
+    /// visited-set discipline makes it safe on a cyclic flow graph.
+    fn downstream_demand(
+        &self,
+        node: GraphNode,
+        item_type: ItemType,
+        memo: &mut HashMap<GraphNode, ThroughputRate>,
+    ) -> ThroughputRate {
+        let mut on_stack = HashSet::new();
+        self.downstream_demand_inner(node, item_type, memo, &mut on_stack)
+    }
+
+    fn downstream_demand_inner(
+        &self,
+        node: GraphNode,
+        item_type: ItemType,
+        memo: &mut HashMap<GraphNode, ThroughputRate>,
+        on_stack: &mut HashSet<GraphNode>,
+    ) -> ThroughputRate {
+        if let Some(&cached) = memo.get(&node) {
+            return cached;
+        }
+        if !on_stack.insert(node) {
+            // Back-edge on the current path: contribute nothing (cycle cut).
+            return ThroughputRate::zero();
+        }
+
+        let demand = if matches!(node, GraphNode::Factory(_)) {
+            // Terminal sink: the factory consumes this item; it does not relay it.
+            self.node_consumption
+                .get(&node)
+                .and_then(|c| c.get(&item_type))
+                .copied()
+                .unwrap_or_else(ThroughputRate::zero)
+        } else {
+            // Relay (router / storage / port): forward downstream demand. Iterate
+            // `self.edges` in Vec order for deterministic accumulation.
+            let mut total = ThroughputRate::zero();
+            for edge in &self.edges {
+                if edge.from == node {
+                    let d = self.downstream_demand_inner(edge.to, item_type, memo, on_stack);
+                    total = total.add(&d);
+                }
+            }
+            total
+        };
+
+        on_stack.remove(&node);
+        memo.insert(node, demand);
+        demand
     }
 
     /// Validates router throughput: each router must have sufficient I/O capacity.

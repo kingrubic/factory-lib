@@ -103,12 +103,29 @@ anything the runtime cannot model**. Classification first, then the checks:
 - **Fan-out is demand-adaptive**: round-robin routers skip blocked outputs,
   so `produce 3 → consume 1 + consume 2` validates (component balance
   3 == 3). Non-round-robin router modes reject (`UnsupportedRouterMode`,
-  → #220). **Known gap (#224)**: per-edge belt capacity is not checked
-  against demand-attributed flow (router-output belts are assigned zero
-  required rate), so a belt-bottlenecked segment compiles and runs at
-  **nominal** rate where interpreted would throttle — conservation-safe
-  (drain/fill stay in recipe ratio) but a throughput-fidelity divergence.
-  Until #224, nominal-rate execution is the contract.
+  → #220).
+- **Per-edge demand-attributed belt capacity (#224)**: each belt must carry
+  the rate that actually crosses it. `FlowGraph::assign_edge_flows` runs one
+  flow model per item type — producing factories push their production onto
+  internal outgoing edges, then each router splits its incoming flow
+  **demand-adaptively** across its outputs (each takes `min(remaining, its
+  downstream demand)` in `self.edges` Vec order; the round-robin
+  back-pressure-and-spill semantics, not an even split) — and
+  `validate_belt_throughput` checks the assigned flow against
+  `throughput_capacity` (`BeltSpeedInsufficient`). Downstream demand is a
+  memoized, cycle-safe reverse trace (`downstream_demand`, the structural
+  mirror of `trace_upstream_production_inner`: a factory is a terminal sink at
+  its `node_consumption`, a router/relay forwards the sum over its outgoing
+  targets). Factory→storage edges are external outputs (the storage absorbs
+  the whole product, no per-item demand to attribute) so they carry the
+  factory's total production. This closes the pre-#224 gap where router-output
+  belts were assigned a bogus zero requirement, letting a belt-bottlenecked
+  fan-out compile and run at nominal where interpreted would throttle. Rational
+  `ThroughputRate` throughout; all output-producing iteration is anchored on
+  the `self.edges` / `self.nodes` Vecs so the first (wire-carried) error is
+  `HashMap`-order-independent. The coarse `validate_router_throughput`
+  aggregate check is retained as a cheap pre-filter (subsumed by the per-edge
+  model).
 - **Readiness (steady state at compile)**: executed factories must be
   strictly mid-cycle (`remaining > 0`) with no `emission_pending` (else the
   completer predicate would phantom-emit on the first compiled tick);
@@ -381,8 +398,6 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   attribution, fluid pre-checks + horizon term — steam-generator segments;
   the v2 follow-up to the landed #222 fluid coverage); **#228** cross-segment
   compiled flow (split from #222; #210-gated).
-- **#224** per-edge demand-based belt validation (until then: nominal-rate
-  execution on belt-bottlenecked segments is the contract).
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
@@ -391,7 +406,11 @@ eligibility is a compile/restore boundary invariant, and the check builds a
 conservation oracle is `deep_chain_conservation_with_frozen_intermediates`
 (compiled-vs-interpreted twins, exact net-inventory match, frozen
 intermediates asserted non-advancing); balance bidirectionality
-(surplus / disjoint-component rejects, demand-adaptive split accepts);
+(surplus / disjoint-component rejects, demand-adaptive split accepts); the
+#224 per-edge belt-flow bidirectionals (`belt_rejects_undersized_router_output_branch`
+asserting the branch carries exactly its demand `2/5`, not an even `1.5/5`;
+the fan-in `belt_rejects_undersized_router_input_branch` per-producer
+attribution; `belt_chain_through_router`; and `belt_cycle_is_visited_set_safe`);
 per-trigger, exemption + horizon, apply-last, rejection-mirror, and
 `FactoryOffline` bidirectional tests. The #225 shared-slot admission is covered
 by `Storage::can_accept_all` unit tests in `logistics::storage`
