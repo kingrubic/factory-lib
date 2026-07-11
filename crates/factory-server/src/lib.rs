@@ -1824,18 +1824,22 @@ impl DedicatedServer {
         out
     }
 
-    /// Drains and discards this tick's compiled→interpreted decompile logs
-    ///. A dedicated server is authoritative but has no local client, so
-    /// it emits no `SegmentDecompiled` event — each networked client recomputes
-    /// its own decompiles deterministically from the mirror tick. The
-    /// per-segment logs (fed by `run_compiled`, the coarse `commit_inner` hook,
-    /// and the power-topology hooks) would otherwise grow unbounded for the
-    /// server's whole uptime. This lives on the dedicated-server tick entry
-    /// points, NOT the shared `execute_tick_impl` — the listen host reaches
-    /// that impl too (via `ServerView::force_tick`) and its own tick drains the
-    /// logs to *surface* the events, so draining in the shared path would steal
-    /// them from the listen host.
+    /// Drains and discards this tick's compiled↔interpreted transition logs
+    /// (both the compile and decompile events). A dedicated server is
+    /// authoritative but has no local client, so it emits no
+    /// `SegmentCompiled` / `SegmentDecompiled` event — each networked client
+    /// recomputes both deterministically from the mirror tick. The per-segment
+    /// logs (fed by `run_compiled`, the coarse `commit_inner` hook, the
+    /// power-topology hooks, the commit choke point, and the sticky attempt
+    /// pass) would otherwise grow unbounded for the server's whole uptime. This
+    /// lives on the dedicated-server tick entry points, NOT the shared
+    /// `execute_tick_impl` — the listen host reaches that impl too (via
+    /// `ServerView::force_tick`) and its own tick drains the logs to *surface*
+    /// the events, so draining in the shared path would steal them from the
+    /// listen host. Compile drains before decompile (the compile drain reads
+    /// the same index the decompile drain self-cleans).
     fn discard_decompile_events(&mut self) {
+        let _ = self.host.universe_mut().drain_segment_compile_events();
         let _ = self.host.universe_mut().drain_segment_decompile_events();
     }
 
@@ -5615,6 +5619,14 @@ fn execute_tick_impl(
     // `source_tick`, NOT `current`, to avoid an off-by-one at the `at_tick`
     // boundary (each `CapacityUpdate.tick` is its generation tick == source).
     let source_tick = universe.current_tick();
+    // Sticky-recompile attempt pass — pinned AFTER every scheduled drain
+    // (Segment/spatial-segment/ghost/power-topology, all above) and
+    // immediately BEFORE `CompositionDriver::run`, identically on the client
+    // (`tick_sim_inner`). Post-all-drains so no schedulable mutation can
+    // invalidate a passed gate; the listen host reaches this same impl. A
+    // successful attempt compiles + indexes the segment; its `SegmentCompiled`
+    // is surfaced (listen host) or discarded (dedicated server) below.
+    universe.attempt_sticky_recompiles();
     // Drive the tick through the generic `CompositionDriver`
     // (the addon-agnostic orchestrator) over the addon collection's
     // tick-slice, never naming the concrete `SpatialSim`. This is exactly

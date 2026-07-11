@@ -226,6 +226,23 @@ impl<'a> WorldRef<'a> {
         self.universe.segment_can_compile(segment)
     }
 
+    /// The segment's standing compile intent
+    /// ([`CompileIntent`](super::compiled_state::CompileIntent)): `Sticky` if a
+    /// `CompileSegment { sticky: true }` armed it (and no later
+    /// `DecompileSegment` cleared it), else `OneShot`. `None` if the segment
+    /// isn't in this world. Replicated + hashed, so a mirror reads the same
+    /// value as the server. Reached by the client through `ClientWorldRef`'s
+    /// deref.
+    pub fn compile_intent(
+        &self,
+        segment: SegmentId,
+    ) -> Option<super::compiled_state::CompileIntent> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
+        self.universe.segment_compile_intent(segment)
+    }
+
     // -------------------------------------------------------------------------
     // Factory queries.
     // -------------------------------------------------------------------------

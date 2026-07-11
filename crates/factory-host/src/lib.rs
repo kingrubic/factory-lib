@@ -194,6 +194,19 @@ pub enum LocalClientEvent {
         segment: SegmentId,
         reason: factory_core::world::DecompileReason,
     },
+    /// A segment transitioned interpreted→compiled this tick — the listen-host
+    /// mirror of networked `ClientOutput::SegmentCompiled`. Drained from the
+    /// shared universe's per-segment compile logs (before the decompile drain)
+    /// after the authoritative tick; **no wire** (the local core computed it).
+    /// `trigger` distinguishes a user compile from a deterministic
+    /// sticky-recompile; a zero-lifetime sticky pair is suppressed and produces
+    /// no event. Surfaced at the listen-host boundary for the same parity
+    /// reason as `SegmentDecompiled` — the single-player UI observes the same
+    /// compile lifecycle a networked client does.
+    SegmentCompiled {
+        segment: SegmentId,
+        trigger: factory_core::world::CompileTrigger,
+    },
     /// A construction ghost's born-config build **failed** —
     /// **observational** (parity with networked
     /// `ClientOutput::GhostBuildFailed`). The ghost is torn down by the
@@ -1485,6 +1498,16 @@ pub(crate) fn tick_sim_inner(
     // processing + scheduled apply above) and its run-time reasons
     // (`run_compiled` inside `force_tick`) have landed in the logs by now. No
     // wire: `force_tick` computed them locally.
+    // Compile drain FIRST — the decompile drain below self-cleans the shared
+    // `compiled_segments` index the compile drain reads, so draining compiles
+    // after would strand the compile event of a segment that compiled and
+    // decompiled the same tick.
+    for (segment_id, trigger) in host.universe_mut().drain_segment_compile_events() {
+        events.push(LocalClientEvent::SegmentCompiled {
+            segment: segment_id,
+            trigger,
+        });
+    }
     for (segment_id, reason) in host.universe_mut().drain_segment_decompile_events() {
         events.push(LocalClientEvent::SegmentDecompiled {
             segment: segment_id,

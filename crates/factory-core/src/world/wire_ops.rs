@@ -370,7 +370,15 @@ pub enum SegmentOp {
     /// compile is not best-effort consumption and must order cleanly against
     /// structural mutations. Preview/detail is client-side — see
     /// `WorldRef::can_compile`.
-    CompileSegment,
+    ///
+    /// `sticky`: when `true`, arms a standing "keep compiled" intent
+    /// ([`CompileIntent::Sticky`](super::compiled_state::CompileIntent)) — the
+    /// segment deterministically re-attempts compilation on a fixed cadence
+    /// while decompiled. Arms even on the already-compiled no-op path
+    /// (upgrade-in-place). `sticky: false` never *disarms* a standing intent
+    /// (only `DecompileSegment` does), so a plain re-compile someone else
+    /// issues can't strip a player's intent.
+    CompileSegment { sticky: bool },
     /// Decompile the target segment back to interpreted execution,
     /// the user-initiated one-shot decompile → `DecompileReason::UserRequested`.
     /// Maps to `SegmentMutationBatch::decompile_segment`. A no-op on an
@@ -739,8 +747,8 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
                 };
                 m.drain_power_buffer_claimed((*buffer).into(), claimed, *amount);
             }
-            SegmentOp::CompileSegment => {
-                m.compile_segment();
+            SegmentOp::CompileSegment { sticky } => {
+                m.compile_segment(*sticky);
             }
             SegmentOp::DecompileSegment => {
                 m.decompile_segment();
@@ -931,7 +939,7 @@ fn validate_op_at_index(
         | SegmentOp::AddPowerBuffer { .. }
         // Compile/decompile carry no `*IdRef` — the request's `segment_id` is
         // the whole target — so there is nothing to ABA-validate.
-        | SegmentOp::CompileSegment
+        | SegmentOp::CompileSegment { .. }
         | SegmentOp::DecompileSegment => {
             // These ops don't reference existing entities.
         }
@@ -1391,7 +1399,7 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::AddPowerBuffer { .. }
         | SegmentOp::RemovePowerBuffer { .. }
         | SegmentOp::DrainPowerBuffer { .. }
-        | SegmentOp::CompileSegment
+        | SegmentOp::CompileSegment { .. }
         | SegmentOp::DecompileSegment => Ok(()),
     }
 }
@@ -1666,7 +1674,7 @@ mod cascade_remap_tests {
                 | SegmentOp::AddPowerBuffer { .. }
                 | SegmentOp::RemovePowerBuffer { .. }
                 | SegmentOp::DrainPowerBuffer { .. }
-                | SegmentOp::CompileSegment
+                | SegmentOp::CompileSegment { .. }
                 | SegmentOp::DecompileSegment => "no-pending-belt-or-tank",
             }
         }

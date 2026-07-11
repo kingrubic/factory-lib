@@ -40,7 +40,7 @@ fn compiled_source_segment() -> (Segment, SlotLimitConfigRegistry) {
         segment.run(&[], &config, &registry);
     }
     segment
-        .compile(&registry)
+        .compile(&registry, crate::world::CompileTrigger::UserRequested)
         .expect("primed source must compile");
     assert!(segment.is_compiled());
     (segment, registry)
@@ -148,7 +148,10 @@ fn compiled_fluid_segment() -> (Segment, SlotLimitConfigRegistry) {
     let seg_arc = universe.segment(seg_id).unwrap();
     let mut guard = seg_arc.lock().unwrap();
     guard
-        .compile(universe.slot_limit_registry())
+        .compile(
+            universe.slot_limit_registry(),
+            crate::world::CompileTrigger::UserRequested,
+        )
         .expect("primed source-funded fluid converter must compile");
     assert!(guard.is_compiled());
     let segment = guard.clone();
@@ -266,7 +269,10 @@ fn config_raise_decompiles_priority_segment_so_restore_holds() {
         let arc = universe.segment(seg_id).unwrap();
         let mut guard = arc.lock().unwrap();
         guard
-            .compile(universe.slot_limit_registry())
+            .compile(
+                universe.slot_limit_registry(),
+                crate::world::CompileTrigger::UserRequested,
+            )
             .expect("primed clean priority splitter must compile");
         assert!(guard.is_compiled());
     }

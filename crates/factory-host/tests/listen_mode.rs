@@ -678,7 +678,12 @@ fn listen_mode_compiled_segment_decompile_surfaces_event() {
         listen.tick(vec![]);
     }
     listen
-        .schedule_server_mutation(WorldId(0), segment_id, vec![SegmentOp::CompileSegment], 3)
+        .schedule_server_mutation(
+            WorldId(0),
+            segment_id,
+            vec![SegmentOp::CompileSegment { sticky: false }],
+            3,
+        )
         .unwrap();
     for _ in 0..4 {
         listen.tick(vec![]);
@@ -768,7 +773,7 @@ fn listen_mode_compile_and_decompile_via_wire_op() {
     listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
         request_id: 1,
         segment_id,
-        operations: vec![SegmentOp::CompileSegment],
+        operations: vec![SegmentOp::CompileSegment { sticky: false }],
     })]);
     // Tick through the apply window.
     for _ in 0..4 {
@@ -891,7 +896,7 @@ fn listen_mode_compile_and_decompile_fluid_via_wire_op() {
     listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
         request_id: 1,
         segment_id,
-        operations: vec![SegmentOp::CompileSegment],
+        operations: vec![SegmentOp::CompileSegment { sticky: false }],
     })]);
     for _ in 0..4 {
         listen.tick(vec![]);

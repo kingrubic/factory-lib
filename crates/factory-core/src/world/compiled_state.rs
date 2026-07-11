@@ -186,6 +186,53 @@ pub enum DecompileReason {
     },
 }
 
+/// Whether a segment carries a **standing intent** to stay compiled.
+///
+/// `OneShot` (the default) is the original policy: a compile is a single event,
+/// and any decompile leaves the segment interpreted until a player re-issues
+/// `CompileSegment`. `Sticky` records that the player asked the segment to
+/// *keep* itself compiled — while decompiled it is re-attempted on a
+/// deterministic cadence (`Universe::attempt_sticky_recompiles`) and recompiles
+/// the tick it passes eligibility + the plan-pass pre-checks, identically on
+/// every peer.
+///
+/// **Persisted + replicated.** A normal archived `Segment` field (NOT inside
+/// `compiled_state`, so it survives decompile), included in
+/// `PartialEq`/`state_hash`, riding the welcome/full-resync `Segment` bundle
+/// wholesale — restore/late-join inherit the intent with no separate path.
+/// Armed only by a `CompileSegment { sticky: true }`; cleared only by an
+/// explicit `DecompileSegment` op — every sim-internal decompile leaves it set
+/// (that is the feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum CompileIntent {
+    /// One-shot compile — no auto-recompile (the original policy).
+    #[default]
+    OneShot,
+    /// Keep the segment compiled — deterministic auto-recompile while
+    /// decompiled.
+    Sticky,
+}
+
+/// Why a segment transitioned interpreted→compiled this tick — the compile
+/// event's cause, the mirror of [`DecompileReason`].
+///
+/// **Determinism-inert per-tick observability**: pushed onto a `Skip`'d
+/// segment log (never hashed or serialized), drained per tick into
+/// `ClientOutput::SegmentCompiled` / `LocalClientEvent::SegmentCompiled` (or
+/// discarded on a dedicated server). Both peers compute the same compiles, so
+/// this is mirror-reproduced with no wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileTrigger {
+    /// A user/API `CompileSegment` op (replicated). Full observability — its
+    /// event is never suppressed.
+    UserRequested,
+    /// A sticky-intent deterministic auto-recompile
+    /// (`Universe::attempt_sticky_recompiles`). A recompile that aborts before
+    /// apply on its very first tick (zero-lifetime) has its event pair
+    /// suppressed on both peers.
+    StickyRecompile,
+}
+
 impl std::fmt::Display for DecompileReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

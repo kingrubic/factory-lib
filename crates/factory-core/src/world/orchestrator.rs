@@ -412,6 +412,16 @@ struct WorldHashRepr {
     segments: Vec<(SegmentId, super::segment::Segment)>,
 }
 
+/// The deterministic re-attempt cadence for sticky-intent segments (1 second
+/// at 32 TPS). A decompiled sticky segment is re-attempted only on the tick
+/// where `current_tick % STICKY_RECOMPILE_INTERVAL_TICKS == segment_id.idx() %
+/// STICKY_RECOMPILE_INTERVAL_TICKS` — the per-segment stagger spreads validator
+/// work across the interval, and both inputs are replicated so every peer picks
+/// the same tick. The value trades attempt cost (one eligibility + plan-pass
+/// dry run per candidate per interval) against recompile responsiveness; it is
+/// **not** per-segment configurable (a recorded non-goal).
+pub const STICKY_RECOMPILE_INTERVAL_TICKS: Ticks = 32;
+
 /// The universe contains all worlds, power networks, consumer logistics,
 /// research state, and configuration registries.
 ///
@@ -438,10 +448,12 @@ pub struct Universe {
     /// its all-segment per-tick sweep.
     ///
     /// Maintenance contract — every way a segment can (stop) being compiled:
-    /// - **insert**: the commit choke point (`commit_segment_locked` — every
-    ///   compile applies inside a commit), segment insertion/restore
-    ///   (`insert_segment_internal`, `apply_world_snapshot`, `from_snapshot`)
-    ///   when the segment carries `compiled_state`;
+    /// - **insert**: the two sanctioned compile sites — the commit choke point
+    ///   (`commit_segment_locked`, where a `UserRequested` compile lands) AND
+    ///   the sticky-recompile attempt pass (`attempt_sticky_recompiles`, which
+    ///   inserts on its own success, bypassing the choke point) — plus segment
+    ///   insertion/restore (`insert_segment_internal`, `apply_world_snapshot`,
+    ///   `from_snapshot`) when the segment carries `compiled_state`;
     /// - **remove**: the drain's self-clean ONLY, plus segment/world teardown
     ///   (`remove_segment`, `remove_world_cache`, `apply_world_snapshot`'s
     ///   replaced set). ALL decompiles — user ops and the coarse hook (which
@@ -455,6 +467,27 @@ pub struct Universe {
     /// segment's `compiled_state` at restore) and from `state_hash` —
     /// determinism-inert bookkeeping, exactly like `segment_ids_cache`.
     pub(super) compiled_segments: BTreeSet<SegmentId>,
+
+    /// Candidate index for the sticky-recompile attempt pass: every segment
+    /// whose `compile_intent == Sticky`. Derived state — **never serialized or
+    /// hashed** (`Skip`-class, exactly like `compiled_segments`); rebuilt at
+    /// the same restore/install seams from each segment's `compile_intent`.
+    /// Maintained by a **post-commit reconcile-from-state** at the Universe
+    /// choke point (`commit_segment_locked` — insert on `Sticky`, remove on
+    /// `OneShot`), uniform across arm / disarm / partial-failure / the
+    /// already-compiled no-op path, so no `&mut Universe` is needed inside the
+    /// op arms (which hold only `&mut Segment`). The attempt pass iterates this
+    /// in ascending `SegmentId` and filters `!is_compiled()` live — a
+    /// sticky-but-compiled entry costs one bool read.
+    ///
+    /// Maintenance contract mirrors `compiled_segments`: insert at the commit
+    /// choke point + the three install/restore seams (`insert_segment_internal`,
+    /// `apply_world_snapshot`, `from_snapshot`) when a segment carries
+    /// `Sticky`; remove at segment/world teardown (`remove_segment`,
+    /// `remove_world_cache`) + `apply_world_snapshot`'s replaced set. No
+    /// drain-time self-clean (unlike `compiled_segments`): membership tracks
+    /// intent, not compile status.
+    pub(super) sticky_segments: BTreeSet<SegmentId>,
 
     // Consumer logistics
     //
@@ -573,6 +606,7 @@ impl Universe {
             segment_to_world: BTreeMap::new(),
             next_segment: 0,
             compiled_segments: BTreeSet::new(),
+            sticky_segments: BTreeSet::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
@@ -839,8 +873,9 @@ impl Universe {
         let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
         for seg in &segments {
             self.segment_to_world.remove(seg);
-            // the dropped world's segments leave the compiled index too.
+            // the dropped world's segments leave the compiled + sticky indices.
             self.compiled_segments.remove(seg);
+            self.sticky_segments.remove(seg);
             // The scheduler-facing `segment_spatial` entries are not
             // dropped here — the paired
             // `factory_drone::SpatialSim::remove_world_cache` drops
@@ -1050,15 +1085,21 @@ impl Universe {
 
         // Insert segment into the target world
         let inserted_compiled = segment.is_compiled();
+        let inserted_sticky =
+            segment.compile_intent() == super::compiled_state::CompileIntent::Sticky;
         let w = self.worlds.get_mut(world_id).expect("world not found");
         w.segments.insert(id, Arc::new(Mutex::new(segment)));
         w.segment_ids_cache.insert(id);
         // Update reverse index
         self.segment_to_world.insert(id, world_id);
-        // an inserted segment can already carry `compiled_state`
-        // (clone/restore-built fixtures) — index it like the restore seams do.
+        // an inserted segment can already carry `compiled_state` / a `Sticky`
+        // intent (clone/restore-built fixtures) — index both like the restore
+        // seams do.
         if inserted_compiled {
             self.compiled_segments.insert(id);
+        }
+        if inserted_sticky {
+            self.sticky_segments.insert(id);
         }
 
         // The per-segment `SegmentSpatialState` create + the
@@ -1127,8 +1168,9 @@ impl Universe {
     ///
     /// Visits only the `compiled_segments` index — a segment can hold
     /// undrained events only if it has been compiled since the last drain,
-    /// and every compile passes through the commit choke point that inserts
-    /// it. Entries **self-clean** here: a visited segment that is no longer
+    /// and both sanctioned compile sites (the commit choke point and the
+    /// sticky-recompile attempt pass) insert it there. Entries **self-clean**
+    /// here: a visited segment that is no longer
     /// compiled (decompiled between drains by `run_compiled`, the coarse
     /// hook, or a power-topology hook) is dropped from the index after its
     /// events are taken, so a segment that stays interpreted costs nothing.
@@ -1154,6 +1196,96 @@ impl Universe {
             self.compiled_segments.remove(&segment_id);
         }
         events
+    }
+
+    /// Drains this tick's per-segment **compile**-event logs (the mirror of
+    /// [`Self::drain_segment_decompile_events`]): every interpreted→compiled
+    /// flip's [`CompileTrigger`](super::compiled_state::CompileTrigger),
+    /// surfaced by the networked mirror / listen host as `SegmentCompiled`, or
+    /// discarded on a dedicated server.
+    ///
+    /// Visits the same `compiled_segments` index (every compile — commit choke
+    /// point OR the sticky attempt pass — inserts the segment there before the
+    /// post-tick drain). **Does NOT self-clean the index** — that is the
+    /// decompile drain's job. **MUST be called before
+    /// `drain_segment_decompile_events` each tick**: the decompile drain drops
+    /// now-interpreted segments from `compiled_segments`, so draining compiles
+    /// *after* it would strand the compile event of a segment that compiled and
+    /// decompiled in the same tick (the mutate+compile cosmetic quirk).
+    pub fn drain_segment_compile_events(
+        &mut self,
+    ) -> Vec<(SegmentId, super::compiled_state::CompileTrigger)> {
+        let mut events = Vec::new();
+        for &segment_id in &self.compiled_segments {
+            let Some(seg_arc) = self.segment_arc(segment_id) else {
+                continue;
+            };
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            for trigger in seg.take_compile_events() {
+                events.push((segment_id, trigger));
+            }
+        }
+        events
+    }
+
+    /// The sticky-recompile **attempt pass** — the deterministic path back to
+    /// "auto" without a heuristic in core.
+    ///
+    /// Runs on both peers at a pinned per-tick position: **after every
+    /// scheduled drain** (Segment, spatial-segment, ghost, power-topology — so
+    /// no schedulable mutation can invalidate a passed gate) and **immediately
+    /// before `CompositionDriver::run`**. For every sticky candidate whose
+    /// staggered cadence fires this tick and that is currently interpreted, it
+    /// runs the gate (`Segment::attempt_sticky_compile`: full eligibility THEN
+    /// the shared plan-pass pre-check) and, on success, compiles the segment
+    /// (`StickyRecompile`) and inserts it into `compiled_segments` — this pass
+    /// is the **second sanctioned compile site**, so it must maintain that
+    /// index itself (the commit choke point never sees this compile). Without
+    /// the insert a self-healed segment's compile + next decompile events
+    /// strand forever.
+    ///
+    /// Determinism: attempt timing is `f(current_tick, segment_id, intent,
+    /// is_compiled)`; the outcome is eligibility + the shared pre-check over
+    /// hashed segment/registry state; the compile effect is the same transition
+    /// a wire compile performs. Candidates iterate in ascending `SegmentId`
+    /// (the `BTreeSet` order every other cross-segment pass uses). A segment
+    /// that compiles then aborts on its first tick (a phase-locked oscillation)
+    /// has its zero-lifetime event pair suppressed in `Segment::run`.
+    pub fn attempt_sticky_recompiles(&mut self) {
+        let current_tick = self.current_tick;
+        // Cadence filter. Overflow-safe modular form (no `tick + stagger` sum —
+        // `Ticks = u32` end-of-space would debug-panic on the add). Collected
+        // first (ascending `SegmentId`) so the compile + index insert below can
+        // take `&mut self` without holding the `sticky_segments` borrow.
+        let candidates: Vec<SegmentId> = self
+            .sticky_segments
+            .iter()
+            .copied()
+            .filter(|sid| {
+                current_tick % STICKY_RECOMPILE_INTERVAL_TICKS
+                    == (sid.idx() as Ticks) % STICKY_RECOMPILE_INTERVAL_TICKS
+            })
+            .collect();
+
+        for sid in candidates {
+            // Clone the arc so no `self.worlds` borrow is held across the
+            // compile + `compiled_segments` insert below.
+            let Some(seg_arc) = self.segment_arc(sid).cloned() else {
+                continue;
+            };
+            let compiled = {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                // Filter compiled entries live — a sticky segment stays a
+                // candidate while compiled (one bool read per interval).
+                if seg.is_compiled() {
+                    continue;
+                }
+                seg.attempt_sticky_compile(&self.slot_limit_registry)
+            };
+            if compiled {
+                self.compiled_segments.insert(sid);
+            }
+        }
     }
 
     /// Returns an iterator over all segment arcs across all worlds.
@@ -1326,6 +1458,18 @@ impl Universe {
         let seg = self.segment(segment)?;
         let guard = seg.lock().expect("segment lock poisoned");
         Some(guard.can_compile(self.slot_limit_registry()))
+    }
+
+    /// The segment's standing compile intent
+    /// ([`CompileIntent`](super::compiled_state::CompileIntent)), or `None` if
+    /// the segment isn't in this universe. Behind `WorldRef::compile_intent`.
+    pub fn segment_compile_intent(
+        &self,
+        segment: SegmentId,
+    ) -> Option<super::compiled_state::CompileIntent> {
+        let seg = self.segment(segment)?;
+        let guard = seg.lock().expect("segment lock poisoned");
+        Some(guard.compile_intent())
     }
 
     /// Returns the number of alive belts in a segment.
@@ -2449,20 +2593,38 @@ impl Universe {
         // Commit while segment is locked, then drop the lock before
         // processing side effects (fluid node cleanup needs to lock
         // segments).
-        let (result, is_compiled) = {
+        let (result, is_compiled, is_sticky) = {
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
             let result = f(&mut seg, &self.slot_limit_registry);
-            (result, seg.is_compiled())
+            (
+                result,
+                seg.is_compiled(),
+                seg.compile_intent() == super::compiled_state::CompileIntent::Sticky,
+            )
         };
 
-        // Compiled-segment index maintenance: every compile applies
-        // inside a commit, so this choke point inserts. Deliberately NO
+        // Compiled-segment index maintenance: a `UserRequested` compile
+        // applies inside a commit, so this choke point inserts (the sticky
+        // attempt pass is the other sanctioned compile site — it inserts
+        // itself). Deliberately NO
         // remove on the decompile direction (user op / coarse hook): the
         // decompile event is still sitting in the segment's log, and the
         // drain must visit the segment once more to surface it — the drain's
         // self-clean drops the entry after taking the events.
         if is_compiled {
             self.compiled_segments.insert(segment);
+        }
+
+        // Sticky-candidate index maintenance: reconcile-from-state off the
+        // just-committed `compile_intent` (the op arms set it: arm on a sticky
+        // compile / already-compiled no-op, clear on a user decompile). Uniform
+        // across arm, disarm, partial-failure (a rejected sticky compile never
+        // armed), and the no-op path — no delta plumbing, and no `&mut Universe`
+        // reaches the segment-locked op arms.
+        if is_sticky {
+            self.sticky_segments.insert(segment);
+        } else {
+            self.sticky_segments.remove(&segment);
         }
 
         // Side effects fire for whatever committed — Ok's `CommitResult`
@@ -2729,10 +2891,11 @@ impl Universe {
             }
         }
 
-        // Remove from the owning world + reverse index (+ the
-        // compiled-segment index — a dead id must not linger in the drain's
-        // visit set).
+        // Remove from the owning world + reverse index (+ the compiled +
+        // sticky indices — a dead id must not linger in the drain's visit set
+        // or the attempt pass's candidate set).
         self.compiled_segments.remove(&segment);
+        self.sticky_segments.remove(&segment);
         if let Some(w) = self.worlds.get_mut(world_id) {
             w.segments.remove(&segment);
             w.segment_ids_cache.remove(&segment);
@@ -3357,9 +3520,11 @@ impl Universe {
             .unwrap_or_default();
         for seg_id in &existing_segments {
             self.segment_to_world.remove(seg_id);
-            // the replaced segments leave the compiled index; the
-            // bundle's segments re-enter below from their own compiled_state.
+            // the replaced segments leave the compiled + sticky indices; the
+            // bundle's segments re-enter below from their own
+            // compiled_state / compile_intent.
             self.compiled_segments.remove(seg_id);
+            self.sticky_segments.remove(seg_id);
         }
 
         // Update `segment_to_world` for the bundle's segments first
@@ -3405,6 +3570,7 @@ impl Universe {
         // `world` borrow is live.)
         let slot_limit_registry = &self.slot_limit_registry;
         let mut restored_compiled: Vec<SegmentId> = Vec::new();
+        let mut restored_sticky: Vec<SegmentId> = Vec::new();
         for (id, mut segment) in segments {
             segment.rebuild_derived_state();
             // Late-join resync trusts the serialized `compiled_state`; under
@@ -3414,12 +3580,16 @@ impl Universe {
             if segment.is_compiled() {
                 restored_compiled.push(id);
             }
+            if segment.compile_intent() == super::compiled_state::CompileIntent::Sticky {
+                restored_sticky.push(id);
+            }
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
         }
-        // index the bundle's compiled segments (world borrow ends
-        // above; `compiled_segments` is a disjoint Universe field anyway).
+        // index the bundle's compiled + sticky segments (world borrow ends
+        // above; both indices are disjoint Universe fields anyway).
         self.compiled_segments.extend(restored_compiled);
+        self.sticky_segments.extend(restored_sticky);
 
         Ok(existing_segments)
     }
@@ -3483,9 +3653,11 @@ impl Universe {
         // Route each segment to its owning world via the persisted reverse
         // index. Rebuilds `World::segment_ids_cache` along the way.
         let segment_to_world = snapshot.segment_to_world;
-        // rebuild the compiled-segment index from each segment's
-        // restored `compiled_state` (the index itself is never serialized).
+        // rebuild the compiled-segment + sticky-candidate indices from each
+        // segment's restored `compiled_state` / `compile_intent` (neither index
+        // is itself serialized).
         let mut compiled_segments: BTreeSet<SegmentId> = BTreeSet::new();
+        let mut sticky_segments: BTreeSet<SegmentId> = BTreeSet::new();
         for (id, mut segment) in snapshot.segments {
             segment.rebuild_derived_state();
             // Restore trusts the serialized `compiled_state`; under
@@ -3494,6 +3666,9 @@ impl Universe {
             segment.debug_assert_restored_compiled_eligibility(&snapshot.slot_limit_registry);
             if segment.is_compiled() {
                 compiled_segments.insert(id);
+            }
+            if segment.compile_intent() == super::compiled_state::CompileIntent::Sticky {
+                sticky_segments.insert(id);
             }
             let world_id = segment_to_world.get(&id).copied().unwrap_or_else(|| {
                 panic!(
@@ -3526,6 +3701,7 @@ impl Universe {
             segment_to_world,
             next_segment: snapshot.next_segment,
             compiled_segments,
+            sticky_segments,
             current_tick: snapshot.current_tick,
             stack_size_config: snapshot.stack_size_config,
             slot_limit_registry: snapshot.slot_limit_registry,
@@ -3606,7 +3782,7 @@ mod compiled_segment_index_tests {
 
         // Compile via the commit choke point → indexed.
         let mut batch = SegmentMutationBatch::new();
-        batch.compile_segment();
+        batch.compile_segment(false);
         universe
             .commit_segment_batch(seg_id, batch)
             .expect("segment exists")
@@ -3648,7 +3824,7 @@ mod compiled_segment_index_tests {
     fn index_rebuilt_from_snapshot_and_scrubbed_on_removal() {
         let (mut universe, seg_id) = universe_with_eligible_segment();
         let mut batch = SegmentMutationBatch::new();
-        batch.compile_segment();
+        batch.compile_segment(false);
         universe
             .commit_segment_batch(seg_id, batch)
             .expect("segment exists")
@@ -3665,6 +3841,157 @@ mod compiled_segment_index_tests {
         // Teardown scrubs: a removed segment leaves the drain's visit set.
         assert!(restored.remove_segment(seg_id));
         assert!(!restored.compiled_segments.contains(&seg_id));
+    }
+
+    // -------------------------------------------------------------------------
+    // Sticky-candidate index (`Universe::sticky_segments`): reconcile-from-
+    // state at the commit choke point, restore rebuild, teardown scrub.
+    // -------------------------------------------------------------------------
+
+    use crate::world::compiled_state::CompileIntent;
+
+    /// The post-commit reconcile tracks BOTH transitions off `compile_intent`:
+    /// a `CompileSegment { sticky: true }` arms the index; a later
+    /// `DecompileSegment` clears it (pins the reconcile — dropping it strands
+    /// the intent out of the candidate set).
+    #[test]
+    fn sticky_index_reconcile_tracks_arm_and_disarm() {
+        let (mut universe, seg_id) = universe_with_eligible_segment();
+        assert!(!universe.sticky_segments.contains(&seg_id));
+
+        // Arm.
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment(true);
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("sticky compile commits");
+        assert!(
+            universe.sticky_segments.contains(&seg_id),
+            "a sticky compile must arm the candidate index"
+        );
+        assert_eq!(
+            universe.segment_compile_intent(seg_id),
+            Some(CompileIntent::Sticky)
+        );
+
+        // Disarm via user decompile.
+        let mut batch = SegmentMutationBatch::new();
+        batch.decompile_segment();
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("decompile commits");
+        assert!(
+            !universe.sticky_segments.contains(&seg_id),
+            "a user decompile must clear the candidate index"
+        );
+        assert_eq!(
+            universe.segment_compile_intent(seg_id),
+            Some(CompileIntent::OneShot)
+        );
+    }
+
+    /// The no-op upgrade path: `sticky: true` on an ALREADY-compiled segment is
+    /// a success (`Ok`), so it still arms; a later `sticky: false` re-compile
+    /// does NOT disarm (asymmetric on purpose).
+    #[test]
+    fn sticky_index_arms_on_noop_and_never_disarms_on_oneshot_recompile() {
+        let (mut universe, seg_id) = universe_with_eligible_segment();
+
+        // One-shot compile first — compiled, but not sticky.
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment(false);
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("compile commits");
+        assert!(!universe.sticky_segments.contains(&seg_id));
+
+        // `sticky: true` on the already-compiled segment (a no-op `Ok`) arms.
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment(true);
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("no-op sticky compile commits");
+        assert!(
+            universe.sticky_segments.contains(&seg_id),
+            "sticky: true on an already-compiled segment must upgrade-in-place"
+        );
+
+        // A plain `sticky: false` re-compile must NOT strip the standing intent.
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment(false);
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("one-shot re-compile commits");
+        assert!(
+            universe.sticky_segments.contains(&seg_id),
+            "a sticky: false re-compile must never disarm a standing intent"
+        );
+    }
+
+    /// A partial-failure batch (a sticky compile REJECTED mid-batch) leaves the
+    /// index unchanged — the op arm arms only on a compile that returned `Ok`.
+    #[test]
+    fn sticky_index_unchanged_on_rejected_compile() {
+        // A freshly built, un-primed source sits at `remaining == 0` — the
+        // readiness rule rejects compiling it (`FactoryNotReady`).
+        let (_registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let segment = SegmentBuilder::new()
+            .with_id(SegmentId::new(0, 0))
+            .factory(FactoryBuilder::source(PRODUCT, 1, CYCLE))
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build();
+        let mut universe = Universe::new_sequential();
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
+        let seg_id = universe.add_segment(world, segment).unwrap();
+
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment(true);
+        let result = universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists");
+        assert!(
+            result.is_err(),
+            "an un-primed sticky compile must be rejected per-op"
+        );
+        assert!(
+            !universe.sticky_segments.contains(&seg_id),
+            "a rejected sticky compile must not arm the index"
+        );
+        assert_eq!(
+            universe.segment_compile_intent(seg_id),
+            Some(CompileIntent::OneShot)
+        );
+    }
+
+    /// `from_snapshot` rebuilds the sticky index from each segment's
+    /// `compile_intent` (never serialized as an index), and teardown scrubs it.
+    #[test]
+    fn sticky_index_rebuilt_from_snapshot_and_scrubbed_on_removal() {
+        let (mut universe, seg_id) = universe_with_eligible_segment();
+        let mut batch = SegmentMutationBatch::new();
+        batch.compile_segment(true);
+        universe
+            .commit_segment_batch(seg_id, batch)
+            .expect("segment exists")
+            .expect("sticky compile commits");
+
+        // The intent rides the serialized `Segment` (it is a hashed field, not
+        // inside `compiled_state`), so `from_snapshot` rebuilds the sticky
+        // index from `compile_intent` — separately from `compiled_segments`.
+        let mut restored = Universe::from_snapshot(universe.snapshot());
+        assert!(
+            restored.sticky_segments.contains(&seg_id),
+            "from_snapshot must rebuild the sticky-candidate index"
+        );
+
+        assert!(restored.remove_segment(seg_id));
+        assert!(!restored.sticky_segments.contains(&seg_id));
     }
 }
 

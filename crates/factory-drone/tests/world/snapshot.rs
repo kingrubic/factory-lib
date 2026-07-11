@@ -1656,7 +1656,7 @@ fn primed_compiled_converter(initial_raw: u16) -> (Universe, SpatialSim, factory
     }
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.compile_segment();
+        batch.compile_segment(false);
         spatial
             .commit_segment_batch_paired(&mut universe, seg_id, batch)
             .expect("segment exists")
@@ -1808,7 +1808,7 @@ fn compiled_fluid_segment_survives_snapshot_roundtrip() {
     for _ in 0..6 {
         {
             let mut batch = SegmentMutationBatch::new();
-            batch.compile_segment();
+            batch.compile_segment(false);
             let _ = spatial
                 .commit_segment_batch_paired(&mut universe, seg_id, batch)
                 .expect("segment exists");

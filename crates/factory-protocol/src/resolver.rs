@@ -195,7 +195,7 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             | SegmentOp::AddPassiveFluidSource { .. }
             | SegmentOp::AddPowerBuffer { .. }
             // Compile/decompile carry no entity refs.
-            | SegmentOp::CompileSegment
+            | SegmentOp::CompileSegment { .. }
             | SegmentOp::DecompileSegment => {}
             SegmentOp::RemovePowerBuffer { buffer }
             | SegmentOp::DrainPowerBuffer { buffer, .. } => push_power_buffer(buffer, out),
@@ -313,7 +313,7 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         | SegmentOp::AddPassiveFluidSource { .. }
         | SegmentOp::AddPowerBuffer { .. }
         // Compile/decompile carry no refs, cross-batch or otherwise.
-        | SegmentOp::CompileSegment
+        | SegmentOp::CompileSegment { .. }
         | SegmentOp::DecompileSegment => false,
         SegmentOp::RemovePowerBuffer { buffer } | SegmentOp::DrainPowerBuffer { buffer, .. } => {
             is_cb_power_buffer(buffer)
@@ -508,7 +508,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         | SegmentOp::AddPassiveFluidSource { .. }
         | SegmentOp::AddPowerBuffer { .. }
         // Compile/decompile carry no refs to rewrite.
-        | SegmentOp::CompileSegment
+        | SegmentOp::CompileSegment { .. }
         | SegmentOp::DecompileSegment => {
             // No refs to rewrite.
         }

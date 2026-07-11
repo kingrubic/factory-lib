@@ -27,7 +27,10 @@ pub mod wire_ops;
 // it via `factory_drone::*` (and the consumer's protocol crate
 // re-exports the `Spatial*` carriers from there). No `core → spatial`
 // Cargo edge.
-pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
+pub use compiled_state::{
+    CompileIntent, CompileTrigger, CompiledSegmentState, DecompileReason, ExternalInput,
+    ExternalOutput,
+};
 pub use construction_spec::ConstructionSpec;
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
@@ -44,8 +47,8 @@ pub use mutation::{
 // `factory_drone::{ActiveFlight, FlightStatus}` with the `SpatialSim`
 // driver.
 pub use orchestrator::{
-    AddSegmentError, AddWorldError, InsertError, RemovedWorldCache, SegmentEntityError, Universe,
-    World,
+    AddSegmentError, AddWorldError, InsertError, RemovedWorldCache,
+    STICKY_RECOMPILE_INTERVAL_TICKS, SegmentEntityError, Universe, World,
 };
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{

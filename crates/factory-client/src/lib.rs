@@ -539,6 +539,19 @@ pub enum ClientOutput {
         segment: factory_types::SegmentId,
         reason: factory_core::world::DecompileReason,
     },
+    /// A segment transitioned interpreted→compiled this tick — the mirror of
+    /// `SegmentDecompiled`. **Observational, no wire**: every peer's own core
+    /// computes the same compiles (a replicated `CompileSegment` trigger or the
+    /// deterministic sticky-recompile attempt pass), so this is emitted locally
+    /// from the mirror tick. `trigger` distinguishes a user compile
+    /// (`UserRequested`) from a sticky auto-recompile (`StickyRecompile`) so the
+    /// UI can surface "your segment recompiled itself". A zero-lifetime sticky
+    /// recompile (compiled then decompiled the same tick) is suppressed on both
+    /// peers and produces no event here.
+    SegmentCompiled {
+        segment: factory_types::SegmentId,
+        trigger: factory_core::world::CompileTrigger,
+    },
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
     /// Local per-world hash diverged from an authoritative checksum
@@ -2535,6 +2548,15 @@ pub fn tick_sim_inner(
             .ingest_wire_evictions(evicted_suppliers.to_vec());
     }
 
+    // Sticky-recompile attempt pass — pinned identically to the server's
+    // `execute_tick_impl`: after every scheduled mutation drain (the four
+    // families above) and immediately before `CompositionDriver::run`. The
+    // client-only addon ingests between (drone / capacity / evictions) touch
+    // no core segment state, so the gate reads byte-identical post-drain state
+    // on both peers. A successful attempt's `SegmentCompiled` is surfaced in
+    // the drain below.
+    host.universe_mut().attempt_sticky_recompiles();
+
     let world_run_span =
         tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
     // Drive the tick through the generic `CompositionDriver` over
@@ -2722,6 +2744,20 @@ pub fn tick_sim_inner(
                 qty: drop.qty,
             });
         }
+    }
+
+    // Surface this tick's interpreted→compiled flips FIRST (before the
+    // decompile drain self-cleans the shared index). NO WIRE: the mirror's own
+    // core computed the same compiles (a replicated `CompileSegment` or the
+    // deterministic sticky attempt pass), so this emits exactly what the server
+    // observed. Covers both the mutation-time `UserRequested` compile and the
+    // pre-`CompositionDriver::run` `StickyRecompile`; a zero-lifetime sticky
+    // pair is already suppressed segment-side.
+    for (segment_id, trigger) in host.universe_mut().drain_segment_compile_events() {
+        build_failures.push(ClientOutput::SegmentCompiled {
+            segment: segment_id,
+            trigger,
+        });
     }
 
     // Surface this tick's compiled→interpreted flips. NO WIRE: the

@@ -91,7 +91,7 @@ fn run_compiled_scenario(thread_count: usize, name: &str) {
             // trailing compile category → apply-last). The paired commit
             // applies it between ticks.
             let mut batch = SegmentMutationBatch::new();
-            batch.compile_segment();
+            batch.compile_segment(false);
             s.commit_segment_batch_paired(u, seg_id, batch)
                 .expect("segment exists")
                 .expect("primed deep chain must compile");
@@ -222,7 +222,7 @@ fn run_compiled_fluid_scenario(thread_count: usize, name: &str) {
     let traj = record(universe, spatial, TOTAL_TICKS, |u, s, tick| {
         if tick == COMPILE_TICK {
             let mut batch = SegmentMutationBatch::new();
-            batch.compile_segment();
+            batch.compile_segment(false);
             s.commit_segment_batch_paired(u, seg_id, batch)
                 .expect("segment exists")
                 .expect("primed fluid boiler must compile");
@@ -266,6 +266,149 @@ fn run_compiled_fluid_scenario(thread_count: usize, name: &str) {
     });
 
     assert_or_record(name, &traj);
+}
+
+// ---------------------------------------------------------------------------
+// Sticky-intent compile scenario (deterministic auto-recompile)
+// ---------------------------------------------------------------------------
+//
+// A storage-fed converter (`storage0(RAW) → proc0(RAW→FIN) → storage1`) is
+// compiled STICKY, its reservoir is emptied to force a `SourceInputDepleted`
+// decompile, saved/restored while decompiled, then replenished — and the sticky
+// attempt pass recompiles it deterministically at the next cadence tick. Because
+// the `compile_intent` field rides the `Segment` rkyv archive (and therefore
+// `state_hash`), the whole self-heal lifecycle is byte-identity-enforced across
+// seq/par4 AND the save/restore straddle. The parity harness drives `SpatialSim`
+// directly (no embedder), so the callback calls `attempt_sticky_recompiles`
+// itself every tick — the pinned pre-`CompositionDriver::run` position.
+
+const STICKY_COMPILE_TICK: u32 = 40;
+/// Empty the reservoir (exempt `StoragePull`) so the next completer aborts
+/// `SourceInputDepleted` — a deterministic decompile a few ticks later.
+const STICKY_DRAIN_TICK: u32 = 42;
+/// Save/restore straddling the decompiled window; the restored segment inherits
+/// `intent + !compiled + the universe cursor`, so it recompiles at the same tick.
+const STICKY_SAVE_TICK: u32 = 55;
+/// Replenish before the recompile cadence so the gate's input-availability
+/// pre-check passes.
+const STICKY_REPLENISH_TICK: u32 = 58;
+/// The self-heal cadence tick for segment index 0 (`64 % 32 == 0`).
+const STICKY_RECOMPILE_TICK: u32 = 64;
+
+fn build_sticky_converter(thread_count: usize) -> (Universe, SpatialSim, SegmentId) {
+    let mut universe = if thread_count == 1 {
+        Universe::new_sequential()
+    } else {
+        Universe::new_with_threads(thread_count)
+    };
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::processor(
+            vec![(RAW, 1)],
+            vec![(FIN, 1)],
+            CYCLE,
+        ))
+        .storage_with_items(cfg, RAW, 200)
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(0, 1)
+        .build_for_world(&universe, world);
+
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    assert_eq!(seg_id.index, 0, "cadence constants assume segment index 0");
+    (universe, spatial, seg_id)
+}
+
+fn run_sticky_scenario(thread_count: usize, name: &str) {
+    use factory_core::logistics::Stack;
+    use factory_core::world::CompileIntent;
+    use factory_types::StorageId;
+
+    let (universe, spatial, seg_id) = build_sticky_converter(thread_count);
+
+    let traj = record(universe, spatial, TOTAL_TICKS, |u, s, tick| {
+        if tick == STICKY_COMPILE_TICK {
+            let mut batch = SegmentMutationBatch::new();
+            batch.compile_segment(true);
+            s.commit_segment_batch_paired(u, seg_id, batch)
+                .expect("segment exists")
+                .expect("primed converter must compile");
+            assert!(is_compiled(u, seg_id));
+            assert_eq!(
+                u.segment_compile_intent(seg_id),
+                Some(CompileIntent::Sticky)
+            );
+        }
+        if tick == STICKY_DRAIN_TICK {
+            // Exempt pull: empties the reservoir WITHOUT decompiling.
+            let mut batch = SegmentMutationBatch::new();
+            batch.storage_pull(StorageId::new(0), 1000, 200);
+            s.commit_segment_batch_paired(u, seg_id, batch)
+                .expect("segment exists")
+                .expect("exempt pull commits");
+        }
+        if tick == STICKY_SAVE_TICK {
+            assert!(
+                !is_compiled(u, seg_id),
+                "the emptied reservoir must have decompiled the segment by the save tick"
+            );
+            let snapshot = u.snapshot();
+            let spatial_snap = s.spatial_snapshot(u);
+            let bytes =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).expect("snapshot rkyv serialize");
+            let restored_snapshot =
+                rkyv::from_bytes::<UniverseSnapshot, rkyv::rancor::Error>(&bytes)
+                    .expect("snapshot rkyv deserialize");
+            *u = Universe::from_snapshot(restored_snapshot);
+            let mut restored_spatial = SpatialSim::new();
+            restored_spatial.apply_spatial_snapshot(spatial_snap);
+            *s = restored_spatial;
+            assert!(!is_compiled(u, seg_id));
+            assert_eq!(
+                u.segment_compile_intent(seg_id),
+                Some(CompileIntent::Sticky),
+                "the restored segment must inherit the sticky intent"
+            );
+        }
+        if tick == STICKY_REPLENISH_TICK {
+            let mut batch = SegmentMutationBatch::new();
+            batch.storage_push_stacks(StorageId::new(0), vec![Stack::new(RAW, 1000)]);
+            s.commit_segment_batch_paired(u, seg_id, batch)
+                .expect("segment exists")
+                .expect("exempt deposit commits");
+        }
+        // The sticky attempt pass, at its pinned pre-tick position.
+        u.attempt_sticky_recompiles();
+        if tick == STICKY_RECOMPILE_TICK {
+            assert!(
+                is_compiled(u, seg_id),
+                "the sticky segment must self-heal at its cadence tick"
+            );
+        }
+    });
+
+    assert_or_record(name, &traj);
+}
+
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn compiled_sticky_recompile_sequential() {
+    run_sticky_scenario(1, "compiled_sticky_recompile_seq");
+}
+
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn compiled_sticky_recompile_parallel4() {
+    run_sticky_scenario(4, "compiled_sticky_recompile_par4");
 }
 
 #[cfg_attr(

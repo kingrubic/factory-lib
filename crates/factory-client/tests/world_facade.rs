@@ -1444,7 +1444,7 @@ fn compiled_segment_freezes_fluid_buffer_render_cache() {
     // Compile via the wire op. The compile apply marks the converter dirty →
     // the post-commit cache pump re-syncs the buffer cache with fill_rate = 0.
     let mut batch = SegmentMutationBatch::new();
-    batch.compile_segment();
+    batch.compile_segment(false);
     client
         .world_mut(world)
         .unwrap()

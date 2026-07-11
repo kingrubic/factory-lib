@@ -2562,7 +2562,11 @@ pub(crate) enum PendingOperation {
     /// entity — the enclosing batch's segment is the target — so it carries no
     /// pending-ref and does not participate in the coarse decompile hook's
     /// invalidation decision.
-    CompileSegment,
+    ///
+    /// `sticky`: arm a standing "keep compiled" intent on success (incl. the
+    /// already-compiled no-op path). See
+    /// [`SegmentMutationBatch::compile_segment`].
+    CompileSegment { sticky: bool },
     /// Decompile this segment back to interpreted execution, the
     /// user-initiated one-shot decompile → [`DecompileReason::UserRequested`].
     /// Applies last in its batch (same trailing category); a no-op on an
@@ -3141,7 +3145,7 @@ impl SegmentMutationBatch {
                 PendingOperation::StoragePull { .. }
                     | PendingOperation::StoragePushStacks { .. }
                     | PendingOperation::DrainPowerBuffer { .. }
-                    | PendingOperation::CompileSegment
+                    | PendingOperation::CompileSegment { .. }
                     | PendingOperation::DecompileSegment
             )
         });
@@ -3978,26 +3982,55 @@ impl SegmentMutationBatch {
         // order-preserving regardless.
         for (op_index, ctl) in ops.compile_control {
             match ctl {
-                CompileControlOp::Compile => {
+                CompileControlOp::Compile { sticky } => {
                     // `compile()` is a no-op `Ok` on an already-compiled
                     // segment; on an ineligible one it returns the full error
                     // list, which we compact to `CompileRejected` (first kind +
                     // count) as a per-op failure. The rest of the
                     // batch has already applied (best-effort commit).
-                    if let Err(errors) = segment.compile(registry) {
-                        let error_count = errors.len() as u32;
-                        let first = errors
-                            .first()
-                            .expect("an ineligible compile yields at least one ValidationError")
-                            .rejection_kind();
-                        push_direct_failure(
-                            &mut failures,
-                            op_index,
-                            MutationError::CompileRejected { first, error_count },
-                        );
+                    match segment.compile(
+                        registry,
+                        super::compiled_state::CompileTrigger::UserRequested,
+                    ) {
+                        Ok(()) => {
+                            // Success-gated arm: intent arms ONLY on a compile
+                            // that succeeded (a real compile OR the
+                            // already-compiled no-op — an upgrade-in-place). A
+                            // `sticky: false` compile deliberately does NOT
+                            // disarm a standing intent (only `Decompile` does),
+                            // so a plain re-compile can't strip a player's
+                            // intent. The `Universe` sticky-candidate index is
+                            // reconciled from `compile_intent` at the commit
+                            // choke point — no delta plumbing here.
+                            if sticky {
+                                segment.set_compile_intent(
+                                    super::compiled_state::CompileIntent::Sticky,
+                                );
+                            }
+                        }
+                        Err(errors) => {
+                            let error_count = errors.len() as u32;
+                            let first = errors
+                                .first()
+                                .expect("an ineligible compile yields at least one ValidationError")
+                                .rejection_kind();
+                            push_direct_failure(
+                                &mut failures,
+                                op_index,
+                                MutationError::CompileRejected { first, error_count },
+                            );
+                        }
                     }
                 }
                 CompileControlOp::Decompile => {
+                    // Clear intent FIRST, unconditionally — BEFORE the
+                    // possibly-no-op decompile. The `take()` guard inside
+                    // `decompile` early-returns on an already-interpreted
+                    // segment, which is exactly the remedy state for a retrying
+                    // sticky candidate; clearing here (not inside `decompile`)
+                    // makes the opt-out work in both windows (compiled AND
+                    // mid-retry).
+                    segment.set_compile_intent(super::compiled_state::CompileIntent::OneShot);
                     // No-op on an already-interpreted segment (the `take()`
                     // guard inside `decompile` returns early and logs nothing).
                     segment.decompile(super::compiled_state::DecompileReason::UserRequested);
@@ -5047,8 +5080,15 @@ impl SegmentMutationBatch {
     /// time. Compiling an already-compiled segment is a no-op. Preview / detail
     /// is a client-side concern — use `WorldRef::can_compile` to pre-validate
     /// before submitting.
-    pub fn compile_segment(&mut self) -> &mut Self {
-        self.pending.push(PendingOperation::CompileSegment);
+    ///
+    /// `sticky`: when `true`, arms a standing "keep compiled" intent on
+    /// success (and on the already-compiled no-op — an upgrade-in-place); the
+    /// segment then deterministically re-attempts compilation on a fixed
+    /// cadence while decompiled. `sticky: false` compiles one-shot and never
+    /// *disarms* an existing intent — only `decompile_segment` clears it.
+    pub fn compile_segment(&mut self, sticky: bool) -> &mut Self {
+        self.pending
+            .push(PendingOperation::CompileSegment { sticky });
         self
     }
 
@@ -5586,8 +5626,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                     },
                 ));
             }
-            PendingOperation::CompileSegment => {
-                compile_control.push((op_index, CompileControlOp::Compile));
+            PendingOperation::CompileSegment { sticky } => {
+                compile_control.push((op_index, CompileControlOp::Compile { sticky }));
             }
             PendingOperation::DecompileSegment => {
                 compile_control.push((op_index, CompileControlOp::Decompile));
@@ -9205,7 +9245,7 @@ enum RemovalOp {
 /// batch compiles against post-mutation topology.
 #[derive(Debug, Clone, Copy)]
 enum CompileControlOp {
-    Compile,
+    Compile { sticky: bool },
     Decompile,
 }
 

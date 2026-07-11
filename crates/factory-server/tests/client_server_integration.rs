@@ -53,6 +53,9 @@ struct TestHarness {
     clients: Vec<(ClientHandle, NetworkedClient)>,
     segment_id: SegmentId,
     cfg: SlotLimitConfigId,
+    /// The world's first power node, created by `build_harness` (a passive
+    /// generator hangs off it). Powered fixtures attach consumers here.
+    power_node: factory_types::PowerNodeRef,
     next_request_id: u64,
 }
 
@@ -102,6 +105,70 @@ impl TestHarness {
                     ))
                     .storage(1000, cfg)
                     .connect_factory_to_storage(0, 0)
+                    .build_for_world(universe, world)
+            },
+            |_, _, _| {},
+        )
+    }
+
+    /// Like [`Self::with_compilable_segment`] but seeds a **storage-fed
+    /// converter** (`storage0(RAW) → proc0(RAW→FIN) → storage1`, cycle 5) whose
+    /// input reservoir can be emptied over the wire to force a
+    /// `SourceInputDepleted` decompile — the fixture for the sticky-recompile
+    /// self-heal lockstep test. `raw` seeds storage0.
+    fn with_sticky_convertible_segment(
+        num_clients: usize,
+        min_apply_latency: factory_types::Ticks,
+        raw: u16,
+    ) -> Self {
+        const RAW: factory_types::ItemType = 20;
+        const FIN: factory_types::ItemType = 23;
+        Self::build_harness(
+            num_clients,
+            min_apply_latency,
+            move |universe, world, cfg| {
+                SegmentBuilder::new()
+                    .factory(FactoryBuilder::processor(vec![(RAW, 1)], vec![(FIN, 1)], 5))
+                    .storage_with_items(cfg, RAW, raw)
+                    .storage(1000, cfg)
+                    .connect_storage_to_factory(0, 0, 0)
+                    .connect_factory_to_storage(0, 1)
+                    .build_for_world(universe, world)
+            },
+            |_, _, _| {},
+        )
+    }
+
+    /// Like [`Self::with_sticky_convertible_segment`] but the converter is a
+    /// **power consumer** attached to the harness's built-in power node
+    /// (whose passive generator amply covers the draw): the fixture for
+    /// gate-vs-power-topology ordering tests — the segment is compile-eligible
+    /// while powered and the consumer can be detached/re-attached over the
+    /// wire.
+    fn with_sticky_powered_convertible_segment(
+        num_clients: usize,
+        min_apply_latency: factory_types::Ticks,
+        raw: u16,
+    ) -> Self {
+        const RAW: factory_types::ItemType = 20;
+        const FIN: factory_types::ItemType = 23;
+        Self::build_harness(
+            num_clients,
+            min_apply_latency,
+            move |universe, world, cfg| {
+                // build_harness created the world's first (and only) power
+                // node before this closure runs — its id is deterministic.
+                let node =
+                    factory_types::PowerNodeRef::new(world, factory_types::PowerNodeId::new(0));
+                SegmentBuilder::new()
+                    .factory(
+                        FactoryBuilder::processor(vec![(RAW, 1)], vec![(FIN, 1)], 5)
+                            .with_power_consumer(node, 100),
+                    )
+                    .storage_with_items(cfg, RAW, raw)
+                    .storage(1000, cfg)
+                    .connect_storage_to_factory(0, 0, 0)
+                    .connect_factory_to_storage(0, 1)
                     .build_for_world(universe, world)
             },
             |_, _, _| {},
@@ -243,6 +310,7 @@ impl TestHarness {
             clients,
             segment_id,
             cfg,
+            power_node,
             next_request_id: 0,
         };
         // Tick-0 byte-identity guard: the server's per-world *spatial* checksum
@@ -347,6 +415,36 @@ impl TestHarness {
         request_id
     }
 
+    /// Power-topology sibling of [`Self::submit_mutation`]: submits a
+    /// world-scoped [`WorldMutationRequest`] whose ops all target the
+    /// harness world, and dispatches the resulting broadcasts to the
+    /// clients (the scheduled entry must reach every mirror or the apply
+    /// tick desyncs).
+    fn submit_power_topology(
+        &mut self,
+        client_index: usize,
+        ops: Vec<factory_core::world::power_wire_ops::PowerTopologyOp>,
+    ) -> u64 {
+        use factory_protocol::power_topology::{WorldMutationRequest, WorldOp};
+
+        let (handle, _) = self.clients[client_index];
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+
+        let request = WorldMutationRequest {
+            request_id,
+            world_id: self.power_node.world,
+            ops: ops.into_iter().map(WorldOp::PowerTopology).collect(),
+        };
+        let outputs = self.server.process(ServerInput::ClientPowerTopology {
+            client: handle,
+            request,
+        });
+        self.dispatch_server_outputs(&outputs);
+
+        request_id
+    }
+
     /// Dispatch server outputs to the appropriate clients.
     /// Returns `(client_handle, client_outputs)` pairs for further processing.
     fn dispatch_server_outputs(
@@ -405,6 +503,20 @@ impl TestHarness {
                             continue;
                         }
                         let co = client.process(ClientInput::ReceiveSegmentMutationScheduled(
+                            scheduled.clone(),
+                        ));
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
+                ServerOutput::BroadcastWorldMutationScheduled {
+                    recipients,
+                    scheduled,
+                } => {
+                    for (handle, client) in &mut self.clients {
+                        if !recipients.contains(handle) {
+                            continue;
+                        }
+                        let co = client.process(ClientInput::ReceiveWorldMutationScheduled(
                             scheduled.clone(),
                         ));
                         all_client_outputs.push((*handle, co));
@@ -591,7 +703,7 @@ fn compiled_segment_wire_op_keeps_peers_in_lockstep() {
     // BOTH peers at once. Convergence is asserted every tick through the apply
     // window and beyond — including the compiled ticks (the load-bearing
     // assertion: the frozen SoA both peers run stays byte-identical).
-    h.submit_mutation(0, vec![SegmentOp::CompileSegment]);
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment { sticky: false }]);
     for _ in 0..5 {
         h.tick();
     }
@@ -640,6 +752,289 @@ fn compiled_segment_wire_op_keeps_peers_in_lockstep() {
     );
 }
 
+/// Sticky intent replicates in lockstep and the client observes the compile
+/// event. A `CompileSegment { sticky: true }` arms both peers' hashed
+/// `compile_intent` (the standing convergence assert in `tick` proves it — a
+/// desync would fire), the networked client surfaces
+/// `ClientOutput::SegmentCompiled { UserRequested }`, and a later
+/// `DecompileSegment` clears intent on both peers.
+#[test]
+fn sticky_intent_replicates_and_client_observes_compile_event() {
+    use factory_core::world::CompileTrigger;
+
+    let mut h = TestHarness::with_compilable_segment(1, 3);
+    let segment_id = h.segment_id;
+    for _ in 0..4 {
+        h.tick();
+    }
+
+    // Arm sticky via the wire op; capture the client's pushed compile event.
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment { sticky: true }]);
+    let mut saw_client_compiled = false;
+    for _ in 0..5 {
+        for out in h.tick_returning_client_outputs() {
+            if let ClientOutput::SegmentCompiled { segment, trigger } = out
+                && segment == segment_id
+                && trigger == CompileTrigger::UserRequested
+            {
+                saw_client_compiled = true;
+            }
+        }
+    }
+    assert!(
+        saw_client_compiled,
+        "client must observe the pushed SegmentCompiled(UserRequested)"
+    );
+    assert!(h.server_segment_compiled() && h.client_segment_compiled(0));
+    assert_eq!(
+        h.server
+            .universe()
+            .segment_compile_intent(segment_id)
+            .unwrap(),
+        factory_core::world::CompileIntent::Sticky,
+        "the sticky intent must apply on the server"
+    );
+
+    // Opt out via the wire op — intent clears on both peers (convergence
+    // asserted each tick).
+    h.submit_mutation(0, vec![SegmentOp::DecompileSegment]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(!h.server_segment_compiled() && !h.client_segment_compiled(0));
+    assert_eq!(
+        h.server
+            .universe()
+            .segment_compile_intent(segment_id)
+            .unwrap(),
+        factory_core::world::CompileIntent::OneShot,
+        "a wire decompile must clear the standing intent on the server"
+    );
+}
+
+/// Full sticky self-heal in client↔server lockstep: a sticky converter is
+/// compiled, its reservoir emptied over the wire to force a runtime decompile,
+/// replenished, and the sticky attempt pass — which runs at the pinned pre-tick
+/// position on BOTH peers — recompiles it. The standing per-tick convergence
+/// assert (`state_hash` + per-world checksums) fires through the whole cycle,
+/// and the client observes both the `SegmentDecompiled` and the
+/// `SegmentCompiled { StickyRecompile }` events.
+#[test]
+fn sticky_recompile_stays_in_lockstep() {
+    use factory_core::world::{CompileTrigger, DecompileReason, StorageIdRef};
+
+    // Reservoir large enough to survive priming + the compile-apply window.
+    let mut h = TestHarness::with_sticky_convertible_segment(1, 3, 200);
+    let segment_id = h.segment_id;
+
+    // Prime to a mid-cycle phase whose compile-apply tick (submit + 3) avoids a
+    // cycle-5 completion boundary, then arm sticky.
+    for _ in 0..8 {
+        h.tick();
+    }
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment { sticky: true }]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(
+        h.server_segment_compiled() && h.client_segment_compiled(0),
+        "the sticky converter must compile in lockstep"
+    );
+
+    // Empty the reservoir over the wire → the next completer aborts
+    // SourceInputDepleted on both peers.
+    h.submit_mutation(
+        0,
+        vec![SegmentOp::StoragePull {
+            storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
+            max_stacks: 1000,
+            stack_size: 200,
+        }],
+    );
+    let mut saw_client_decompiled = false;
+    for _ in 0..12 {
+        for out in h.tick_returning_client_outputs() {
+            if let ClientOutput::SegmentDecompiled { segment, reason } = out
+                && segment == segment_id
+                && matches!(reason, DecompileReason::SourceInputDepleted { .. })
+            {
+                saw_client_decompiled = true;
+            }
+        }
+    }
+    assert!(
+        saw_client_decompiled,
+        "client must observe the SourceInputDepleted decompile"
+    );
+    assert!(!h.server_segment_compiled() && !h.client_segment_compiled(0));
+
+    // Replenish over the wire; the sticky attempt pass then recompiles at the
+    // next cadence tick, in lockstep, on both peers.
+    h.submit_mutation(
+        0,
+        vec![SegmentOp::StoragePushStacks {
+            storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
+            stacks: vec![factory_core::logistics::Stack::new(20, 1000)],
+        }],
+    );
+    let mut saw_client_recompiled = false;
+    for _ in 0..(2 * factory_core::world::STICKY_RECOMPILE_INTERVAL_TICKS as usize + 8) {
+        for out in h.tick_returning_client_outputs() {
+            if let ClientOutput::SegmentCompiled { segment, trigger } = out
+                && segment == segment_id
+                && trigger == CompileTrigger::StickyRecompile
+            {
+                saw_client_recompiled = true;
+            }
+        }
+        if saw_client_recompiled {
+            break;
+        }
+    }
+    assert!(
+        saw_client_recompiled,
+        "client must observe the sticky self-heal (StickyRecompile)"
+    );
+    assert!(
+        h.server_segment_compiled() && h.client_segment_compiled(0),
+        "both peers must be recompiled in lockstep after the self-heal"
+    );
+}
+
+/// The sticky attempt pass runs strictly AFTER the power-topology drain — the
+/// pinned post-all-drains position. A power-topology op applying on the very
+/// cadence tick where a decompiled sticky segment recompiles must land on the
+/// still-INTERPRETED segment: no power-topology decompile hook fires, and the
+/// gate's compile then validates post-op state and survives (a detach syncs
+/// the factory to unpowered-and-unconstrained, so the recompile is the
+/// legitimate outcome — pinned empirically). With the pass misplaced before
+/// the power-topology drain, the gate would compile FIRST and the drained op
+/// would then trip the hook on the just-compiled segment — an unsuppressed
+/// `SegmentDecompiled(PowerTopologyChanged)` following the compile, leaving
+/// the segment interpreted at end-of-tick. Oracle: exactly one
+/// `SegmentCompiled { StickyRecompile }`, zero `SegmentDecompiled`, compiled
+/// at end-of-tick and stable after. The harness's standing per-tick
+/// convergence assert covers lockstep throughout.
+#[test]
+fn sticky_gate_runs_after_same_tick_power_topology_drain() {
+    use factory_core::world::power_wire_ops::PowerTopologyOp;
+    use factory_core::world::{CompileIntent, CompileTrigger, StorageIdRef};
+    use factory_types::{FactoryRef, PoweredEntityId};
+
+    let mut h = TestHarness::with_sticky_powered_convertible_segment(1, 3, 200);
+    let segment_id = h.segment_id;
+    let factory_ref = FactoryRef::new(segment_id, factory_types::FactoryId::new(0));
+
+    // Prime, arm sticky, and verify the powered converter compiles.
+    for _ in 0..8 {
+        h.tick();
+    }
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment { sticky: true }]);
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert!(
+        h.server_segment_compiled() && h.client_segment_compiled(0),
+        "the powered sticky converter must compile in lockstep"
+    );
+
+    // Transient decompile: drain the reservoir over the wire so the next
+    // completer aborts SourceInputDepleted. Intent survives (sim-internal
+    // decompile never clears it).
+    h.submit_mutation(
+        0,
+        vec![SegmentOp::StoragePull {
+            storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
+            max_stacks: 1000,
+            stack_size: 200,
+        }],
+    );
+    for _ in 0..12 {
+        h.tick();
+    }
+    assert!(!h.server_segment_compiled() && !h.client_segment_compiled(0));
+    assert_eq!(
+        h.server
+            .universe()
+            .segment_compile_intent(segment_id)
+            .unwrap(),
+        CompileIntent::Sticky,
+    );
+
+    // Choreograph the collision: pick the next cadence tick T with enough
+    // lead to schedule both wire ops (min_apply_latency = 3; a scheduled op
+    // accepted at tick A applies at A + 3). The replenish applies at T - 1
+    // (the segment becomes eligible + pre-check-passing), the detach applies
+    // AT T — the same tick the gate first re-attempts.
+    let interval = factory_core::world::STICKY_RECOMPILE_INTERVAL_TICKS;
+    let stagger = (segment_id.idx() as factory_types::Ticks) % interval;
+    let now = h.server.current_tick();
+    let mut t = (now / interval) * interval + stagger;
+    while t < now + 6 {
+        t += interval;
+    }
+    while h.server.current_tick() < t - 4 {
+        h.tick();
+    }
+    h.submit_mutation(
+        0,
+        vec![SegmentOp::StoragePushStacks {
+            storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
+            stacks: vec![factory_core::logistics::Stack::new(20, 1000)],
+        }],
+    );
+    h.tick();
+    h.tick(); // accepted at t - 2: applies in the SAME pass as the cadence hit.
+    h.submit_power_topology(
+        0,
+        vec![PowerTopologyOp::DetachFromPower {
+            entity: PoweredEntityId::Factory(factory_ref),
+        }],
+    );
+
+    // Through T plus a stability window: the drain must beat the gate, so the
+    // op lands on the interpreted segment (no hook) and the gate's compile
+    // survives. A misplaced gate produces the compile FOLLOWED by an
+    // unsuppressed PowerTopologyChanged decompile — the collector below
+    // catches both signatures.
+    let mut compile_events = 0usize;
+    let mut decompile_events = 0usize;
+    for _ in 0..(interval as usize + 8) {
+        let outs = h.tick_returning_client_outputs();
+        assert_eq!(
+            h.server_segment_compiled(),
+            h.client_segment_compiled(0),
+            "peers must agree on compiled state every tick (a disagreement here \
+             means one peer's gate ran on the other side of the power drain)"
+        );
+        for out in outs {
+            match out {
+                ClientOutput::SegmentCompiled { segment, trigger } if segment == segment_id => {
+                    assert_eq!(trigger, CompileTrigger::StickyRecompile);
+                    compile_events += 1;
+                }
+                ClientOutput::SegmentDecompiled { segment, .. } if segment == segment_id => {
+                    decompile_events += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        compile_events, 1,
+        "exactly one sticky recompile must land on the collision tick"
+    );
+    assert_eq!(
+        decompile_events, 0,
+        "no decompile may follow — a PowerTopologyChanged pair here means the \
+         gate compiled BEFORE the power-topology drain applied the detach"
+    );
+    assert!(
+        h.server_segment_compiled() && h.client_segment_compiled(0),
+        "the post-drain recompile must survive on both peers"
+    );
+}
+
 /// the fluid arm of the lockstep compile trigger. A fluid-touching
 /// segment (a source-funded WATER converter) is compiled and decompiled via the
 /// wire ops, exactly like `compiled_segment_wire_op_keeps_peers_in_lockstep`,
@@ -669,7 +1064,7 @@ fn compiled_fluid_segment_wire_op_keeps_peers_in_lockstep() {
     // BOTH peers at once. Convergence is asserted every tick through the apply
     // window and beyond — including the compiled ticks (the load-bearing check:
     // the frozen fluid SoA both peers run stays byte-identical).
-    h.submit_mutation(0, vec![SegmentOp::CompileSegment]);
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment { sticky: false }]);
     for _ in 0..5 {
         h.tick();
     }
@@ -729,7 +1124,7 @@ fn dedicated_server_drains_decompile_log() {
     for _ in 0..4 {
         h.tick();
     }
-    h.submit_mutation(0, vec![SegmentOp::CompileSegment]);
+    h.submit_mutation(0, vec![SegmentOp::CompileSegment { sticky: false }]);
     for _ in 0..5 {
         h.tick();
     }
@@ -3574,6 +3969,7 @@ mod overlay_prediction {
             clients,
             segment_id,
             cfg,
+            power_node: factory_types::PowerNodeRef::new(WORLD, factory_types::PowerNodeId::new(0)),
             next_request_id: 0,
         }
     }
@@ -4660,6 +5056,7 @@ mod overlay_connection_buffer_ops {
             clients,
             segment_id,
             cfg,
+            power_node: factory_types::PowerNodeRef::new(WORLD, factory_types::PowerNodeId::new(0)),
             next_request_id: 0,
         }
     }
@@ -5432,6 +5829,7 @@ mod overlay_abort {
             clients,
             segment_id,
             cfg,
+            power_node: factory_types::PowerNodeRef::new(WORLD, factory_types::PowerNodeId::new(0)),
             next_request_id: 0,
         }
     }

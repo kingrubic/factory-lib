@@ -4,7 +4,7 @@
 //! external outputs to interpreted mode, handles decompilation correctly,
 //! and properly responds to power changes.
 
-use super::super::common::{BeltOrderChecker, tick_core};
+use super::super::common::{BeltOrderChecker, tick_core, tick_core_sticky, with_segment_mut};
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
@@ -13,7 +13,9 @@ use factory_core::world::mutation::FactorySpec;
 use factory_core::world::validation::{
     ThroughputRate, ValidationError, validate_compilation_eligibility,
 };
-use factory_core::world::{DecompileReason, Universe};
+use factory_core::world::{
+    CompileIntent, CompileTrigger, DecompileReason, STICKY_RECOMPILE_INTERVAL_TICKS, Universe,
+};
 use factory_types::{
     BeltDistance, BeltSpeed, FactoryId, FactoryRef, FluidType, ItemBatch, ItemType, PowerNodeRef,
     SegmentId, SlotLimitConfigId, WorldId,
@@ -61,7 +63,10 @@ fn empty_segment_can_compile() {
 
     // Empty segment should be compilable (no constraints to violate)
     assert!(!segment.is_compiled());
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(result.is_ok(), "Empty segment should compile: {:?}", result);
     assert!(segment.is_compiled());
 }
@@ -95,7 +100,10 @@ fn single_source_factory_can_compile() {
     // Prime to mid-cycle so the executed source is not at remaining==0.
     prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
 
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_ok(),
         "Single source factory should compile: {:?}",
@@ -179,7 +187,10 @@ fn removed_factory_does_not_block_compile() {
     // Prime the real source to mid-cycle, then compile. Before the fix this
     // panicked in `FlowGraph::build`.
     prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_ok(),
         "a removed (tombstoned) factory must not block an otherwise-eligible \
@@ -249,7 +260,10 @@ fn multiple_networks_prevents_compilation() {
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_err(),
         "Multiple networks should prevent compilation"
@@ -325,7 +339,10 @@ fn decompile_on_no_power() {
     }
 
     // Compile the segment
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(result.is_ok(), "Should compile: {:?}", result);
     assert!(segment.is_compiled());
 
@@ -397,7 +414,15 @@ fn decompile_restores_state() {
     }
 
     // Compile
-    assert!(segment.compile(&registry).is_ok(), "Should compile");
+    assert!(
+        segment
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok(),
+        "Should compile"
+    );
     assert!(segment.is_compiled());
 
     // Run a few ticks in compiled mode
@@ -471,7 +496,14 @@ fn compiled_advances_tick_counter() {
     let tick_after_interpreted = segment.current_tick();
 
     // Compile
-    assert!(segment.compile(&registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
 
     // Run 10 ticks in compiled mode
     for _ in 0..10 {
@@ -555,7 +587,10 @@ fn factory_classification() {
     }
 
     // Compile
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_ok(),
         "Balanced chain should compile: {:?}",
@@ -619,7 +654,10 @@ fn compilation_captures_factory_state() {
     }
 
     // Compile
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(result.is_ok(), "Should compile: {:?}", result);
 
     // Verify compiled state exists
@@ -720,11 +758,25 @@ fn compile_idempotent() {
     prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
 
     // First compile
-    assert!(segment.compile(&registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     assert!(segment.is_compiled());
 
     // Second compile should also succeed (idempotent)
-    assert!(segment.compile(&registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     assert!(segment.is_compiled());
 }
 
@@ -755,7 +807,14 @@ fn decompile_reason_topology_changed() {
     // Prime to mid-cycle so the executed source is not at remaining==0.
     prime_for_compile(&mut segment, &universe, network_id, &registry, 8);
 
-    assert!(segment.compile(&registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     assert!(segment.is_compiled());
 
     // Decompile with TopologyChanged reason
@@ -855,7 +914,10 @@ fn balanced_chain_compiles() {
     }
 
     // Compile
-    let result = segment.compile(&registry);
+    let result = segment.compile(
+        &registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_ok(),
         "Balanced chain should compile: {:?}",
@@ -945,7 +1007,12 @@ fn compiled_vs_interpreted_output_equivalence() {
 
     // Now compile one segment
     assert!(
-        compiled.compile(&registry).is_ok(),
+        compiled
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok(),
         "Should compile successfully"
     );
     assert!(compiled.is_compiled());
@@ -1055,7 +1122,14 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     }
 
     // Compile one
-    assert!(compiled.compile(&registry).is_ok());
+    assert!(
+        compiled
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
 
     // Run for more ticks
     let test_ticks = 100;
@@ -1210,7 +1284,14 @@ fn decompile_on_brownout() {
     prime_network(&mut s.universe, s.network);
     tick_n(&mut segment, &s, 15);
 
-    assert!(segment.compile(&s.registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &s.registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     assert!(segment.is_compiled());
 
     // 50% satisfaction is strictly less than full → must decompile under the
@@ -1279,7 +1360,10 @@ fn decompile_on_exit_output_blocked() {
     // `run_compiled`, not a compile-time rejection.
     tick_n(&mut segment, &s, 2);
 
-    let result = segment.compile(&s.registry);
+    let result = segment.compile(
+        &s.registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_ok(),
         "should compile even with a blocked exit storage: {:?}",
@@ -1365,7 +1449,14 @@ fn mutation_decompiles_compiled_segment() {
     // Run interpreted to prime, then compile, then run a few compiled ticks
     // so we have non-trivial state that decompile must preserve.
     tick_n(&mut segment, &s, 10);
-    assert!(segment.compile(&s.registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &s.registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     assert!(segment.is_compiled());
     tick_n(&mut segment, &s, 5);
 
@@ -1444,7 +1535,14 @@ fn empty_mutation_does_not_decompile() {
 
     tick_n(&mut segment, &s, 8);
 
-    assert!(segment.compile(&s.registry).is_ok());
+    assert!(
+        segment
+            .compile(
+                &s.registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     assert!(segment.is_compiled());
 
     let mutation = segment.begin_mutation();
@@ -1489,7 +1587,10 @@ fn mixed_external_internal_io_rejected() {
     let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let result = segment.compile(&s.registry);
+    let result = segment.compile(
+        &s.registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(result.is_err(), "mixed I/O should reject compilation");
     let errors = result.unwrap_err();
     assert!(
@@ -1529,7 +1630,10 @@ fn ambiguous_external_io_rejected() {
     let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let result = segment.compile(&s.registry);
+    let result = segment.compile(
+        &s.registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    );
     assert!(
         result.is_err(),
         "two storages on the same input slot should reject"
@@ -1700,7 +1804,14 @@ fn conservation_through_compile_decompile_cycle() {
     }
 
     // Phase 2: compile one. The other stays interpreted as the oracle.
-    assert!(compiled.compile(&s.registry).is_ok());
+    assert!(
+        compiled
+            .compile(
+                &s.registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
 
     // Phase 3: run K compiled ticks, K matching interpreted ticks.
     let k_ticks = 30;
@@ -1805,7 +1916,12 @@ fn deep_chain_conservation_with_frozen_intermediates() {
     let proc_b = FactoryId::new(2);
 
     assert!(
-        compiled.compile(&registry).is_ok(),
+        compiled
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok(),
         "balanced deep chain should compile: {:?}",
         compiled.can_compile(&registry)
     );
@@ -2323,7 +2439,12 @@ fn shared_slot_overflow_aborts_before_apply_and_conserves() {
     tick_unpowered(&mut compiled, &config, &registry, 2);
     tick_unpowered(&mut interpreted, &config, &registry, 2);
     assert!(
-        compiled.compile(&registry).is_ok(),
+        compiled
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok(),
         "two sources to distinct item types in one storage should compile: {:?}",
         compiled.can_compile(&registry)
     );
@@ -2418,7 +2539,12 @@ fn shared_slot_overflow_never_reaches_buffer_landing_arm() {
     }
 
     assert!(
-        segment.compile(&registry).is_ok(),
+        segment
+            .compile(
+                &registry,
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok(),
         "should compile with a full output buffer: {:?}",
         segment.can_compile(&registry)
     );
@@ -2762,7 +2888,11 @@ fn power_topology_split_decompiles() {
         let arc = universe.segment(segment_id).unwrap();
         let mut seg = arc.lock().unwrap();
         assert!(
-            seg.compile(universe.slot_limit_registry()).is_ok(),
+            seg.compile(
+                universe.slot_limit_registry(),
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok(),
             "single-network balanced segment should compile: {:?}",
             seg.can_compile(universe.slot_limit_registry())
         );
@@ -2837,8 +2967,11 @@ fn exempt_batch_leaves_compiled_and_moves_horizon() {
         let arc = s.universe.segment(seg_id).unwrap();
         let mut seg = arc.lock().unwrap();
         tick_unpowered(&mut seg, &s.config, &s.registry, 17);
-        seg.compile(&s.registry)
-            .unwrap_or_else(|e| panic!("pure converter should compile: {e:?}"));
+        seg.compile(
+            &s.registry,
+            factory_core::world::CompileTrigger::UserRequested,
+        )
+        .unwrap_or_else(|e| panic!("pure converter should compile: {e:?}"));
         assert!(seg.is_compiled());
         seg.compiled_depletion_horizon()
             .expect("an external input yields a finite horizon")
@@ -2906,7 +3039,11 @@ fn mixed_batch_decompiles_and_logs_reason() {
         let arc = s.universe.segment(seg_id).unwrap();
         let mut seg = arc.lock().unwrap();
         tick_unpowered(&mut seg, &s.config, &s.registry, 17);
-        seg.compile(&s.registry).unwrap();
+        seg.compile(
+            &s.registry,
+            factory_core::world::CompileTrigger::UserRequested,
+        )
+        .unwrap();
         assert!(seg.is_compiled());
     }
 
@@ -2960,7 +3097,11 @@ fn horizon_reached_forces_source_input_depleted() {
     let arc = s.universe.segment(seg_id).unwrap();
     let mut seg = arc.lock().unwrap();
     tick_unpowered(&mut seg, &s.config, &s.registry, 12);
-    seg.compile(&s.registry).unwrap();
+    seg.compile(
+        &s.registry,
+        factory_core::world::CompileTrigger::UserRequested,
+    )
+    .unwrap();
     assert!(seg.is_compiled());
 
     // Tick one at a time to depletion, remembering the horizon that was
@@ -3028,7 +3169,7 @@ fn compile_op_commit_path_rejects_ineligible_and_succeeds_primed() {
     assert!(!errors.is_empty());
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.compile_segment();
+        batch.compile_segment(false);
         let failures = universe
             .commit_segment_batch(seg, batch)
             .expect("segment is in the universe")
@@ -3055,7 +3196,7 @@ fn compile_op_commit_path_rejects_ineligible_and_succeeds_primed() {
     );
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.compile_segment();
+        batch.compile_segment(false);
         universe
             .commit_segment_batch(seg, batch)
             .unwrap()
@@ -3105,7 +3246,7 @@ fn compile_op_applies_last_after_the_coarse_decompile_hook() {
     // Compile it first.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.compile_segment();
+        batch.compile_segment(false);
         universe.commit_segment_batch(seg, batch).unwrap().unwrap();
     }
     assert!(with_segment(&universe, seg, |s| s.is_compiled()));
@@ -3114,7 +3255,7 @@ fn compile_op_applies_last_after_the_coarse_decompile_hook() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_storage(StorageSpec::new(500, cfg));
-        batch.compile_segment();
+        batch.compile_segment(false);
         universe.commit_segment_batch(seg, batch).unwrap().unwrap();
     }
     with_segment(&universe, seg, |s| {
@@ -3265,7 +3406,14 @@ fn compiled_fluid_source_funded_converter_compiles_and_is_intermediate() {
 
     let seg_arc = universe.segment(seg_id).unwrap();
     let mut guard = seg_arc.lock().unwrap();
-    assert!(guard.compile(universe.slot_limit_registry()).is_ok());
+    assert!(
+        guard
+            .compile(
+                universe.slot_limit_registry(),
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     let state = guard.compiled_state().unwrap();
     assert!(
         state.is_intermediate(FactoryId::new(1)),
@@ -3423,7 +3571,14 @@ fn compiled_fluid_producer_loop_balanced_compiles() {
     // inert, so this is D4's remaining live consumer-side coverage.)
     let seg_arc = universe.segment(seg_id).unwrap();
     let mut guard = seg_arc.lock().unwrap();
-    assert!(guard.compile(universe.slot_limit_registry()).is_ok());
+    assert!(
+        guard
+            .compile(
+                universe.slot_limit_registry(),
+                factory_core::world::CompileTrigger::UserRequested
+            )
+            .is_ok()
+    );
     let state = guard.compiled_state().unwrap();
     assert!(
         state.is_intermediate(FactoryId::new(0)),
@@ -3835,7 +3990,12 @@ fn compiled_fluid_delivery_counter_rebased_across_freeze() {
         let ct = g.current_tick();
         let counter = g.fluid_network(net_id).unwrap().fluid_delivered(ct);
         let level = g.flushed_consumer_level(cid);
-        if g.compile(universe.slot_limit_registry()).is_ok() {
+        if g.compile(
+            universe.slot_limit_registry(),
+            factory_core::world::CompileTrigger::UserRequested,
+        )
+        .is_ok()
+        {
             break (ct, counter, level);
         }
         drop(g);
@@ -4007,7 +4167,12 @@ fn tick_until_compiled(universe: &mut Universe, seg: SegmentId) {
         {
             let arc = universe.segment(seg).unwrap();
             let mut g = arc.lock().unwrap();
-            if g.compile(universe.slot_limit_registry()).is_ok() {
+            if g.compile(
+                universe.slot_limit_registry(),
+                factory_core::world::CompileTrigger::UserRequested,
+            )
+            .is_ok()
+            {
                 return;
             }
         }
@@ -4719,7 +4884,11 @@ fn priority_splitter_parity_compiled_interpreted_rr() {
     );
     step(&mut interpreted, primed);
     step(&mut rr, primed);
-    assert!(compiled.compile(&reg).is_ok());
+    assert!(
+        compiled
+            .compile(&reg, factory_core::world::CompileTrigger::UserRequested)
+            .is_ok()
+    );
 
     // Warm all three well past the compile boundary AND past the interpreted
     // priority twin's buffer-fill transient (its priority target fills to the
@@ -4851,7 +5020,7 @@ fn pr_prime_and_compile(universe: &mut Universe, seg_id: SegmentId) {
     }
     assert!(ok, "universe splitter must reach a compilable phase");
     let mut batch = SegmentMutationBatch::new();
-    batch.compile_segment();
+    batch.compile_segment(false);
     universe
         .commit_segment_batch(seg_id, batch)
         .unwrap()
@@ -4967,5 +5136,578 @@ fn reassign_to_priority_decompiles_rr_segment() {
     assert!(
         !with_segment(&universe, seg_id, |s| s.is_compiled()),
         "gaining a priority port must decompile the compiled RR segment"
+    );
+}
+
+// =============================================================================
+// Sticky-intent compile (deterministic auto-recompile)
+// =============================================================================
+//
+// These drive the embedder-shaped `tick_core_sticky` loop (the sticky attempt
+// gate before the wave, then the compile/decompile event drains after), so they
+// exercise the same pinned pipeline position the server / client / listen host
+// use. The `build_converter_segment` fixture (`storage0(RAW) → proc0 → storage1`,
+// power-free) lets a test deplete storage0 to force a `SourceInputDepleted`
+// decompile, then replenish to observe the sticky recompile at the next cadence.
+
+/// Smallest tick `>= from` on segment `idx`'s stagger cadence.
+fn next_cadence_tick(from: factory_types::Ticks, idx: u16) -> factory_types::Ticks {
+    let target = (idx as factory_types::Ticks) % STICKY_RECOMPILE_INTERVAL_TICKS;
+    let mut t = from;
+    while t % STICKY_RECOMPILE_INTERVAL_TICKS != target {
+        t += 1;
+    }
+    t
+}
+
+/// Commit a single compile-control / storage op batch on `seg`.
+fn commit_batch(
+    universe: &mut Universe,
+    seg: SegmentId,
+    build: impl FnOnce(&mut SegmentMutationBatch),
+) {
+    let mut batch = SegmentMutationBatch::new();
+    build(&mut batch);
+    universe
+        .commit_segment_batch(seg, batch)
+        .expect("segment exists")
+        .expect("batch commits");
+}
+
+/// storage0 (the RAW external-input reservoir) item count.
+fn raw_count(universe: &Universe, seg: SegmentId) -> u32 {
+    with_segment(universe, seg, |s| s.storages()[0].item_count(RAW))
+}
+
+/// Prime a freshly-installed converter to a mid-cycle steady state (the compile
+/// readiness rule rejects `remaining == 0`), returning the universe at a tick
+/// boundary.
+fn prime_converter(universe: &mut Universe, n: usize) {
+    for _ in 0..n {
+        tick_core_sticky(universe);
+    }
+}
+
+/// Test 1 — self-heal: a sticky segment whose source input depletes decompiles,
+/// and after the reservoir is replenished it recompiles **exactly** at the next
+/// cadence tick, surfacing a `StickyRecompile` compile event.
+#[test]
+fn sticky_segment_self_heals_at_next_cadence_tick() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    // Small reservoir so it depletes quickly.
+    s.universe
+        .insert_segment(s.world, seg, build_converter_segment(seg, s.cfg, 4))
+        .unwrap();
+    prime_converter(&mut s.universe, 12);
+
+    // Arm sticky via the commit choke point (UserRequested compile + Sticky
+    // intent). The UserRequested compile event drains on the first tick below.
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(true);
+    });
+    assert!(with_segment(&s.universe, seg, |x| x.is_compiled()));
+    assert_eq!(
+        s.universe.segment_compile_intent(seg),
+        Some(CompileIntent::Sticky)
+    );
+
+    let mut saw_user_requested = false;
+    let mut decompile_tick = None;
+    let mut recompile_tick = None;
+    let mut expected_recompile = None;
+    for _ in 0..200 {
+        let t = s.universe.current_tick();
+        let (compiles, decompiles) = tick_core_sticky(&mut s.universe);
+
+        for (sid, trig) in &compiles {
+            if *sid == seg && *trig == CompileTrigger::UserRequested {
+                saw_user_requested = true;
+            }
+            if *sid == seg && *trig == CompileTrigger::StickyRecompile {
+                recompile_tick = Some(t);
+            }
+        }
+
+        if decompile_tick.is_none()
+            && decompiles.iter().any(|(sid, r)| {
+                *sid == seg && matches!(r, DecompileReason::SourceInputDepleted { .. })
+            })
+        {
+            decompile_tick = Some(t);
+            // The starved factory parked with an empty reservoir.
+            assert_eq!(
+                raw_count(&s.universe, seg),
+                0,
+                "reservoir must be drained at decompile"
+            );
+            // Replenish generously (current_tick is now t+1); the next cadence
+            // tick is where the gate should recompile.
+            expected_recompile = Some(next_cadence_tick(s.universe.current_tick(), seg.index));
+            commit_batch(&mut s.universe, seg, |b| {
+                b.storage_push_stacks(
+                    factory_types::StorageId::new(0),
+                    vec![factory_core::logistics::Stack::new(RAW, 1000)],
+                );
+            });
+        }
+
+        if recompile_tick.is_some() {
+            break;
+        }
+    }
+
+    assert!(
+        saw_user_requested,
+        "the arming compile must surface a UserRequested event"
+    );
+    let decompile_tick = decompile_tick.expect("the reservoir must deplete and decompile");
+    let recompile_tick = recompile_tick.expect("the sticky segment must recompile after replenish");
+    assert_eq!(
+        Some(recompile_tick),
+        expected_recompile,
+        "recompile must land on the first cadence tick at/after replenishment \
+         (decompiled at {decompile_tick})"
+    );
+    assert!(with_segment(&s.universe, seg, |x| x.is_compiled()));
+}
+
+/// Test 2 — one-shot unchanged: the identical depletion scenario with
+/// `sticky: false` stays interpreted forever (no candidate, no recompile).
+#[test]
+fn oneshot_segment_stays_interpreted_after_depletion() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg, build_converter_segment(seg, s.cfg, 4))
+        .unwrap();
+    prime_converter(&mut s.universe, 12);
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(false);
+    });
+    assert!(with_segment(&s.universe, seg, |x| x.is_compiled()));
+    assert_eq!(
+        s.universe.segment_compile_intent(seg),
+        Some(CompileIntent::OneShot)
+    );
+
+    let mut decompiled = false;
+    for _ in 0..120 {
+        let (compiles, decompiles) = tick_core_sticky(&mut s.universe);
+        // Replenish right after the decompile so eligibility+precheck WOULD
+        // pass at the next cadence — a sticky segment would recompile here, so
+        // a passing one-shot test proves the one-shot really stays down.
+        if !decompiled
+            && decompiles.iter().any(|(sid, r)| {
+                *sid == seg && matches!(r, DecompileReason::SourceInputDepleted { .. })
+            })
+        {
+            decompiled = true;
+            commit_batch(&mut s.universe, seg, |b| {
+                b.storage_push_stacks(
+                    factory_types::StorageId::new(0),
+                    vec![factory_core::logistics::Stack::new(RAW, 1000)],
+                );
+            });
+        }
+        assert!(
+            !compiles
+                .iter()
+                .any(|(sid, tr)| *sid == seg && *tr == CompileTrigger::StickyRecompile),
+            "a one-shot segment must never auto-recompile"
+        );
+    }
+    assert!(decompiled, "the reservoir must have depleted");
+    assert!(
+        !with_segment(&s.universe, seg, |x| x.is_compiled()),
+        "a one-shot segment must never recompile"
+    );
+}
+
+/// Test 3a — opt-out while compiled: `DecompileSegment` on a sticky+compiled
+/// segment decompiles AND clears intent, and it never recompiles.
+#[test]
+fn opt_out_while_compiled_clears_intent() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg, build_converter_segment(seg, s.cfg, 200))
+        .unwrap();
+    prime_converter(&mut s.universe, 12);
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(true);
+    });
+    assert_eq!(
+        s.universe.segment_compile_intent(seg),
+        Some(CompileIntent::Sticky)
+    );
+
+    // Opt out while compiled.
+    commit_batch(&mut s.universe, seg, |b| {
+        b.decompile_segment();
+    });
+    assert!(!with_segment(&s.universe, seg, |x| x.is_compiled()));
+    assert_eq!(
+        s.universe.segment_compile_intent(seg),
+        Some(CompileIntent::OneShot),
+        "a user decompile must clear the standing intent"
+    );
+
+    // Never recompiles (reservoir is full, so ONLY the missing intent keeps it
+    // down — a non-vacuous check). (The arming UserRequested event may surface
+    // on the first drained tick; only an auto-recompile is forbidden.)
+    for _ in 0..80 {
+        let (compiles, _) = tick_core_sticky(&mut s.universe);
+        assert!(
+            !compiles
+                .iter()
+                .any(|(sid, tr)| *sid == seg && *tr == CompileTrigger::StickyRecompile)
+        );
+    }
+    assert!(!with_segment(&s.universe, seg, |x| x.is_compiled()));
+}
+
+/// Test 3b — the early-return trap pin: opt-out while ALREADY interpreted
+/// (mid-retry). `DecompileSegment`'s intent clear runs at the op arm BEFORE the
+/// `take()`-guarded (no-op) `decompile`, so a sticky-but-decompiled candidate's
+/// retries actually stop.
+#[test]
+fn opt_out_while_interpreted_mid_retry_stops_recompile() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg, build_converter_segment(seg, s.cfg, 4))
+        .unwrap();
+    prime_converter(&mut s.universe, 12);
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(true);
+    });
+
+    // Deplete → sticky+INTERPRETED (mid-retry). Do NOT replenish yet.
+    let mut decompiled = false;
+    for _ in 0..120 {
+        let (_c, decompiles) = tick_core_sticky(&mut s.universe);
+        if decompiles
+            .iter()
+            .any(|(sid, r)| *sid == seg && matches!(r, DecompileReason::SourceInputDepleted { .. }))
+        {
+            decompiled = true;
+            break;
+        }
+    }
+    assert!(decompiled);
+    assert!(!with_segment(&s.universe, seg, |x| x.is_compiled()));
+    assert_eq!(
+        s.universe.segment_compile_intent(seg),
+        Some(CompileIntent::Sticky),
+        "the candidate is sticky-but-interpreted"
+    );
+
+    // Opt out while interpreted — the intent must clear even though `decompile`
+    // no-ops (the `take()` guard). This is the early-return trap.
+    commit_batch(&mut s.universe, seg, |b| {
+        b.decompile_segment();
+    });
+    assert_eq!(
+        s.universe.segment_compile_intent(seg),
+        Some(CompileIntent::OneShot),
+        "opt-out on an already-interpreted sticky segment must still clear intent"
+    );
+
+    // Replenish generously; a live intent would recompile at the next cadence.
+    commit_batch(&mut s.universe, seg, |b| {
+        b.storage_push_stacks(
+            factory_types::StorageId::new(0),
+            vec![factory_core::logistics::Stack::new(RAW, 1000)],
+        );
+    });
+    for _ in 0..80 {
+        let (compiles, _) = tick_core_sticky(&mut s.universe);
+        assert!(
+            compiles.iter().all(|(sid, _)| *sid != seg),
+            "retries must have stopped after the opt-out"
+        );
+    }
+    assert!(!with_segment(&s.universe, seg, |x| x.is_compiled()));
+}
+
+/// Test 5a — permanently-ineligible candidate is silent: a sticky segment made
+/// structurally ineligible (an unbalanced stray factory) is re-attempted every
+/// cadence but the eligibility check fails, emitting nothing.
+#[test]
+fn permanently_ineligible_sticky_candidate_is_silent() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg, build_converter_segment(seg, s.cfg, 200))
+        .unwrap();
+    prime_converter(&mut s.universe, 12);
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(true);
+    });
+
+    // Break eligibility: add a stray source producing an item nothing consumes
+    // (surplus → unbalanced). This non-exempt mutation decompiles via the
+    // coarse hook AND leaves the segment permanently ineligible.
+    {
+        let arc = s.universe.segment(seg).unwrap();
+        let mut guard = arc.lock().unwrap();
+        let mut m = guard.begin_mutation();
+        m.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: PRODUCT,
+                quantity: 1,
+            }],
+            PROCESSOR_CYCLE_TICKS,
+            0,
+            1,
+            s.cfg,
+        ));
+        m.commit(&s.registry).expect("add stray factory");
+    }
+    assert!(!with_segment(&s.universe, seg, |x| x.is_compiled()));
+    assert!(
+        s.universe.segment_can_compile(seg).unwrap().is_err(),
+        "the stray surplus factory must make the segment ineligible"
+    );
+
+    // Flush the pending arming (UserRequested) compile + the stray-factory
+    // (TopologyChanged) decompile events from the log first.
+    tick_core_sticky(&mut s.universe);
+
+    // The candidate stays sticky, so the gate re-attempts every cadence — but
+    // eligibility fails, so nothing NEW is emitted across several intervals.
+    for _ in 0..(3 * STICKY_RECOMPILE_INTERVAL_TICKS as usize) {
+        let (compiles, decompiles) = tick_core_sticky(&mut s.universe);
+        assert!(compiles.iter().all(|(sid, _)| *sid != seg));
+        assert!(decompiles.iter().all(|(sid, _)| *sid != seg));
+        assert!(!with_segment(&s.universe, seg, |x| x.is_compiled()));
+    }
+}
+
+/// Test 5b — the steady flap-loop pin (the D2a gate in isolation). An
+/// eligible-but-browned-out sticky candidate — `is_online` true (eligibility
+/// PASSES) yet network satisfaction below full (the plan pass would abort
+/// `NoPower`) — is re-attempted every cadence, but the shared plan-pass
+/// pre-check DEFERS it: `is_compiled()` stays false, no flap. Once satisfaction
+/// recovers, the gate recompiles.
+///
+/// This is exactly the gap the D2a gate closes: `compile()` itself only checks
+/// eligibility (`is_online`), NOT satisfaction, so without the pre-check the
+/// gate would compile a browned-out segment that then `AbortBeforeApply`s the
+/// same tick — every cadence, forever. The assertion observes the gate's OWN
+/// decision (`is_compiled` right after `attempt_sticky_recompiles`, before any
+/// wave), so it catches the bypass even though the wave's zero-lifetime
+/// suppression would hide the flap's events. Bypassing the pre-check trips the
+/// in-loop assert.
+#[test]
+fn steady_blocked_sticky_candidate_defers_without_flapping() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    // A powered source→sink (the source is the network's generator; the sink a
+    // consumer). No external I/O, so the plan-pass pre-check reduces to the
+    // brownout check — the cleanest eligible-but-would-abort shape.
+    let segment = SegmentBuilder::new()
+        .with_id(seg)
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+        )
+        .factory(
+            FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_consumer(s.power_node, FACTORY_ENERGY_PER_TICK),
+        )
+        .connect_factories(0, 0, 1, 0)
+        .build();
+    s.universe.insert_segment(s.world, seg, segment).unwrap();
+    prime_network(&mut s.universe, s.network);
+    // Prime at FULL power through the universe wave: the sink becomes online
+    // and mid-cycle (eligibility PASSES from here on).
+    for _ in 0..15 {
+        tick_core(&mut s.universe);
+    }
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(true);
+    });
+    assert!(with_segment(&s.universe, seg, |x| x.is_compiled()));
+
+    // Force to sticky + INTERPRETED + steady brownout: directly decompile and
+    // pin the segment's satisfaction below full. We stop running the wave, so
+    // `is_online` stays true (set during priming) — eligibility keeps passing
+    // while the plan-pass pre-check reads the sub-full satisfaction.
+    with_segment_mut(&s.universe, seg, |x| {
+        x.decompile(DecompileReason::NoPower);
+        x.set_network_satisfactions(&[512]);
+    });
+    let _ = s.universe.drain_segment_compile_events();
+    let _ = s.universe.drain_segment_decompile_events();
+
+    // Steady block: at each cadence tick the gate re-attempts, but the
+    // pre-check DEFERS it — is_compiled stays false. The assert observes the
+    // gate's own decision (no wave in between), so bypassing the pre-check
+    // trips it here.
+    for k in 1..=3u32 {
+        s.universe
+            .set_current_tick(k * STICKY_RECOMPILE_INTERVAL_TICKS);
+        with_segment_mut(&s.universe, seg, |x| x.set_network_satisfactions(&[512]));
+        s.universe.attempt_sticky_recompiles();
+        assert!(
+            !with_segment(&s.universe, seg, |x| x.is_compiled()),
+            "the gate must DEFER an eligible-but-browned-out sticky candidate \
+             (the plan-pass pre-check reads NoPower) — compiling here is the flap"
+        );
+        assert!(s.universe.drain_segment_compile_events().is_empty());
+    }
+
+    // Recovery: satisfaction returns to full → the gate recompiles at the next
+    // cadence, surfacing a StickyRecompile event.
+    s.universe
+        .set_current_tick(4 * STICKY_RECOMPILE_INTERVAL_TICKS);
+    with_segment_mut(&s.universe, seg, |x| x.set_network_satisfactions(&[1024]));
+    s.universe.attempt_sticky_recompiles();
+    assert!(
+        with_segment(&s.universe, seg, |x| x.is_compiled()),
+        "the gate must recompile once satisfaction recovers"
+    );
+    let compiles = s.universe.drain_segment_compile_events();
+    assert!(
+        compiles
+            .iter()
+            .any(|(sid, tr)| *sid == seg && *tr == CompileTrigger::StickyRecompile),
+        "the self-heal recompile must surface a StickyRecompile event"
+    );
+}
+
+/// Test 5c (mechanism) — zero-lifetime suppression: a `StickyRecompile` compile
+/// that aborts on its FIRST tick has its compile+decompile event pair
+/// suppressed; a `UserRequested` compile that same-tick-aborts keeps its pair
+/// (suppression is sticky-only). Segment-level, direct.
+#[test]
+fn zero_lifetime_sticky_compile_pair_is_suppressed_userrequested_is_not() {
+    // A powered source→sink segment inserted into the universe (so the power
+    // consumer is registered on the network) then locked out; `tick_with_sat`
+    // then drives the brownout that makes `run_compiled` abort NoPower on the
+    // first compiled tick. Runs the compile with `trigger` and returns the
+    // (compile_events, decompile_events) after the aborting brownout tick.
+    fn suppression_outcome(trigger: CompileTrigger) -> (Vec<CompileTrigger>, Vec<DecompileReason>) {
+        let mut s = make_test_setup();
+        let seg_id = SegmentId::new(0, 0);
+        let segment = SegmentBuilder::new()
+            .with_id(seg_id)
+            .factory(
+                FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                    .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+            )
+            .factory(
+                FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
+                    .with_power_consumer(s.power_node, FACTORY_ENERGY_PER_TICK),
+            )
+            .connect_factories(0, 0, 1, 0)
+            .build();
+        s.universe.insert_segment(s.world, seg_id, segment).unwrap();
+        let arc = s.universe.segment(seg_id).unwrap();
+        let mut seg = arc.lock().unwrap();
+        prime_network(&mut s.universe, s.network);
+        for _ in 0..15 {
+            tick_with_sat(&mut seg, &s, 1024);
+        }
+        seg.compile(&s.registry, trigger)
+            .expect("primed segment compiles");
+        assert_eq!(seg.compile_events(), &[trigger]);
+        // First compiled tick under brownout → AbortBeforeApply(NoPower).
+        tick_with_sat(&mut seg, &s, 512);
+        assert!(!seg.is_compiled());
+        (
+            seg.compile_events().to_vec(),
+            seg.decompile_events().to_vec(),
+        )
+    }
+
+    // StickyRecompile: the zero-lifetime pair is suppressed — both logs empty.
+    let (compiles, decompiles) = suppression_outcome(CompileTrigger::StickyRecompile);
+    assert!(
+        compiles.is_empty(),
+        "the zero-lifetime StickyRecompile compile event must be retracted"
+    );
+    assert!(
+        decompiles.is_empty(),
+        "the zero-lifetime decompile event must be suppressed"
+    );
+
+    // UserRequested: full observability — both events kept.
+    let (compiles, decompiles) = suppression_outcome(CompileTrigger::UserRequested);
+    assert_eq!(
+        compiles,
+        vec![CompileTrigger::UserRequested],
+        "a UserRequested compile event is never retracted"
+    );
+    assert_eq!(
+        decompiles,
+        vec![DecompileReason::NoPower],
+        "a UserRequested same-tick abort keeps its decompile event"
+    );
+}
+
+/// Test 10 — post-recompile event liveness (the vacuity-trap oracle): after a
+/// sticky recompile, a later genuine decompile must ALSO surface — proving the
+/// attempt pass indexed the self-healed segment (`compiled_segments` insert), so
+/// neither its `SegmentCompiled` nor a subsequent `SegmentDecompiled` strands.
+#[test]
+fn sticky_recompile_and_later_decompile_both_surface() {
+    let mut s = make_test_setup();
+    let seg = SegmentId::new(0, 0);
+    s.universe
+        .insert_segment(s.world, seg, build_converter_segment(seg, s.cfg, 4))
+        .unwrap();
+    prime_converter(&mut s.universe, 12);
+    commit_batch(&mut s.universe, seg, |b| {
+        b.compile_segment(true);
+    });
+
+    // Deplete → decompile → replenish → sticky recompile (positive event).
+    let mut saw_recompile = false;
+    let mut replenished = false;
+    for _ in 0..200 {
+        let (compiles, decompiles) = tick_core_sticky(&mut s.universe);
+        if !replenished
+            && decompiles.iter().any(|(sid, r)| {
+                *sid == seg && matches!(r, DecompileReason::SourceInputDepleted { .. })
+            })
+        {
+            replenished = true;
+            commit_batch(&mut s.universe, seg, |b| {
+                b.storage_push_stacks(
+                    factory_types::StorageId::new(0),
+                    vec![factory_core::logistics::Stack::new(RAW, 1000)],
+                );
+            });
+        }
+        if compiles
+            .iter()
+            .any(|(sid, tr)| *sid == seg && *tr == CompileTrigger::StickyRecompile)
+        {
+            saw_recompile = true;
+            break;
+        }
+    }
+    assert!(
+        saw_recompile,
+        "the self-healed segment must surface its recompile event"
+    );
+    assert!(with_segment(&s.universe, seg, |x| x.is_compiled()));
+
+    // Force a genuine later decompile via a non-exempt topology batch. Its
+    // SegmentDecompiled must surface — it would strand if the recompile had
+    // failed to index the segment.
+    commit_batch(&mut s.universe, seg, |b| {
+        b.add_storage(factory_core::world::mutation::StorageSpec::new(100, s.cfg));
+    });
+    let (_c, decompiles) = tick_core_sticky(&mut s.universe);
+    assert!(
+        decompiles
+            .iter()
+            .any(|(sid, r)| *sid == seg && matches!(r, DecompileReason::TopologyChanged)),
+        "a post-recompile decompile must surface (not strand)"
     );
 }

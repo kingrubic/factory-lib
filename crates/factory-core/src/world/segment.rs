@@ -627,6 +627,19 @@ pub struct Segment {
     /// `debug_assert_restored_compiled_eligibility`.
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 
+    /// Standing compile intent: `OneShot` (default) or `Sticky`. **NOT inside
+    /// `compiled_state`** — it must survive decompile so a sticky segment can
+    /// deterministically re-attempt compilation while interpreted.
+    ///
+    /// **Persisted + replicated** (archived, NOT `Skip`ped): included in
+    /// `PartialEq`/`eq_diff`/`state_hash` (peers must agree) and rides the
+    /// welcome/full-resync `Segment` bundle wholesale — restore/late-join
+    /// inherit the intent with no separate resync path. Armed by
+    /// `CompileSegment { sticky: true }`; cleared only by an explicit
+    /// `DecompileSegment` op (every sim-internal decompile leaves it set). See
+    /// [`CompileIntent`](super::compiled_state::CompileIntent).
+    compile_intent: super::compiled_state::CompileIntent,
+
     /// Depletion horizon: the earliest tick at which a finite
     /// `ExternalInput` storage could deplete and force a `SourceInputDepleted`
     /// decompile. `TICK_NEVER` when the segment is not compiled or has no
@@ -652,6 +665,21 @@ pub struct Segment {
     /// output: `Skip`ped and excluded from `PartialEq`/hash.
     #[rkyv(with = rkyv::with::Skip)]
     sync_decompile_events: Vec<super::compiled_state::DecompileReason>,
+
+    /// Per-tick compile-event log: the mirror of `sync_decompile_events`.
+    /// Every `compile()` that actually flips an interpreted segment to
+    /// compiled pushes its `CompileTrigger` here (past the no-op guard). Drained
+    /// per tick — before the decompile drain — into
+    /// `ClientOutput::SegmentCompiled` (networked mirror) /
+    /// `LocalClientEvent::SegmentCompiled` (listen host), discarded on a
+    /// dedicated server. Both peers compute the same compiles, so this is
+    /// mirror-reproduced — no wire. Same lifecycle as the decompile log:
+    /// mutation-time triggers (the commit choke point's `UserRequested`
+    /// compile) must survive `prepare_sync_bitmaps`, so this is NOT cleared
+    /// there; the consumer drains it. Transient per-tick output: `Skip`ped and
+    /// excluded from `PartialEq`/hash.
+    #[rkyv(with = rkyv::with::Skip)]
+    sync_compile_events: Vec<super::compiled_state::CompileTrigger>,
 
     // === Compiled-mode scratch (transient, refilled in run_compiled) ===
     /// Per-tick push sequence in apply order: one `(storage, item_type,
@@ -729,6 +757,9 @@ impl Segment {
         if self.compiled_state != other.compiled_state {
             diffs.push("compiled_state");
         }
+        if self.compile_intent != other.compile_intent {
+            diffs.push("compile_intent");
+        }
         diffs
     }
 }
@@ -777,6 +808,11 @@ impl PartialEq for Segment {
             // must agree on compile status. `CompiledSegmentState: PartialEq`.
             && self.compiled_state == other.compiled_state
 
+            // Standing compile intent: persisted + replicated (survives
+            // decompile), so peers must agree — a sticky segment recompiles
+            // deterministically off it.
+            && self.compile_intent == other.compile_intent
+
         // Note: We intentionally skip:
         // - execution_order, wake_bitmap, order_dirty (derived from topology)
         // - *_to_order_index maps (cached indices)
@@ -790,7 +826,8 @@ impl PartialEq for Segment {
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
         // - compiled_state is NOT skipped — persisted + replicated, compared above
-        // - compiled_depletion_check_at, sync_decompile_events
+        // - compile_intent is NOT skipped — persisted + replicated, compared above
+        // - compiled_depletion_check_at, sync_decompile_events, sync_compile_events
         //   (determinism-inert derived/per-tick data — recomputed/reproduced
         //   on both peers, never hashed or serialized; see their field docs)
     }
@@ -979,8 +1016,10 @@ impl Segment {
             cache_tracking: CacheTracking::default(),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
+            compile_intent: super::compiled_state::CompileIntent::OneShot,
             compiled_depletion_check_at: TICK_NEVER,
             sync_decompile_events: Vec::new(),
+            sync_compile_events: Vec::new(),
             compiled_push_sequence: Vec::new(),
             compiled_drain_demand: Vec::new(),
             compiled_completers: Vec::new(),
@@ -1073,6 +1112,9 @@ impl Segment {
         // registry) via `debug_assert_restored_compiled_eligibility`.
         self.recompute_compiled_depletion_horizon();
         self.sync_decompile_events.clear();
+        // `compile_intent` is serialized (survives restore) — do NOT reset it.
+        // The per-tick compile-event log is transient output; clear it.
+        self.sync_compile_events.clear();
 
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;
@@ -1591,18 +1633,26 @@ impl Segment {
     ///
     /// Returns Ok(()) on success, or Err with validation errors if compilation fails.
     ///
-    /// **Universe-resident segments must compile via a mutation commit**
-    /// (`SegmentOp::CompileSegment` / `SegmentMutationBatch::compile_segment`
-    /// — the contract): the commit choke point feeds the `Universe`
-    /// compiled-segment index that scopes the decompile-event drain.
-    /// Calling this directly on a segment inside a `Universe` bypasses the
-    /// index, and the segment's later decompile events would never surface.
-    /// Direct calls are for standalone segments (tests, tooling) only.
+    /// **Two sanctioned compile sites on a universe-resident segment**: the
+    /// commit choke point (`SegmentOp::CompileSegment` /
+    /// `SegmentMutationBatch::compile_segment` — the `UserRequested` path) and
+    /// the sticky-recompile attempt pass (`Universe::attempt_sticky_recompiles`
+    /// — the `StickyRecompile` path). BOTH feed the `Universe` compiled-segment
+    /// index that scopes the compile/decompile-event drains — the commit choke
+    /// inserts after the batch, the attempt pass inserts on its own success.
+    /// Calling this directly on a segment inside a `Universe` through neither
+    /// site bypasses the index, and the segment's later events would never
+    /// surface. Direct calls are for standalone segments (tests, tooling) only.
+    ///
+    /// A successful interpreted→compiled transition (past the already-compiled
+    /// no-op below) pushes `trigger` onto the compile-event log.
     pub fn compile(
         &mut self,
         slot_limit_registry: &SlotLimitConfigRegistry,
+        trigger: super::compiled_state::CompileTrigger,
     ) -> Result<(), Vec<super::validation::ValidationError>> {
-        // Already compiled?
+        // Already compiled? No transition, no event (the no-op is a success;
+        // `CompileSegment`'s op arm still arms intent on this path).
         if self.is_compiled() {
             return Ok(());
         }
@@ -1631,6 +1681,20 @@ impl Segment {
         };
 
         self.compiled_state = Some(compiled_state);
+
+        // Record the compile trigger for the per-tick observability surface —
+        // the mirror of `decompile`'s event push, funnelled here (past the
+        // no-op guard) so both the `UserRequested` commit path and the
+        // `StickyRecompile` attempt pass are covered with no per-site plumbing.
+        // A zero-lifetime sticky compile (aborts on its first tick) retracts
+        // this entry in `run`'s `AbortBeforeApply` arm.
+        tracing::debug!(
+            tick = self.current_tick,
+            trigger = ?trigger,
+            "Compiling segment"
+        );
+        self.sync_compile_events.push(trigger);
+
         // Seed the depletion horizon from the just-captured
         // external inputs + current storage contents. Recomputed thereafter
         // on every storage mutation (the `mark_storage_dirty` poke) and at
@@ -1659,6 +1723,83 @@ impl Segment {
         Ok(())
     }
 
+    /// The segment-side sticky-recompile **attempt**: the read-only gate
+    /// (full eligibility THEN the shared plan-pass pre-check over a
+    /// *prospective* compiled state) followed by the compile on success.
+    /// Returns `true` iff the segment compiled this call. The caller
+    /// (`Universe::attempt_sticky_recompiles`) has already checked
+    /// `!is_compiled()` and does the `compiled_segments` index insert.
+    ///
+    /// The two-stage gate is why sticky recompilation does not flap.
+    /// Eligibility alone under-gates: it deliberately excludes storage
+    /// contents / power satisfaction / research caps, but `run_compiled`'s plan
+    /// pass aborts on exactly those — so an eligibility-only attempt on a
+    /// browned-out network would compile then `AbortBeforeApply`-decompile the
+    /// same tick, every cadence hit, forever. Running the SAME
+    /// [`Self::compiled_plan_precheck`] the runtime uses closes every *steady*
+    /// blocked case (persistent brownout / empty source / full exit — their
+    /// stale-by-one-tick reads are equally blocked); only an input oscillation
+    /// phase-locked to the cadence still slips through, and that residual's
+    /// zero-lifetime event pair is suppressed in `run`.
+    pub(super) fn attempt_sticky_compile(
+        &mut self,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) -> bool {
+        debug_assert!(
+            !self.is_compiled(),
+            "attempt gate must filter already-compiled segments"
+        );
+        // 1. Full eligibility (deliberately excludes storage / power /
+        //    research — the under-gate the plan pass below closes).
+        let eligibility =
+            super::validation::validate_compilation_eligibility(self, slot_limit_registry);
+        if !eligibility.is_eligible {
+            return false;
+        }
+        // 2. Build the prospective compiled state (the exact shape `compile`
+        //    would install; move the eligibility fields — `compile` re-derives
+        //    them) and dry-run the first compiled tick's plan pass against it.
+        //    Compile only if it would NOT immediately abort.
+        let prospective = super::compiled_state::CompiledSegmentState {
+            power_network_id: eligibility.power_network_id,
+            source_factories: eligibility.source_factories,
+            exit_factories: eligibility.exit_factories,
+            executed_factories: eligibility.executed_factories,
+            intermediate_factories: eligibility.intermediate_factories,
+            compilation_tick: self.current_tick,
+            external_outputs: eligibility.external_outputs,
+            external_inputs: eligibility.external_inputs,
+        };
+        let mut completers = Vec::new();
+        let mut push_sequence = Vec::new();
+        let mut drain_demand = Vec::new();
+        if Self::compiled_plan_precheck(
+            &prospective,
+            &self.factory_arrays,
+            &self.storages,
+            &self.network_satisfactions,
+            &self.network_power_delivered,
+            &self.research_blocked,
+            slot_limit_registry,
+            &mut completers,
+            &mut push_sequence,
+            &mut drain_demand,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        // Both gates passed — compile with the `StickyRecompile` trigger.
+        // `compile` re-validates eligibility; nothing mutated the segment since
+        // the check above (single-threaded `&mut self`), so it cannot fail.
+        self.compile(
+            slot_limit_registry,
+            super::compiled_state::CompileTrigger::StickyRecompile,
+        )
+        .expect("sticky attempt compiles only after a passing eligibility check");
+        true
+    }
+
     /// Decompiles the segment back to interpreted mode.
     ///
     /// Preserves the current factory and router state — `run_compiled`
@@ -1668,7 +1809,32 @@ impl Segment {
     /// resume point. We only need to: clear `compiled_state`, wake the
     /// components that bypassed the wake heap during compiled execution,
     /// and mark the execution order dirty.
+    ///
+    /// Pushes `reason` onto the decompile-event log — the single funnel every
+    /// decompile site routes through. The one exception is the zero-lifetime
+    /// suppression in `run`'s `AbortBeforeApply` arm (a sticky compile that
+    /// aborts on its first tick), which calls the private `decompile_suppressed`
+    /// to perform the identical transition without the event push.
     pub fn decompile(&mut self, reason: super::compiled_state::DecompileReason) {
+        self.decompile_inner(reason, true);
+    }
+
+    /// Decompiles WITHOUT pushing a decompile event — the zero-lifetime
+    /// suppression seam. Used only by `run`'s `AbortBeforeApply` arm when a
+    /// sticky-triggered compile aborts on its very first tick: the compile
+    /// event is retracted from the log there and this skips the matching
+    /// decompile push, so the never-survived pair produces nothing on both
+    /// peers. Every other field mutation (fluid rebase, wake, horizon clear) is
+    /// identical to [`Self::decompile`].
+    fn decompile_suppressed(&mut self, reason: super::compiled_state::DecompileReason) {
+        self.decompile_inner(reason, false);
+    }
+
+    fn decompile_inner(
+        &mut self,
+        reason: super::compiled_state::DecompileReason,
+        push_event: bool,
+    ) {
         let Some(compiled) = self.compiled_state.take() else {
             return;
         };
@@ -1685,8 +1851,11 @@ impl Segment {
         // triggers, the power-topology hook), so logging here structurally
         // covers all of them — no per-site plumbing, no missed site. Guarded
         // by the `take()` above: a no-op decompile of an already-interpreted
-        // segment logs nothing.
-        self.sync_decompile_events.push(reason);
+        // segment logs nothing. Skipped only for zero-lifetime suppression
+        // (`push_event == false`).
+        if push_event {
+            self.sync_decompile_events.push(reason);
+        }
 
         // The depletion horizon is meaningful only while compiled; clear it
         // so a stale value can never be surfaced against interpreted state.
@@ -1853,6 +2022,37 @@ impl Segment {
         std::mem::take(&mut self.sync_decompile_events)
     }
 
+    /// This tick's compile-event log: the trigger for every
+    /// interpreted→compiled flip since the last [`Self::take_compile_events`]
+    /// drain (the mirror of [`Self::decompile_events`]). Read-only.
+    pub fn compile_events(&self) -> &[super::compiled_state::CompileTrigger] {
+        &self.sync_compile_events
+    }
+
+    /// Drains this tick's compile-event log (the mirror of
+    /// [`Self::take_decompile_events`]). The per-tick consumer drains it
+    /// **before** the decompile log so the compiled-segment index it reads is
+    /// not yet self-cleaned by the decompile drain. Capacity is retained.
+    pub fn take_compile_events(&mut self) -> Vec<super::compiled_state::CompileTrigger> {
+        std::mem::take(&mut self.sync_compile_events)
+    }
+
+    /// The segment's standing compile intent (`OneShot` / `Sticky`). Read via
+    /// `WorldRef::compile_intent`; armed/cleared by the `CompileSegment` /
+    /// `DecompileSegment` op arms.
+    pub fn compile_intent(&self) -> super::compiled_state::CompileIntent {
+        self.compile_intent
+    }
+
+    /// Sets the standing compile intent. Called by the compile-control op arms
+    /// (`CompileSegment { sticky: true }` arms `Sticky`; `DecompileSegment`
+    /// clears to `OneShot` unconditionally, before the possibly-no-op
+    /// `decompile`). The `Universe` sticky-candidate index is reconciled from
+    /// this value at the commit choke point — no delta plumbing.
+    pub(super) fn set_compile_intent(&mut self, intent: super::compiled_state::CompileIntent) {
+        self.compile_intent = intent;
+    }
+
     // =========================================================================
     // Slot-Bank Management (Segment-Local Consumer Logistics)
     // =========================================================================
@@ -1937,10 +2137,35 @@ impl Segment {
             match self.run_compiled(slot_limit_registry) {
                 CompiledOutcome::Ok => {}
                 CompiledOutcome::AbortBeforeApply(reason) => {
-                    self.decompile(reason);
+                    // Zero-lifetime suppression: a sticky-triggered compile
+                    // whose plan pass aborts on its very first tick (compiled
+                    // THIS tick) produces a compile/decompile pair that never
+                    // survived a tick — pure noise. Both peers observe the same
+                    // zero-lifetime deterministically (segment-local, hashed
+                    // inputs only), so retract the still-undrained compile
+                    // entry and skip the matching decompile push. `compiled`'s
+                    // `compilation_tick` is readable here — `decompile` has not
+                    // run yet. `UserRequested` compiles are never suppressed
+                    // (their trigger is not `StickyRecompile`); a segment a user
+                    // just compiled is skipped by the attempt pass, so the two
+                    // event pairs stay distinct.
+                    let sticky_this_tick = self
+                        .compiled_state
+                        .as_ref()
+                        .is_some_and(|c| c.compilation_tick == self.current_tick)
+                        && self.sync_compile_events.last()
+                            == Some(&super::compiled_state::CompileTrigger::StickyRecompile);
+                    if sticky_this_tick {
+                        self.sync_compile_events.pop();
+                        self.decompile_suppressed(reason);
+                    } else {
+                        self.decompile(reason);
+                    }
                     self.run_interpreted(networks, stack_size_config, slot_limit_registry);
                 }
                 CompiledOutcome::DecompileAfterApply(reason) => {
+                    // Never suppressed — the tick was consumed; a
+                    // `DecompileAfterApply` pair the embedder must see.
                     self.decompile(reason);
                 }
             }
@@ -1950,6 +2175,180 @@ impl Segment {
         }
 
         self.sanity_check(slot_limit_registry);
+    }
+
+    /// The compiled-mode plan pass + pre-checks, shared verbatim between
+    /// `run_compiled` (the hot path) and the sticky-recompile attempt gate
+    /// (`Universe::attempt_sticky_recompiles`, which passes a *prospective*
+    /// `CompiledSegmentState` built from a fresh eligibility run).
+    ///
+    /// Runs, in this exact order: (1) the brownout check, (2) a walk of
+    /// `compiled.executed_factories` identifying this tick's completers +
+    /// building the apply-order push sequence + the cumulative drain demand,
+    /// with a per-completer research-cap check, (3a) the cumulative
+    /// output-acceptance replay and (3b) the cumulative input-availability
+    /// check. Reads only hashed sim state and mutates **nothing persistent**
+    /// (no tick advance, no phase change) — the scratch it fills is
+    /// determinism-inert. So it is a pure dry run of the first compiled tick's
+    /// admissibility, deterministic on both peers.
+    ///
+    /// On success returns the network's delivered power (the value the apply
+    /// pass stamps into `last_observed_power`); on failure the
+    /// [`DecompileReason`](super::compiled_state::DecompileReason) the plan pass
+    /// would abort with. The caller's scratch buffers are cleared then filled;
+    /// `run_compiled` reuses the completer list for its apply pass, the gate
+    /// discards throwaway buffers.
+    ///
+    /// **Single shared body is load-bearing**: a drifted copy in the gate would
+    /// let an eligibility-passing but plan-pass-failing segment compile then
+    /// `AbortBeforeApply`-decompile every cadence hit — the flap loop.
+    #[allow(clippy::too_many_arguments)]
+    fn compiled_plan_precheck(
+        compiled: &super::compiled_state::CompiledSegmentState,
+        factory_arrays: &FactoryArrays,
+        storages: &StorageArrays,
+        network_satisfactions: &[u64],
+        network_power_delivered: &[u64],
+        research_blocked: &PackedBitmap,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        completers: &mut Vec<FactoryId>,
+        push_sequence: &mut Vec<(StorageId, factory_types::ItemType, u16)>,
+        drain_demand: &mut Vec<((StorageId, factory_types::ItemType), u32)>,
+    ) -> Result<u64, super::compiled_state::DecompileReason> {
+        // 1. Brownout check. Compiled mode requires full satisfaction; any
+        //    brownout decompiles. With this gate, the apply pass advances
+        //    each executed factory by exactly one tick.
+        let network_power_delivered_val = if let Some(network_id) = compiled.power_network_id {
+            let sat = network_satisfactions
+                .get(network_id.0 as usize)
+                .copied()
+                .unwrap_or(0);
+            if sat < 1024 {
+                return Err(super::compiled_state::DecompileReason::NoPower);
+            }
+            network_power_delivered
+                .get(network_id.0 as usize)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            // No power network: nothing to fast-forward against.
+            0
+        };
+
+        // Reset scratch to the empty state. The Vecs are owned by the caller
+        // (`Segment` in the hot path, so capacity is preserved across ticks;
+        // throwaway locals in the gate). Only the contents are re-derived. The
+        // drain demand keeps its sorted-by-key invariant via `add_demand`'s
+        // binary-search insert; the push sequence is appended in apply order
+        // and stable-sorted by storage just before the 3a pre-check.
+        completers.clear();
+        push_sequence.clear();
+        drain_demand.clear();
+
+        // 2. Plan pass. Identify completers, record the apply-order push
+        //    sequence, and accumulate cumulative drain demand. The push
+        //    pre-check (3a) replays the whole per-storage push set so it sees
+        //    shared-slot contention that per-entry checks miss — two outputs
+        //    into one storage that each fit alone but overflow in aggregate
+        // — while the drain side stays a simple per-key sum.
+        for &fid in &compiled.executed_factories {
+            let remaining = factory_arrays.remaining_ticks_in_cycle(fid);
+            // A factory completes a cycle this tick iff its remaining ticks
+            // would hit 0 after the per-tick decrement: that's `remaining ==
+            // 0` (sitting at completion awaiting restart) or `remaining ==
+            // 1` (decrements to 0). Match the interpreted dispatch where
+            // decrement-then-check-zero fires on both.
+            if remaining > 1 {
+                continue;
+            }
+            if Self::is_research_blocked_disjoint(research_blocked, factory_arrays, fid) {
+                return Err(super::compiled_state::DecompileReason::ResearchCapped {
+                    factory: fid,
+                });
+            }
+            // executed_factories is sorted by FactoryId.idx() at compile, so
+            // pushing in iteration order keeps `completers` sorted.
+            completers.push(fid);
+            if let Some(outputs) = compiled.external_outputs.get(&fid) {
+                for output in outputs {
+                    // Record in apply order (completer × output): the 3a
+                    // pre-check replays this exact sequence per storage.
+                    push_sequence.push((output.storage, output.item_type, output.quantity));
+                }
+            }
+            if let Some(inputs) = compiled.external_inputs.get(&fid) {
+                for input in inputs {
+                    Self::add_demand(
+                        drain_demand,
+                        (input.storage, input.item_type),
+                        input.quantity as u32,
+                    );
+                }
+            }
+        }
+
+        // 3. Pre-checks. Any failure surfaces the *first* completer that
+        //    contributed to the failed (storage, item_type) in iteration
+        //    order — keeps error attribution stable given a sorted
+        //    `executed_factories` (see compile()).
+
+        // 3a. Output pre-check: stable-sort the push sequence by storage
+        //     (preserving apply order within each storage), then replay each
+        //     storage's push run against a clone via `can_accept_all`. A
+        //     shared-slot overflow that distinct item types would each slip
+        //     past a per-item `can_accept` is caught here, and replaying
+        //     apply order makes the verdict exact — it never false-accepts, so
+        //     the apply-pass overflow arm is a defence-in-depth backstop.
+        push_sequence.sort_by_key(|&(sid, _, _)| sid);
+        for run in push_sequence.chunk_by(|a, b| a.0 == b.0) {
+            let sid = run[0].0;
+            let storage = &storages.items()[sid.idx()];
+            let config = slot_limit_registry.get(storage.slot_limit_config_id());
+            if let Some(item_type) =
+                storage.can_accept_all(run.iter().map(|&(_, it, q)| (it, q)), config)
+            {
+                let factory = completers
+                    .iter()
+                    .copied()
+                    .find(|&fid| {
+                        compiled.external_outputs.get(&fid).is_some_and(|outs| {
+                            outs.iter()
+                                .any(|o| o.storage == sid && o.item_type == item_type)
+                        })
+                    })
+                    .expect("push sequence entry implies a completer pushed it");
+                return Err(super::compiled_state::DecompileReason::ExitOutputBlocked {
+                    factory,
+                    item_type,
+                });
+            }
+        }
+
+        // 3b. Input pre-check: every (storage, item_type) must have
+        //     cumulative drain quantity available.
+        for &((sid, item_type), cumulative) in drain_demand.iter() {
+            let storage = &storages.items()[sid.idx()];
+            if storage.item_count(item_type) < cumulative {
+                let factory = completers
+                    .iter()
+                    .copied()
+                    .find(|&fid| {
+                        compiled.external_inputs.get(&fid).is_some_and(|ins| {
+                            ins.iter()
+                                .any(|i| i.storage == sid && i.item_type == item_type)
+                        })
+                    })
+                    .expect("drain_demand key implies a completer drained it");
+                return Err(
+                    super::compiled_state::DecompileReason::SourceInputDepleted {
+                        factory,
+                        item_type,
+                    },
+                );
+            }
+        }
+
+        Ok(network_power_delivered_val)
     }
 
     /// Compiled execution mode (optimized steady-state).
@@ -1974,17 +2373,18 @@ impl Segment {
         // ---------------------------------------------------------------
         // Two-pass design:
         //
-        //   Plan pass: brownout check, then walk executed factories to
-        //   identify which ones complete this tick, record the apply-order
-        //   push sequence, and accumulate per-(storage, item_type) cumulative
-        //   drain demand.
-        //
-        //   Pre-checks: validate push capacity (the push set replayed per
-        //   storage in apply order) and drain availability (the summed drain
-        //   demand). Any failure returns Err with no side effects — not even
-        //   the tick counter advances. The dispatch in `Segment::run` then
-        //   calls `decompile` and `run_interpreted` for this same tick from a
-        //   clean state.
+        //   Plan pass + pre-checks (`compiled_plan_precheck`, shared verbatim
+        //   with the sticky-recompile attempt gate): the brownout check, the
+        //   per-completer research-cap check, and the cumulative
+        //   output-acceptance / input-availability pre-checks — same checks,
+        //   same order. It fills this segment's scratch (completers in apply
+        //   order, the apply-order push sequence, the summed drain demand), so
+        //   the apply pass below reuses the completer list. Any failure returns
+        //   Err with no side effects (not even the tick counter advances); the
+        //   dispatch in `Segment::run` then decompiles and runs interpreted
+        //   this same tick from a clean state. Sharing one body is
+        //   load-bearing — a drifted dry run would re-open the sticky
+        //   compile/decompile flap.
         //
         //   Apply pass: only reached when every check passed. Advance the
         //   tick counter, advance phases (decrement non-completers /
@@ -1994,157 +2394,28 @@ impl Segment {
         //   then walk completers for the storage I/O and research-
         //   contribution side effects.
         // ---------------------------------------------------------------
-
-        // 1. Brownout check. Compiled mode requires full satisfaction; any
-        //    brownout decompiles. With this gate, the apply pass advances
-        //    each executed factory by exactly one tick.
-        let network_power_delivered = if let Some(network_id) = compiled.power_network_id {
-            let sat = self
-                .network_satisfactions
-                .get(network_id.0 as usize)
-                .copied()
-                .unwrap_or(0);
-            if sat < 1024 {
-                return CompiledOutcome::AbortBeforeApply(
-                    super::compiled_state::DecompileReason::NoPower,
-                );
-            }
-            self.network_power_delivered
-                .get(network_id.0 as usize)
-                .copied()
-                .unwrap_or(0)
-        } else {
-            // No power network: nothing to fast-forward against.
-            0
+        let network_power_delivered = match Self::compiled_plan_precheck(
+            compiled,
+            &self.factory_arrays,
+            &self.storages,
+            &self.network_satisfactions,
+            &self.network_power_delivered,
+            &self.research_blocked,
+            slot_limit_registry,
+            &mut self.compiled_completers,
+            &mut self.compiled_push_sequence,
+            &mut self.compiled_drain_demand,
+        ) {
+            Ok(power) => power,
+            Err(reason) => return CompiledOutcome::AbortBeforeApply(reason),
         };
 
-        // Disjoint-borrow handles so the loop bodies can read/mutate other
-        // Segment fields while iterating data owned by self.compiled_state.
+        // Disjoint-borrow handles so the apply-pass loop bodies can read/mutate
+        // other Segment fields while iterating data owned by
+        // self.compiled_state.
         let executed_factories = &compiled.executed_factories;
         let external_outputs = &compiled.external_outputs;
         let external_inputs = &compiled.external_inputs;
-
-        // Reset scratch to the empty state. The Vecs are held on `Segment` so
-        // their capacity is preserved across ticks; only the contents are
-        // re-derived. The drain demand keeps its sorted-by-key invariant via
-        // `add_demand`'s binary-search insert; the push sequence is appended in
-        // apply order and stable-sorted by storage just before the 3a
-        // pre-check.
-        self.compiled_completers.clear();
-        self.compiled_push_sequence.clear();
-        self.compiled_drain_demand.clear();
-
-        // 2. Plan pass. Identify completers, record the apply-order push
-        //    sequence, and accumulate cumulative drain demand. The push
-        //    pre-check (3a) replays the whole per-storage push set so it sees
-        //    shared-slot contention that per-entry checks miss — two outputs
-        //    into one storage that each fit alone but overflow in aggregate
-        // — while the drain side stays a simple per-key sum.
-        for &fid in executed_factories {
-            let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
-            // A factory completes a cycle this tick iff its remaining ticks
-            // would hit 0 after the per-tick decrement: that's `remaining ==
-            // 0` (sitting at completion awaiting restart) or `remaining ==
-            // 1` (decrements to 0). Match the interpreted dispatch where
-            // decrement-then-check-zero fires on both.
-            if remaining > 1 {
-                continue;
-            }
-            if Self::is_research_blocked_disjoint(&self.research_blocked, &self.factory_arrays, fid)
-            {
-                return CompiledOutcome::AbortBeforeApply(
-                    super::compiled_state::DecompileReason::ResearchCapped { factory: fid },
-                );
-            }
-            // executed_factories is sorted by FactoryId.idx() at compile, so
-            // pushing in iteration order keeps `compiled_completers` sorted.
-            self.compiled_completers.push(fid);
-            if let Some(outputs) = external_outputs.get(&fid) {
-                for output in outputs {
-                    // Record in apply order (completer × output): the 3a
-                    // pre-check replays this exact sequence per storage.
-                    self.compiled_push_sequence.push((
-                        output.storage,
-                        output.item_type,
-                        output.quantity,
-                    ));
-                }
-            }
-            if let Some(inputs) = external_inputs.get(&fid) {
-                for input in inputs {
-                    Self::add_demand(
-                        &mut self.compiled_drain_demand,
-                        (input.storage, input.item_type),
-                        input.quantity as u32,
-                    );
-                }
-            }
-        }
-
-        // 3. Pre-checks. Any failure surfaces the *first* completer that
-        //    contributed to the failed (storage, item_type) in iteration
-        //    order — keeps error attribution stable given a sorted
-        //    `executed_factories` (see compile()).
-
-        // 3a. Output pre-check: stable-sort the push sequence by storage
-        //     (preserving apply order within each storage), then replay each
-        //     storage's push run against a clone via `can_accept_all`. A
-        //     shared-slot overflow that distinct item types would each slip
-        //     past a per-item `can_accept` is caught here, and replaying
-        //     apply order makes the verdict exact — it never false-accepts, so
-        //     the apply-pass overflow arm below is a defence-in-depth backstop.
-        self.compiled_push_sequence.sort_by_key(|&(sid, _, _)| sid);
-        for run in self.compiled_push_sequence.chunk_by(|a, b| a.0 == b.0) {
-            let sid = run[0].0;
-            let storage = &self.storages.items()[sid.idx()];
-            let config = slot_limit_registry.get(storage.slot_limit_config_id());
-            if let Some(item_type) =
-                storage.can_accept_all(run.iter().map(|&(_, it, q)| (it, q)), config)
-            {
-                let factory = self
-                    .compiled_completers
-                    .iter()
-                    .copied()
-                    .find(|&fid| {
-                        external_outputs.get(&fid).is_some_and(|outs| {
-                            outs.iter()
-                                .any(|o| o.storage == sid && o.item_type == item_type)
-                        })
-                    })
-                    .expect("push sequence entry implies a completer pushed it");
-                return CompiledOutcome::AbortBeforeApply(
-                    super::compiled_state::DecompileReason::ExitOutputBlocked {
-                        factory,
-                        item_type,
-                    },
-                );
-            }
-        }
-
-        // 3b. Input pre-check: every (storage, item_type) must have
-        //     cumulative drain quantity available.
-        for &((sid, item_type), cumulative) in &self.compiled_drain_demand {
-            let storage = &self.storages.items()[sid.idx()];
-            if storage.item_count(item_type) < cumulative {
-                let factory = self
-                    .compiled_completers
-                    .iter()
-                    .copied()
-                    .find(|&fid| {
-                        external_inputs.get(&fid).is_some_and(|ins| {
-                            ins.iter()
-                                .any(|i| i.storage == sid && i.item_type == item_type)
-                        })
-                    })
-                    .expect("drain_demand key implies a completer drained it");
-                return CompiledOutcome::AbortBeforeApply(
-                    super::compiled_state::DecompileReason::SourceInputDepleted {
-                        factory,
-                        item_type,
-                    },
-                );
-            }
-        }
 
         // ---------------------------------------------------------------
         // 4. Apply pass. All pre-checks have passed; from here side

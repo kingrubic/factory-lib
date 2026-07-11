@@ -14,7 +14,7 @@ pub use segments::*;
 
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage, StorageMode};
 use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
-use factory_core::world::{Segment, Universe};
+use factory_core::world::{CompileTrigger, DecompileReason, Segment, Universe};
 use factory_types::{
     CompactPower, ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
     SegmentId, SlotBankRef, SlotId, SlotLimitConfigId, StorageRef, WorldId,
@@ -75,6 +75,32 @@ pub fn tick_core(universe: &mut Universe) {
     universe.run_closed_tick_core_wave();
     universe.advance_tick();
 }
+
+/// One embedder-shaped tick for sticky-recompile tests: the sticky attempt
+/// gate (`attempt_sticky_recompiles`) **before** the wave, then [`tick_core`],
+/// then the two transition-event drains (compile FIRST, then decompile — the
+/// exact order the server / client / listen host use). Returns this tick's
+/// drained `(compiles, decompiles)`.
+///
+/// Mirrors the pinned pipeline position: the gate runs post-all-drains (in a
+/// test, mutations are committed synchronously before this call) and
+/// immediately before `CompositionDriver::run` (here `tick_core`'s wave). The
+/// cadence reads `current_tick` *before* the advance, so a segment compiles at
+/// the tick whose cadence matched.
+pub fn tick_core_sticky(universe: &mut Universe) -> DrainedTransitionEvents {
+    universe.attempt_sticky_recompiles();
+    tick_core(universe);
+    let compiles = universe.drain_segment_compile_events();
+    let decompiles = universe.drain_segment_decompile_events();
+    (compiles, decompiles)
+}
+
+/// This tick's drained compile + decompile transition events (the pair
+/// [`tick_core_sticky`] returns).
+pub type DrainedTransitionEvents = (
+    Vec<(SegmentId, CompileTrigger)>,
+    Vec<(SegmentId, DecompileReason)>,
+);
 
 // =============================================================================
 // Slot Limit Helpers

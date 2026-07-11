@@ -1,15 +1,19 @@
 # Compiled-mode segment execution
 
-Compiled mode is a **user-initiated, one-shot** optimisation (GH #217): a
+Compiled mode is a **user-initiated** optimisation (GH #217): a
 segment whose flow is closed and balanced skips per-tick execution of its
 entire intermediate layer — **both factories and belts** — and steps only its
 boundary ("executed") factories. Net item production matches interpreted
 execution; per-tick belt residency and frozen intermediate state deliberately
 drift. The player compiles a segment they consider finished via a lockstep
 wire op; the library validates eligibility (typed rejection) and decompiles
-the moment any invariant fails at runtime. A decompile turns the mode off
-until the player re-compiles (one-shot — no auto-compile/recompile, see
-#218).
+the moment any invariant fails at runtime. By default a decompile turns the
+mode off until the player re-compiles (**one-shot**). A player may instead
+compile **sticky** (`CompileSegment { sticky: true }`), which arms a persistent
+"keep compiled" intent: the segment then deterministically re-attempts
+compilation on a fixed cadence while decompiled and recompiles the tick it
+passes, identically on every peer (GH #218 — see [Sticky-intent
+compile](#sticky-intent-compile-deterministic-auto-recompile) below).
 
 The implementation lives in:
 
@@ -32,10 +36,12 @@ The implementation lives in:
 
 ## Lifecycle
 
-**Trigger = a replicated wire op; every decompile = deterministic sim-internal
-logic.** That split is what makes the mode lockstep-safe: both peers compile
-at the same apply tick, and both peers hit every decompile trigger
-identically, so no decompile message exists on the wire.
+**Trigger = a replicated wire op OR the deterministic sticky attempt pass;
+every decompile = deterministic sim-internal logic.** That split is what makes
+the mode lockstep-safe: both peers compile at the same apply tick (the wire op)
+or the same cadence tick (the sticky recompile — a pure function of replicated
+state), and both peers hit every decompile trigger identically, so no compile
+or decompile message exists on the wire.
 
 - `SegmentOp::{CompileSegment, DecompileSegment}` ride the standard
   **Scheduled lane** (`segment_batch_floor`), landed PROTOCOL 47. They carry
@@ -62,23 +68,104 @@ identically, so no decompile message exists on the wire.
   core facade method, reached by the client via `ClientWorldRef` deref — the
   `segment_entity_counts` pre-submit-validator pattern) returns the full
   error list for UI detail.
-- **Decompile observability is a pushed event, both arms.** All decompile
-  sites funnel through `Segment::decompile(reason)`, whose single event-push
-  feeds a Skip'd `sync_decompile_events` log drained per tick into
+- **Both transitions are pushed events, both arms.** Every compiled→interpreted
+  transition funnels through `Segment::decompile(reason)`, whose single
+  event-push feeds a Skip'd `sync_decompile_events` log drained per tick into
   `ClientOutput::SegmentDecompiled { segment, reason }` (networked mirror)
-  and `LocalClientEvent::SegmentDecompiled` (listen host). The per-tick
-  drain visits only the `Universe::compiled_segments` index (#227) —
-  populated at the commit choke point (every compile rides a commit; a raw
-  `Segment::compile` on a universe-resident segment is unsupported for
-  exactly this reason) and the restore seams, self-cleaned at the drain
-  *after* taking a decompiled segment's events (never at decompile time,
-  which would orphan the pending event) — so interpreted segments cost the
-  drain nothing. The listen-host
-  arm deliberately diverges from the networked-only ambient observational
-  family (#223): a decompile is the delayed lifecycle completion of a
-  *user-initiated* op, so the one-shot feedback loop must reach the
+  and `LocalClientEvent::SegmentDecompiled` (listen host) — **with one
+  carve-out**: a *sticky-triggered* compile that aborts before apply on its
+  **first tick** (a zero-lifetime window) suppresses its
+  `SegmentCompiled`/`SegmentDecompiled` pair on both peers (both observe the
+  same zero-lifetime deterministically; a pair for a compile that never
+  survived a tick is pure noise). A `UserRequested` compile's pair is never
+  suppressed. Symmetrically, every interpreted→compiled transition funnels
+  through `Segment::compile(trigger)`'s push (past the already-compiled no-op
+  guard) into a Skip'd `sync_compile_events` log →
+  `ClientOutput::SegmentCompiled { segment, trigger }` /
+  `LocalClientEvent::SegmentCompiled`, where `trigger` is `UserRequested`
+  (a wire op) or `StickyRecompile` (the attempt pass).
+  Both per-tick drains visit the `Universe::compiled_segments` index (#227) —
+  populated at **two sanctioned compile sites** (the commit choke point AND the
+  sticky attempt pass, each of which inserts on a successful compile; a raw
+  `Segment::compile` on a universe-resident segment through neither site is
+  unsupported for exactly this reason) plus the restore seams. The **compile
+  drain runs first each tick** (it does not self-clean the index); the
+  **decompile drain self-cleans** *after* taking a decompiled segment's events
+  (never at decompile time, which would orphan the pending event) — so a
+  segment that compiled AND decompiled the same tick surfaces both, and
+  interpreted segments cost the drains nothing. The listen-host arms
+  deliberately diverge from the networked-only ambient observational family
+  (#223): a compile/decompile is the delayed lifecycle completion of a
+  *user-initiated or sticky* op, so the feedback loop must reach the
   single-player embedder. Known cosmetic quirk: a mutate+compile batch on an
   already-compiled segment surfaces a decompile→recompile pair in one tick.
+
+## Sticky-intent compile (deterministic auto-recompile)
+
+GH #218. The one-shot model decays: any transient decompile leaves the segment
+interpreted until a player re-issues `CompileSegment`. A **sticky** compile arms
+a persistent intent so the segment self-heals — the sanctioned path back to
+"auto" without a heuristic in core.
+
+- **The intent flag** — `Segment.compile_intent: CompileIntent { OneShot,
+  Sticky }`, a normal archived field (feeds `state_hash`; explicit
+  `PartialEq`/`eq_diff` wiring) **NOT inside `compiled_state`** (it must survive
+  decompile). Rides the welcome/full-resync `Segment` bundle wholesale —
+  restore/late-join inherit it with no separate path. Semantics
+  (`SegmentOp::CompileSegment { sticky: bool }` at the op arm): on a
+  **successful** compile with `sticky: true` intent arms; on the
+  **already-compiled no-op** path `sticky: true` **also** arms (upgrade-in-place
+  — the no-op is a success); `sticky: false` **never disarms** (asymmetric — a
+  plain re-compile someone else issues must not strip a player's intent); a
+  **rejected** compile never arms (success-gated). `DecompileSegment` clears
+  intent **unconditionally at the op arm, BEFORE** the possibly-no-op
+  `Segment::decompile` — clearing inside `decompile` would skip the clear on an
+  already-interpreted (mid-retry) sticky segment via the `take()` early return.
+  Every *sim-internal* `DecompileReason` leaves intent set — that is the feature.
+- **The candidate index + cadence** — `Universe.sticky_segments:
+  BTreeSet<SegmentId>` (derived, non-hashed, `Skip`-class), maintained by a
+  **post-commit reconcile-from-state** at the commit choke point
+  (`commit_segment_locked` re-reads `compile_intent`: insert on `Sticky`, remove
+  on `OneShot` — uniform across arm / disarm / partial-failure / no-op, and no
+  `&mut Universe` reaches the segment-locked op arms) plus the same restore/
+  install/teardown seams `compiled_segments` uses. The attempt fires only when
+  `current_tick % STICKY_RECOMPILE_INTERVAL_TICKS == segment_id.idx() %
+  STICKY_RECOMPILE_INTERVAL_TICKS` (`= 32`, 1 s at 32 TPS; the overflow-safe
+  modular form — no `tick + stagger` sum; the per-segment stagger spreads
+  validator work, both inputs replicated). Attempt timing is therefore a pure
+  function of `(current_tick, segment_id, intent, is_compiled)` — restore/
+  late-join land on the same next cadence tick as an uninterrupted peer.
+- **The attempt gate (flap prevention)** — `Universe::attempt_sticky_recompiles`
+  runs on both peers at a pinned position: **after every scheduled drain**
+  (Segment / spatial-segment / ghost / power-topology) and **immediately before
+  `CompositionDriver::run`** (server `execute_tick_impl`, client
+  `tick_sim_inner`; the listen host reaches the server path). For each cadence-
+  matching interpreted candidate it runs `Segment::attempt_sticky_compile`: full
+  eligibility THEN **the same first-tick plan-pass pre-checks the runtime uses**
+  (`Segment::compiled_plan_precheck`, shared verbatim with `run_compiled`).
+  Eligibility alone under-gates — it excludes storage contents / power
+  satisfaction / research caps, but `run_compiled`'s plan pass aborts on exactly
+  those, and `compile()` itself only re-checks eligibility — so an
+  eligibility-only attempt on a browned-out network would compile then
+  `AbortBeforeApply`-decompile the same tick, forever. On success the pass
+  compiles (`StickyRecompile`) **and inserts into `compiled_segments` itself**
+  (the second sanctioned compile site — without it the self-healed segment's
+  events strand). Candidates iterate in ascending `SegmentId`.
+- **The irreducible residual** — the gate reads post-all-drains state, but three
+  input classes mutate *inside* `CompositionDriver::run`, after the gate: the
+  current tick's **power satisfaction** (computed at the wave head; the gate
+  reads the previous tick's value), **wave-head effect deposits** (a drone
+  deposit can shrink exit acceptance), and the segment-local **`research_blocked`
+  mirror** (refreshed inside the core wave). A gate-passed attempt can therefore
+  still abort the same tick; an input oscillation phase-locked to the cadence
+  sustains it. Contained, all deterministic on both peers: the D3 post-all-drains
+  position rules out anything *schedulable*; the **zero-lifetime suppression**
+  (in `Segment::run`'s `AbortBeforeApply` arm — a sticky compile that aborts on
+  its first tick retracts its still-undrained compile-event entry and skips the
+  decompile push) makes the pair invisible; and the cost is one FlowGraph build +
+  plan-pass abort per interval per phase-locked segment. The *steady* blocked
+  cases (persistent brownout / empty source / full exit) are fully closed by the
+  gate. Remedy for a permanently-dead sticky candidate = the opt-out.
 
 ## Eligibility (the validator chain)
 
@@ -443,8 +530,12 @@ eligibility is a compile/restore boundary invariant, and the check builds a
 
 ## Known limitations / forward work
 
-- **#218** sticky-intent compile (deterministic auto-recompile) — the one-shot
-  model is v1 policy.
+- **#218 sticky-intent compile (deterministic auto-recompile) — landed.** See
+  [Sticky-intent compile](#sticky-intent-compile-deterministic-auto-recompile).
+  Recorded non-goals: arm-in-advance intent (sticky on a never-yet-eligible
+  segment), backoff / adaptive cadence, auto-compile discovery (no heuristic in
+  core), per-segment custom intervals, and suppressing the validator cost on a
+  permanently-dead sticky candidate beyond the gate (the opt-out is the remedy).
 - **#219** horizon v2 (output-fill symmetry, pre-check subsumption — hashed-
   state precondition recorded, incremental maintenance).
 - **#221** slot-bank(`Port`)-fed executed factories (also relaxes #220's R3);
@@ -555,3 +646,23 @@ Keep this doc current with the seams it names. In particular:
    (commit-then-rebase — never commit-nothing), and both client fluid caches
    keep their freeze gates (buffer cache = compile-time dirty poke in
    `Segment::compile`; pool cache = per-tick sync gate).
+8. **The sticky intent flag is hashed state** (#218): any new `DecompileReason`
+   must decide "does it clear `compile_intent`" — the answer is **no** by
+   default (a sim-internal decompile leaves intent set — that is the feature);
+   only the user `DecompileSegment` op clears it (at the op arm, before the
+   possibly-no-op `decompile`).
+9. **`compiled_plan_precheck` is the single shared pre-check body** for
+   `run_compiled` AND the sticky attempt gate — a divergent dry-run copy
+   re-opens the compile/decompile flap loop (the gate would admit a compile the
+   runtime immediately aborts). Keep them one function.
+10. **The gate-to-wave residual inventory** (#218): the sticky gate reads
+   post-all-drains state, but three input classes still mutate inside
+   `CompositionDriver::run` after it — the current tick's **power satisfaction**,
+   **wave-head effect deposits**, and the segment-local **`research_blocked`
+   mirror**. Any NEW gate-to-wave mutable input that `run_compiled`'s plan pass
+   reads must be added to this inventory (and either refreshed before the gate
+   or accepted as a suppressed zero-lifetime residual). The zero-lifetime
+   suppression in `Segment::run` is what keeps the residual invisible; it is
+   sticky-only and first-tick-only — never widen it to any same-tick decompile
+   (that would hide `DecompileAfterApply` / `UserRequested` pairs the embedder
+   must see).
