@@ -192,10 +192,10 @@ anything the runtime cannot model**. Classification first, then the checks:
   3 == 3).
 - **Priority-bearing routers are admitted across a measured envelope (#220)**,
   not blanket-rejected. `validate_priority_router_eligibility` replaces the old
-  `UnsupportedRouterMode` gate with five rules (all iteration anchored on
-  edge/graph Vec order so the first wire-carried `CompileRejected` is
-  peer-identical). Any priority port of *either* direction makes a router
-  **priority-bearing**:
+  `UnsupportedRouterMode` gate with three **starvation-shape** rules (all
+  iteration anchored on edge/graph Vec order so the first wire-carried
+  `CompileRejected` is peer-identical). Any priority port of *either* direction
+  makes a router **priority-bearing**:
   - **R1** `PriorityOutputSinkStarvation` — an output edge of **any port
     kind** on a priority-bearing router targeting a storage while another
     output has demand: a priority output steals the sink branch in both buffer
@@ -213,31 +213,34 @@ anything the runtime cannot model**. Classification first, then the checks:
   - **R3** — a priority output to a logistics `Port` with a demanded sibling
     reuses R2's variant (port back-pressure unmodeled; #221 owns the
     relaxation).
-  - **R4** `PriorityBranchThroughputExceeded` — any output edge of a
-    priority-bearing router whose `assign_edge_flows` attribution exceeds one
-    item / `ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS` (= 2, named against the
-    post-routing belt wake at `current_tick + 1` in
-    `scalar_exec::run_router_buffer_scalar`). A priority *input* alone makes the
-    router priority-bearing, so a pri-in → rr-out passthrough is still capped.
-  - **R5** `PriorityTargetContended` — a priority output whose (non-storage)
-    target has another internal supplier converging on it: the second supplier
-    oscillates the target buffer near-full and the priority branch degrades.
 
-  The envelope is the measured-clean intersection — no convergence on priority
-  targets, every branch's demand ≤ the cap, and finite back-pressure:
+  Two former wake-cap rules (R4 `PriorityBranchThroughputExceeded`, a
+  per-branch throughput cap of 1 item / 2 ticks, and R5
+  `PriorityTargetContended`, a priority target with a second internal supplier)
+  were **retired 2026-07-11** with the #62 router post-route self-wake fix (see
+  the retirement note below). They gated a wake phase-lock that no longer
+  exists: a single router branch used to phase-lock to a half-duty cycle on a
+  one-item feed belt, and the self-wake (the router re-arms itself +1 after
+  every routed tick) dissolves that cap. Routers now sustain full duty and
+  interpreted matches the flow model's demand-adaptive attribution at steady
+  state. Belt capacity remains bounded per edge by the #224 demand-attributed
+  belt-flow check.
+
+  The envelope is the measured-clean intersection — no priority sink-steal and
+  finite back-pressure on priority targets:
 
   | Regime (per `router_priority_p0.rs`) | Priority behaviour |
   |---|---|
-  | Finite buffers, demand ≤ cap, no convergence | matches round-robin (admitted) |
+  | Finite buffers, back-pressured priority target | matches round-robin (admitted) |
   | Unlimited buffer on a priority target | priority steals the sibling (R2 rejects) |
   | Storage sink beside a demanded sibling on a priority-bearing router | priority-out steals it; an rr-out sibling silently absorbs half (R1, any output kind) |
-  | Another internal supplier on a priority target | oscillation degrades the branch (R5) |
-  | Any branch flow > 1 item / 2 ticks on a priority router | interpreted under-delivers (R4) |
+  | Any single branch (including a full-duty ~1/t branch) | runs at full duty; interpreted == flow model (admitted; the retired R4 cap) |
+  | Another internal supplier on a priority target | self-wake holds full duty; interpreted == flow model (admitted; the retired R5 rule) |
 
   The admitted-class equivalence is **steady-state**: a finite (or newly-raised)
   slot limit re-opens a buffer-fill transient during which interpreted branch
-  rates dip; R4/R5 bound the divergent *sustained* shapes and the config-raise
-  hook (below) handles the raise case. Empirical grounding lives in
+  rates dip; the R1/R2 rules bound the divergent *sustained* shapes and the
+  config-raise hook (below) handles the raise case. Empirical grounding lives in
   `router_priority_p0.rs` (interpreted-only steady-state fixtures).
 - **Per-edge demand-attributed belt capacity (#224)**: each belt must carry
   the rate that actually crosses it. `FlowGraph::assign_edge_flows` runs one
@@ -543,8 +546,11 @@ eligibility is a compile/restore boundary invariant, and the check builds a
   fluid pre-checks + horizon term — steam-generator segments; the v2 follow-up
   to the landed #222 fluid coverage); **#228** cross-segment compiled flow
   (split from #222; #210-gated). #220 (priority routers) **landed** — the
-  five-rule envelope above; relaxing R4/R5 needs the #62 wake-cap work or
-  residual-demand modelling.
+  three starvation-shape rules above. The former R4/R5 wake-cap rules were
+  **retired 2026-07-11** with the #62 router post-route self-wake fix +
+  measurements (single-branch 1/t on all port/buffer combos, convergence at
+  full duty, duty-cycled sinks at 100% of the model rate); belt capacity
+  remains bounded by the #224 per-edge check (PROTOCOL 53).
 - **#99** external-I/O SoA flatten (profile-gated).
 
 ## Tests
@@ -633,12 +639,15 @@ Keep this doc current with the seams it names. In particular:
 5. The **horizon stays determinism-inert** unless it is first promoted to
    hashed/serialized state (#219's precondition).
 6. A new `ValidationError` variant requires a `CompileRejectionKind` variant
-   (compile-enforced) and a PROTOCOL bump. Prefer appending, but
-   `CompileRejectionKind` is a **never-persisted, `BuildCompat`-gated** wire type
-   (transient `CompileRejected` error detail — it never enters a save), so a
-   mid-enum insert that renumbers trailing discriminants is safe under the bump
-   (both connected peers share a version). #222 inserted its four variants
-   before `FactoryNotReady`; that is fine, unlike a *persisted* discriminant.
+   (compile-enforced) and a PROTOCOL bump; **removing** one (both `ValidationError`
+   and its `CompileRejectionKind` mirror) is the same wire change and bumps too.
+   Prefer appending, but `CompileRejectionKind` is a **never-persisted,
+   `BuildCompat`-gated** wire type (transient `CompileRejected` error detail — it
+   never enters a save), so a mid-enum insert or removal that renumbers trailing
+   discriminants is safe under the bump (both connected peers share a version).
+   #222 inserted its four variants before `FactoryNotReady`; the R4/R5 retirement
+   removed `PriorityBranchThroughputExceeded`/`PriorityTargetContended` (PROTOCOL
+   53); both are fine, unlike a *persisted* discriminant.
 7. **The fluid freeze contract** (#222): `run_compiled` stays fluid-free and
    `FluidNetwork` stays compiled-agnostic (the rebase is a plain two-tick
    method; clamps live in `Segment` helpers). Any new lazily-committed or

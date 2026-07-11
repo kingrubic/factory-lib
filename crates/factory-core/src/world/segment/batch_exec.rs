@@ -1428,7 +1428,18 @@ impl Segment {
                 self.mark_router_dirty(rid);
                 let rid_idx = rid.idx();
                 let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+                let router_arrays = &mut self.router_arrays;
                 let cache_tracking = &mut self.cache_tracking;
+                // Re-arm the router itself for the next tick alongside its
+                // adjacent belts. A feed belt short enough to hold one item
+                // at a time only re-pushes into the input buffer on alternate
+                // ticks; without this the router phase-locks to a half-duty
+                // cycle (lands on a full output the intervening ticks and
+                // early-returns). min-wins, so a same-tick feed-belt push wake
+                // for the same slot pre-empts it — a silent no-op in the
+                // saturated groove. (Kept in lockstep with the scalar path in
+                // `run_router_buffer_scalar`.)
+                router_arrays.wake(rid, next_tick, Some(cache_tracking));
                 for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
                     belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
                     self.batch_metrics.belts_event_wakes += 1;

@@ -40,7 +40,7 @@ Components skip execution when idle using a sleep/wake system:
 
 - **Sleep state fields**: Each SoA type (`FactoryArrays`, `BeltSleepArrays`, `RouterArrays`) tracks `wake_at_tick` (timed wake) and `last_computed_tick` (for lazy observation)
 - **Wake events**: Components wake on events like items arriving, space becoming available, or power availability
-- **Deferred wakes**: All wakes are deferred to the next tick for consistent item propagation
+- **Deferred wakes**: All wakes are deferred to the next tick for consistent item propagation. Routers additionally re-arm *themselves* (+1, min-wins) after every routed tick, so a router's duty cycle never depends solely on its feed belt's push cadence — a one-item feed belt would otherwise phase-lock the router to a half-duty cycle
 
 Sleep conditions:
 - **Factories**: Sleep mid-cycle until completion tick; sleep when waiting for inputs/outputs/power

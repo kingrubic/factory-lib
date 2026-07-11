@@ -32,13 +32,18 @@
 //! measure equivalent across both.
 //!
 //! ## 2. The wake handshake (throughput)
-//! After routing, a router wakes its upstream/downstream belts at
-//! `current_tick + 1` (`scalar_exec.rs::run_router_buffer_scalar`). A router
-//! branch fed through a *single* output therefore round-trips every 2 ticks and
-//! tops out at ~0.5/t (see `router_branch_throughput_halved`). This confounds
-//! the *consumer-rate* form of the convergence fixture, so the decisive
-//! convergence measurement (fixture 3) taps the router split into a
-//! non-back-pressuring storage instead.
+//! After routing, a router wakes its upstream/downstream belts *and re-arms
+//! itself* at `current_tick + 1` (`scalar_exec.rs::run_router_buffer_scalar`).
+//! That self-wake keeps a router at **full duty**: a single output branch now
+//! sustains ~1/t everywhere (see `router_branch_throughput_full_duty`). The old
+//! 0.5/t reading was a parity phase-lock specific to a one-item feed belt — its
+//! only wake source was the feed belt's push, so the router landed on a still-full
+//! output every other tick and burned the woken tick. The self-wake breaks that
+//! lock, so it is gone; there is no longer a single-branch throughput cap (the
+//! compiled-mode R4/R5 wake-cap rules were retired accordingly). The decisive
+//! convergence measurement (fixture 3) still taps the router split into a
+//! non-back-pressuring storage, which reads the router's routing rate directly
+//! without a downstream consumer's cycle in the way.
 
 use super::super::common::count_items;
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
@@ -113,16 +118,18 @@ const FULL: i64 = WINDOW as i64; // items for a sustained 1/t over one window
 const HALF: i64 = FULL / 2; //     items for a sustained 0.5/t
 
 // =============================================================================
-// Characterization — a single router output branch is throughput-halved.
+// Characterization — a single router output branch sustains full duty (~1/t).
 //
-// producer 1/t -> R(1 input / 1 output) -> C(1/t) -> storage tops out at ~0.5/t
-// for EVERY in/out port-kind and BOTH buffer models: the router<->belt wake
-// handshake is a 2-tick round-trip. (A router with >=2 output branches can pass
-// up to 1/t total — see the convergence split below.)
+// producer 1/t -> R(1 input / 1 output) -> C(1/t) -> storage sustains ~1/t for
+// EVERY in/out port-kind and BOTH buffer models. The feed belt holds one item
+// at a time, so it only re-pushes into the router input on alternate ticks. The
+// router breaks that parity phase-lock by re-arming itself (a self-wake) on
+// every routed tick: it stays due when the freed input is re-pushed and runs at
+// full duty rather than the half-duty a push-only wake source would impose.
 // =============================================================================
 
 #[test]
-fn router_branch_throughput_halved() {
+fn router_branch_throughput_full_duty() {
     for buf_limit in [UNLIMITED, FINITE] {
         for (in_k, on) in [
             (RouterPortKind::Priority, "pri"),
@@ -153,8 +160,9 @@ fn router_branch_throughput_halved() {
                 let rate = count(&seg, 1, Y) - c0;
                 eprintln!("THROUGHPUT buf={buf_limit} in={on} out={ol}: {rate}/{WINDOW}t");
                 assert!(
-                    (rate - HALF).abs() <= HALF / 4,
-                    "single-branch router throughput ~0.5/t (wake handshake): got {rate}"
+                    (rate - FULL).abs() <= FULL / 8,
+                    "single-branch router sustains full duty ~1/t \
+                     (self-wake breaks the parity phase-lock): got {rate}"
                 );
             }
         }
@@ -395,11 +403,12 @@ fn fixture3_convergence_priority_vs_rr() {
 }
 
 // The plan's literal form of fixture 3 has C1 as a *consumer* ("demands 1/t").
-// Its consumer rate is confounded by the single-branch throughput halving
-// (`router_branch_throughput_halved`), but is pinned here for completeness.
 // Observed C1 (consumer, /window): unlimited pri = 0, unlimited rr = 0.5/t,
-// finite pri = 0.5/t (throughput-capped), finite rr = 1/t. The priority twin
-// under-feeds C1 below the round-robin twin in BOTH models.
+// finite pri = 1/t, finite rr = 1/t. The priority twin under-feeds C1 below the
+// round-robin twin only under UNLIMITED buffers (structural starvation); under
+// finite back-pressure both self-heal to full duty (the single-branch wake cap
+// that formerly held finite-priority at 0.5/t is gone now that the router
+// re-arms itself each routed tick).
 fn measure_convergence_consumer(all_rr: bool, buf_limit: u16) -> (i64, i64) {
     let out_kind = if all_rr {
         RouterPortKind::RoundRobin
@@ -469,22 +478,29 @@ fn fixture3_convergence_consumer_rates() {
         "unlimited rr C1 ~0.5/t: {c1_rr_u}"
     );
     assert!(
-        (c1_pri_f - HALF).abs() <= HALF / 3,
-        "finite priority C1 ~0.5/t (throughput-capped): {c1_pri_f}"
+        (c1_pri_f - FULL).abs() <= FULL / 8,
+        "finite priority C1 ~1/t (self-heals; single-branch wake cap lifted): {c1_pri_f}"
     );
     assert!(
         (c1_rr_f - FULL).abs() <= FULL / 8,
         "finite rr C1 ~1/t: {c1_rr_f}"
     );
-    // The load-bearing comparison: priority under-feeds C1 vs rr, both models.
+    // The load-bearing comparison: priority under-feeds C1 vs rr only under
+    // UNLIMITED buffers (structural starvation). Under finite back-pressure both
+    // self-heal to full duty — the single-branch wake cap that formerly split
+    // them is gone, so they measure equal.
     assert!(c1_pri_u < c1_rr_u, "unlimited: priority < rr");
-    assert!(c1_pri_f < c1_rr_f, "finite: priority < rr");
+    assert!(
+        (c1_pri_f - c1_rr_f).abs() <= FULL / 8,
+        "finite: priority and rr both self-heal to ~1/t: {c1_pri_f} vs {c1_rr_f}"
+    );
 }
 
 // =============================================================================
 // Fixture 4 — all-round-robin twin of fixture 3 (baseline). Under finite
 // back-pressure it is the balanced, self-healing baseline (C1 = C2 = 1/t) that
-// the priority twin fails to match.
+// the priority twin now matches (fixture 3's finite arm asserts the parity);
+// only the UNLIMITED regime still separates the twins (structural starvation).
 // =============================================================================
 
 #[test]
@@ -656,30 +672,29 @@ fn fixture6_router_to_storage_branch() {
 }
 
 // =============================================================================
-// Cap-bounded multi-branch fixtures — the admitted envelope.
+// Sub-rate multi-branch fixtures — the admitted envelope.
 //
-// The eligibility rules admit a priority-bearing router only where every output
-// branch's attributed flow stays within a single-branch cap (1 item / 2 ticks =
-// ~0.5/t, the wake-handshake round-trip) and no other internal supplier
-// converges on a priority target. These fixtures measure that the shapes the
-// rules ADMIT behave like their all-round-robin twins — the empirical ground for
-// (1) admitting priority *inputs* with no dedicated input rule and (2) the
-// per-branch (not aggregate) form of the branch-flow cap. A divergence here is a
-// design contingency, not a test to
-// relax: it would mean the admitted envelope is unsound and the rule set must
-// tighten with the measurement as evidence.
+// Each branch's consumer demand here (0.2-0.25/t) sits well below the
+// producer's rate and the belt rate, so the shapes exercise the
+// demand-adaptive split without any branch saturating. These fixtures measure
+// that priority-bearing shapes behave like their all-round-robin twins — the
+// empirical ground for admitting priority *inputs* with no dedicated input
+// rule. A divergence here is a design contingency, not a test to relax: it
+// would mean the compile-eligibility envelope is unsound and the rule set
+// must tighten with the measurement as evidence.
 // =============================================================================
 
-/// The single-branch wake-handshake cap, per window (~0.5/t). Named so the
-/// cap-bounded fixtures read against the same quantity the branch-flow cap
-/// check enforces.
+/// Half the window's belt rate (~0.5/t worth of items). The sub-rate branches
+/// below (0.2-0.25/t demand) must stay comfortably under this line — a branch
+/// exceeding it would mean the demand-adaptive split misattributed flow, since
+/// each branch's consumer can never take more than its own demand.
 const CAP_PER_WINDOW: i64 = WINDOW as i64 / 2;
 
-/// (a) Balanced mixed-kind merger, within cap: P_a (item A) via a **priority**
+/// (a) Balanced mixed-kind merger, sub-rate: P_a (item A) via a **priority**
 /// input, P_b (item B) via a round-robin input, merged into one sink. Each lane
-/// supplies 0.2/t — comfortably below the single-output cap, so the merge output
-/// is never contended. Distinct items reveal each lane at the sink. The all-RR
-/// twin (both inputs round-robin) is the baseline. Returns (item_A, item_B).
+/// supplies 0.2/t — well below the shared output's belt rate, so the merge
+/// output is never contended. Distinct items reveal each lane at the sink. The
+/// all-RR twin (both inputs round-robin) is the baseline. Returns (item_A, item_B).
 fn measure_merger_lanes(pri_a: bool, buf_limit: u16) -> (i64, i64) {
     let in_a = if pri_a {
         RouterPortKind::Priority
@@ -745,11 +760,11 @@ fn ext_merger_mixed_kind_within_cap_has_lane_parity() {
 }
 
 /// (b)/(c) shared body: one producer (1/t) → router → three **consumer**
-/// branches (each cycle 4 ⇒ demand 0.25/t, within the single-branch cap), each
-/// consumer emptying into its own output storage. Consumer branches (not
-/// storages) are what the flow model attributes flow to and what the branch-flow
-/// cap governs, and the FINITE buffers give the back-pressure the admitted
-/// envelope requires. `kinds` selects each output port's kind. Returns
+/// branches (each cycle 4 ⇒ demand 0.25/t, well below the producer and belt
+/// rates), each consumer emptying into its own output storage. Consumer
+/// branches (not storages) are what the flow model attributes flow to, and the
+/// FINITE buffers give the back-pressure the admitted envelope requires.
+/// `kinds` selects each output port's kind. Returns
 /// (branch0, branch1, branch2, aggregate) of the per-branch delivered deltas.
 fn measure_three_branch_split(kinds: [RouterPortKind; 3]) -> (i64, i64, i64, i64) {
     let (reg, _buf, store) = registry(FINITE);
@@ -800,15 +815,15 @@ fn measure_three_branch_split(kinds: [RouterPortKind; 3]) -> (i64, i64, i64, i64
 
 /// Assert a priority splitter's three branches match its all-RR twin: equal
 /// aggregate (no priority-specific degradation — the design contingency), every
-/// branch within the single-branch cap (the per-branch cap form), and no branch
-/// starved (self-heal under back-pressure). `label` names the shape for
-/// diagnostics.
+/// branch bounded by its own consumer demand (the demand-adaptive split never
+/// over-attributes a sub-rate branch), and no branch starved (self-heal under
+/// back-pressure). `label` names the shape for diagnostics.
 fn assert_split_matches_rr_twin(label: &str, pri: (i64, i64, i64, i64), rr: (i64, i64, i64, i64)) {
     let (p0, p1, p2, pri_agg) = pri;
     let (r0, r1, r2, rr_agg) = rr;
     eprintln!("{label}: pri [{p0},{p1},{p2}] agg={pri_agg} | rr [{r0},{r1},{r2}] agg={rr_agg}");
     // CONTINGENCY: the priority splitter must not degrade in aggregate below its
-    // all-RR twin. Each branch's demand is within cap and no target is
+    // all-RR twin. Each branch's demand is sub-rate and no target is
     // contended, so the admitted envelope predicts equal delivery on both.
     assert!(
         pri_agg >= rr_agg - (rr_agg / 8 + 4),
@@ -816,12 +831,13 @@ fn assert_split_matches_rr_twin(label: &str, pri: (i64, i64, i64, i64), rr: (i64
     );
     let floor = (rr_agg / 3) / 4; // a starved branch would sit near zero
     for (branch, v) in [("b0", p0), ("b1", p1), ("b2", p2)] {
-        // The per-branch cap form: no branch exceeds the single-branch cap.
+        // A 0.25/t-demand branch can never legitimately carry half the belt
+        // rate: exceeding this line would mean the split misattributed flow.
         assert!(
             v <= CAP_PER_WINDOW + CAP_PER_WINDOW / 8,
-            "{label} {branch} within single-branch cap: {v} (cap ~{CAP_PER_WINDOW})"
+            "{label} {branch} bounded by its consumer demand: {v} (line ~{CAP_PER_WINDOW})"
         );
-        // Self-heal: with finite back-pressure and demand within cap, priority
+        // Self-heal: with finite back-pressure and sub-rate demand, priority
         // never starves a branch (unlike the unlimited-buffer regime).
         assert!(
             v > floor,

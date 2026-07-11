@@ -8,6 +8,7 @@ mod logistics {
     mod belt_drain_rate;
     mod belt_wake_events;
     mod dangling_belts;
+    mod router_executed_cadence;
     mod router_mutation;
     mod router_priority_p0;
     mod router_topologies;

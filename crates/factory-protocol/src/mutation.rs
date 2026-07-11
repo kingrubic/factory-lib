@@ -1987,15 +1987,13 @@ mod tests {
     }
 
     /// The priority-router rejection kinds round-trip on the compile-reject wire
-    /// carrier (the four variants that replaced the old blanket router-mode
-    /// reject).
+    /// carrier (the starvation-shape variants that replaced the old blanket
+    /// router-mode reject).
     #[test]
     fn priority_router_rejection_kinds_roundtrip() {
         for kind in [
             CompileRejectionKind::PriorityOutputSinkStarvation,
             CompileRejectionKind::PriorityOutputUnbackpressured,
-            CompileRejectionKind::PriorityBranchThroughputExceeded,
-            CompileRejectionKind::PriorityTargetContended,
         ] {
             let info = OperationFailureInfo {
                 reason: "priority reject".into(),

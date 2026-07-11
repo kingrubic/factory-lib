@@ -2043,10 +2043,7 @@ fn balance_accepts_demand_adaptive_split() {
     assert!(
         !errors.iter().any(|e| matches!(
             e,
-            ValidationError::ProductionSurplus { .. }
-                | ValidationError::ProductionDeficit { .. }
-                | ValidationError::PriorityBranchThroughputExceeded { .. }
-                | ValidationError::PriorityTargetContended { .. }
+            ValidationError::ProductionSurplus { .. } | ValidationError::ProductionDeficit { .. }
         )),
         "demand-adaptive round-robin split (3 → 1+2) must pass balance + router-mode, got: {:?}",
         errors
@@ -4367,8 +4364,6 @@ fn pr_is_priority_kind(k: CompileRejectionKind) -> bool {
         k,
         CompileRejectionKind::PriorityOutputSinkStarvation
             | CompileRejectionKind::PriorityOutputUnbackpressured
-            | CompileRejectionKind::PriorityBranchThroughputExceeded
-            | CompileRejectionKind::PriorityTargetContended
     )
 }
 
@@ -4525,8 +4520,6 @@ fn rr_only_router_storage_sibling_raises_no_priority_error() {
     let priority_kinds = [
         CompileRejectionKind::PriorityOutputSinkStarvation,
         CompileRejectionKind::PriorityOutputUnbackpressured,
-        CompileRejectionKind::PriorityBranchThroughputExceeded,
-        CompileRejectionKind::PriorityTargetContended,
     ];
     assert!(
         errs.iter()
@@ -4604,10 +4597,14 @@ fn priority_r2_no_demanded_sibling_is_admitted() {
     pr_assert_no_priority_error(&errs);
 }
 
-/// Branch-over-cap (unique): a single priority output carrying 1/t,
-/// above the single-branch cap. No sibling (unbackpressured N/A), no convergence (contention N/A).
+/// Full-rate single branch is now ADMITTED (the retired wake-cap rule
+/// `PriorityBranchThroughputExceeded` used to reject this): a single priority
+/// output carrying 1/t. The router post-route self-wake lifted the single-branch
+/// throughput cap, so interpreted sustains full duty and matches compiled — no
+/// priority rule fires (no sibling ⇒ starvation N/A). Belt capacity is still
+/// bounded per edge by the demand-attributed belt-flow check.
 #[test]
-fn priority_r4_branch_over_cap_is_unique() {
+fn priority_full_rate_single_branch_is_admitted() {
     let reg = pr_finite_reg();
     let seg = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
@@ -4631,17 +4628,16 @@ fn priority_r4_branch_over_cap_is_unique() {
         .connect_factory_to_storage(1, 0)
         .build_with_registry(&reg);
     let errs = validate_compilation_eligibility(&seg, &reg).errors;
-    pr_assert_unique_priority_error(
-        &errs,
-        CompileRejectionKind::PriorityBranchThroughputExceeded,
-    );
+    pr_assert_no_priority_error(&errs);
 }
 
-/// Branch-over-cap via a priority INPUT (the trigger-widening witness): a pri-in → rr-out
-/// passthrough carrying 1/t. The router is priority-bearing via its INPUT, so
-/// its output branch is still capped even though no priority OUTPUT exists.
+/// Full-rate pri-in → rr-out passthrough is now ADMITTED (the retired
+/// `PriorityBranchThroughputExceeded` used to reject it via the priority-INPUT
+/// trigger): a router made priority-bearing by its input, carrying 1/t through a
+/// round-robin output. With the wake cap retired the branch sustains full duty
+/// interpreted, so no priority rule fires.
 #[test]
-fn priority_r4_priority_input_passthrough_over_cap_is_unique() {
+fn priority_full_rate_priority_input_passthrough_is_admitted() {
     let reg = pr_finite_reg();
     let seg = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
@@ -4665,21 +4661,22 @@ fn priority_r4_priority_input_passthrough_over_cap_is_unique() {
         .connect_factory_to_storage(1, 0)
         .build_with_registry(&reg);
     let errs = validate_compilation_eligibility(&seg, &reg).errors;
-    pr_assert_unique_priority_error(
-        &errs,
-        CompileRejectionKind::PriorityBranchThroughputExceeded,
-    );
+    pr_assert_no_priority_error(&errs);
 }
 
-/// Target-contention (unique): consumer-form convergence. P1 → R{ pri→C2, rr→sibling }; P2 → C2
-/// directly. Another internal supplier (P2) converges on the priority target
-/// C2. Both branch flows ≤ cap (branch-cap passes), finite buffers (unbackpressured passes).
+/// Priority-target convergence is now ADMITTED (the retired
+/// `PriorityTargetContended` rule used to reject it): consumer-form convergence.
+/// P1 → R{ pri→C2, rr→sibling }; P2 → C2 directly, so a second internal supplier
+/// converges on the priority target C2. The self-wake keeps the priority branch
+/// at full duty, so the win/spill oscillation no longer degrades sustained
+/// throughput below the flow model — no priority rule fires (finite buffers ⇒
+/// unbackpressured N/A; factory target ⇒ sink-steal N/A).
 #[test]
-fn priority_r5_target_contended_is_unique() {
+fn priority_target_convergence_is_admitted() {
     let reg = pr_finite_reg();
     let seg = pr_convergence_shape(&reg);
     let errs = validate_compilation_eligibility(&seg, &reg).errors;
-    pr_assert_unique_priority_error(&errs, CompileRejectionKind::PriorityTargetContended);
+    pr_assert_no_priority_error(&errs);
 }
 
 /// Narrowness for the sink-steal: a priority→storage with NO demanded sibling is not a
@@ -4924,6 +4921,117 @@ fn priority_splitter_parity_compiled_interpreted_rr() {
     assert!(
         (dc - dr).abs() <= tol,
         "compiled priority delta {dc} must equal its all-RR twin {dr}"
+    );
+}
+
+/// A 1-in / 1-out priority passthrough: producer 1/t → R{ pri-in, pri-out } →
+/// consumer 1/t, finite buffers. Its single branch carries ~1/t — DOUBLE the old
+/// wake-handshake cap (1 item / 2 ticks) that `PriorityBranchThroughputExceeded`
+/// enforced, so before the retirement this shape was rejected.
+fn pr_priority_passthrough(
+    reg: &SlotLimitConfigRegistry,
+    c: SlotLimitConfigId,
+) -> factory_core::world::Segment {
+    SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PR_X, 1, 1)) // 1/t producer
+        .factory(FactoryBuilder::processor(
+            vec![(PR_X, 1)],
+            vec![(PR_Y, 1)],
+            1,
+        )) // 1/t consumer
+        .storage(10_000, c)
+        .edge(EdgeSpec::to_router(
+            Endpoint::factory(0),
+            0,
+            RouterPortKind::Priority,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPortKind::Priority,
+            Endpoint::factory_port(1, 0),
+        ))
+        .connect_factory_to_storage(1, 0)
+        .build_with_registry(reg)
+}
+
+/// Retirement safety net: a shape the retired `PriorityBranchThroughputExceeded`
+/// rule rejected (a single priority branch at ~1/t — double the old cap) is now
+/// (a) compile-ELIGIBLE and (b) compiled-vs-interpreted parity-clean. The router
+/// post-route self-wake keeps the interpreted router at full duty, so its
+/// steady-state delivery matches the compiled twin's nominal 1/t. Neuter — remove
+/// the router self-wake — and the interpreted twin falls to ~0.5/t, breaking
+/// parity: this is the falsification pin for the R4 retirement.
+#[test]
+fn priority_passthrough_full_rate_parity_compiled_interpreted() {
+    let reg = pr_finite_reg();
+    let cfg = StackSizeConfig::default();
+    let mut compiled = pr_priority_passthrough(&reg, PR_C0);
+    let mut interpreted = pr_priority_passthrough(&reg, PR_C0);
+
+    let step = |s: &mut factory_core::world::Segment, n: usize| {
+        for _ in 0..n {
+            s.prepare_sync_bitmaps();
+            s.run(&[], &cfg, &reg);
+        }
+    };
+
+    // Prime the compiled twin until compilable; prime interpreted the same #ticks.
+    let mut primed = 0usize;
+    for _ in 0..300 {
+        if compiled.can_compile(&reg).is_ok() {
+            break;
+        }
+        step(&mut compiled, 1);
+        primed += 1;
+    }
+    // (a) compile-ELIGIBLE — the retired branch-cap rule used to reject this shape.
+    assert!(
+        compiled.can_compile(&reg).is_ok(),
+        "full-rate priority passthrough must be compile-eligible after the R4 \
+         retirement, got: {:?}",
+        compiled.can_compile(&reg)
+    );
+    step(&mut interpreted, primed);
+    assert!(
+        compiled
+            .compile(&reg, factory_core::world::CompileTrigger::UserRequested)
+            .is_ok()
+    );
+
+    // Warm past the compile boundary AND the interpreted buffer-fill transient,
+    // then measure a window entirely within steady state.
+    const WINDOW: usize = 500;
+    for s in [&mut compiled, &mut interpreted] {
+        step(s, 900);
+    }
+    let start = (
+        pr_total_inventory(&compiled),
+        pr_total_inventory(&interpreted),
+    );
+    for s in [&mut compiled, &mut interpreted] {
+        step(s, WINDOW);
+    }
+    assert!(
+        compiled.is_compiled(),
+        "compiled twin runs compiled across the window"
+    );
+    let dc = pr_total_inventory(&compiled) as i64 - start.0 as i64;
+    let di = pr_total_inventory(&interpreted) as i64 - start.1 as i64;
+    assert!(di > 0, "the passthrough must produce");
+
+    // (b) parity: compiled nominal 1/t == interpreted steady-state 1/t.
+    let tol = (WINDOW as i64) / 100 + 2;
+    assert!(
+        (dc - di).abs() <= tol,
+        "compiled delta {dc} must equal the interpreted twin {di} (full-duty steady state)"
+    );
+    // The interpreted single branch sustains ~1/t — ABOVE the retired 1-item /
+    // 2-tick cap that rejected this shape. Without the self-wake it phase-locks
+    // to ~0.5/t and this bound (and the parity above) fail.
+    assert!(
+        di >= (WINDOW as i64) * 3 / 4,
+        "interpreted single branch sustains ~1/t (double the retired cap): {di}/{WINDOW}"
     );
 }
 

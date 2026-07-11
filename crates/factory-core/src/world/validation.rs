@@ -476,30 +476,6 @@ pub enum ValidationError {
         /// The belt of the priority output edge.
         belt: BeltId,
     },
-    /// An output edge of a priority-bearing router carries more than one item
-    /// per `ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS` — the belt wake-handshake
-    /// round-trip cap. A priority-bearing router's contested branches sustain
-    /// only ~one item per round-trip interpreted, so a branch attributed above
-    /// the cap would run below nominal while compiled runs at nominal.
-    PriorityBranchThroughputExceeded {
-        /// The priority-bearing router.
-        router: RouterId,
-        /// The over-capacity output belt.
-        belt: BeltId,
-        /// The attributed flow that exceeds the cap.
-        required: ThroughputRate,
-    },
-    /// A priority output edge's target has another internal supplier converging
-    /// on it (a second incoming internal edge). The second supplier keeps the
-    /// target's buffer oscillating near-full, so the priority branch alternates
-    /// win / spill and its sustained rate degrades — the driver behind every
-    /// measured priority-vs-round-robin divergence.
-    PriorityTargetContended {
-        /// The router bearing the priority output.
-        router: RouterId,
-        /// The contended target node.
-        target: NodeId,
-    },
     /// A power-consuming factory is offline (not cycling) at compile time.
     ///
     /// Frozen power demand pins each factory's
@@ -590,8 +566,6 @@ pub enum CompileRejectionKind {
     CrossSegmentFlowInCompiledSegment,
     PriorityOutputSinkStarvation,
     PriorityOutputUnbackpressured,
-    PriorityBranchThroughputExceeded,
-    PriorityTargetContended,
     MixedExternalInternalIO,
     AmbiguousExternalIO,
     OutOfRangeFactorySlot,
@@ -646,10 +620,6 @@ impl ValidationError {
             Self::PriorityOutputUnbackpressured { .. } => {
                 CompileRejectionKind::PriorityOutputUnbackpressured
             }
-            Self::PriorityBranchThroughputExceeded { .. } => {
-                CompileRejectionKind::PriorityBranchThroughputExceeded
-            }
-            Self::PriorityTargetContended { .. } => CompileRejectionKind::PriorityTargetContended,
             Self::MixedExternalInternalIO { .. } => CompileRejectionKind::MixedExternalInternalIO,
             Self::AmbiguousExternalIO { .. } => CompileRejectionKind::AmbiguousExternalIO,
             Self::OutOfRangeFactorySlot { .. } => CompileRejectionKind::OutOfRangeFactorySlot,
@@ -862,25 +832,6 @@ impl std::fmt::Display for ValidationError {
                     "router {router:?} priority output (belt {belt:?}) feeds an unbackpressured \
                      target (unlimited slot limit for a flowing item, or a logistics port) while \
                      a demanded sibling branch exists; the priority branch never spills"
-                )
-            }
-            Self::PriorityBranchThroughputExceeded {
-                router,
-                belt,
-                required,
-            } => {
-                write!(
-                    f,
-                    "priority-bearing router {router:?} output belt {belt:?} carries {required}, \
-                     above the single-branch wake-handshake cap (1 item / \
-                     {ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS} ticks)"
-                )
-            }
-            Self::PriorityTargetContended { router, target } => {
-                write!(
-                    f,
-                    "router {router:?} priority output target {target:?} has another internal \
-                     supplier converging on it; contention degrades the priority branch"
                 )
             }
             Self::FactoryOffline { factory } => {
@@ -2868,15 +2819,6 @@ fn validate_fluid_networks(
     errors
 }
 
-/// The belt wake-handshake round-trip period. After routing, a router wakes its
-/// upstream/downstream belts at `current_tick + 1`
-/// (`segment::scalar_exec::run_router_buffer_scalar`), so a contested branch
-/// completes a supply round-trip every two ticks and sustains at most one item
-/// per period. This is the per-branch throughput cap the
-/// `PriorityBranchThroughputExceeded` check enforces on a priority-bearing
-/// router — a named mechanism, not a magic number.
-pub const ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS: u64 = 2;
-
 /// Priority-router compile eligibility — the successor to the old blanket
 /// priority-port reject. Instead of rejecting every priority port wholesale, it
 /// admits the measured envelope where a priority-bearing router's interpreted
@@ -2884,8 +2826,10 @@ pub const ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS: u64 = 2;
 /// diagnosably. Any priority port of *either* direction makes a router
 /// **priority-bearing**.
 ///
-/// The checks (all iteration anchored on the flow graph's / segment's edge Vec
-/// order so the first wire-carried `CompileRejected` is peer-identical):
+/// The remaining checks all gate *starvation* shapes — model-independent steals
+/// where the interpreted split routes real flow onto a branch the flow model
+/// attributes as zero (all iteration anchored on the flow graph's / segment's
+/// edge Vec order so the first wire-carried `CompileRejected` is peer-identical):
 /// - `PriorityOutputSinkStarvation` — a priority output to a storage with a
 ///   demanded sibling: the non-back-pressuring sink absorbs the whole priority
 ///   branch and starves the sibling (a model-independent steal).
@@ -2894,14 +2838,16 @@ pub const ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS: u64 = 2;
 ///   sibling: no back-pressure ⇒ the unlimited-buffer starvation regime. A
 ///   priority output to a logistics port reuses this variant (port
 ///   back-pressure is unmodeled; the port relaxation is future work).
-/// - `PriorityBranchThroughputExceeded` — any output edge of a priority-bearing
-///   router whose attributed flow exceeds one item per
-///   `ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS`. A priority *input* alone makes the
-///   router priority-bearing, so an admitted priority-input router's output
-///   branches are still capped.
-/// - `PriorityTargetContended` — a priority output whose (non-storage) target
-///   has another internal supplier converging on it (the oscillation driver
-///   behind every measured priority-vs-round-robin divergence).
+///
+/// Two former wake-cap rules were retired when the router post-route self-wake
+/// removed the underlying throughput cap. A single router branch no longer
+/// phase-locks to a half-duty cycle, so routers sustain full duty and the
+/// interpreted rate matches the flow model's demand-adaptive attribution at
+/// steady state. The retired rules were a branch-flow cap (any output branch
+/// carrying more than one item per two-tick belt round-trip) and a
+/// target-contention rule (a priority output whose non-storage target had a
+/// second internal supplier). Belt capacity is still bounded per edge by the
+/// demand-attributed belt-flow check (`validate_belt_throughput`).
 fn validate_priority_router_eligibility(
     segment: &Segment,
     flow_graph: &FlowGraph,
@@ -2928,36 +2874,12 @@ fn validate_priority_router_eligibility(
 
     let mut errors = Vec::new();
 
-    // Per-edge, per-item attributed flow (one computation; the aggregate a
-    // router-output edge carries is the sum of its per-item entries — the
-    // factory→storage external-output override never applies to a router edge).
+    // Per-edge, per-item attributed flow: the unbackpressured check reads a
+    // flowing item's per-item slot limit, keyed by the edge's belt.
     let item_flow = flow_graph.assign_edge_item_flows();
-    let edge_total = |i: usize| {
-        item_flow[i]
-            .values()
-            .fold(ThroughputRate::zero(), |acc, r| acc.add(r))
-    };
     let mut belt_to_flow_idx: HashMap<BeltId, usize> = HashMap::new();
     for (i, e) in flow_graph.edges().iter().enumerate() {
         belt_to_flow_idx.insert(e.belt, i);
-    }
-
-    // Branch-flow cap: every output edge of a priority-bearing router, in
-    // flow-graph edge Vec order (`PriorityBranchThroughputExceeded`).
-    let cap = ThroughputRate::new(1, ROUTER_OUTPUT_WAKE_ROUNDTRIP_TICKS);
-    for (i, edge) in flow_graph.edges().iter().enumerate() {
-        if let GraphNode::Router(rid) = edge.from
-            && priority_bearing.contains(&rid)
-        {
-            let flow = edge_total(i);
-            if !cap.can_satisfy(&flow) {
-                errors.push(ValidationError::PriorityBranchThroughputExceeded {
-                    router: rid,
-                    belt: edge.belt,
-                    required: flow,
-                });
-            }
-        }
     }
 
     // Per output edge of a priority-bearing router, in segment edge Vec order:
@@ -2968,9 +2890,8 @@ fn validate_priority_router_eligibility(
     // router the admitted-class fidelity contract requires rejecting the
     // shape; round-robin-only routers keep the modeled baseline, whose
     // storage-share gap is tracked as its own flow-model issue). The
-    // unbackpressured-target and target-contention checks stay
-    // priority-output-only (their mechanisms — no back-pressure reaching the
-    // preferring port, and the win/spill oscillation — are properties of a
+    // unbackpressured-target check stays priority-output-only (its mechanism —
+    // no back-pressure reaching the preferring port — is a property of a
     // *priority* branch).
     for edge in segment.graph_edges() {
         let (Some(from), Some(to)) = (edge.from.as_ref(), edge.to.as_ref()) else {
@@ -3034,13 +2955,6 @@ fn validate_priority_router_eligibility(
                         });
                     }
                 }
-                // Target contention: another internal supplier converges on it.
-                if target_has_other_internal_supplier(segment, target, edge.belt) {
-                    errors.push(ValidationError::PriorityTargetContended {
-                        router: rid,
-                        target: target.to_node_id(),
-                    });
-                }
             }
             GraphNode::Port(_) if is_priority_output => {
                 // Port back-pressure is unmodeled ⇒ treat a demanded priority →
@@ -3051,16 +2965,10 @@ fn validate_priority_router_eligibility(
                         belt: edge.belt,
                     });
                 }
-                if target_has_other_internal_supplier(segment, target, edge.belt) {
-                    errors.push(ValidationError::PriorityTargetContended {
-                        router: rid,
-                        target: target.to_node_id(),
-                    });
-                }
             }
             // Round-robin output edges to factory/port targets: the
-            // priority-branch mechanisms don't apply; the branch-flow cap
-            // above is what bounds them.
+            // priority-branch starvation mechanisms don't apply; per-edge belt
+            // capacity is what bounds them (`validate_belt_throughput`).
             GraphNode::Factory(_) | GraphNode::Port(_) => {}
             GraphNode::Router(_) => {
                 // Router→router edges are mutation-API-forbidden — no case.
@@ -3106,30 +3014,6 @@ fn router_has_demanded_sibling(
             if flow_graph.downstream_demand(edge.to, it).items > 0 {
                 return true;
             }
-        }
-    }
-    false
-}
-
-/// True if `target` has an incoming *internal* edge other than `priority_belt`.
-/// A converging factory / router / port supplier is the oscillation driver;
-/// external storage inputs are finite reservoirs, not converging rate suppliers,
-/// so they are excluded (and a storage + router into one executed factory input
-/// is already `MixedExternalInternalIO`-rejected).
-fn target_has_other_internal_supplier(
-    segment: &Segment,
-    target: GraphNode,
-    priority_belt: BeltId,
-) -> bool {
-    for edge in segment.graph_edges() {
-        if edge.belt == priority_belt {
-            continue;
-        }
-        let (Some(from), Some(to)) = (edge.from.as_ref(), edge.to.as_ref()) else {
-            continue;
-        };
-        if to.node() == target && !matches!(from.node(), GraphNode::Storage(_)) {
-            return true;
         }
     }
     false

@@ -319,7 +319,20 @@ impl Segment {
             // Disjoint field borrows so wake can fold the cache dirty
             // mark in alongside the schedule.
             let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+            let router_arrays = &mut self.router_arrays;
             let cache_tracking = &mut self.cache_tracking;
+            // Re-arm the router itself for the next tick. Its adjacent belts
+            // are woken below; without also waking the router, a feed belt
+            // short enough to hold one item at a time only pushes into the
+            // input buffer on alternate ticks, phase-locking the router to a
+            // half-duty cycle (it lands on a full output the intervening
+            // ticks and early-returns). The self-wake keeps the router due on
+            // the tick the freed input is re-pushed. It is min-wins, so a
+            // same-tick feed-belt push wake for the same slot pre-empts it —
+            // in a saturated push-driven groove this is a silent no-op and
+            // records no wake. (Kept in lockstep with the batch path in
+            // `execute_router_batch`.)
+            router_arrays.wake(router_id, next_tick, Some(cache_tracking));
             for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
                 belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
                 self.batch_metrics.belts_event_wakes += 1;
@@ -596,5 +609,132 @@ impl Segment {
             ),
             GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx, current_tick),
         }
+    }
+}
+
+// =========================================================================
+// Two-site router self-wake lockstep
+// =========================================================================
+//
+// The router post-route self-wake lives at two sites that must stay in
+// semantic lockstep: `run_router_buffer_scalar` (this file) and
+// `execute_router_batch` (batch_exec.rs). Routers batch contiguously in
+// normal shapes, so the scalar site is reached only via the
+// `BatchStep::Scalar` fallback (non-contiguous / SCC-scalar runs) — rarely
+// enough that no `Segment::run`-level fixture exercises it. This test drives both
+// `pub(super)` sites directly from an identical pre-route state and asserts
+// they produce the identical routing outcome, self-wake schedule, and
+// adjacent-belt wake schedule.
+#[cfg(test)]
+mod router_two_site_lockstep {
+    use crate::execution::BatchGroup;
+    use crate::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Stack};
+    use crate::utils::PackedBitmap;
+    use crate::utils::WakeableArrays;
+    use crate::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
+    use crate::world::Segment;
+    use factory_types::{BeltId, ItemType, RouterId};
+
+    const ITEM: ItemType = 7;
+    const T: crate::Ticks = 100;
+
+    /// A minimal one-in/one-out router with seedable storage endpoints.
+    fn build() -> Segment {
+        let mut r = SlotLimitConfigRegistry::new();
+        let store = r.add(SlotLimitConfig::new(u16::MAX));
+        SegmentBuilder::new()
+            .storage(10_000, store) // s0 source
+            .storage(10_000, store) // s1 dest
+            .edge(EdgeSpec::to_router(
+                Endpoint::storage(0),
+                0,
+                RouterPortKind::RoundRobin,
+            ))
+            .edge(EdgeSpec::from_router(
+                0,
+                RouterPortKind::RoundRobin,
+                Endpoint::storage(1),
+            ))
+            .build_with_registry(&r)
+    }
+
+    /// Put the router into a routable pre-state on `seg`: one item in the input
+    /// buffer, output empty, router slot cleared (as `drain_due` leaves it at
+    /// tick start).
+    fn arm(seg: &mut Segment, rid: RouterId) {
+        let input = seg.router_arrays.rr_input_connections(rid)[0];
+        assert!(
+            seg.connection_buffers
+                .stack_buffer_put(input, Stack::new(ITEM, 1))
+        );
+        seg.router_arrays.clear_scheduled_wake(rid);
+    }
+
+    #[test]
+    fn scalar_and_batch_router_paths_agree() {
+        let rid = RouterId::new(0);
+        let base = build();
+
+        // Scalar site.
+        let mut a = base.clone();
+        arm(&mut a, rid);
+        a.run_router_buffer_scalar(rid, T);
+
+        // Batch site: a single-router batch with the router marked due.
+        let mut b = base.clone();
+        arm(&mut b, rid);
+        let mut due = PackedBitmap::new(seg_router_capacity(&b));
+        due.set(rid.idx());
+        b.execute_router_batch(&BatchGroup::new(vec![rid]), T, &due);
+
+        // Identical self-wake schedule — the load-bearing lockstep property.
+        assert_eq!(
+            a.router_arrays.get_wake_at_tick(rid),
+            b.router_arrays.get_wake_at_tick(rid),
+            "self-wake schedule identical across scalar and batch sites"
+        );
+        assert_eq!(
+            a.router_arrays.get_wake_at_tick(rid),
+            T + 1,
+            "a successful route arms the self-wake for the next tick"
+        );
+
+        // Identical routing outcome: input drained, output filled.
+        let input = a.router_arrays.rr_input_connections(rid)[0];
+        let output = a.router_arrays.rr_output_connections(rid)[0];
+        assert!(
+            !a.connection_buffers.input_stack_has_item(input),
+            "input routed"
+        );
+        assert_eq!(
+            a.connection_buffers.input_stack_has_item(input),
+            b.connection_buffers.input_stack_has_item(input),
+            "input buffer state identical across sites"
+        );
+        assert!(
+            !a.connection_buffers.output_stack_is_empty(output),
+            "output filled"
+        );
+        assert_eq!(
+            a.connection_buffers.output_stack_is_empty(output),
+            b.connection_buffers.output_stack_is_empty(output),
+            "output buffer state identical across sites"
+        );
+
+        // Identical adjacent-belt wake schedules.
+        assert!(!a.belts().is_empty(), "the router has adjacent belts");
+        for i in 0..a.belts().len() {
+            let bid = BeltId::new(i as u16);
+            assert_eq!(
+                a.belt_sleep_arrays.get_wake_at_tick(bid),
+                b.belt_sleep_arrays.get_wake_at_tick(bid),
+                "belt {i} wake schedule identical across scalar and batch sites"
+            );
+        }
+    }
+
+    fn seg_router_capacity(seg: &Segment) -> usize {
+        // Enough to index the single router; keep it small but non-zero.
+        seg.router_arrays.len().max(1)
     }
 }

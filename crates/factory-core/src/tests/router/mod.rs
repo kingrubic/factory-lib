@@ -6,4 +6,5 @@
 mod buffer_loss_on_remove;
 mod disconnect_belt_loss;
 mod reassign_buffer_preservation;
+mod self_wake;
 mod sleeping_wake;
