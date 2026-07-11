@@ -621,6 +621,67 @@ impl DroneNetwork {
             .collect()
     }
 
+    /// **Combined retain + emit** for re-homing a **surviving** station
+    /// off this network (the departure half of the `SetStationNetwork`
+    /// wire op): drops every pending (un-scheduled) demand whose demander
+    /// is `station` AND returns one `AgedOut` [`CancelOp`] (`flight: None`)
+    /// per removed demand so the demander-side `pending_requests`
+    /// reservation releases at `apply_at_tick` on both peers.
+    ///
+    /// Neither existing helper does **both**:
+    /// [`Self::cleanup_for_removed_station`]'s demand half retains without
+    /// emitting (removal clears `pending_requests` synchronously
+    /// elsewhere), and [`Self::expire_all_pending_demands_for_removal`]
+    /// emits without removing (the whole network dies anyway). A re-home
+    /// leaves this network **alive**, so a retain-less emit would let the
+    /// surviving network re-collect and schedule the parked demands
+    /// against a reservation the cancel already released —
+    /// double-fulfillment.
+    ///
+    /// **Flight state is deliberately untouched.** A re-home is not a
+    /// removal: the station survives, so its in-flight flights (baked to
+    /// this network at schedule time) complete against the network's live
+    /// rows. Only the un-scheduled `pending_demands` are dropped here.
+    pub fn expire_pending_demands_for_station(
+        &mut self,
+        station: SlotBankRef,
+        apply_at_tick: Ticks,
+    ) -> Vec<CancelOp> {
+        let mut expired = Vec::new();
+        self.pending_demands.retain(|&request_id, request| {
+            if request.demander == station {
+                expired.push(CancelOp {
+                    correlation: request_id,
+                    network_id: self.id,
+                    flight_id: FlightId::NONE,
+                    demander_segment: request.demander.segment,
+                    disposition: FlightDisposition::AgedOut,
+                    apply_at_tick,
+                    flight: None,
+                    // Never scheduled ⇒ absent from `pending_outputs`; the
+                    // driver's shared membership funnel re-stamps uniformly.
+                    target_never_enqueued: false,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    /// Drops every supplier-cache row pointing at `station` from this
+    /// network's scheduler cache — the network-cache half of
+    /// [`Self::cleanup_for_removed_station`] step 4, exposed for the
+    /// `SetStationNetwork` departure sweep. Server-only scheduler state
+    /// (the mirror never runs the scheduler and holds this cache only for
+    /// resync continuity); the station survives, so no flight / coord
+    /// teardown runs here — the caller transfers the coord-registry entry
+    /// to the new network separately.
+    pub fn drop_supplier_cache_entries(&mut self, station: SlotBankRef) {
+        self.supplier_cache.drop_supplier_entries(station);
+    }
+
     /// Schedules trips for pending demands using PULL-first, PUSH-fallback strategy.
     ///
     /// The `cost_config` is looked up from the Universe's `TransportCostConfigRegistry`

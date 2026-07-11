@@ -260,6 +260,34 @@ enum OutgoingReserveOutcome {
     ItemTypeMismatch,
 }
 
+/// Which `active_flights` rows
+/// [`SpatialSim::compose_cleanup_from_flight_registry`] composes cancels
+/// from, keyed by each flight's `network_id`. The two variants partition
+/// the registry against a station's *current* network so the two callers
+/// (network-gone fallback + station-removal complement sweep) never
+/// double-cancel a correlation.
+#[derive(Clone, Copy)]
+enum FlightRegistryScope {
+    /// Flights whose `network_id == id` — the network-gone fallback (the
+    /// station's current network was removed while its flights were still
+    /// airborne).
+    Network(DroneNetworkId),
+    /// Flights whose `network_id != id` — the station-removal complement
+    /// sweep for straddling flights left in *other* networks by a prior
+    /// `SetStationNetwork` re-home.
+    AllExcept(DroneNetworkId),
+}
+
+impl FlightRegistryScope {
+    #[inline]
+    fn includes(self, network_id: DroneNetworkId) -> bool {
+        match self {
+            Self::Network(id) => network_id == id,
+            Self::AllExcept(id) => network_id != id,
+        }
+    }
+}
+
 /// Per-disposition cancel-lane masks (split substrate /
 /// spatial, mirroring the dual-queue model). The two halves
 /// are swept independently in `SpatialSim::cancel`:
@@ -5258,7 +5286,7 @@ impl SpatialSim {
     ) {
         let drone_pipeline_delay = self.drone_pipeline_delay;
         let current_tick = core.current_tick();
-        let (demand_expirations, carry_home) =
+        let (mut demand_expirations, mut carry_home) =
             if let Some(arc) = self.drone_networks.get(network_id) {
                 let mut net = arc.lock().expect("drone network lock poisoned");
                 net.cleanup_for_removed_station(removed, current_tick, drone_pipeline_delay)
@@ -5274,12 +5302,37 @@ impl SpatialSim {
                 // compose the same kill/convert cancels from the retained
                 // correlation-keyed `active_flights` rows instead.
                 self.compose_cleanup_from_flight_registry(
-                    network_id,
+                    FlightRegistryScope::Network(network_id),
                     removed,
                     current_tick,
                     drone_pipeline_delay,
                 )
             };
+        // Station-removal hardening: a `SetStationNetwork` re-home is the
+        // first state where a station's straddling flights live in a
+        // network OTHER than its current one. The primary walk above reads
+        // only the current `network_id` (via `cleanup_for_removed_station`
+        // on the live network, or the gone-network fallback for that same
+        // id), so an old-network flight the removed station still owns
+        // would get no disposition cancel — a pre-pickup PUSH's paired
+        // deposit then fires at the surviving endpoint with no debit at the
+        // tombstoned bank: cargo fabrication. Compose the complement from
+        // `active_flights` (flights in every OTHER network), disjoint from
+        // the primary walk (`f.network_id != network_id` vs `== network_id`)
+        // so no correlation is double-cancelled. The results merge into the
+        // same `demand_expirations` / `carry_home` the carry-home compose +
+        // drop-notify + `target_never_enqueued` funnel below process, so the
+        // full disposition matrix is reproduced for the straddling flights.
+        {
+            let (extra_cancels, extra_carry_home) = self.compose_cleanup_from_flight_registry(
+                FlightRegistryScope::AllExcept(network_id),
+                removed,
+                current_tick,
+                drone_pipeline_delay,
+            );
+            demand_expirations.extend(extra_cancels);
+            carry_home.extend(extra_carry_home);
+        }
         // Carry-home (server-only): for each `Converted` PUSH
         // flight whose cargo is ABOARD, return the cargo to the
         // owner/supplier slot it came from. We **compose** the redirect HERE
@@ -5431,11 +5484,27 @@ impl SpatialSim {
     /// Network-object-less sibling of
     /// [`DroneNetwork::cleanup_for_removed_station`]: composes the removed
     /// station's kill/convert cancels (+ PUSH carry-home candidates) from
-    /// the retained correlation-keyed `active_flights` rows, for the case
-    /// where the station's network was already removed while its flights
-    /// were still airborne. Each peer composes from the rows it holds —
-    /// the same per-peer posture as the network-alive path, whose flight
-    /// set is subscription-filtered on mirrors too; iteration is
+    /// the retained correlation-keyed `active_flights` rows. Two callers,
+    /// selected by `scope`:
+    ///
+    /// * [`FlightRegistryScope::Network`] — the station's current network
+    ///   was already removed while its flights were still airborne (the
+    ///   network-alive walk in [`Self::cleanup_drone_network_for_removed_station`]
+    ///   found no live network object).
+    /// * [`FlightRegistryScope::AllExcept`] — the **station-removal
+    ///   hardening complement sweep**: straddling flights in networks
+    ///   *other* than the station's current one, created by a prior
+    ///   `SetStationNetwork` re-home. The current-network walk reads only
+    ///   the current network's flights, so without this an old-network
+    ///   flight the removed station owns gets no disposition cancel and
+    ///   its paired deposit fabricates cargo at the surviving endpoint.
+    ///   The two scopes partition `active_flights` by `f.network_id`
+    ///   against the current network, so they never double-cancel a
+    ///   correlation.
+    ///
+    /// Each peer composes from the rows it holds — the same per-peer
+    /// posture as the network-alive path, whose flight set is
+    /// subscription-filtered on mirrors too; iteration is
     /// correlation-ordered (BTreeMap), so emission order is deterministic.
     ///
     /// Terminal rows (`Cancelled` / `DeliveryComplete`) are skipped —
@@ -5446,9 +5515,18 @@ impl SpatialSim {
     /// `drone_pipeline_delay` later and sweeps by correlation — a deposit
     /// that fired in the window simply leaves nothing to sweep, and the
     /// aboard test in the drop-notify reads the actual pending effects.
+    ///
+    /// **Compose-only** (the hardening's documented best-effort edge): the
+    /// complement sweep reads `active_flights` but does not mutate the
+    /// stale network's live flight rows, so a *second* straddling removal
+    /// of the same flight's other endpoint can re-classify and re-emit a
+    /// cancel for a correlation already swept. Deterministic on both peers
+    /// and conservation-safe (the later cancel finds nothing to sweep) —
+    /// the same best-effort class as the drone-cargo-resilience
+    /// double-reconfiguration caveats.
     fn compose_cleanup_from_flight_registry(
         &self,
-        network_id: DroneNetworkId,
+        scope: FlightRegistryScope,
         removed: SlotBankRef,
         current_tick: Ticks,
         drone_pipeline_delay: Ticks,
@@ -5458,7 +5536,7 @@ impl SpatialSim {
         let mut carry_home = Vec::new();
         for entry in self.active_flights.values() {
             let f = &entry.flight;
-            if f.network_id != network_id || (f.src != removed && f.dst != removed) {
+            if !scope.includes(f.network_id) || (f.src != removed && f.dst != removed) {
                 continue;
             }
             let (returning, new_return_tick) = match entry.status {
@@ -5508,7 +5586,10 @@ impl SpatialSim {
             };
             cancels.push(CancelOp {
                 correlation: f.request_id,
-                network_id,
+                // Per-flight: equals the `scope`'s id in the `Network`
+                // case, and is each straddling flight's own (possibly
+                // stale) network in the `AllExcept` complement sweep.
+                network_id: f.network_id,
                 flight_id: f.flight_id,
                 demander_segment,
                 disposition,
@@ -8895,6 +8976,245 @@ impl SpatialSim {
         };
         let mut s = m.lock().expect("spatial lock poisoned");
         s.station_index_mut().set_power_source(sid, source);
+        Ok(())
+    }
+
+    /// Re-homes a placed station to `new_network` — the apply seam for the
+    /// [`SpatialSegmentOp::SetStationNetwork`](crate::mutation::SpatialSegmentOp)
+    /// wire op, called by the shared
+    /// [`crate::mutation::apply_wire_spatial_segment_batch`] on **both**
+    /// peers at the replicated `apply_at_tick` (lockstep). The caller has
+    /// already ABA-validated the station ref and the target-network ref
+    /// (liveness + wire-ABA generation); this seam re-checks segment /
+    /// station liveness as defense in depth (typed
+    /// `DroneError::StationNotFound`, matching the sibling seams).
+    ///
+    /// **The departure side is the station-removal template narrowed —
+    /// the station survives.** Network *removal* (`RemoveDroneNetwork`)
+    /// does no supplier scrub (the structural drop + liveness gate cover
+    /// it), but a re-home leaves the old network alive with the station's
+    /// stale advertisements in it, so the per-station eviction machinery
+    /// the removal path owns is exactly what must run. The both-peer
+    /// (lockstep) half is the `consume_structural` posture, NOT
+    /// `remove_drone_network`'s server-only Phase 1.
+    ///
+    /// Steps (both peers unless marked server-only):
+    /// 3. **No-op guard** — `new == current` succeeds with *no* side
+    ///    effect (no sweep, no wake, no dirty-mark — wake-trace parity).
+    /// 4. **Queued-demand scrub** (both peers) — drop the station's parked
+    ///    demand messages (`scrub_demand_requests_for_station`); the
+    ///    surviving old network would otherwise collect + schedule them
+    ///    against a reservation a step-8 cancel already released.
+    /// 5. **Replicated supplier-surface eviction** (both peers) —
+    ///    `scrub_supplier_station_advertisements` drops the station from
+    ///    the per-segment demand-gen caches + its segment's parked
+    ///    capacity carriers. Server-only gating here would desync
+    ///    fully-held mirrors (the `evicted_suppliers` carrier deliberately
+    ///    excludes them).
+    /// 6. **Coord-registry transfer** (both peers, mandatory) — drop the
+    ///    station's entry from the old network's `station_coords` and
+    ///    register it into the new network's (unchanged coordinates); the
+    ///    scheduler resolves both supplier + demander coords per-network,
+    ///    so without it the station is permanently unmatchable on the new
+    ///    network.
+    /// 7. **Membership write + wake** (both peers) — `set_network_membership`
+    ///    + `wake` + cross-crate `mark_slot_banks_dirty_batch`.
+    /// 8. **Wire-cancel sweep** (server-only) — release the demander-side
+    ///    `pending_requests` reservations the old network held for the
+    ///    station across three disjoint classes (network-side pending
+    ///    demands / parked queued demands / this tick's decided-but-
+    ///    unenqueued flights), each an `AgedOut` cancel applying at
+    ///    `current + drone_pipeline_delay` on both peers.
+    /// 9. **Scheduler-private state** (server-only) — drop the old
+    ///    network's `supplier_cache` rows + push the `last_supplier_evictions`
+    ///    carrier so unheld-world mirrors converge via `ingest_wire_evictions`.
+    ///
+    /// **In-flight flights complete untouched** — they baked
+    /// `network_id` at schedule time and their segment-side legs are
+    /// pre-enqueued peer-symmetric events; the station survives, so no
+    /// bounce. `active_flights` is not scrubbed (the server's live
+    /// bounce-react registry). The one new state this creates — the
+    /// station's straddling flights living in the *old* network while its
+    /// *current* one is the new network — is handled at station removal by
+    /// the complement sweep in
+    /// `cleanup_drone_network_for_removed_station`.
+    ///
+    /// Lock order mirrors the sibling seams: segment (liveness read,
+    /// dropped) → spatial (snapshot + scrub + membership + wake, dropped) →
+    /// `&mut self` universe-wide scrub / coord-registry / server-only
+    /// sweep → segment (cache-dirty mark). No nested locks.
+    pub fn apply_station_network_change(
+        &mut self,
+        core: &Universe,
+        segment: SegmentId,
+        sid: SlotBankId,
+        new_network: DroneNetworkId,
+    ) -> Result<(), DroneError> {
+        let Some(core_segment_arc) = core.segment_arc(segment) else {
+            return Err(DroneError::StationNotFound);
+        };
+        {
+            let core_seg = core_segment_arc.lock().expect("segment lock poisoned");
+            if !core_seg.port_state().slot_banks().is_valid(sid) {
+                return Err(DroneError::StationNotFound);
+            }
+        }
+        let Some(m) = self.segment_spatial.get(&segment) else {
+            return Err(DroneError::StationNotFound);
+        };
+        let station_ref = SlotBankRef {
+            segment,
+            local: sid,
+        };
+        let is_mirror = self.is_client_mirror;
+        let current_tick = core.current_tick();
+        let drone_pipeline_delay = self.drone_pipeline_delay;
+
+        // Spatial-guard scope: read the old network + static coords, snapshot
+        // the class-1b queued demands BEFORE the step-4 scrub destroys them,
+        // scrub the parked demand messages, then write the membership + wake.
+        // All under the single spatial guard, dropped before the `&mut self`
+        // universe-wide work below (segment-then-spatial lock order; no
+        // nested locks).
+        let (old_network, coords, queued_demand_ids) = {
+            let mut s = m.lock().expect("spatial lock poisoned");
+            let old_network = s.station_index().network_id(sid);
+            // Step 3: no-op guard — same network ⇒ nothing changes. Return
+            // before any wake / dirty-mark / sweep so the wake-trace oracle
+            // sees no event.
+            if old_network == new_network {
+                return Ok(());
+            }
+            let coords = s.station_index().coordinates(sid);
+            // Class-1b snapshot (server needs the ids for the ledger-release
+            // cancels in step 8; computed on both peers but only emitted on
+            // the server). MUST precede the scrub below.
+            let queued_demand_ids = s
+                .drone_queues()
+                .queued_demand_request_ids_for_station(station_ref);
+            // Step 4: both-peer queued-demand message scrub.
+            s.drone_queues_mut()
+                .scrub_demand_requests_for_station(station_ref);
+            // Step 7 (part 1): membership write + wake, under the guard.
+            s.station_index_mut()
+                .set_network_membership(sid, new_network);
+            s.station_index_mut().wake(sid);
+            (old_network, coords, queued_demand_ids)
+        };
+
+        // Step 5 (both peers): replicated supplier-surface eviction — the
+        // per-segment demand-gen caches + the station's segment carriers.
+        self.scrub_supplier_station_advertisements(station_ref);
+
+        // Step 6 (both peers, mandatory): coord-registry transfer old→new.
+        // Not hashed (the per-world spatial hash covers only `segment_spatial`),
+        // but the new network cannot schedule the station without its
+        // `station_coords` entry, so the transfer runs uniformly on both peers
+        // (disjoint field borrow: `drone_networks` vs the dropped spatial guard).
+        if let Some(arc) = self.drone_networks.get(old_network) {
+            arc.lock()
+                .expect("drone network lock poisoned")
+                .drop_station_coords(station_ref);
+        }
+        if let Some(arc) = self.drone_networks.get(new_network) {
+            arc.lock()
+                .expect("drone network lock poisoned")
+                .register_station_coords(station_ref, coords);
+        }
+
+        // Steps 8 + 9 (server-only): the wire-cancel sweep + scheduler-private
+        // state. Skipped wholesale on a mirror, which has no `pending_outputs`
+        // and must not locally emit CancelOps (they are never broadcast and
+        // would diverge from the server's authoritative fan-out).
+        if !is_mirror {
+            let apply_at_tick = current_tick.wrapping_add(drone_pipeline_delay);
+            let mut sweep: Vec<CancelOp> = Vec::new();
+            // Class 1: the old network's pending (un-scheduled) demands from
+            // the station — combined retain + emit (the surviving network
+            // would otherwise re-schedule them against a released reservation).
+            if let Some(arc) = self.drone_networks.get(old_network) {
+                sweep.extend(
+                    arc.lock()
+                        .expect("drone network lock poisoned")
+                        .expire_pending_demands_for_station(station_ref, apply_at_tick),
+                );
+            }
+            // Class 1b: the parked queued demands scrubbed in step 4. The
+            // message scrub prevents scheduling; this cancel releases the
+            // demander-side reservation at the same tick on every peer.
+            for request_id in queued_demand_ids {
+                sweep.push(CancelOp {
+                    correlation: request_id,
+                    network_id: old_network,
+                    flight_id: FlightId::NONE,
+                    demander_segment: segment,
+                    disposition: FlightDisposition::AgedOut,
+                    apply_at_tick,
+                    flight: None,
+                    target_never_enqueued: false,
+                });
+            }
+            // Class 2: this tick's decided-but-not-yet-enqueued flights of the
+            // OLD network whose demander is the station (PUSH → dst, PULL →
+            // src, matching the enqueue-rejection composer). The
+            // `target_never_enqueued` funnel below co-batches these with the
+            // flight so the enqueue pre-pass drops the pair.
+            if let Some(outputs) = self.pending_outputs.as_ref() {
+                for flight in outputs
+                    .flights
+                    .iter()
+                    .filter(|f| f.network_id == old_network)
+                {
+                    let demander = match flight.direction {
+                        FlightDirection::Push => flight.dst,
+                        FlightDirection::Pull => flight.src,
+                    };
+                    if demander != station_ref {
+                        continue;
+                    }
+                    sweep.push(CancelOp {
+                        correlation: flight.request_id,
+                        network_id: old_network,
+                        flight_id: flight.flight_id,
+                        demander_segment: demander.segment,
+                        disposition: FlightDisposition::AgedOut,
+                        apply_at_tick,
+                        flight: None,
+                        target_never_enqueued: false,
+                    });
+                }
+            }
+            // Stamp `target_never_enqueued` through the SAME membership funnel
+            // the removal cleanups use: a cancel whose correlation is a flight
+            // still in `pending_outputs` is the suppression partner the
+            // `pre_core` enqueue merge co-batches and drops (class 2);
+            // class-1/1b correlations are absent ⇒ `false`.
+            self.pending_drone_demand_expirations
+                .extend(sweep.into_iter().map(|mut op| {
+                    op.target_never_enqueued = self
+                        .pending_outputs
+                        .as_ref()
+                        .is_some_and(|o| o.flights.iter().any(|f| f.request_id == op.correlation));
+                    op
+                }));
+            // Step 9: drop the old network's scheduler `supplier_cache` rows
+            // (server-only scheduler state) + record the eviction so a client
+            // that does NOT hold this supplier's world drops the carrier-fed
+            // phantom via `ingest_wire_evictions` (fully-held mirrors already
+            // converged in step 5).
+            if let Some(arc) = self.drone_networks.get(old_network) {
+                arc.lock()
+                    .expect("drone network lock poisoned")
+                    .drop_supplier_cache_entries(station_ref);
+            }
+            self.last_supplier_evictions.push(station_ref);
+        }
+
+        // Step 7 (part 2): cross-crate cache-dirty mark, post-spatial-drop, so
+        // `factory_client::services::sync_entities` re-derives the station's
+        // `network_id` projection.
+        let mut seg = core_segment_arc.lock().expect("segment lock poisoned");
+        seg.mark_slot_banks_dirty_batch(&[sid]);
         Ok(())
     }
 

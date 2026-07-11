@@ -324,6 +324,25 @@ impl DroneQueues {
             .collect()
     }
 
+    /// Enumerates the `RequestId` of every parked demand request
+    /// (outgoing + pending) whose `demander` is `station` — read-only.
+    /// The station-scoped sibling of
+    /// [`Self::queued_demand_requests_for_network`]: the
+    /// `SetStationNetwork` re-home snapshots these **before**
+    /// [`Self::scrub_demand_requests_for_station`] drops the messages, so
+    /// the server can emit one `AgedOut` wire cancel per parked demand
+    /// (releasing the demander-side `pending_requests` reservation at the
+    /// same tick on every peer). The `demander` is `station` for every
+    /// entry by construction, so only the id is returned.
+    pub fn queued_demand_request_ids_for_station(&self, station: SlotBankRef) -> Vec<RequestId> {
+        self.outgoing_demand_requests
+            .iter()
+            .chain(self.pending_demand_requests.iter())
+            .filter(|r| r.demander == station)
+            .map(|r| r.request_id)
+            .collect()
+    }
+
     // === Request ID generation ===
 
     /// Generates the next request ID.

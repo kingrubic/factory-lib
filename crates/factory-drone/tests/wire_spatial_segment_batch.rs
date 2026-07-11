@@ -649,6 +649,201 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
 // success path of `DroneCountChange::Set` here (the Set variant's
 // non-failure path is otherwise untested in this file).
 
+// =============================================================================
+// SetStationNetwork — the re-home op (GH #237). Validation + no-op arms
+// exercised through the shared wire pipeline; the demand-expiry sweep +
+// removal-hardening + lockstep parity live at the SpatialSim level in
+// `drone/station_rehome.rs`.
+// =============================================================================
+
+/// A stale target-network generation (or an absent target network) fails
+/// the op with `StaleDroneNetworkRef` and mutates nothing.
+#[test]
+fn apply_wire_spatial_set_network_stale_target_per_op_failure() {
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    let generation = station_generation(&universe, segment_id, station_ref.local);
+
+    // Target an unoccupied network slot ⇒ validate_drone_network_ref NotFound.
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationNetwork {
+            station: StationWireRef {
+                id: station_ref.local,
+                generation,
+            },
+            network_id: DroneNetworkId(7),
+            network_generation: 0,
+        }],
+    )
+    .expect("apply succeeds at the request level (per-op failure)");
+    assert_eq!(outcome.operation_failures.len(), 1);
+    let (op_index, info) = &outcome.operation_failures[0];
+    assert_eq!(*op_index, 0);
+    assert!(
+        info.reason.contains("StaleDroneNetworkRef"),
+        "reason: {}",
+        info.reason
+    );
+    // Membership unchanged (still the placement network 0).
+    let net = spatial
+        .with_segment_spatial(segment_id, |s| {
+            s.station_index().network_id(station_ref.local)
+        })
+        .unwrap();
+    assert_eq!(net, DroneNetworkId(0), "stale target must not re-home");
+}
+
+/// A stale `station` generation fails with `StaleStationRef` before the
+/// target network is even consulted.
+#[test]
+fn apply_wire_spatial_set_network_stale_station_per_op_failure() {
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    let network_b = spatial.add_drone_network();
+
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationNetwork {
+            station: StationWireRef {
+                id: station_ref.local,
+                generation: u16::MAX,
+            },
+            network_id: network_b,
+            network_generation: 0,
+        }],
+    )
+    .expect("apply succeeds at the request level");
+    assert_eq!(outcome.operation_failures.len(), 1);
+    assert!(
+        outcome.operation_failures[0]
+            .1
+            .reason
+            .contains("StaleStationRef"),
+        "reason: {}",
+        outcome.operation_failures[0].1.reason
+    );
+    let net = spatial
+        .with_segment_spatial(segment_id, |s| {
+            s.station_index().network_id(station_ref.local)
+        })
+        .unwrap();
+    assert_eq!(net, DroneNetworkId(0), "stale station ref must not re-home");
+}
+
+/// A no-op re-home (target == the station's current network) succeeds with
+/// **no side effect**: no supplier eviction and no cache-dirty mark (the
+/// wake-trace parity property — a config op that changes nothing must mint
+/// no wake / dirty). A *real* re-home (below) sets the dirty mark, so the
+/// cleared-then-checked bitmap distinguishes them.
+#[test]
+fn apply_wire_spatial_set_network_noop_has_no_side_effect() {
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    let generation = station_generation(&universe, segment_id, station_ref.local);
+
+    universe
+        .segment_arc(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .clear_dirty_bitmaps();
+
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationNetwork {
+            station: StationWireRef {
+                id: station_ref.local,
+                generation,
+            },
+            // Re-home to the SAME network (0) it was placed on.
+            network_id: DroneNetworkId(0),
+            network_generation: 0,
+        }],
+    )
+    .expect("apply succeeds");
+    assert!(
+        outcome.operation_failures.is_empty(),
+        "no-op re-home succeeds"
+    );
+    assert!(
+        spatial.take_supplier_evictions().is_empty(),
+        "a no-op re-home evicts nothing",
+    );
+    // No dirty mark for a no-op (feature-gated bitmap; only assert when present).
+    let seg_arc = universe.segment_arc(segment_id).unwrap();
+    let seg = seg_arc.lock().unwrap();
+    let bitmap = seg.dirty_slot_banks_bitmap();
+    if bitmap.len() > station_ref.local.idx() {
+        assert!(
+            !bitmap.get(station_ref.local.idx()),
+            "a no-op re-home must NOT mark the station dirty",
+        );
+    }
+}
+
+/// A real re-home to a different live network succeeds, rewrites the
+/// station's membership, sets the cache-dirty mark, and records the
+/// departure-network supplier eviction.
+#[test]
+fn apply_wire_spatial_set_network_rehomes_and_marks_dirty() {
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    let generation = station_generation(&universe, segment_id, station_ref.local);
+    let network_b = spatial.add_drone_network();
+    assert_eq!(network_b, DroneNetworkId(1));
+
+    universe
+        .segment_arc(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .clear_dirty_bitmaps();
+
+    let outcome = apply_wire_spatial_segment_batch(
+        &universe,
+        &mut spatial,
+        segment_id,
+        vec![SpatialSegmentOp::SetStationNetwork {
+            station: StationWireRef {
+                id: station_ref.local,
+                generation,
+            },
+            network_id: network_b,
+            network_generation: 0,
+        }],
+    )
+    .expect("apply succeeds");
+    assert!(outcome.operation_failures.is_empty(), "re-home succeeds");
+
+    let net = spatial
+        .with_segment_spatial(segment_id, |s| {
+            s.station_index().network_id(station_ref.local)
+        })
+        .unwrap();
+    assert_eq!(net, network_b, "membership rewritten to the target network");
+    assert_eq!(
+        spatial.take_supplier_evictions(),
+        vec![station_ref],
+        "the departure-network supplier eviction is recorded for the wire carrier",
+    );
+    let seg_arc = universe.segment_arc(segment_id).unwrap();
+    let seg = seg_arc.lock().unwrap();
+    let bitmap = seg.dirty_slot_banks_bitmap();
+    if bitmap.len() > station_ref.local.idx() {
+        assert!(
+            bitmap.get(station_ref.local.idx()),
+            "a real re-home marks the station dirty for client cache refresh",
+        );
+    }
+}
+
 #[test]
 fn apply_wire_spatial_set_change_to_zero_succeeds_when_no_in_flight() {
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();

@@ -242,10 +242,16 @@ impl SpatialTick {
 ///
 /// Versions the spatial client/server message format defined in this
 /// crate, independent from `factory_protocol::PROTOCOL_VERSION` and
-/// `factory_core::world::SAVE_VERSION`. Effectively a placeholder until
-/// there are downstream consumers that need cross-build compatibility —
-/// bump when such a consumer appears and begin a changelog here.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 0;
+/// `factory_core::world::SAVE_VERSION`. Bumped whenever an
+/// archived-enum-shape change lands in the spatial wire family so
+/// mismatched builds are rejected at the connect-time `BuildCompat`
+/// handshake.
+///
+/// Changelog:
+/// - `1`: `SpatialSegmentOp::SetStationNetwork` — re-home a placed
+///   station across drone networks (adds a third variant to the
+///   `SpatialSegmentOp` archived enum).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 1;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

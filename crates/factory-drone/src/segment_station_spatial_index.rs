@@ -329,6 +329,23 @@ impl SegmentStationSpatialIndex {
         }
     }
 
+    /// Re-homes a **surviving** station to `network_id`: overwrites
+    /// `network_ids[idx]`. The sibling of
+    /// [`Self::clear_network_membership`] (which NONE's it on removal);
+    /// the sole production caller is
+    /// [`crate::SpatialSim::apply_station_network_change`] (the
+    /// `SetStationNetwork` wire op), after the station-ref +
+    /// target-network wire-ABA validation. The coords / reservoir columns
+    /// stay (the station keeps its identity and drones); demand-gen
+    /// re-reads the membership live each pass, and the capacity scatter
+    /// routes the station's advertisements into the new network's
+    /// sub-cache from the next broadcast via [`Self::member_networks`].
+    pub(crate) fn set_network_membership(&mut self, id: SlotBankId, network_id: DroneNetworkId) {
+        if let Some(slot) = self.network_ids.get_mut(id.idx()) {
+            *slot = network_id;
+        }
+    }
+
     /// The station's linked trip-energy source: `Some((buffer,
     /// generation_claim))` when linked, `None` for an unlinked station
     /// (or an out-of-range id). The buffer lives in the station's OWN

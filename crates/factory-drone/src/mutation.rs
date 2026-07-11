@@ -2,9 +2,12 @@
 //!
 //! Mirrors `factory_protocol::mutation`'s shape for the spatial wire
 //! family: player-issued mutations that touch spatial-owned state.
-//! The first (and currently only) spatial wire op is
+//! The first spatial wire op was
 //! [`SpatialSegmentOp::SetStationDroneCount`] — drone-count config is
-//! spatial-owned state per `docs/claude/closed-core-boundary.md` §3.
+//! spatial-owned state per `docs/claude/closed-core-boundary.md` §3;
+//! [`SpatialSegmentOp::SetStationPowerSource`] (trip-energy link) and
+//! [`SpatialSegmentOp::SetStationNetwork`] (drone-network re-home) joined
+//! the family later.
 //!
 //! ## Home
 //!
@@ -66,8 +69,9 @@ use crate::{ConstructionDepot, ConstructionDronePool, GhostId, GhostSpec, GhostS
 /// Spatial-tier player mutation wire op family. **External-only refs**
 /// — no Pending / cross-batch ref variant.
 ///
-/// Variants: [`Self::SetStationDroneCount`] (the original) and
-/// [`Self::SetStationPowerSource`] (the trip-energy link).
+/// Variants: [`Self::SetStationDroneCount`] (the original),
+/// [`Self::SetStationPowerSource`] (the trip-energy link), and
+/// [`Self::SetStationNetwork`] (re-home a station across drone networks).
 /// Future spatial wire ops (e.g. if construction drones gain a player
 /// command flow) would join this enum.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -107,6 +111,38 @@ pub enum SpatialSegmentOp {
         station: StationWireRef,
         /// `None` clears the link.
         source: Option<PowerSourceWireRef>,
+    },
+    /// Re-home a placed station to a different live drone network — a
+    /// one-field membership change that preserves the bank's identity,
+    /// handles, and slots (the alternative, `RemoveSlotBank` +
+    /// re-`AddSlotBank`, destroys all three). Network membership is
+    /// otherwise baked once at placement (`TransportSeed.network_id`).
+    ///
+    /// Apply is the station-removal template narrowed — the station
+    /// **survives**: the old network's stale advertisements + parked /
+    /// pending demands for the station are evicted (queued-demand scrub,
+    /// replicated supplier-surface scrub, coord-registry transfer, and a
+    /// server-only demand-expiry wire-cancel sweep), then membership is
+    /// rewritten and the station wakes to re-advertise into the new
+    /// network. In-flight flights complete untouched (they bake
+    /// `network_id` at schedule time). See
+    /// [`SpatialSim::apply_station_network_change`](crate::SpatialSim::apply_station_network_change).
+    ///
+    /// Per-op best-effort (family convention): a stale `station`
+    /// generation is a per-op `StaleStationRef` failure; a stale / dead
+    /// target `network_id` (validated via
+    /// [`SpatialSim::validate_drone_network_ref`](crate::SpatialSim::validate_drone_network_ref),
+    /// the wire-ABA + liveness gate) is a per-op `StaleDroneNetworkRef`
+    /// failure; a no-op re-home to the station's current network succeeds
+    /// with no side effect.
+    SetStationNetwork {
+        station: StationWireRef,
+        /// The target network.
+        network_id: DroneNetworkId,
+        /// The target network's wire-ABA generation claim (validated at
+        /// apply against the `drone_network_generations` sidecar; guards a
+        /// remove→re-add slot reuse).
+        network_generation: u16,
     },
 }
 
@@ -591,6 +627,59 @@ pub fn apply_wire_spatial_segment_batch(
                         SpatialOperationFailureInfo {
                             reason: format!(
                                 "StationPowerSourceOperationFailed({:?}): {:?}",
+                                station.id, e
+                            ),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                }
+            }
+            SpatialSegmentOp::SetStationNetwork {
+                station,
+                network_id,
+                network_generation,
+            } => {
+                // Station ABA validation — same primitive as the sibling arms.
+                let station_ref = SlotBankRef::new(segment_id, station.id);
+                if let Err(e) = universe.validate_slot_bank_ref(station_ref, station.generation) {
+                    failures.push((
+                        op_index as u32,
+                        SpatialOperationFailureInfo {
+                            reason: format!("StaleStationRef: {:?}", e),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // Target-network wire-ABA + liveness (the network-addressed
+                // spatial-universe ops' gate). Reads only `drone_networks`
+                // occupancy + generations — uniform on both peers.
+                if let Err(e) = spatial.validate_drone_network_ref(*network_id, *network_generation)
+                {
+                    failures.push((
+                        op_index as u32,
+                        SpatialOperationFailureInfo {
+                            reason: format!("StaleDroneNetworkRef: {:?}", e),
+                            is_dependency_failure: false,
+                        },
+                    ));
+                    continue;
+                }
+                // Apply via the pub SpatialSim seam. The no-op guard (target
+                // == current network) is handled inside — it succeeds with no
+                // side effect. A tombstoned station at apply surfaces as a
+                // typed `StationNotFound` per-op failure (defense in depth).
+                if let Err(e) = spatial.apply_station_network_change(
+                    universe,
+                    segment_id,
+                    station.id,
+                    *network_id,
+                ) {
+                    failures.push((
+                        op_index as u32,
+                        SpatialOperationFailureInfo {
+                            reason: format!(
+                                "StationNetworkOperationFailed({:?}): {:?}",
                                 station.id, e
                             ),
                             is_dependency_failure: false,
