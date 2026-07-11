@@ -16,8 +16,9 @@ use factory_client::factory_core::utils::TombstonedArrays;
 use factory_client::factory_core::world::{FactorySpec, mutation::SlotBankSpec, segment::Segment};
 use factory_client::factory_spatial::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_client::factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerBufferGeneration, PowerBufferId, PowerRole,
-    SegmentId, SlotBankId, SlotId, SlotLimitConfigId, TransportMode, WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerBufferGeneration, PowerBufferId, PowerBufferRef,
+    PowerNodeId, PowerNodeRef, PowerRole, SegmentId, SlotBankId, SlotId, SlotLimitConfigId,
+    TransportMode, WorldId,
 };
 use factory_drone::DroneCountChange;
 use factory_drone::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
@@ -2533,5 +2534,267 @@ fn listen_mode_ghost_schedule_fires_no_spatial_accepted() {
             .any(|e| matches!(e, LocalClientEvent::SpatialMutationAccepted { .. })),
         "ghost-family scheduled broadcasts must not surface \
          SpatialMutationAccepted, got {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Segment power-buffer direct attach/detach forwarders (the setup-time
+// fixture lane, siblings of `attach_to_power_node` / `detach_from_power`) and
+// the `Universe::power_buffer_generation` snapshot read.
+// ---------------------------------------------------------------------------
+
+/// Reads the authoritative charge of a segment power buffer from the listen
+/// host's shared universe.
+fn buffer_charge(listen: &ListenHost, world: WorldId, buffer: PowerBufferRef) -> u32 {
+    listen
+        .universe()
+        .world(world)
+        .and_then(|w| w.power_buffer_charge(buffer))
+        .expect("power buffer present")
+}
+
+/// The direct `ListenHost::{attach,detach}_power_buffer` forwarders drive the
+/// full placement round-trip: a directly-added segment power buffer, once
+/// attached to a satisfied power node, charges every tick; once detached, it
+/// freezes as a fixed reservoir. Also exercises the four error paths the
+/// shared `WorldMut` bodies surface unchanged (unknown node / stale generation
+/// / double attach / detach-while-unattached).
+#[test]
+fn listen_mode_power_buffer_attach_detach_roundtrip() {
+    use factory_client::factory_core::power::PowerNodeError;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+
+    let mut listen = ListenHost::new();
+    let world = WorldId(0);
+
+    // Power scaffolding: a generator sized far above the buffer's charge
+    // demand, so the network sits at full satisfaction and the buffer fills.
+    let node = listen.add_power_node(world);
+    let pg = listen.add_passive_generator(world, 1_000_000);
+    listen.attach_passive_generator(pg, node).unwrap();
+
+    let segment = listen.add_segment(world, empty_segment()).unwrap();
+
+    // Two directly-added buffers: `a` drives the round-trip, `b` the error
+    // paths (kept unattached until its own asserts).
+    const CAP: u32 = 100_000;
+    const RATE: u32 = 1_000;
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_power_buffer(CAP, RATE);
+    batch.add_power_buffer(CAP, RATE);
+    let cr = listen
+        .commit_segment_batch(segment, batch)
+        .expect("segment present")
+        .expect("power-buffer adds commit");
+    let (a_local, a_gen) = cr.added_power_buffers[0].expect("power-buffer adds are infallible");
+    let (b_local, b_gen) = cr.added_power_buffers[1].expect("power-buffer adds are infallible");
+    let buffer_a = PowerBufferRef::new(segment, a_local);
+    let buffer_b = PowerBufferRef::new(segment, b_local);
+
+    // --- error paths (on the still-unattached buffer `b`) ---
+    // Unknown node: a node id that isn't in the world's graph.
+    let bad_node = PowerNodeRef::new(world, PowerNodeId::new(9999));
+    assert!(
+        matches!(
+            listen.attach_power_buffer(buffer_b, b_gen.raw(), bad_node),
+            Err(PowerNodeError::NodeNotFound(_)),
+        ),
+        "attach to an unknown node must fail NodeNotFound",
+    );
+    // Stale generation: a claim that doesn't match the live sidecar.
+    assert_eq!(
+        listen.attach_power_buffer(buffer_b, b_gen.raw().wrapping_add(1), node),
+        Err(PowerNodeError::EntityNotFound),
+        "stale-generation attach must fail EntityNotFound",
+    );
+    // Detach while unattached.
+    assert_eq!(
+        listen.detach_power_buffer(world, buffer_b, b_gen.raw()),
+        Err(PowerNodeError::NotConnected),
+        "detach of an unattached buffer must fail NotConnected",
+    );
+
+    // --- round-trip: attach `a` ---
+    listen
+        .attach_power_buffer(buffer_a, a_gen.raw(), node)
+        .expect("attach of a live buffer to a real node succeeds");
+    // Double attach.
+    assert_eq!(
+        listen.attach_power_buffer(buffer_a, a_gen.raw(), node),
+        Err(PowerNodeError::EntityAlreadyAttached),
+        "re-attaching an attached buffer must fail EntityAlreadyAttached",
+    );
+
+    let charge_before = buffer_charge(&listen, world, buffer_a);
+    for _ in 0..3 {
+        listen.tick(vec![]);
+    }
+    let charge_attached = buffer_charge(&listen, world, buffer_a);
+    // Non-vacuity: an attached buffer on a satisfied network charges. Were the
+    // attach forwarder a no-op, charge would stay at `charge_before`.
+    assert!(
+        charge_attached > charge_before,
+        "attached buffer must charge: {charge_before} -> {charge_attached}",
+    );
+    assert!(
+        charge_attached < CAP,
+        "the round-trip stays below capacity so detach freezes it mid-fill",
+    );
+
+    // --- detach `a`: fill stops ---
+    listen
+        .detach_power_buffer(world, buffer_a, a_gen.raw())
+        .expect("detach of the attached buffer succeeds");
+    let charge_at_detach = buffer_charge(&listen, world, buffer_a);
+    for _ in 0..5 {
+        listen.tick(vec![]);
+    }
+    let charge_after_detach = buffer_charge(&listen, world, buffer_a);
+    // The detached buffer is a frozen reservoir: it retains its charge and no
+    // longer fills. Were detach a no-op, charge would keep rising.
+    assert_eq!(
+        charge_after_detach, charge_at_detach,
+        "detached buffer must stop filling (frozen reservoir)",
+    );
+}
+
+/// `Universe::power_buffer_generation` mirrors the `storage_generation`
+/// contract: it equals the `CommitResult` mint, is **liveness-blind** (a
+/// tombstoned-not-yet-reused slot keeps its retained generation), bumps on
+/// slot reuse, and is `None` for a missing segment or an out-of-range slot.
+#[test]
+fn power_buffer_generation_read_mirrors_mint_and_is_liveness_blind() {
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+
+    let mut listen = ListenHost::new();
+    let world = WorldId(0);
+    let segment = listen.add_segment(world, empty_segment()).unwrap();
+
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_power_buffer(100_000, 1_000);
+    let cr = listen
+        .commit_segment_batch(segment, batch)
+        .expect("segment present")
+        .expect("power-buffer add commits");
+    let (local, generation) = cr.added_power_buffers[0].expect("power-buffer adds are infallible");
+    let buffer = PowerBufferRef::new(segment, local);
+
+    // Equals the mint.
+    assert_eq!(
+        listen.universe().power_buffer_generation(buffer),
+        Some(generation.raw()),
+        "generation read must equal the CommitResult mint",
+    );
+    // None for a missing segment / out-of-range slot.
+    assert_eq!(
+        listen
+            .universe()
+            .power_buffer_generation(PowerBufferRef::new(SegmentId::new(9999, 0), local)),
+        None,
+        "missing segment must read None",
+    );
+    assert_eq!(
+        listen
+            .universe()
+            .power_buffer_generation(PowerBufferRef::new(segment, PowerBufferId::new(9999))),
+        None,
+        "out-of-range slot must read None",
+    );
+
+    // Remove the buffer; the accessor is liveness-blind, so the tombstoned
+    // (not-yet-reused) slot still reports its retained generation.
+    let mut rm = SegmentMutationBatch::new();
+    rm.remove_power_buffer(local);
+    listen
+        .commit_segment_batch(segment, rm)
+        .expect("segment present")
+        .expect("power-buffer remove commits");
+    assert_eq!(
+        listen.universe().power_buffer_generation(buffer),
+        Some(generation.raw()),
+        "liveness-blind: a tombstoned slot keeps its retained generation",
+    );
+
+    // Re-add: the free-list reuses the lowest freed slot with a bumped
+    // generation, and the accessor tracks it.
+    let mut re = SegmentMutationBatch::new();
+    re.add_power_buffer(100_000, 1_000);
+    let cr2 = listen
+        .commit_segment_batch(segment, re)
+        .expect("segment present")
+        .expect("power-buffer re-add commits");
+    let (local2, generation2) =
+        cr2.added_power_buffers[0].expect("power-buffer adds are infallible");
+    assert_eq!(local2, local, "free-list reuses the tombstoned slot");
+    assert_ne!(
+        generation2.raw(),
+        generation.raw(),
+        "generation must bump on slot reuse (the wire-ABA gate)",
+    );
+    assert_eq!(
+        listen
+            .universe()
+            .power_buffer_generation(PowerBufferRef::new(segment, local2)),
+        Some(generation2.raw()),
+        "generation read must track the reused slot's bumped generation",
+    );
+}
+
+/// The no-cache-sync claim: after a **direct** `ListenHost::attach_power_buffer`
+/// (no explicit sync call), the client-side `PowerBufferCacheEntry` reflects a
+/// charging buffer within a tick — `PowerBufferCacheEntry` is sync-every-tick,
+/// so the tick's own `sync_power_buffers` observes the new attachment.
+#[test]
+fn power_buffer_render_cache_reflects_direct_attach_without_explicit_sync() {
+    use factory_client::RenderTick;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+
+    let mut listen = ListenHost::new();
+    let world = WorldId(0);
+    let node = listen.add_power_node(world);
+    let pg = listen.add_passive_generator(world, 1_000_000);
+    listen.attach_passive_generator(pg, node).unwrap();
+    let segment = listen.add_segment(world, empty_segment()).unwrap();
+
+    const CAP: u32 = 100_000;
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_power_buffer(CAP, 1_000);
+    let cr = listen
+        .commit_segment_batch(segment, batch)
+        .expect("segment present")
+        .expect("power-buffer add commits");
+    let (local, generation) = cr.added_power_buffers[0].expect("power-buffer adds are infallible");
+    let buffer = PowerBufferRef::new(segment, local);
+
+    // Opt the buffer into the client render cache, then attach directly — no
+    // explicit `sync_*` call anywhere in this flow.
+    listen
+        .services_mut()
+        .set_observed_power_buffers(segment, &[local]);
+    listen
+        .attach_power_buffer(buffer, generation.raw(), node)
+        .expect("direct attach succeeds");
+
+    for _ in 0..2 {
+        listen.tick(vec![]);
+    }
+
+    let render = listen.render_view();
+    let cache = render
+        .power_buffer_cache(segment)
+        .expect("observed power-buffer cache present");
+    let entry = cache.get(local).expect("observed buffer entry present");
+    // The entry synced from the segment (capacity mirrors the added buffer).
+    assert_eq!(
+        entry.capacity(),
+        CAP,
+        "the cache entry synced during the tick (capacity mirrors the buffer)",
+    );
+    // And it reflects charging: the synced charge is non-zero. Were the attach
+    // a no-op (buffer detached), the buffer would never charge and this reads 0.
+    let synced = RenderTick::at_tick(entry.sync_tick());
+    assert!(
+        entry.charge(synced) > 0.0,
+        "render cache reflects a charging buffer within a tick, no explicit sync",
     );
 }

@@ -409,8 +409,15 @@ impl PowerBufferArrays {
         self.is_valid(id).then(|| self.nodes[id.idx()])
     }
 
-    /// Live slot generation (`None` for a dead id) — for consumers stamping
-    /// a claim at link/commit time.
+    /// Slot generation — for consumers stamping a claim at link/commit time.
+    ///
+    /// **Liveness-blind**: reads the retained generation sidecar directly, so
+    /// a tombstoned-but-not-yet-reused slot returns its retained value
+    /// (`Some`); `None` means only an out-of-range index. Liveness is a
+    /// separate gate at wire ingress (`Universe::validate_power_buffer_ref`);
+    /// see `world::power_api`'s `AttachPowerBuffer` apply, which re-checks
+    /// `node()` after this generation match precisely because the match alone
+    /// does not imply the slot is alive.
     pub fn generation_of(&self, id: PowerBufferId) -> Option<PowerBufferGeneration> {
         self.generation(id.idx())
     }

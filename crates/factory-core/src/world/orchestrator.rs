@@ -1570,6 +1570,28 @@ impl Universe {
             .map(Into::into)
     }
 
+    /// Returns the current sidecar generation for a segment power-buffer
+    /// slot, or `None` if the segment or slot doesn't exist. The mechanical
+    /// mirror of [`Self::storage_generation`] for the consumer-agnostic
+    /// `PowerBufferArrays` family — a read accessor for callers that need to
+    /// stamp a wire ref (e.g. `PowerTopologyOp::AttachPowerBuffer`) at
+    /// link-time.
+    ///
+    /// **Liveness-blind**, exactly like `storage_generation`: a
+    /// tombstoned-but-not-yet-reused slot returns its retained generation
+    /// (`Some`), not `None`; `None` means only a missing segment or an
+    /// out-of-range slot index. This matches the stamping use-case — the
+    /// wire-ingress generation gate (`validate_power_buffer_ref`) is what
+    /// decides liveness at apply time, not this snapshot read.
+    pub fn power_buffer_generation(&self, r: PowerBufferRef) -> Option<u16> {
+        let seg_arc = self.segment(r.segment)?;
+        let segment = seg_arc.lock().ok()?;
+        segment
+            .power_buffer_arrays()
+            .generation_of(r.local)
+            .map(|g| g.raw())
+    }
+
     /// Validates an external `StorageRef` against the server's current
     /// per-slot generation sidecar.
     ///

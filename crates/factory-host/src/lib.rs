@@ -109,8 +109,9 @@ use factory_server::{
 };
 use factory_types::{
     CompactPower, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate,
-    FluidTankId, FluidVolume, PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkRef,
-    PowerNodeRef, PoweredEntityId, SegmentId, SlotLimitConfigId, StorageRef, Ticks, WorldId,
+    FluidTankId, FluidVolume, PassiveFluidSourceId, PassiveGeneratorId, PowerBufferRef,
+    PowerNetworkRef, PowerNodeRef, PoweredEntityId, SegmentId, SlotLimitConfigId, StorageRef,
+    Ticks, WorldId,
 };
 
 use std::sync::{Arc, Mutex};
@@ -1238,6 +1239,63 @@ impl ListenHost {
         self.client
             .sync_factory_caches_after_mutation(world, &[factory_ref]);
         Ok(result)
+    }
+
+    /// Attaches a segment-resident consumer-agnostic power buffer (a combat
+    /// battery, a drone-station/depot trip-energy foot) to a power node,
+    /// forwarding to the existing
+    /// [`WorldMut::attach_power_buffer`](factory_core::world::WorldMut::attach_power_buffer)
+    /// (routed via `node.world`, mirroring [`Self::attach_to_power_node`]).
+    /// The `claimed_generation` gates the attach against the buffer's live
+    /// sidecar; stamp it from the add's `CommitResult` mint or
+    /// [`Universe::power_buffer_generation`].
+    ///
+    /// **Setup-time fixture lane only** (the direct-config-mutator pattern):
+    /// safe before the loopback client is live, for one-shot placement. A
+    /// **mid-session** attach MUST instead ride
+    /// [`Self::schedule_server_power_topology`] with
+    /// `PowerTopologyOp::AttachPowerBuffer`, or networked clients of this
+    /// listen host diverge from the authoritative server.
+    ///
+    /// No render-cache sync call is issued (unlike
+    /// [`Self::attach_to_power_node`]): `PowerBufferCacheEntry` is
+    /// sync-every-tick (an attached buffer charges every tick, with no
+    /// execution bitmap), so the next tick's `sync_power_buffers` observes
+    /// the new attachment on its own.
+    pub fn attach_power_buffer(
+        &mut self,
+        buffer: PowerBufferRef,
+        claimed_generation: u16,
+        node: PowerNodeRef,
+    ) -> Result<(), PowerNodeError> {
+        self.core_world_mut_unchecked(node.world)
+            .attach_power_buffer(buffer, claimed_generation, node)
+    }
+
+    /// Detaches a segment-resident consumer-agnostic power buffer from its
+    /// node, forwarding to the existing
+    /// [`WorldMut::detach_power_buffer`](factory_core::world::WorldMut::detach_power_buffer)
+    /// (explicit `world` param, mirroring [`Self::detach_from_power`]). The
+    /// `claimed_generation` gates the detach against the buffer's live
+    /// sidecar.
+    ///
+    /// **Setup-time fixture lane only** (the direct-config-mutator pattern):
+    /// safe before the loopback client is live. A **mid-session** detach MUST
+    /// instead ride [`Self::schedule_server_power_topology`] with
+    /// `PowerTopologyOp::DetachPowerBuffer`, or networked clients of this
+    /// listen host diverge from the authoritative server.
+    ///
+    /// No render-cache sync call is issued: a detached buffer reads
+    /// `network == NONE` (fill rate 0), which the next tick's
+    /// `sync_power_buffers` observes on its own.
+    pub fn detach_power_buffer(
+        &mut self,
+        world: WorldId,
+        buffer: PowerBufferRef,
+        claimed_generation: u16,
+    ) -> Result<(), PowerNodeError> {
+        self.core_world_mut_unchecked(world)
+            .detach_power_buffer(buffer, claimed_generation)
     }
 
     /// Connects two power nodes into the same network.

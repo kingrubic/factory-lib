@@ -327,7 +327,7 @@ There are three mutation paths and the distinction matters:
 
 | Path | Applies when? | Use for |
 |---|---|---|
-| **Setup-time forwarders** (`add_segment`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, `add_slot_limit_config`, …) | Immediately — direct forwarders into the shared `Universe`. | Building the initial universe before gameplay starts. |
+| **Setup-time forwarders** (`add_segment`, `add_power_node`, `add_passive_generator`, `attach_power_buffer` / `detach_power_buffer`, `add_fluid_node`, `add_slot_limit_config`, …) | Immediately — direct forwarders into the shared `Universe`. | Building the initial universe before gameplay starts. A mid-session attach/detach must instead ride the wire (`PowerTopologyOp::{Attach,Detach}PowerBuffer`) — see the placement two-lane recipe in [out-of-band-consumers.md](out-of-band-consumers.md) §2. |
 | **Gameplay mutations** (`LocalClientRequest::Mutation` / `::PowerTopology` via `tick()`) | At `apply_at_tick` — routed through the authoritative server pipeline. | Every runtime player action (build, destroy, change recipe). |
 | **Server-origin scheduling** (`schedule_server_mutation`, `schedule_server_power_topology`, `cancel_scheduled`) | At the caller-chosen `delay` — routed through the server but not attributed to any client. | Upper-layer game rules firing sim mutations: drone arrival, NPC action, timed unlock. |
 

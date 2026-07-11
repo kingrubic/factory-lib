@@ -63,6 +63,27 @@ The motivating embedder-side consumer is **combat** (a downstream, closed-source
 
 Combat needed **no new op class** — both writes are best-effort segment consumption ops sharing one lane, one batch, one apply tick.
 
+**Placement — two lanes (add → attach, then drain).** Before the read/write
+loop above runs, the battery has to exist and be attached to a power node.
+That placement rides **either** of two lanes, matching the direct-vs-wire split
+the facades draw everywhere (a `ListenHost` direct forwarder is the *setup-time
+fixture lane*; the scheduled wire op is the *gameplay lane*):
+
+| Lane | Add the buffer | Attach it | When |
+|---|---|---|---|
+| **setup-time (direct)** | `commit_segment_batch` with `SegmentMutationBatch::add_power_buffer` — mint echoed synchronously in `CommitResult::added_power_buffers` | `ListenHost::attach_power_buffer(buffer, generation, node)` / `detach_power_buffer(world, buffer, generation)` — synchronous `Result`, no charge delay | one-shot fixture building **before** networked clients are live |
+| **mid-session (wire)** | `SegmentOp::AddPowerBuffer` on the scheduled segment lane | `PowerTopologyOp::AttachPowerBuffer` / `DetachPowerBuffer` via `schedule_server_power_topology` — applies at the scheduled floor, a bad ref surfaces as an apply-time failure event | any live-session attach/detach; the direct forwarder would desync networked clients |
+
+Both lanes stamp the attach's `SegmentPowerBufferWireRef` / `claimed_generation`
+from the buffer's live generation: the **add's mint** (in `CommitResult`) at
+placement time, or — for a ref stamped later — the
+`Universe::power_buffer_generation(PowerBufferRef)` snapshot read (the
+liveness-blind `storage_generation` sibling; a tombstoned-not-reused slot still
+reports its retained generation, so the apply-time gate, not this read, decides
+liveness). The direct forwarders issue **no** render-cache sync call:
+`PowerBufferCacheEntry` is sync-every-tick, so the next tick observes a new
+attach (charging) or detach (`network == NONE`, fill rate 0) on its own.
+
 ## 3. Per-op apply-latency tiers
 
 A scheduled mutation's apply latency is **not** one global number. The single `min_apply_latency` floor bundles **four guarantees**, and an op pays only for the ones it needs:
