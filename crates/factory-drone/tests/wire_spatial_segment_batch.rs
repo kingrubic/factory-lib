@@ -650,7 +650,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
 // non-failure path is otherwise untested in this file).
 
 // =============================================================================
-// SetStationNetwork — the re-home op (GH #237). Validation + no-op arms
+// SetStationNetwork — the re-home op. Validation + no-op arms
 // exercised through the shared wire pipeline; the demand-expiry sweep +
 // removal-hardening + lockstep parity live at the SpatialSim level in
 // `drone/station_rehome.rs`.
@@ -736,10 +736,10 @@ fn apply_wire_spatial_set_network_stale_station_per_op_failure() {
 }
 
 /// A no-op re-home (target == the station's current network) succeeds with
-/// **no side effect**: no supplier eviction and no cache-dirty mark (the
-/// wake-trace parity property — a config op that changes nothing must mint
-/// no wake / dirty). A *real* re-home (below) sets the dirty mark, so the
-/// cleared-then-checked bitmap distinguishes them.
+/// **no side effect**: no supplier eviction, no cache-dirty mark, no wake, and
+/// no demand-expiry cancel (the wake-trace parity property — a config op that
+/// changes nothing must mint no wake / dirty / cancel). A *real* re-home (below)
+/// sets the dirty mark, so the cleared-then-checked bitmap distinguishes them.
 #[test]
 fn apply_wire_spatial_set_network_noop_has_no_side_effect() {
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
@@ -752,6 +752,14 @@ fn apply_wire_spatial_set_network_noop_has_no_side_effect() {
         .lock()
         .unwrap()
         .clear_dirty_bitmaps();
+
+    // The station's scheduling wake state BEFORE the no-op — a real re-home
+    // wakes it (step 7); a no-op must leave it exactly as-is.
+    let awake_before = spatial
+        .with_segment_spatial(segment_id, |s| {
+            s.station_index().is_awake(station_ref.local)
+        })
+        .unwrap();
 
     let outcome = apply_wire_spatial_segment_batch(
         &universe,
@@ -776,16 +784,36 @@ fn apply_wire_spatial_set_network_noop_has_no_side_effect() {
         spatial.take_supplier_evictions().is_empty(),
         "a no-op re-home evicts nothing",
     );
+    // No wake: the no-op returns (step 3) before step 7's `wake`, so the
+    // station's scheduling wake state is untouched.
+    let awake_after = spatial
+        .with_segment_spatial(segment_id, |s| {
+            s.station_index().is_awake(station_ref.local)
+        })
+        .unwrap();
+    assert_eq!(
+        awake_before, awake_after,
+        "a no-op re-home must not change the station's wake state",
+    );
     // No dirty mark for a no-op (feature-gated bitmap; only assert when present).
-    let seg_arc = universe.segment_arc(segment_id).unwrap();
-    let seg = seg_arc.lock().unwrap();
-    let bitmap = seg.dirty_slot_banks_bitmap();
-    if bitmap.len() > station_ref.local.idx() {
-        assert!(
-            !bitmap.get(station_ref.local.idx()),
-            "a no-op re-home must NOT mark the station dirty",
-        );
+    {
+        let seg_arc = universe.segment_arc(segment_id).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        let bitmap = seg.dirty_slot_banks_bitmap();
+        if bitmap.len() > station_ref.local.idx() {
+            assert!(
+                !bitmap.get(station_ref.local.idx()),
+                "a no-op re-home must NOT mark the station dirty",
+            );
+        }
     }
+    // No cancels: the no-op never reaches the server-only demand-expiry sweep
+    // (step 8), so the next tick emits no demand-expiry cancel.
+    let out = spatial.tick(&mut universe);
+    assert!(
+        out.demand_expirations.is_empty(),
+        "a no-op re-home queues no demand-expiry cancels",
+    );
 }
 
 /// A real re-home to a different live network succeeds, rewrites the
@@ -833,10 +861,22 @@ fn apply_wire_spatial_set_network_rehomes_and_marks_dirty() {
         vec![station_ref],
         "the departure-network supplier eviction is recorded for the wire carrier",
     );
-    let seg_arc = universe.segment_arc(segment_id).unwrap();
-    let seg = seg_arc.lock().unwrap();
-    let bitmap = seg.dirty_slot_banks_bitmap();
-    if bitmap.len() > station_ref.local.idx() {
+    // Cache-dirty assertion: a real re-home MUST mark the station dirty so
+    // `factory_client::services::sync_entities` re-derives the network_id
+    // projection. Gated on `client-cache-tracking` (the bitmap mutators are
+    // no-ops without it). Assert the bitmap actually GREW to cover the station
+    // — a bare `if len > idx` guard passes vacuously in the regression
+    // direction (removing the mark leaves the bitmap short of `idx`, skipping
+    // the check).
+    #[cfg(feature = "client-cache-tracking")]
+    {
+        let seg_arc = universe.segment_arc(segment_id).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        let bitmap = seg.dirty_slot_banks_bitmap();
+        assert!(
+            bitmap.len() > station_ref.local.idx(),
+            "a real re-home must grow the dirty bitmap to cover the station",
+        );
         assert!(
             bitmap.get(station_ref.local.idx()),
             "a real re-home marks the station dirty for client cache refresh",

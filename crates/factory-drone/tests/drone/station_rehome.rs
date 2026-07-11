@@ -1,5 +1,5 @@
 //! `SpatialSim`-level integration tests for `SpatialSegmentOp::SetStationNetwork`
-//! (GH #237) — re-homing a placed station across drone networks.
+//! — re-homing a placed station across drone networks.
 //!
 //! Driven against a REAL scheduled drone flight + the real paired
 //! segment-mutation pipeline (not synthetic wire injection), these cover:
@@ -11,8 +11,9 @@
 //!   eviction / arrival-network re-advertisement are observable.
 //! * **Straddling flight untouched** — a flight scheduled on network A
 //!   completes and conserves its cargo across a mid-flight re-home to B.
-//! * **Removal-after-re-home** (the round-2 hardening pin, both disposition
-//!   arms) — after a re-home the removal walks the station's *current*
+//! * **Removal-after-re-home** (the station-removal complement-sweep
+//!   hardening, both disposition arms) — after a re-home the removal walks
+//!   the station's *current*
 //!   network; the complement sweep must catch the straddling old-network
 //!   flight, else cargo fabricates (kill arm) or is lost (convert arm).
 //! * **The three demand-expiry classes** — network-side pending demand /
@@ -57,10 +58,9 @@ struct Scenario {
     network_b: DroneNetworkId,
 }
 
-fn build_scenario(make: impl FnOnce() -> SpatialSim, delay: Ticks, items: u16) -> Scenario {
+fn build_scenario(make: impl FnOnce() -> SpatialSim, items: u16) -> Scenario {
     let mut universe = Universe::new_sequential();
     let mut spatial = make();
-    let _ = delay; // pipeline delay is baked by `make`
     let world = universe.add_world(WorldCoords::default());
     let cfg: SlotLimitConfigId = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (node, net) = add_power_network_in(&mut universe, world, POWER_GEN);
@@ -112,6 +112,21 @@ fn station_network(spatial: &SpatialSim, seg: SegmentId) -> DroneNetworkId {
     spatial
         .with_segment_spatial(seg, |s| s.station_index().network_id(SlotBankId::new(0)))
         .unwrap()
+}
+
+/// A network's per-registry coord entry for `station` — the scheduler-facing
+/// registry the coord transfer (step 6) moves at re-home, distinct from the
+/// placement coords in the `station_index` (which never change). `None` if the
+/// network never held the station.
+fn network_coords(
+    spatial: &SpatialSim,
+    network: DroneNetworkId,
+    station: SlotBankRef,
+) -> Option<GlobalPosition> {
+    spatial
+        .drone_networks_iter()
+        .find(|(id, _)| *id == network)
+        .and_then(|(_, arc)| arc.lock().unwrap().station_coords(station))
 }
 
 /// The demander segment's live slot-0 item count (0 if absent/tombstoned).
@@ -227,39 +242,89 @@ fn run_until_first_flight_tick(
 // Test 1 — lockstep parity (shared apply is hash-identical on both peers)
 // =============================================================================
 
-/// The shared `apply_wire_spatial_segment_batch` re-home body run on a server
-/// and a client mirror over byte-identical pre-apply state yields
-/// byte-identical per-world hashes: the both-peer steps (queued-demand scrub,
-/// replicated supplier-surface scrub, coord-registry transfer, membership +
-/// wake) mutate hashed `segment_spatial`; the server-only steps (wire-cancel
-/// sweep, scheduler `supplier_cache` drop, eviction carrier) touch only
-/// unhashed state, so the peers cannot diverge. Also asserts the observable
-/// side effects the wire relies on: the departure eviction is recorded, and
-/// the station re-advertises into the arrival network within a broadcast
-/// interval.
+/// **Wire-ingest lockstep parity.** A server and a networked-client mirror are
+/// driven in lockstep — the server ticks, the mirror ingests the server's wire
+/// outputs (flights / demand-expiry cancels / carry-home redirects) then ticks
+/// — through the re-home and the following `CAPACITY_BROADCAST_INTERVAL`, with
+/// per-tick core + spatial per-world hash parity asserted every step.
+///
+/// This is the non-vacuous form of the parity contract: the re-home is applied
+/// AFTER a warm-up that makes network A's supplier advertisement + demand
+/// surfaces LIVE, so the both-peer scrubs (queued-demand scrub, replicated
+/// supplier-surface scrub, coord-registry transfer) actually remove something.
+/// A server-only re-gating of either both-peer scrub leaves the mirror's A-side
+/// surfaces stale and diverges the hash over the ticked window — invisible to a
+/// bare un-ticked post-apply compare (nothing is live to scrub before the first
+/// tick). The server-only steps (wire-cancel sweep, scheduler `supplier_cache`
+/// drop, eviction carrier) touch only unhashed state, so parity holds.
 #[test]
 fn rehome_lockstep_hash_parity_and_readvertise() {
-    // Build byte-identical scenarios on a server + a client mirror. Tick both
-    // to the same steady state via the SAME server-authoritative tick — the
-    // mirror would normally consume wire outputs, but for a hash-parity probe
-    // we drive both with the identical builder + no scheduler divergence by
-    // comparing hashes immediately after the shared apply on freshly-built,
-    // un-ticked state.
-    let mut server = build_scenario(SpatialSim::new, 0, 50);
-    let mut mirror = build_scenario(SpatialSim::new_client_mirror, 0, 50);
+    let mut server = build_scenario(SpatialSim::new, 50);
+    let mut mirror = build_scenario(SpatialSim::new_client_mirror, 50);
 
-    // Pre-apply parity: identical construction ⇒ identical world hash.
-    assert_eq!(
-        server
-            .spatial
-            .world_state_hash(&server.universe, server.world),
-        mirror
-            .spatial
-            .world_state_hash(&mirror.universe, mirror.world),
-        "pre-apply: identical construction must hash identically",
+    // One lockstep step: the server ticks, the mirror ingests the server's wire
+    // outputs (flights, then demand-expiry cancels, then carry-home redirects —
+    // the production client ingest order) before its own tick. The mirror's
+    // scheduler is off; it converges purely from the wire + its local
+    // demand-gen / capacity scatter (single fully-held world ⇒ no capacity
+    // carrier ingest needed, matching the removal lockstep harness).
+    let lockstep = |sv: &mut Scenario, mr: &mut Scenario| {
+        let outputs = sv.spatial.tick(&mut sv.universe);
+        let redeposits = sv.spatial.take_bounced_redeposits();
+        for flight in &outputs.flights {
+            mr.spatial.enqueue_flight_events(&mr.universe, flight);
+        }
+        for cancel in &outputs.demand_expirations {
+            mr.spatial.queue_cancel(*cancel);
+        }
+        for op in &redeposits {
+            mr.spatial.apply_bounced_redeposit(&mr.universe, op);
+        }
+        mr.spatial.tick(&mut mr.universe);
+    };
+    let hashes_match = |sv: &Scenario, mr: &Scenario| {
+        sv.spatial.world_state_hash(&sv.universe, sv.world)
+            == mr.spatial.world_state_hash(&mr.universe, mr.world)
+            && sv.universe.world_state_hash(sv.world) == mr.universe.world_state_hash(mr.world)
+    };
+    // The server's live A-side supplier advertisement (the surface the re-home's
+    // `scrub_supplier_station_advertisements` must remove on BOTH peers).
+    let supplier_advertises_in_a = |sv: &Scenario| {
+        sv.spatial
+            .segment_spatial(sv.supplier_seg)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .drone_queues()
+            .supplier_cache(sv.network_a)
+            .map(|c| !c.is_empty())
+            .unwrap_or(false)
+    };
+
+    assert!(hashes_match(&server, &mirror), "peers start in lockstep");
+
+    // Warm up until the supplier is LIVE-advertising in network A — otherwise
+    // the re-home's both-peer scrubs are no-ops on un-produced state and the
+    // parity check is vacuous.
+    let mut live = false;
+    for _ in 0..150 {
+        lockstep(&mut server, &mut mirror);
+        assert!(
+            hashes_match(&server, &mirror),
+            "lockstep holds during warm-up at tick {}",
+            server.universe.current_tick(),
+        );
+        if supplier_advertises_in_a(&server) {
+            live = true;
+            break;
+        }
+    }
+    assert!(
+        live,
+        "fixture: the supplier advertised into network A before the re-home",
     );
 
-    // Apply the SAME re-home (supplier A→B) through the shared body on both.
+    // Re-home the supplier A→B on BOTH peers (the client-lane apply both run).
     rehome(
         &server.universe,
         &mut server.spatial,
@@ -272,57 +337,52 @@ fn rehome_lockstep_hash_parity_and_readvertise() {
         mirror.supplier_seg,
         mirror.network_b,
     );
-
-    // Post-apply parity: the shared body is hash-identical across server +
-    // mirror despite the server-only cancel sweep + cache drop.
-    assert_eq!(
-        server
-            .spatial
-            .world_state_hash(&server.universe, server.world),
-        mirror
-            .spatial
-            .world_state_hash(&mirror.universe, mirror.world),
-        "post-apply: server + mirror must hash identically (server-only steps are unhashed)",
+    assert!(
+        hashes_match(&server, &mirror),
+        "post-apply: the shared body is hash-identical across peers",
     );
     assert_eq!(
         station_network(&server.spatial, server.supplier_seg),
-        server.network_b,
-        "supplier re-homed to B",
+        server.network_b
     );
     assert_eq!(
         station_network(&mirror.spatial, mirror.supplier_seg),
-        mirror.network_b,
-        "mirror re-homed to B in lockstep",
+        mirror.network_b
     );
 
-    // Server-only observable: the departure-network eviction is recorded for
-    // the `evicted_suppliers` wire carrier so unheld-world mirrors converge.
+    // Server-only observable: the departure eviction is recorded for the
+    // `evicted_suppliers` wire carrier (unheld-world mirrors converge via it;
+    // this fully-held mirror converged via its own step-5 scrub above).
     assert_eq!(
         server.spatial.take_supplier_evictions(),
         vec![station0(server.supplier_seg)],
         "the departure-network supplier eviction is recorded",
     );
 
-    // Re-advertisement: within a capacity-broadcast interval the re-homed
-    // supplier appears in network B's per-segment sub-cache (and not A's).
-    let mut in_b = false;
-    for _ in 0..(factory_drone::CAPACITY_BROADCAST_INTERVAL + 4) {
-        server.spatial.tick(&mut server.universe);
-        let has_b = server
-            .spatial
-            .segment_spatial(server.supplier_seg)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .drone_queues()
-            .supplier_cache(server.network_b)
-            .map(|c| !c.is_empty())
-            .unwrap_or(false);
-        if has_b {
-            in_b = true;
-            break;
-        }
+    // Tick both peers through wire ingest past the re-home, through a full
+    // capacity-broadcast interval: the both-peer scrubs + coord transfer +
+    // membership must keep every per-tick core + spatial hash identical.
+    for _ in 0..(factory_drone::CAPACITY_BROADCAST_INTERVAL + 8) {
+        lockstep(&mut server, &mut mirror);
+        assert!(
+            hashes_match(&server, &mirror),
+            "lockstep holds through the re-home + capacity-broadcast interval at tick {}",
+            server.universe.current_tick(),
+        );
     }
+
+    // Re-advertisement: the re-homed supplier now advertises into network B's
+    // per-segment sub-cache.
+    let in_b = server
+        .spatial
+        .segment_spatial(server.supplier_seg)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_queues()
+        .supplier_cache(server.network_b)
+        .map(|c| !c.is_empty())
+        .unwrap_or(false);
     assert!(
         in_b,
         "the re-homed supplier re-advertised into network B's sub-cache",
@@ -338,7 +398,7 @@ fn rehome_lockstep_hash_parity_and_readvertise() {
 /// at schedule time), so the flight delivers normally and cargo is conserved.
 #[test]
 fn straddling_flight_completes_untouched_across_rehome() {
-    let mut s = build_scenario(SpatialSim::new, 0, 50);
+    let mut s = build_scenario(SpatialSim::new, 50);
     let flight = dispatch_one_flight(&mut s.universe, &mut s.spatial, 150);
     assert_eq!(flight.direction, FlightDirection::Push);
     // Advance past pickup so cargo is aboard, before delivery.
@@ -368,7 +428,7 @@ fn straddling_flight_completes_untouched_across_rehome() {
 }
 
 // =============================================================================
-// Test 2b — removal after re-home (the round-2 hardening), both arms
+// Test 2b — removal after re-home (the station-removal complement sweep), both arms
 // =============================================================================
 
 /// **Kill arm.** Re-home the SUPPLIER (flight owner) A→B while its PUSH flight
@@ -383,7 +443,7 @@ fn straddling_flight_completes_untouched_across_rehome() {
 #[test]
 fn removal_after_rehome_pre_pickup_push_fabricates_no_cargo() {
     // Wide decide→pickup window so re-home + removal both land pre-pickup.
-    let mut s = build_scenario(|| SpatialSim::with_pipeline_delay(20), 20, 50);
+    let mut s = build_scenario(|| SpatialSim::with_pipeline_delay(20), 50);
     run_until_first_flight_tick(&mut s.universe, &mut s.spatial, 80);
     let flight = s
         .spatial
@@ -425,7 +485,7 @@ fn removal_after_rehome_pre_pickup_push_fabricates_no_cargo() {
 /// `take_bounced_redeposits().len() == 1` + conservation assertions fail.
 #[test]
 fn removal_after_rehome_converted_push_carries_home() {
-    let mut s = build_scenario(SpatialSim::new, 0, 50);
+    let mut s = build_scenario(SpatialSim::new, 50);
     let flight = dispatch_one_flight(&mut s.universe, &mut s.spatial, 150);
     assert_eq!(flight.direction, FlightDirection::Push);
     let qty = flight.quantity;
@@ -567,7 +627,7 @@ fn rehome_class1_parked_demand_releases_reservation() {
 /// assertion fails.
 #[test]
 fn rehome_class1b_queued_demand_releases_reservation() {
-    let mut s = build_scenario(SpatialSim::new, 0, 50);
+    let mut s = build_scenario(SpatialSim::new, 50);
     // Drive to the FIRST demand emission and stop — the demand message is still
     // QUEUED on the demander segment (pre-collect): the class-1b window.
     let mut windowed = Vec::new();
@@ -616,10 +676,10 @@ fn rehome_class1b_queued_demand_releases_reservation() {
 fn rehome_class2_decided_flight_suppressed_and_released() {
     // Probe the enqueue tick on an identical run, then replay to one tick short.
     let enqueue_tick = {
-        let mut probe = build_scenario(SpatialSim::new, 0, 50);
+        let mut probe = build_scenario(SpatialSim::new, 50);
         run_until_first_flight_tick(&mut probe.universe, &mut probe.spatial, 80)
     };
-    let mut s = build_scenario(SpatialSim::new, 0, 50);
+    let mut s = build_scenario(SpatialSim::new, 50);
     for _ in 0..enqueue_tick {
         s.spatial.tick(&mut s.universe);
     }
@@ -667,10 +727,12 @@ fn rehome_class2_decided_flight_suppressed_and_released() {
 
 /// A re-home followed by a save + restore preserves the station's new network
 /// membership: `network_ids` rides the whole-`SegmentSpatialState` save, so the
-/// re-homed value travels for free with no format change.
+/// re-homed value travels for free with no format change. The coord-registry
+/// transfer rides too (the whole `DroneNetwork`, incl. its `station_coords`, is
+/// in the save).
 #[test]
 fn rehome_membership_survives_save_restore() {
-    let mut s = build_scenario(SpatialSim::new, 0, 50);
+    let mut s = build_scenario(SpatialSim::new, 50);
     rehome(&s.universe, &mut s.spatial, s.supplier_seg, s.network_b);
     assert_eq!(station_network(&s.spatial, s.supplier_seg), s.network_b);
 
@@ -686,5 +748,99 @@ fn rehome_membership_survives_save_restore() {
         station_network(&restored, s.demander_seg),
         s.network_a,
         "the un-moved demander keeps its placement network",
+    );
+    // The coord-registry TRANSFER survives: the entry rides B's registry and is
+    // gone from A (so the restored server can match the station on B).
+    let station = station0(s.supplier_seg);
+    assert!(
+        network_coords(&restored, s.network_b, station).is_some(),
+        "the transferred coord-registry entry rides B across save/restore",
+    );
+    assert!(
+        network_coords(&restored, s.network_a, station).is_none(),
+        "the departure network's coord entry did not resurrect on restore",
+    );
+}
+
+/// **Full-resync carry.** Full-resyncing a networked client from the server's
+/// spatial snapshot (the welcome / full-resync install path) preserves BOTH the
+/// re-homed membership (`network_ids` rides the whole-`SegmentSpatialState`
+/// snapshot) and the transferred coord entry (the whole `DroneNetwork`, incl.
+/// `station_coords`, rides the snapshot) — no format change.
+#[test]
+fn rehome_membership_and_coords_survive_full_resync() {
+    let mut s = build_scenario(SpatialSim::new, 50);
+    rehome(&s.universe, &mut s.spatial, s.supplier_seg, s.network_b);
+
+    // Full-resync a fresh client mirror from the server's spatial snapshot.
+    let snapshot = s.spatial.spatial_snapshot(&s.universe);
+    let mut client = SpatialSim::new_client_mirror();
+    client.apply_spatial_snapshot(snapshot);
+
+    assert_eq!(
+        station_network(&client, s.supplier_seg),
+        s.network_b,
+        "the re-homed membership survives the full resync",
+    );
+    let station = station0(s.supplier_seg);
+    assert!(
+        network_coords(&client, s.network_b, station).is_some(),
+        "the transferred coord entry rides B across the full resync",
+    );
+    assert!(
+        network_coords(&client, s.network_a, station).is_none(),
+        "the departure network's coord entry is absent post-resync",
+    );
+}
+
+// =============================================================================
+// Coord-transfer end-to-end pin — a real flight scheduled ON the arrival
+// network requires the transferred coord-registry entries
+// =============================================================================
+
+/// The coord-registry transfer (step 6) is what lets the ARRIVAL network match
+/// the re-homed station. Re-home BOTH endpoints A→B, then drive a real PUSH
+/// flight that must schedule ON network B — the scheduler resolves both the
+/// supplier candidate's and the demander's coords from B's per-network registry
+/// (`network.rs` `find_*` paths skip a coord-less endpoint), so without the
+/// transfer both endpoints are coord-less on B and no flight ever dispatches.
+///
+/// Neuter: delete the `drop_station_coords` + `register_station_coords` calls
+/// in `apply_station_network_change` (step 6) and this test fails — the flight
+/// never dispatches on B (both endpoints unmatchable), so `dispatch_one_flight`
+/// panics before the delivery assertion is reached.
+#[test]
+fn rehome_both_endpoints_flight_schedules_on_arrival_network() {
+    let mut s = build_scenario(SpatialSim::new, 50);
+
+    // Re-home BOTH endpoints onto network B (before any flight dispatches on A),
+    // so the ONLY network that can match them is B — reachable only through the
+    // coords the transfer registers there.
+    rehome(&s.universe, &mut s.spatial, s.supplier_seg, s.network_b);
+    rehome(&s.universe, &mut s.spatial, s.demander_seg, s.network_b);
+    assert_eq!(station_network(&s.spatial, s.supplier_seg), s.network_b);
+    assert_eq!(station_network(&s.spatial, s.demander_seg), s.network_b);
+
+    let before = demander_item_count(&s.universe, s.demander_seg);
+
+    // A real PUSH flight must now dispatch ON network B (baked network_id).
+    // With the coord transfer deleted, both endpoints are coord-less on B, the
+    // scheduler skips them, and `dispatch_one_flight` panics ("no flight
+    // dispatched") — the "station unmatchable on B" neuter failure.
+    let flight = dispatch_one_flight(&mut s.universe, &mut s.spatial, 200);
+    assert_eq!(
+        flight.network_id, s.network_b,
+        "the flight scheduled on the ARRIVAL network via the transferred coords",
+    );
+    assert_eq!(flight.direction, FlightDirection::Push);
+
+    // Drive it to delivery: the demander receives the cargo end-to-end.
+    while s.universe.current_tick() <= flight.return_tick + 4 {
+        s.spatial.tick(&mut s.universe);
+    }
+    assert_eq!(
+        demander_item_count(&s.universe, s.demander_seg),
+        before + flight.quantity,
+        "the flight scheduled on B delivered its cargo (coord transfer end-to-end)",
     );
 }

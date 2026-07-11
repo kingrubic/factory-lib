@@ -9050,6 +9050,17 @@ impl SpatialSim {
         sid: SlotBankId,
         new_network: DroneNetworkId,
     ) -> Result<(), DroneError> {
+        // Between-tick ingress: the coord-registry transfer + the server-only
+        // sweep below lock DroneNetwork state the scheduler worker owns while a
+        // job is in flight — fail fast at the first post-panic touchpoint
+        // instead of racing the worker (see the panic-poisoning contract on
+        // `Self::tick`), matching every sibling DroneNetwork-locking ingress.
+        assert!(
+            !self.scheduler_job_in_flight,
+            "apply_station_network_change with a scheduler job in flight — a panic escaped \
+             tick() and the pipeline is poisoned; drop the SpatialSim instead of continuing \
+             (see SpatialSim::tick's panic contract)"
+        );
         let Some(core_segment_arc) = core.segment_arc(segment) else {
             return Err(DroneError::StationNotFound);
         };
