@@ -2214,6 +2214,46 @@ fn belt_rejects_undersized_router_input_branch() {
     );
 }
 
+/// Router-chain flow attribution must follow topology, not router allocation
+/// order. Both shapes use the public builder API to construct the same
+/// `source → router → router → consumer` topology; only the router IDs differ.
+/// The final 0-capacity belt must be rejected in both directions.
+#[test]
+fn belt_router_chain_is_node_order_independent() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    let build = |upstream_router: usize, downstream_router: usize| {
+        SegmentBuilder::new()
+            .with_id(SegmentId::new(0, 0))
+            .factory(FactoryBuilder::source(RAW, 1, PROCESSOR_CYCLE_TICKS))
+            .factory(FactoryBuilder::sink(vec![(RAW, 1)], PROCESSOR_CYCLE_TICKS))
+            .edge(EdgeSpec::factory_to_router_rr(0, upstream_router))
+            .edge(EdgeSpec::router_to_router(
+                upstream_router,
+                RouterPortKind::RoundRobin,
+                downstream_router,
+                RouterPortKind::RoundRobin,
+            ))
+            .edge(
+                EdgeSpec::router_rr_to_factory(downstream_router, 1).with_belt(BELT_LEN, SLOW_BELT),
+            )
+            .build()
+    };
+
+    for (label, segment) in [
+        ("forward router IDs", build(0, 1)),
+        ("reverse router IDs", build(1, 0)),
+    ] {
+        let errors = validate_compilation_eligibility(&segment, &registry).errors;
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::BeltSpeedInsufficient { .. })),
+            "{label}: the undersized router-chain output must reject, got: {errors:?}"
+        );
+    }
+}
+
 /// chain through a router: `source → router → processor → storage`. The
 /// router→processor belt is a router OUTPUT — under-speeding it rejects (the
 /// pre-zero requirement would have let it slide), adequate belts accept.

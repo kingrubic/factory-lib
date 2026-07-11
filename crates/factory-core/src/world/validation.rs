@@ -1353,19 +1353,20 @@ impl FlowGraph {
     /// Assigns each edge the rate of items that crosses it — the demand-attributed
     /// per-edge flow model behind the belt-throughput check.
     ///
-    /// Two passes per item type (item types are drawn from `node_production` and
+    /// Two phases per item type (item types are drawn from `node_production` and
     /// iterated in a **sorted** set so accumulation never depends on `HashMap`
     /// order; all edge/node iteration is in `self.edges` / `self.nodes` Vec order):
     ///
     /// 1. **Producing factories push** their production onto their internal
     ///    outgoing edges (to factories / routers / ports), filling each edge up
     ///    to its downstream demand ([`Self::downstream_demand`]) in edge order and
-    ///    carrying the remainder to the next edge. This sets every router-incoming
-    ///    edge (router→router is forbidden, so a router is only ever fed by
-    ///    non-routers).
+    ///    carrying the remainder to the next edge.
     /// 2. **Routers split** their now-known incoming flow across their outgoing
     ///    edges the same demand-adaptive way — each output takes
-    ///    `min(remaining, its downstream demand)`. Round-robin routers back-pressure
+    ///    `min(remaining, its downstream demand)`. Router outputs are recomputed
+    ///    in bounded snapshot rounds, so router chains propagate independently
+    ///    of node order while relay cycles cannot make validation loop forever.
+    ///    Round-robin routers back-pressure
     ///    a filled branch and spill to the next, so demand-adaptive (not even) is
     ///    the faithful model. Priority routers share this attribution; the
     ///    priority-router eligibility rules (`validate_priority_router_eligibility`)
@@ -1447,18 +1448,29 @@ impl FlowGraph {
                 self.distribute_demand_adaptive(node, production, item_type, &mut flow_x);
             }
 
-            // Pass 2: routers split their incoming flow onto their outgoing edges.
-            for &node in &self.nodes {
-                if !matches!(node, GraphNode::Router(_)) {
-                    continue;
-                }
-                let mut incoming = ThroughputRate::zero();
-                for (i, edge) in self.edges.iter().enumerate() {
-                    if edge.to == node {
-                        incoming = incoming.add(&flow_x[i]);
+            // Pass 2: routers split their incoming flow onto outgoing edges.
+            // Use snapshot rounds rather than a Vec-order sweep: one round moves
+            // flow across one router, so N rounds cover every acyclic chain of N
+            // routers. The bound also makes router cycles safe; an early stable
+            // round avoids needless work for the common shallow topology.
+            let router_count = self.nodes.iter().filter(|node| node.is_router()).count();
+            for _ in 0..router_count {
+                let previous = flow_x.clone();
+                for &node in &self.nodes {
+                    if !matches!(node, GraphNode::Router(_)) {
+                        continue;
                     }
+                    let mut incoming = ThroughputRate::zero();
+                    for (i, edge) in self.edges.iter().enumerate() {
+                        if edge.to == node {
+                            incoming = incoming.add(&previous[i]);
+                        }
+                    }
+                    self.distribute_demand_adaptive(node, incoming, item_type, &mut flow_x);
                 }
-                self.distribute_demand_adaptive(node, incoming, item_type, &mut flow_x);
+                if flow_x == previous {
+                    break;
+                }
             }
 
             for (i, x) in flow_x.iter().enumerate() {
@@ -1493,7 +1505,7 @@ impl FlowGraph {
             }
             let demand = self.downstream_demand(edge.to, item_type);
             let assigned = remaining.min(&demand);
-            flow_x[i] = flow_x[i].add(&assigned);
+            flow_x[i] = assigned;
             remaining = remaining.saturating_sub(&assigned);
         }
     }
