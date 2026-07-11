@@ -30,7 +30,7 @@ Triage extends the standing *"verify a must-fix vs source before acting"* rule w
 
 ## Reusable prompt template
 
-Fill the `<…>` slots once — this filled template is the **shared mandate** handed to *both* reviewers (the Codex pass and the Claude pass). For Codex, save it to `.tmp/design-review-prompt.txt` and pipe to the CLI (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec -m gpt-5.5 -c model_reasoning_effort="high" --sandbox read-only -`, with `dangerouslyDisableSandbox: true`). The `-m gpt-5.5` is the account's codex model — without an explicit `-m`, `codex exec` errors on this account (the default model 400s); use whatever model id the account accepts.
+Fill the `<…>` slots once — this filled template is the **shared mandate** handed to *both* reviewers (the Codex pass and the Claude pass). For Codex, save it to `.tmp/design-review-prompt.txt` and pipe to the CLI (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec -m gpt-5.6-sol -c model_reasoning_effort="high" --sandbox read-only -`, with `dangerouslyDisableSandbox: true`). The `-m gpt-5.6-sol` is the account's codex model — without an explicit `-m`, `codex exec` errors on this account (the default model 400s); use whatever model id the account accepts.
 
 ```
 You are an adversarial reviewer of a DESIGN DOCUMENT (not code) for factory-lib, BEFORE
