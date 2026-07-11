@@ -783,6 +783,45 @@ impl ListenHost {
         Ok((handle, translate_server_outputs(outputs)))
     }
 
+    /// Injects a server-origin scheduled spatial-tier **segment-scoped**
+    /// mutation ([`SpatialSegmentOp`] — station drone-count / power-source
+    /// config). Forwards to
+    /// [`ServerSubsystem::schedule_server_spatial_segment_mutation`] and routes
+    /// the resulting broadcast through the listen-host translator. The
+    /// translator emits **no** `SpatialMutationAccepted` local event for a
+    /// server-origin schedule (there is no originating client to ack — the
+    /// shared sim applies the op server-side), so the returned event stream is
+    /// empty at schedule time.
+    ///
+    /// This is the single-player embedder path to fire station config through
+    /// the same lockstep pipeline as networked mode; mid-session these MUST
+    /// ride this forwarder (not the direct `SpatialSim` mutators —
+    /// `set_station_drone_count`, `set_station_power_source`, etc.) or a
+    /// networked client of the listen-host diverges from the authoritative
+    /// server. The returned [`ScheduledMutationHandle`] is cancellable
+    /// pre-apply via [`Self::cancel_scheduled`].
+    ///
+    /// [`SpatialSegmentOp`]: factory_drone::mutation::SpatialSegmentOp
+    /// [`ScheduledMutationHandle`]: factory_protocol::ScheduledMutationHandle
+    pub fn schedule_server_spatial_segment_mutation(
+        &mut self,
+        segment: SegmentId,
+        ops: Vec<factory_drone::mutation::SpatialSegmentOp>,
+        delay: Ticks,
+    ) -> Result<
+        (
+            factory_protocol::ScheduledMutationHandle,
+            Vec<LocalClientEvent>,
+        ),
+        ScheduleError,
+    > {
+        let universe = self.client.universe();
+        let (handle, outputs) = self
+            .server
+            .schedule_server_spatial_segment_mutation(universe, segment, ops, delay)?;
+        Ok((handle, translate_server_outputs(outputs)))
+    }
+
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`. Returns translated events

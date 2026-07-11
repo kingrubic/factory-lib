@@ -1817,6 +1817,160 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
     );
 }
 
+/// listen-mode: the SERVER-ORIGIN spatial-segment forwarder
+/// (`ListenHost::schedule_server_spatial_segment_mutation`). Unlike the client
+/// `LocalClientRequest::SpatialMutation` lane, a server-origin schedule emits
+/// **no** `SpatialMutationAccepted` local ack (there is no originating client —
+/// the shared sim applies it server-side); the apply itself still surfaces via
+/// the origin-agnostic per-tick `SpatialMutationApplied`. Confirms:
+/// - schedule via the forwarder applies at the floor in shared memory (2 → 5),
+///   exactly once, with `SpatialMutationApplied` but never
+///   `SpatialMutationAccepted`;
+/// - a second server-origin schedule is cancellable pre-apply via
+///   `ListenHost::cancel_scheduled` (a `Cancelled` event fires and the op never
+///   applies).
+#[test]
+fn listen_mode_schedule_server_spatial_segment_forwarder() {
+    let mut listen = ListenHost::new();
+    let world_id = WorldId(0);
+    // Power scaffolding + a drone network for the station.
+    let power_node = listen.add_power_node(world_id);
+    let pg = listen.add_passive_generator(world_id, 10_000);
+    listen.attach_passive_generator(pg, power_node).unwrap();
+    let _cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+    listen.spatial_mut().add_drone_network();
+    let segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    // Add a station (2 local drones) via the segment-family wire flow, then
+    // advance to its apply tick (current + floor = 3).
+    let station_spec = SlotBankSpec {
+        config: SlotBankConfig::new(
+            vec![SlotConfig::supply(ItemType::from(1u16), 100, true)],
+            SlotLimitConfigId(0),
+        ),
+        seed: factory_client::factory_spatial::TransportSeed {
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        },
+    };
+    listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
+        request_id: 100,
+        segment_id,
+        operations: vec![SegmentOp::AddSlotBank { spec: station_spec }],
+    })]);
+    listen.tick(vec![]);
+    listen.tick(vec![]);
+    let station_local_id = SlotBankId::new(0);
+    let generation = listen
+        .universe()
+        .segment_arc(segment_id)
+        .expect("segment present")
+        .lock()
+        .expect("segment lock")
+        .port_state()
+        .slot_banks()
+        .generation(station_local_id.idx())
+        .expect("station id in range")
+        .raw();
+
+    let drones = |listen: &ListenHost| {
+        listen
+            .spatial()
+            .segment_spatial(segment_id)
+            .expect("segment spatial present")
+            .lock()
+            .expect("spatial lock")
+            .station_index()
+            .available_drones_for_mode(station_local_id, TransportMode::Local)
+    };
+    assert_eq!(drones(&listen), 2, "station seeded with 2 local drones");
+
+    // Server-origin schedule via the forwarder: Add(3) local drones. The
+    // returned event stream is EMPTY (no SpatialMutationAccepted ack).
+    let (_handle, sched_events) = listen
+        .schedule_server_spatial_segment_mutation(
+            segment_id,
+            vec![SpatialSegmentOp::SetStationDroneCount {
+                station: StationWireRef {
+                    id: station_local_id,
+                    generation,
+                },
+                mode: TransportMode::Local,
+                change: DroneCountChange::Add(3),
+            }],
+            3,
+        )
+        .expect("server-origin schedule");
+    assert!(
+        sched_events.is_empty(),
+        "server-origin schedule emits no local ack, got {sched_events:?}",
+    );
+
+    // Advance through apply (apply_at_tick = current + floor). No
+    // SpatialMutationAccepted ever fires; SpatialMutationApplied does.
+    let mut applied = false;
+    for _ in 0..3 {
+        let events = listen.tick(vec![]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, LocalClientEvent::SpatialMutationAccepted { .. })),
+            "server-origin op must never emit SpatialMutationAccepted, got {events:?}",
+        );
+        if events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::SpatialMutationApplied(_)))
+        {
+            applied = true;
+        }
+    }
+    assert!(
+        applied,
+        "the server-origin op surfaced SpatialMutationApplied within the floor window",
+    );
+    assert_eq!(
+        drones(&listen),
+        5,
+        "single shared-memory apply: 2 + 3 = 5 (not 8)",
+    );
+
+    // A second server-origin schedule is cancellable pre-apply. Use delay 5 so
+    // cancel_at_tick (= current + floor 3) is strictly below apply_at_tick.
+    let (handle2, _) = listen
+        .schedule_server_spatial_segment_mutation(
+            segment_id,
+            vec![SpatialSegmentOp::SetStationDroneCount {
+                station: StationWireRef {
+                    id: station_local_id,
+                    generation,
+                },
+                mode: TransportMode::Local,
+                change: DroneCountChange::Add(10),
+            }],
+            5,
+        )
+        .expect("second server-origin schedule");
+    let cancel_events = listen.cancel_scheduled(handle2).expect("cancel pre-apply");
+    assert!(
+        cancel_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::Cancelled { handle, .. } if *handle == handle2
+        )),
+        "cancel_scheduled emits a Cancelled event, got {cancel_events:?}",
+    );
+    // Tick well past the cancelled op's apply tick — it must never apply.
+    for _ in 0..6 {
+        listen.tick(vec![]);
+    }
+    assert_eq!(
+        drones(&listen),
+        5,
+        "the cancelled server-origin op never applied (still 5, not 15)",
+    );
+}
+
 /// `ListenHost::restore_spatial_snapshot` re-asserts the
 /// lead-time floor at restore (atomically, before the state swap), like its
 /// `DedicatedServer` sibling. The host's embedded `SpatialSim` runs the

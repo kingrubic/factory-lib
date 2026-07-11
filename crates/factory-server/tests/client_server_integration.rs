@@ -14515,3 +14515,494 @@ mod spatial_universe_ops_tests {
         );
     }
 }
+
+/// Server-origin scheduling lane for the spatial-**segment** family
+/// (`SpatialSegmentOp::{SetStationDroneCount, SetStationPowerSource}`): the
+/// `schedule_server_spatial_segment_mutation` sibling of the client
+/// (`handle_client_spatial_mutation_impl`) lane. Rides the identical
+/// wire/queue/broadcast pipeline (`request_id: 0`, `origin: Server`,
+/// `originator: None`) so a server-origin op replicates, resyncs, and
+/// wire-cancel-drops exactly like its universe-tier and segment-tier siblings.
+mod server_origin_spatial_segment_tests {
+    use super::*;
+    use factory_core::port::{SlotBankConfig, SlotConfig};
+    use factory_core::world::mutation::SlotBankSpec;
+    use factory_drone::DroneCountChange;
+    use factory_drone::mutation::{SpatialSegmentOp, StationWireRef};
+    use factory_protocol::CancelScheduledMutation;
+    use factory_server::ScheduleError;
+    use factory_spatial::{DroneModeConfig, GlobalPosition, TransportSeed};
+    use factory_types::{DroneNetworkId, PowerNodeRef, SlotBankId, TransportMode};
+
+    const ITEM_A: factory_types::ItemType = 1;
+
+    /// A server carrying a single supplier station (2 local drones) on a
+    /// source→storage segment, plus a boot drone network. The station is
+    /// committed through the spatial-paired path so its drone reservoir lives
+    /// in the segment's `SegmentSpatialState` (covered by the spatial
+    /// `state_hash`). Mirrors `spatial_mutation_wire::setup`, but returns a
+    /// `DedicatedServer` for the resync-driven client harness below.
+    struct StationServer {
+        server: DedicatedServer,
+        segment_id: SegmentId,
+        station_local: SlotBankId,
+        station_generation: u16,
+    }
+
+    fn setup_station_server(min_apply_latency: factory_types::Ticks) -> StationServer {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_spatial::WorldCoords::default());
+        let power_node =
+            PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
+        let _network = universe.network_for_node(power_node).unwrap();
+        let pg = universe
+            .world_mut(world)
+            .unwrap()
+            .add_passive_generator(10_000);
+        universe
+            .world_mut(power_node.world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world);
+
+        let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
+        server.spatial_mut().add_drone_network();
+        // Install the segment through the spatial-paired seam so its
+        // `SegmentSpatialState` exists before the station batch commits.
+        let segment_id = {
+            let (universe, spatial) = server.universe_and_spatial_both_mut();
+            spatial.add_segment(universe, world, segment).unwrap()
+        };
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_slot_bank(SlotBankSpec {
+            config: SlotBankConfig::new(
+                vec![SlotConfig::supply(ITEM_A, 100, true)],
+                SlotLimitConfigId(0),
+            ),
+            seed: TransportSeed {
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
+            },
+        });
+        {
+            let (universe, spatial) = server.universe_and_spatial_both_mut();
+            spatial
+                .commit_segment_batch_paired(universe, segment_id, batch)
+                .expect("commit succeeded")
+                .expect("no failures");
+        }
+        let station_local = SlotBankId::new(0);
+        let station_generation = {
+            let arc = server
+                .universe()
+                .segment_arc(segment_id)
+                .expect("segment present");
+            let seg = arc.lock().expect("segment lock");
+            seg.port_state()
+                .slot_banks()
+                .generation(station_local.idx())
+                .expect("station id in range")
+                .raw()
+        };
+
+        StationServer {
+            server,
+            segment_id,
+            station_local,
+            station_generation,
+        }
+    }
+
+    /// Reads a station's available local-drone count off a spatial mirror
+    /// (server or client) — the observable the station-config apply mutates.
+    fn local_drones(spatial: &factory_drone::SpatialSim, seg: SegmentId, local: SlotBankId) -> u16 {
+        spatial
+            .segment_spatial(seg)
+            .expect("segment spatial present")
+            .lock()
+            .expect("spatial lock")
+            .station_index()
+            .available_drones_for_mode(local, TransportMode::Local)
+    }
+
+    /// The per-world spatial `world_state_hash` is the production
+    /// server↔client desync oracle (shipped on `SpatialTick.spatial_world_checksums`).
+    /// It folds per-segment `SegmentSpatialState` (including the station drone
+    /// reservoir this op mutates) and excludes the scheduler-internal,
+    /// universe-scoped state that legitimately differs between a
+    /// scheduler-running server and a mirror client — so it is the right
+    /// per-tick lockstep oracle here (the global save-blob `state_hash` is not).
+    fn assert_hash_eq(s: &DedicatedServer, c: &NetworkedClient, label: &str) {
+        let world = WorldId(0);
+        assert_eq!(
+            c.spatial().world_state_hash(c.universe(), world),
+            s.spatial().world_state_hash(s.universe(), world),
+            "spatial world_state_hash diverged at {label}",
+        );
+    }
+
+    /// Route one batch of server outputs to a single resync-driven client,
+    /// applying the arms this family touches: the boot handshake, the resync
+    /// stream, the per-tick pair (tick + addon tick, with ack forwarding), the
+    /// tag-0 addon scheduled broadcast (the spatial-segment vehicle), and the
+    /// cancel broadcast. Mirrors `spatial_universe_ops_tests::su_dispatch`.
+    fn dispatch(
+        server: &mut DedicatedServer,
+        outs: &[ServerOutput],
+        handle: ClientHandle,
+        client: &mut NetworkedClient,
+    ) {
+        for out in outs {
+            match out {
+                ServerOutput::SendWelcome {
+                    client: c,
+                    assigned_worlds,
+                    initial_tick,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWelcome {
+                        assigned_worlds: assigned_worlds.clone(),
+                        initial_tick: *initial_tick,
+                    });
+                }
+                ServerOutput::SendWorldSubscribed { client: c, ack } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
+                }
+                ServerOutput::SendTick {
+                    client: c,
+                    tick,
+                    segment_mutations_applied,
+                    world_mutations_applied,
+                    world_checksums,
+                    ..
+                } if *c == handle => {
+                    let cos = client.process(ClientInput::ReceiveTick {
+                        tick: *tick,
+                        segment_mutations_applied: segment_mutations_applied.clone(),
+                        world_mutations_applied: world_mutations_applied.clone(),
+                        world_checksums: world_checksums.clone(),
+                    });
+                    for co in &cos {
+                        if let ClientOutput::SendTickAck { tick } = co {
+                            server.process(ServerInput::ClientTickAck {
+                                client: handle,
+                                tick: *tick,
+                            });
+                        }
+                    }
+                }
+                ServerOutput::SendAddonTick {
+                    client: c,
+                    tag,
+                    payload,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveAddonTick {
+                        tag: *tag,
+                        payload: payload.clone(),
+                    });
+                }
+                ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveUniverseContext {
+                        context: context.clone(),
+                    });
+                }
+                ServerOutput::SendAddonUniverseCtx {
+                    client: c,
+                    tag,
+                    payload,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveAddonUniverseContext {
+                        tag: *tag,
+                        payload: (**payload).clone(),
+                    });
+                }
+                ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWorldSnapshot {
+                        bundle: bundle.clone(),
+                    });
+                }
+                ServerOutput::SendAddonWorldSnapshot {
+                    client: c,
+                    tag,
+                    world,
+                    payload,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveAddonWorldSnapshot {
+                        tag: *tag,
+                        world: *world,
+                        payload: payload.clone(),
+                    });
+                }
+                ServerOutput::ResyncComplete {
+                    client: c,
+                    at_tick,
+                    worlds,
+                    assigned_worlds,
+                    kind,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveResyncComplete {
+                        at_tick: *at_tick,
+                        worlds: worlds.clone(),
+                        assigned_worlds: assigned_worlds.clone(),
+                        kind: *kind,
+                    });
+                }
+                ServerOutput::BroadcastAddonScheduled {
+                    recipients,
+                    tag,
+                    payload,
+                } if recipients.contains(&handle) => {
+                    let _ = client.process(ClientInput::ReceiveAddonScheduled {
+                        tag: *tag,
+                        payload: payload.clone(),
+                    });
+                }
+                ServerOutput::BroadcastCancelled {
+                    recipients,
+                    cancelled,
+                } if recipients.contains(&handle) => {
+                    let _ = client.process(ClientInput::ReceiveCancelled(cancelled.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Boot a resync-driven full-subscription client against `server` at its
+    /// current tick. The station + drone network + any pending spatial-segment
+    /// entry replicate through the resync bundle.
+    fn boot(server: &mut DedicatedServer, handle: ClientHandle, world: WorldId) -> NetworkedClient {
+        let mut client = NetworkedClient::new();
+        let connect = register_client(server, handle, &[world]);
+        dispatch(server, &connect, handle, &mut client);
+        let resync = server.process(ServerInput::ClientRequestResync {
+            client: handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: None,
+        });
+        dispatch(server, &resync, handle, &mut client);
+        server.process(ServerInput::ClientTickAck {
+            client: handle,
+            tick: server.current_tick(),
+        });
+        client
+    }
+
+    /// Force one server tick and deliver its outputs (ack forwarded).
+    fn advance(server: &mut DedicatedServer, handle: ClientHandle, client: &mut NetworkedClient) {
+        let outs = server.force_tick();
+        dispatch(server, &outs, handle, client);
+    }
+
+    fn set_drone_count_op(server: &StationServer, add: u16) -> SpatialSegmentOp {
+        SpatialSegmentOp::SetStationDroneCount {
+            station: StationWireRef {
+                id: server.station_local,
+                generation: server.station_generation,
+            },
+            mode: TransportMode::Local,
+            change: DroneCountChange::Add(add),
+        }
+    }
+
+    /// Test 1 — Lockstep wire: a server-origin `SetStationDroneCount`
+    /// schedules, broadcasts, and applies at `apply_at_tick` on the server AND
+    /// a networked client; per-tick spatial `state_hash` parity holds through
+    /// the apply. Non-vacuous: if the op failed to reach or apply on the
+    /// client, the drone-count divergence perturbs the spatial hash (and the
+    /// explicit count assertions fail).
+    #[test]
+    fn server_origin_set_station_drone_count_lockstep_wire() {
+        let mut s = setup_station_server(3);
+        let world = WorldId(0);
+        let handle = ClientHandle(1);
+        let mut client = boot(&mut s.server, handle, world);
+
+        assert_eq!(
+            local_drones(s.server.spatial(), s.segment_id, s.station_local),
+            2
+        );
+        assert_eq!(
+            local_drones(client.spatial(), s.segment_id, s.station_local),
+            2
+        );
+        assert_hash_eq(&s.server, &client, "post-boot baseline");
+
+        let (_h, outputs) = s
+            .server
+            .schedule_server_spatial_segment_mutation(
+                s.segment_id,
+                vec![set_drone_count_op(&s, 3)],
+                3,
+            )
+            .expect("server-origin schedule");
+        dispatch(&mut s.server, &outputs, handle, &mut client);
+        assert_eq!(s.server.pending_spatial_segment_mutations_count(), 1);
+
+        // apply_at_tick = 0 + 3; advance past it. Per-tick hash parity is the
+        // standing lockstep invariant through the schedule→apply window.
+        for i in 0..5 {
+            advance(&mut s.server, handle, &mut client);
+            assert_hash_eq(&s.server, &client, &format!("tick {}", i + 1));
+        }
+
+        assert_eq!(
+            local_drones(s.server.spatial(), s.segment_id, s.station_local),
+            5,
+            "server applied Add(3) on top of 2",
+        );
+        assert_eq!(
+            local_drones(client.spatial(), s.segment_id, s.station_local),
+            5,
+            "client applied the server-origin op in lockstep",
+        );
+        assert_eq!(s.server.pending_spatial_segment_mutations_count(), 0);
+    }
+
+    /// Test 3 — Schedule-time rejection: an unknown segment yields
+    /// `ScheduleError::SegmentNotFound` with no queued entry and no broadcast.
+    #[test]
+    fn server_origin_unknown_segment_rejects_no_queue() {
+        let mut s = setup_station_server(3);
+        let bogus = SegmentId::new(4242, 0);
+        let result = s.server.schedule_server_spatial_segment_mutation(
+            bogus,
+            vec![set_drone_count_op(&s, 3)],
+            3,
+        );
+        match result {
+            Err(ScheduleError::SegmentNotFound { segment }) => assert_eq!(segment, bogus),
+            other => panic!("expected SegmentNotFound, got {other:?}"),
+        }
+        assert_eq!(
+            s.server.pending_spatial_segment_mutations_count(),
+            0,
+            "a rejected schedule mints no pending entry (and returns no broadcast)",
+        );
+    }
+
+    /// Test 4 — Resync replay: a server-origin op pending across a full resync
+    /// reships through the `SpatialWorldBundle` and applies exactly once on the
+    /// resynced client at the original `apply_at_tick`. Non-vacuous: the
+    /// schedule broadcast is deliberately never delivered live — the resync
+    /// bundle reship is the client's ONLY path to the op.
+    #[test]
+    fn server_origin_pending_across_full_resync_applies_once() {
+        let mut s = setup_station_server(3);
+        let world = WorldId(0);
+
+        let (_h, _outputs) = s
+            .server
+            .schedule_server_spatial_segment_mutation(
+                s.segment_id,
+                vec![set_drone_count_op(&s, 3)],
+                3,
+            )
+            .expect("server-origin schedule");
+        assert_eq!(s.server.pending_spatial_segment_mutations_count(), 1);
+
+        // Boot AFTER scheduling. The live broadcast is never dispatched to the
+        // client; the pending entry rides the resync bundle into
+        // `scheduled_spatial`.
+        let handle = ClientHandle(1);
+        let mut client = boot(&mut s.server, handle, world);
+        {
+            let bk = client.requests_for_test();
+            let queued: usize = bk.scheduled_spatial.values().map(|v| v.len()).sum();
+            assert_eq!(
+                queued, 1,
+                "the resync bundle rehydrated the pending server-origin op",
+            );
+        }
+
+        for i in 0..5 {
+            advance(&mut s.server, handle, &mut client);
+            assert_hash_eq(&s.server, &client, &format!("tick {}", i + 1));
+        }
+
+        assert_eq!(
+            local_drones(s.server.spatial(), s.segment_id, s.station_local),
+            5
+        );
+        assert_eq!(
+            local_drones(client.spatial(), s.segment_id, s.station_local),
+            5,
+            "resynced client applied the reshipped op exactly once (2 + 3)",
+        );
+        assert_eq!(s.server.pending_spatial_segment_mutations_count(), 0);
+    }
+
+    /// Test 5 — Wire-cancel drop: a client's `ClientCancelScheduledMutation` on
+    /// a server-origin (originator: `None`) handle is dropped — the entry
+    /// survives and the `unauthorized_cancel_count` diagnostic bumps — while an
+    /// in-process `cancel_scheduled` succeeds.
+    #[test]
+    fn server_origin_wire_cancel_dropped_inprocess_cancel_succeeds() {
+        let mut s = setup_station_server(3);
+        let handle = ClientHandle(1);
+        // A registered client to originate the (unauthorized) wire cancel.
+        let _ = register_client(&mut s.server, handle, &[WorldId(0)]);
+
+        let (sched_handle, _outputs) = s
+            .server
+            .schedule_server_spatial_segment_mutation(
+                s.segment_id,
+                vec![set_drone_count_op(&s, 3)],
+                3,
+            )
+            .expect("server-origin schedule");
+        assert_eq!(s.server.pending_spatial_segment_mutations_count(), 1);
+        let before = s.server.unauthorized_cancel_count();
+
+        let cancel_outputs = s
+            .server
+            .process(ServerInput::ClientCancelScheduledMutation {
+                client: handle,
+                cancel: CancelScheduledMutation {
+                    handle: sched_handle,
+                },
+            });
+        assert!(
+            !cancel_outputs
+                .iter()
+                .any(|o| matches!(o, ServerOutput::BroadcastCancelled { .. })),
+            "a wire cancel on a server-origin handle must not broadcast a cancel",
+        );
+        assert_eq!(
+            s.server.unauthorized_cancel_count(),
+            before + 1,
+            "the dropped wire cancel bumps the diagnostic counter",
+        );
+        assert_eq!(
+            s.server.pending_spatial_segment_mutations_count(),
+            1,
+            "the server-origin entry survives a client wire cancel",
+        );
+
+        let outputs = s
+            .server
+            .cancel_scheduled(sched_handle)
+            .expect("in-process cancel");
+        assert!(
+            outputs.iter().any(|o| matches!(
+                o,
+                ServerOutput::BroadcastCancelled { cancelled, .. } if cancelled.handle == sched_handle
+            )),
+            "in-process cancel broadcasts the terminal Cancelled",
+        );
+        assert_eq!(
+            s.server.pending_spatial_segment_mutations_count(),
+            0,
+            "in-process cancel drained the entry",
+        );
+    }
+}

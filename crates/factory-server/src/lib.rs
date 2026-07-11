@@ -1968,6 +1968,25 @@ impl DedicatedServer {
         )
     }
 
+    /// Injects a server-origin scheduled spatial-tier **segment-scoped**
+    /// mutation ([`SpatialSegmentOp`](factory_drone::mutation::SpatialSegmentOp) —
+    /// station drone-count / power-source config). Forwards to
+    /// [`ServerSubsystem::schedule_server_spatial_segment_mutation`]; see
+    /// there for the full contract.
+    pub fn schedule_server_spatial_segment_mutation(
+        &mut self,
+        segment: SegmentId,
+        ops: Vec<factory_drone::mutation::SpatialSegmentOp>,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        self.server.schedule_server_spatial_segment_mutation(
+            self.host.universe(),
+            segment,
+            ops,
+            delay,
+        )
+    }
+
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`.
@@ -2518,6 +2537,115 @@ impl ServerSubsystem {
                 tag: SPATIAL_ADDON_TAG,
                 payload: encode_addon_frame(
                     &factory_drone::mutation::SpatialAddonScheduled::Universe(broadcast),
+                ),
+            }],
+        ))
+    }
+
+    /// Spatial-tier **segment-scoped** sibling of
+    /// [`Self::schedule_server_mutation`] for the station-config family
+    /// ([`SpatialSegmentOp`](factory_drone::mutation::SpatialSegmentOp)::`{SetStationDroneCount,
+    /// SetStationPowerSource}`).
+    ///
+    /// The server-origin ingress for station config: upper-layer game rules
+    /// (scripted scenario setup, an autonomous subsystem wiring a freshly
+    /// placed station to its power buffer, difficulty logic adjusting drone
+    /// counts) drive these ops uniformly server-side, without synthesizing a
+    /// client-attributed request. Rides the identical wire/queue/broadcast
+    /// pipeline as the client lane (`handle_client_spatial_mutation_impl`) —
+    /// `request_id: 0`, `origin: Server`, `originator: None` — so a pending
+    /// server-origin op reships across resync and applies on every peer through
+    /// the shared `apply_wire_spatial_segment_batch`.
+    ///
+    /// Schedule-time validation is resolve-only: `world_for_segment(segment)` →
+    /// `None` ⇒ [`ScheduleError::SegmentNotFound`] (orphan segments fail
+    /// closed). Station refs are **not** checked at schedule (parity with the
+    /// client lane) — apply is per-op best-effort and per-op failures surface in
+    /// `AppliedSpatialSegmentMutation::operation_failures`; apply-time wire-ABA
+    /// validation is the deterministic authority. Apply runs at
+    /// `current + max(delay, effective_floor())` deterministically on every
+    /// participant (both ops are reconfiguration-class Scheduled-lane ops, so
+    /// the `min_apply_latency` floor applies unconditionally).
+    ///
+    /// The broadcast rides the tag-0 addon frame
+    /// ([`ServerOutput::BroadcastAddonScheduled`], `SpatialAddonScheduled::Segment`)
+    /// addressed to the segment's world subscribers
+    /// (`recipients_for_segment`). Server-origin handles are
+    /// in-process-cancellable via [`Self::cancel_scheduled`] only — a wire
+    /// `ClientCancelScheduledMutation` on an `originator: None` handle is
+    /// dropped (see [`Self::unauthorized_cancel_count`]).
+    pub fn schedule_server_spatial_segment_mutation(
+        &mut self,
+        universe: &Universe,
+        segment: SegmentId,
+        ops: Vec<factory_drone::mutation::SpatialSegmentOp>,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        // Resolve the owning world (the deterministic apply-failure /
+        // cancel routing key). Orphan segments fail closed here; the
+        // client lane's extra `universe.segment(..)` existence probe is
+        // not mirrored (apply-time `SegmentMissing` is the deterministic
+        // authority — the `schedule_server_mutation` precedent).
+        let Some(owning_world) = universe.world_for_segment(segment) else {
+            return Err(ScheduleError::SegmentNotFound { segment });
+        };
+
+        let current = universe.current_tick();
+        // Both station-config ops are reconfiguration-class Scheduled-lane
+        // ops (no segment-family `Immediate` carve-out), so the floor is
+        // the plain `min_apply_latency`. The caller's `delay` still wins
+        // when larger.
+        let floor = self.effective_floor();
+        let effective_delay = delay.max(floor);
+        if delay < floor {
+            debug!(
+                "schedule_server_spatial_segment_mutation: delay {} below floor {}, clamping up",
+                delay, floor
+            );
+        }
+        let apply_at_tick =
+            current
+                .checked_add(effective_delay)
+                .ok_or(ScheduleError::DelayOverflow {
+                    current_tick: current,
+                    requested_delay: effective_delay,
+                })?;
+        let handle = self.allocate_handle();
+
+        let wire = factory_drone::mutation::SpatialSegmentMutationScheduled {
+            request_id: 0,
+            handle,
+            origin: ScheduledMutationOrigin::Server,
+            segment_id: segment,
+            operations: ops,
+            accepted_at_tick: current,
+            apply_at_tick,
+        };
+        let broadcast = wire.clone();
+
+        self.pending_spatial_segment_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(ScheduledSpatialMutation {
+                wire,
+                originator: None,
+                owning_world,
+            });
+        self.index_scheduled(handle, HandleFamily::SpatialSegment, apply_at_tick, None);
+
+        debug!(
+            "Server-origin spatial-segment mutation handle={:?} scheduled for tick {} (delay={})",
+            handle, apply_at_tick, effective_delay
+        );
+
+        let recipients = recipients_for_segment(universe, self, segment);
+        Ok((
+            handle,
+            vec![ServerOutput::BroadcastAddonScheduled {
+                recipients,
+                tag: SPATIAL_ADDON_TAG,
+                payload: encode_addon_frame(
+                    &factory_drone::mutation::SpatialAddonScheduled::Segment(broadcast),
                 ),
             }],
         ))

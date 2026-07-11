@@ -71,6 +71,8 @@ The two spatial-resident slices (relocated out of `Universe` by #187) got their 
 
 Direct mutators (`SpatialSim::{add_drone_network, add_drone_network_with_config, add_transport_cost_config, set_transport_cost_config, set_drone_network_transport_cost_config, remove_drone_network}` and the `NetworkedClient` passthroughs) carry boot-fixture foot-gun rustdoc — this state is in no per-world hash, so a direct mid-session call desyncs mirrors silently and permanently; the op stream is the correctness channel.
 
+**Segment-tier spatial sibling (server-origin ingress).** The spatial-**segment** family (`SpatialSegmentOp::{SetStationDroneCount, SetStationPowerSource}` — per-station drone-count / power-source config) is not a universe slice, but it gained the server-origin ingress `ServerSubsystem::schedule_server_spatial_segment_mutation` (+ `DedicatedServer` / `ListenHost` forwarders) alongside its existing client lane, completing the per-tier server-origin ingress matrix (segment / world-power-topology / universe / spatial-universe / spatial-segment). Pure plumbing onto the existing `SpatialAddonScheduled::Segment` lane — `request_id: 0`, `origin: Server`, `originator: None` (in-process-cancellable only), replicating/resyncing/wire-cancel-dropping exactly like the client lane; zero wire change, zero version bump.
+
 ## Audit table
 
 | Slice | Field | Mutator(s) | Wire coverage | Origin | Gen tracking | Notes |
