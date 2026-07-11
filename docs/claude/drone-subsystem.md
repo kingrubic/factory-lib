@@ -300,12 +300,11 @@ Because a demander can be in a different world than its supplier, a demander-wor
 
 **Maintenance clause.** Keep this section current with `crates/factory-drone/src/cache.rs` (cache shape / merge / decrements), the `sync_capacity_and_swap` scatter and the `scrub_*` orchestration in `sim.rs`, and the `capacity_updates` / `evicted_suppliers` carriers in `factory-drone-protocol`. The three-surface × three-trigger matrix is the invariant: a new capacity surface or a new supplier-retiring event must scrub every column.
 
-## 10. Lifecycle ops (deferred)
+## 10. Lifecycle ops
 
-Network creation, destruction, membership changes (station joins/leaves a network) are mutation-style ops. Today they go through internal `Universe` API only (no wire coverage). After Phase 1.5 they become natural candidates for the `UniverseOp` family (per the §6.4 universe-mutation audit). Scoped post-Phase-1.5 because:
+Network **create / destroy / config-swap** landed with the #145 spatial-tier universe ops: `SpatialUniverseOp::{AddTransportCostConfig, SetTransportCostConfig, AddDroneNetwork, SetDroneNetworkTransportCostConfig, RemoveDroneNetwork}` give the family full server-origin wire coverage (retained queue, 2N replay, deterministic read-after-apply mints, the remove-side demand-expiry sweep). The per-op design and landed rows live in [`universe-mutation-audit.md`](universe-mutation-audit.md)'s spatial-tier section — as anticipated here, lifecycle is per-mutation and rides the scheduled mutation lane, not the per-tick `DroneSegmentOutputs` envelope.
 
-- The universe-mutation audit ([`universe-mutation-audit.md`](universe-mutation-audit.md)) is the right place for the per-op design.
-- Phase 1.5's surface (the `DroneSegmentOutputs` envelope) is per-tick; lifecycle is per-mutation. Different wire family.
+Still deferred: **membership changes** (re-homing a placed station to a different network — `TransportSeed.network_id` is consumed once at placement and no `SpatialSegmentOp` rewrites it). Tracked as GH #237.
 
 ## 11. Related docs
 
@@ -314,7 +313,7 @@ Network creation, destruction, membership changes (station joins/leaves a networ
 - [`multiplayer.md`](multiplayer.md) §"Replication model recap" — the "payload a client cannot derive locally" framing.
 - [`id-generation.md`](id-generation.md) — `RequestId` structure.
 - [`wire-aba-validation.md`](wire-aba-validation.md) — apply-time validation pipeline; same-tier dedupe pattern.
-- [`universe-mutation-audit.md`](universe-mutation-audit.md) — drone-network lifecycle ops (post-Phase-1.5).
+- [`universe-mutation-audit.md`](universe-mutation-audit.md) — drone-network lifecycle ops (landed spatial-tier rows + the deferred membership op).
 
 ## Implementation status
 
