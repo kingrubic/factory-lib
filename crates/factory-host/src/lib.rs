@@ -797,8 +797,8 @@ impl ListenHost {
     /// This is the single-player embedder path to fire station config through
     /// the same lockstep pipeline as networked mode; mid-session these MUST
     /// ride this forwarder (not the direct `SpatialSim` mutators —
-    /// `set_station_drone_count`, `set_station_power_source`, etc.) or a
-    /// networked client of the listen-host diverges from the authoritative
+    /// `apply_station_drone_count_change`, `apply_station_power_source_change`)
+    /// or a networked client of the listen-host diverges from the authoritative
     /// server. The returned [`ScheduledMutationHandle`] is cancellable
     /// pre-apply via [`Self::cancel_scheduled`].
     ///

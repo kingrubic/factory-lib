@@ -7161,6 +7161,52 @@ mod tests {
         assert_eq!(segment_batch_floor(&[], sched), sched);
     }
 
+    #[test]
+    fn schedule_server_spatial_segment_below_floor_clamps_to_floor() {
+        // A below-floor delay (0) on the server-origin spatial-segment lane
+        // clamps up to `effective_floor()`: the pending entry lands at
+        // `current_tick + effective_floor()`, never at `current_tick`. Both
+        // station-config ops are reconfiguration-class Scheduled-lane ops, so
+        // the floor applies unconditionally (no `Immediate` carve-out).
+        use factory_drone::DroneCountChange;
+        use factory_drone::mutation::{SpatialSegmentOp, StationWireRef};
+        use factory_types::TransportMode;
+
+        let (mut server, segment_id, _cfg) = setup_with_segment();
+        let view = server.view_mut();
+        let current = view.universe.current_tick();
+        let floor = view.server.effective_floor();
+        assert!(floor >= 1, "the floor is at least 1 for a meaningful clamp");
+
+        // Op payload is irrelevant to the floor (station refs are validated at
+        // apply, not schedule); a synthetic ref suffices.
+        let op = SpatialSegmentOp::SetStationDroneCount {
+            station: StationWireRef {
+                id: SlotBankId::new(0),
+                generation: 0,
+            },
+            mode: TransportMode::Local,
+            change: DroneCountChange::Add(1),
+        };
+        let (handle, _outputs) = view
+            .server
+            .schedule_server_spatial_segment_mutation(view.universe, segment_id, vec![op], 0)
+            .expect("below-floor delay 0 still schedules");
+
+        let apply_ticks: Vec<Ticks> = view
+            .server
+            .pending_spatial_segment_mutations
+            .iter()
+            .filter(|(_, entries)| entries.iter().any(|e| e.wire.handle == handle))
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(
+            apply_ticks,
+            vec![current + floor],
+            "delay 0 clamps up to current_tick + effective_floor()"
+        );
+    }
+
     /// Test sugar wrapper: forwards to
     /// [`DedicatedServer::register_client_for_test`] so the inline
     /// test module shares the boot helper with `tests/`.

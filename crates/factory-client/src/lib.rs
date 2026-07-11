@@ -2280,10 +2280,25 @@ impl NetworkedClient {
         // surface a `SpatialMutationApplied` output for the embedder.
         let mut outputs: Vec<ClientOutput> = Vec::new();
         for applied in spatial.spatial_segment_mutations_applied.iter() {
-            self.sim_state
+            // Ack OUR request only — guard by handle. `request_id` is
+            // client-local and collides across originators (world
+            // recipients see other clients' spatial applies, and
+            // server-origin applies carry `request_id` 0, which would
+            // otherwise evict this client's own request-0 mapping). The
+            // handle is server-allocated and globally unique. Mirrors the
+            // ghost drain below.
+            if self
+                .sim_state
                 .requests
                 .request_to_handle
-                .remove(&applied.request_id);
+                .get(&applied.request_id)
+                == Some(&applied.handle)
+            {
+                self.sim_state
+                    .requests
+                    .request_to_handle
+                    .remove(&applied.request_id);
+            }
             outputs.push(ClientOutput::SpatialMutationApplied(Box::new(
                 applied.clone(),
             )));
@@ -7166,6 +7181,93 @@ mod resync_completion_output_tests {
         assert!(
             client.sim_state.deferred_world_bundles.is_empty(),
             "the straddling deferred bundle map was cleared"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spatial_apply_ack_tests {
+    //! The applied-frame drain in `handle_spatial_tick` acks the
+    //! originating request by removing its `request_to_handle` forward
+    //! mapping. That removal MUST be guarded by handle-match: `request_id`
+    //! is client-local and collides across originators, and a server-origin
+    //! apply carries the fixed `request_id` 0. Without the guard, a
+    //! server-origin (or foreign-client) apply would evict whatever this
+    //! client parked at that `request_id` — pinned here for `request_id` 0,
+    //! the client's own first allocation.
+    use super::*;
+    use factory_drone::mutation::AppliedSpatialSegmentMutation;
+    use factory_protocol::ScheduledMutationHandle;
+    use factory_types::SegmentId;
+
+    fn applied(request_id: u64, handle: ScheduledMutationHandle) -> AppliedSpatialSegmentMutation {
+        AppliedSpatialSegmentMutation {
+            request_id,
+            handle,
+            segment_id: SegmentId::new(0, 0),
+            operations: vec![],
+            operation_failures: vec![],
+        }
+    }
+
+    fn spatial_with_applies(applies: Vec<AppliedSpatialSegmentMutation>) -> SpatialTick {
+        let mut spatial = SpatialTick::new_drone_only(0, DroneSegmentOutputs::default());
+        spatial.spatial_segment_mutations_applied = Arc::from(applies);
+        spatial
+    }
+
+    #[test]
+    fn server_origin_apply_does_not_evict_own_request_zero_mapping() {
+        let mut client = NetworkedClient::new();
+        // `handle_spatial_tick` short-circuits unless Running.
+        client.sim_state.state = ClientState::Running;
+        let own_handle = ScheduledMutationHandle::new(1, 100);
+        client
+            .sim_state
+            .requests
+            .request_to_handle
+            .insert(0, own_handle);
+
+        // Server-origin apply: fixed `request_id` 0, a foreign
+        // (server-allocated) handle that does NOT match our binding.
+        let outputs = client.handle_spatial_tick(spatial_with_applies(vec![applied(
+            0,
+            ScheduledMutationHandle::new(1, 999),
+        )]));
+
+        assert_eq!(
+            client.sim_state.requests.request_to_handle.get(&0),
+            Some(&own_handle),
+            "a server-origin (request_id 0, foreign handle) apply must NOT evict \
+             the client's own request-0 mapping"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, ClientOutput::SpatialMutationApplied(_))),
+            "the apply is still surfaced to the embedder"
+        );
+    }
+
+    #[test]
+    fn own_handle_apply_still_evicts() {
+        // Non-vacuous companion: when the applied handle MATCHES our
+        // binding (our own request), the drain still evicts — the guard is
+        // handle-match, not a blanket skip of the removal.
+        let mut client = NetworkedClient::new();
+        client.sim_state.state = ClientState::Running;
+        let own_handle = ScheduledMutationHandle::new(1, 100);
+        client
+            .sim_state
+            .requests
+            .request_to_handle
+            .insert(0, own_handle);
+
+        let _ = client.handle_spatial_tick(spatial_with_applies(vec![applied(0, own_handle)]));
+
+        assert!(
+            !client.sim_state.requests.request_to_handle.contains_key(&0),
+            "an apply whose handle matches our binding evicts the mapping"
         );
     }
 }

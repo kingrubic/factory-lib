@@ -311,10 +311,21 @@ impl ConcurrentNetworkedClient {
                 // path's `spatial_segment_mutations_applied` drain.
                 let mut outputs: Vec<ClientOutput> = Vec::new();
                 for applied in spatial.spatial_segment_mutations_applied.iter() {
-                    sim_state
+                    // Ack OUR request only — guard by handle (request_id is
+                    // client-local + collides across originators, and
+                    // server-origin applies carry request_id 0). Matches
+                    // the bare client's `handle_spatial_tick`.
+                    if sim_state
                         .requests
                         .request_to_handle
-                        .remove(&applied.request_id);
+                        .get(&applied.request_id)
+                        == Some(&applied.handle)
+                    {
+                        sim_state
+                            .requests
+                            .request_to_handle
+                            .remove(&applied.request_id);
+                    }
                     outputs.push(ClientOutput::SpatialMutationApplied(Box::new(
                         applied.clone(),
                     )));
