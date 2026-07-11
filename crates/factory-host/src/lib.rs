@@ -1250,9 +1250,8 @@ impl ListenHost {
     /// sidecar; stamp it from the add's `CommitResult` mint or
     /// [`Universe::power_buffer_generation`].
     ///
-    /// **Setup-time fixture lane only** (the direct-config-mutator pattern):
-    /// safe before the loopback client is live, for one-shot placement. A
-    /// **mid-session** attach MUST instead ride
+    /// **Boot-fixture API.** Safe before the loopback client is live, for
+    /// one-shot placement; a **mid-session** attach MUST instead ride
     /// [`Self::schedule_server_power_topology`] with
     /// `PowerTopologyOp::AttachPowerBuffer`, or networked clients of this
     /// listen host diverge from the authoritative server.
@@ -1279,9 +1278,9 @@ impl ListenHost {
     /// `claimed_generation` gates the detach against the buffer's live
     /// sidecar.
     ///
-    /// **Setup-time fixture lane only** (the direct-config-mutator pattern):
-    /// safe before the loopback client is live. A **mid-session** detach MUST
-    /// instead ride [`Self::schedule_server_power_topology`] with
+    /// **Boot-fixture API.** Safe before the loopback client is live; a
+    /// **mid-session** detach MUST instead ride
+    /// [`Self::schedule_server_power_topology`] with
     /// `PowerTopologyOp::DetachPowerBuffer`, or networked clients of this
     /// listen host diverge from the authoritative server.
     ///

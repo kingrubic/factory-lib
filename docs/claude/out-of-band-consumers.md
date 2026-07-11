@@ -72,11 +72,13 @@ fixture lane*; the scheduled wire op is the *gameplay lane*):
 | Lane | Add the buffer | Attach it | When |
 |---|---|---|---|
 | **setup-time (direct)** | `commit_segment_batch` with `SegmentMutationBatch::add_power_buffer` — mint echoed synchronously in `CommitResult::added_power_buffers` | `ListenHost::attach_power_buffer(buffer, generation, node)` / `detach_power_buffer(world, buffer, generation)` — synchronous `Result`, no charge delay | one-shot fixture building **before** networked clients are live |
-| **mid-session (wire)** | `SegmentOp::AddPowerBuffer` on the scheduled segment lane | `PowerTopologyOp::AttachPowerBuffer` / `DetachPowerBuffer` via `schedule_server_power_topology` — applies at the scheduled floor, a bad ref surfaces as an apply-time failure event | any live-session attach/detach; the direct forwarder would desync networked clients |
+| **mid-session (wire)** | `SegmentOp::AddPowerBuffer` on the scheduled segment lane — mint returned in `SegmentIdMappings.power_buffers` on the applied broadcast (`AppliedSegmentMutation`), **not** `CommitResult` | `PowerTopologyOp::AttachPowerBuffer` / `DetachPowerBuffer` via `schedule_server_power_topology` — applies at the scheduled floor, a bad ref surfaces as an apply-time failure event | any live-session attach/detach; the direct forwarder would desync networked clients |
 
 Both lanes stamp the attach's `SegmentPowerBufferWireRef` / `claimed_generation`
-from the buffer's live generation: the **add's mint** (in `CommitResult`) at
-placement time, or — for a ref stamped later — the
+from the buffer's live generation: the **add's mint** at placement time — echoed
+synchronously in `CommitResult::added_power_buffers` on the direct lane, or
+carried in `SegmentIdMappings.power_buffers` on the applied broadcast
+(`AppliedSegmentMutation`) on the wire lane — or, for a ref stamped later, the
 `Universe::power_buffer_generation(PowerBufferRef)` snapshot read (the
 liveness-blind `storage_generation` sibling; a tombstoned-not-reused slot still
 reports its retained generation, so the apply-time gate, not this read, decides

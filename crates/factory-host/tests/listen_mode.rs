@@ -2557,8 +2557,8 @@ fn buffer_charge(listen: &ListenHost, world: WorldId, buffer: PowerBufferRef) ->
 /// full placement round-trip: a directly-added segment power buffer, once
 /// attached to a satisfied power node, charges every tick; once detached, it
 /// freezes as a fixed reservoir. Also exercises the four error paths the
-/// shared `WorldMut` bodies surface unchanged (unknown node / stale generation
-/// / double attach / detach-while-unattached).
+/// shared `WorldMut` bodies surface unchanged (unknown node / stale-generation
+/// attach / double attach / detach-while-unattached / stale-generation detach).
 #[test]
 fn listen_mode_power_buffer_attach_detach_roundtrip() {
     use factory_client::factory_core::power::PowerNodeError;
@@ -2639,6 +2639,15 @@ fn listen_mode_power_buffer_attach_detach_roundtrip() {
     assert!(
         charge_attached < CAP,
         "the round-trip stays below capacity so detach freezes it mid-fill",
+    );
+
+    // Stale-generation detach on the attached buffer: the generation gate
+    // fires before the attach state is touched, so a mismatched claim fails
+    // without detaching.
+    assert_eq!(
+        listen.detach_power_buffer(world, buffer_a, a_gen.raw().wrapping_add(1)),
+        Err(PowerNodeError::EntityNotFound),
+        "stale-generation detach must fail EntityNotFound",
     );
 
     // --- detach `a`: fill stops ---
@@ -2775,9 +2784,10 @@ fn power_buffer_render_cache_reflects_direct_attach_without_explicit_sync() {
         .attach_power_buffer(buffer, generation.raw(), node)
         .expect("direct attach succeeds");
 
-    for _ in 0..2 {
-        listen.tick(vec![]);
-    }
+    // A single tick: `sync_power_buffers` runs every tick, so one advance both
+    // charges the freshly attached buffer and syncs the cache entry — matching
+    // the "within a tick" claim under test.
+    listen.tick(vec![]);
 
     let render = listen.render_view();
     let cache = render

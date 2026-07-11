@@ -4162,10 +4162,13 @@ impl SegmentMutationBatch {
     }
 
     /// Queues a consumer-agnostic power buffer to be added,
-    /// **unattached** (`network_ids = NONE` — it never charges until the
-    /// world-tier `PowerTopologyOp::AttachPowerBuffer` attaches it to a
-    /// power node). Returns a [`PendingPowerBufferId`] that later ops in the
-    /// same batch can reference via [`BuilderPowerBufferRef::Pending`].
+    /// **unattached** (`network_ids = NONE` — it never charges until it is
+    /// attached to a power node). Attachment rides either lane: the
+    /// scheduled world-tier `PowerTopologyOp::AttachPowerBuffer` (wire), or
+    /// the direct synchronous `World::attach_power_buffer` /
+    /// `ListenHost::attach_power_buffer` forwarder. Returns a
+    /// [`PendingPowerBufferId`] that later ops in the same batch can
+    /// reference via [`BuilderPowerBufferRef::Pending`].
     pub fn add_power_buffer(
         &mut self,
         capacity: CompactEnergy,

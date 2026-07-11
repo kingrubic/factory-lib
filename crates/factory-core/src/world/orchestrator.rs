@@ -1579,10 +1579,14 @@ impl Universe {
     ///
     /// **Liveness-blind**, exactly like `storage_generation`: a
     /// tombstoned-but-not-yet-reused slot returns its retained generation
-    /// (`Some`), not `None`; `None` means only a missing segment or an
-    /// out-of-range slot index. This matches the stamping use-case — the
-    /// wire-ingress generation gate (`validate_power_buffer_ref`) is what
-    /// decides liveness at apply time, not this snapshot read.
+    /// (`Some`), not `None`; `None` means a missing segment or an
+    /// out-of-range slot index. This matches the stamping use-case — a
+    /// caller stamps the returned value onto a wire ref, and the apply-time
+    /// authority for liveness is the generation-plus-node re-gate inside
+    /// `World::attach_power_buffer` (the op applies ticks after
+    /// acceptance), not this snapshot read. `validate_power_buffer_ref` is
+    /// the client-side pre-submission validator only — it does not run at
+    /// apply.
     pub fn power_buffer_generation(&self, r: PowerBufferRef) -> Option<u16> {
         let seg_arc = self.segment(r.segment)?;
         let segment = seg_arc.lock().ok()?;
