@@ -32,8 +32,12 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 /// Wire reference to a power node.
 ///
-/// `External` carries the per-slot generation from `Universe::power_node_generations`
-/// for wire-ABA validation. `PendingInBatch(n)` names the `n`-th
+/// Power nodes have **no generation sidecar**: `PowerNodeGraph` allocates
+/// ids monotonically and never reuses a slot, so there is no ABA window
+/// for a generation to close. `External.generation` is reserved wire
+/// weight — ignored at apply (`resolve_node_with_index` never reads it)
+/// — and `0` is the canonical claim (the value `WorldIdMappings`
+/// reports at mint). `PendingInBatch(n)` names the `n`-th
 /// `AddPowerNode` op earlier in the same request (0-based).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerNodeIdRef {
@@ -278,8 +282,9 @@ impl From<PowerTopologyOp> for WorldOp {
 /// claim needed by wire-ABA validation.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorldIdMappings {
-    /// Power node allocations. Third element is the per-slot generation
-    /// from `Universe::power_node_generations`.
+    /// Power node allocations. The generation element is always `0`:
+    /// power nodes have no generation sidecar (monotonic allocation, no
+    /// slot reuse — see [`PowerNodeIdRef`]).
     pub power_nodes: Vec<(u16, PowerNodeId, u16)>,
     pub passive_generators: Vec<(u16, PassiveGeneratorId, u16)>,
     pub energy_buffers: Vec<(u16, EnergyBufferId, u16)>,
