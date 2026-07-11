@@ -50,7 +50,8 @@ use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
     apply_deferred_world_bundles_inner, apply_drone_outputs, handle_cancelled_inner,
     handle_disconnected_inner, handle_ghost_mutation_rejected_inner,
-    handle_ghost_mutation_scheduled_inner, handle_segment_mutation_rejected_inner,
+    handle_ghost_mutation_scheduled_inner, handle_resync_complete_post_drain_inner,
+    handle_resync_complete_pre_drain_inner, handle_segment_mutation_rejected_inner,
     handle_segment_mutation_scheduled_inner, handle_spatial_mutation_rejected_inner,
     handle_spatial_segment_mutation_scheduled_inner, handle_spatial_universe_context_inner,
     handle_spatial_universe_mutation_scheduled_inner, handle_subscribe_rejected_inner,
@@ -628,57 +629,33 @@ impl ConcurrentNetworkedClient {
                 assigned_worlds,
                 kind,
             } => {
-                // Drain the buffer. See
-                // `NetworkedClient::handle_resync_complete` for the
-                // full vs subscribe-driven semantics. The recursive
-                // `self.process(input)` calls re-acquire locks per
-                // entry, which is fine in the cold post-resync path.
-                let buffered = {
+                // Shared body with the bare `NetworkedClient::handle_resync_complete`
+                // (see there for the full vs subscribe-driven semantics): the
+                // pre-drain reconcile + `Full` prepend under the sim lock, then
+                // the buffered-input replay whose recursive `self.process(input)`
+                // calls re-acquire locks per entry (fine in the cold post-resync
+                // path — the pre-drain lock is released first), then the
+                // post-drain defensive install + ghost rebuild + zero-bundle
+                // fallback under both locks.
+                let (mut outputs, buffered) = {
                     let mut sim = self.sim.lock();
                     let SimSlot {
                         host, sim_state, ..
                     } = &mut *sim;
-                    match kind {
-                        factory_protocol::ResyncKind::Full => {
-                            host.universe_mut().set_current_tick(at_tick);
-                            sim_state.last_drone_apply_tick = at_tick;
-                            // Drop any stashed drone
-                            // bundle — it references pre-resync state
-                            // (mirrors `NetworkedClient::handle_resync_complete`).
-                            sim_state.pending_drone_ingest = None;
-                            // Clear the paired capacity stash too.
-                            sim_state.pending_capacity_updates = None;
-                            // And the paired eviction stash —
-                            // a stale pre-resync eviction must not survive a
-                            // Full resync (it would scrub a freshly-resynced
-                            // same-`StationRef` row). Mirrors the bare
-                            // `NetworkedClient::handle_resync_complete`.
-                            sim_state.pending_supplier_evictions = None;
-                            // Drop the stashed ghost-event and
-                            // cargo-drop notifications too — both are pre-resync
-                            // and the resync carriers rebuild the relevant state
-                            // (matches the bare `handle_resync_complete`).
-                            sim_state.pending_construction_ingest = None;
-                            sim_state.pending_cargo_dropped = None;
-                        }
-                        factory_protocol::ResyncKind::SubscribeDriven => {
-                            // No cursor jump — buffered ticks
-                            // advance the universe naturally.
-                        }
-                    }
-                    sim_state.assigned_worlds = assigned_worlds;
-                    sim_state.awaiting_resync = false;
-                    std::mem::take(&mut sim_state.buffered_inputs)
+                    handle_resync_complete_pre_drain_inner(
+                        host.universe_mut(),
+                        sim_state,
+                        at_tick,
+                        assigned_worlds,
+                        kind,
+                    )
                 };
-                let mut outputs: Vec<ClientOutput> = Vec::new();
                 for input in buffered {
                     if is_stale_buffered_input(&input, at_tick, kind) {
                         continue;
                     }
                     outputs.extend(self.process(input));
                 }
-                // Apply any deferred bundle whose at_tick matches the
-                // post-drain cursor.
                 {
                     let mut sim = self.sim.lock();
                     let SimSlot {
@@ -687,11 +664,12 @@ impl ConcurrentNetworkedClient {
                         spatial,
                     } = &mut *sim;
                     let mut services = self.services.write();
-                    outputs.extend(apply_deferred_world_bundles_inner(
+                    outputs.extend(handle_resync_complete_post_drain_inner(
                         host.universe_mut(),
                         sim_state,
                         &mut services,
                         spatial,
+                        at_tick,
                     ));
                 }
                 outputs
