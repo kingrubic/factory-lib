@@ -618,6 +618,38 @@ pub enum ClientOutput {
         world_id: WorldId,
         reason: SubscribeRejectionReason,
     },
+    /// A resync stream's state is now fully installed locally through
+    /// `at_tick` — the barrier at which an embedder-side out-of-band
+    /// subsystem that replicates its own state (the documented combat
+    /// pattern) must install its own barrier snapshot, so its clients read
+    /// factory state and subsystem state from the same tick. The uniform
+    /// contract across both flavors is: **on receipt, factory state for the
+    /// affected worlds is installed through `at_tick` — align your subsystem
+    /// now.** Emission timing differs by flavor because the two install their
+    /// state at different points:
+    ///
+    /// - **`Full`** (checksum-mismatch recovery): the first output of the
+    ///   `ReceiveResyncComplete` batch, ahead of the buffered-input replay.
+    ///   `apply_universe_context` already installed the universe and jumped
+    ///   the cursor to `at_tick`, and stale buffered inputs at or before
+    ///   `at_tick` are discarded, so every replayed output that follows is
+    ///   genuinely post-barrier.
+    /// - **`SubscribeDriven`** (world materialization — including the initial
+    ///   subscribe → snapshot path, the "world fully loaded" signal): the new
+    ///   world's bundle is **deferred** until the universe cursor reaches its
+    ///   `at_tick`, so this is emitted in the later tick batch that installs
+    ///   the bundle, immediately after the install effects are observable —
+    ///   **not** in the `ReceiveResyncComplete` batch.
+    ///
+    /// `assigned_worlds` is deliberately not carried: it is already
+    /// reconciled before this fires and is queryable via
+    /// [`NetworkedClient::assigned_worlds`]. **No wire type** — this is a
+    /// client-boundary output; `at_tick` and `kind` already ride
+    /// [`ClientInput::ReceiveResyncComplete`].
+    ResyncCompleted {
+        at_tick: Ticks,
+        kind: factory_protocol::ResyncKind,
+    },
 }
 
 /// Sim-only state carried alongside the `Universe` inside
@@ -842,6 +874,20 @@ pub struct SimState {
         ScheduledMutationHandle,
         factory_drone::mutation::GhostIdMappings,
     )>,
+    /// Pending subscribe-driven resync completions, keyed by the resync's
+    /// `at_tick`. Stashed at `ReceiveResyncComplete { SubscribeDriven }`
+    /// (whose new-world bundle defers until the universe cursor reaches
+    /// `at_tick`) and drained by [`apply_deferred_world_bundles_inner`] the
+    /// moment it installs the bundle at that tick, which is when the
+    /// [`ClientOutput::ResyncCompleted`] barrier signal fires. A **set** (not
+    /// a single slot) so overlapping subscribe-driven resyncs each fire their
+    /// own completion instead of the second overwriting the first. A later
+    /// `Full` resync supersedes and clears it (alongside
+    /// `deferred_world_bundles` — the Full context/bundles are
+    /// world-set-authoritative); a disconnect clears it with the other
+    /// per-session bookkeeping. Purely a client-boundary signal — never
+    /// hashed, never saved, no determinism surface.
+    pub(crate) pending_subscribe_resync_completions: std::collections::BTreeSet<Ticks>,
 }
 
 impl SimState {
@@ -966,6 +1012,7 @@ impl NetworkedClient {
                 pending_cargo_dropped: None,
                 ghost_add_handles: std::collections::HashMap::new(),
                 pending_ghost_mapping_crosscheck: Vec::new(),
+                pending_subscribe_resync_completions: std::collections::BTreeSet::new(),
             },
             services: ClientServices::new(),
         }
@@ -1013,6 +1060,7 @@ impl NetworkedClient {
                 pending_cargo_dropped: None,
                 ghost_add_handles: std::collections::HashMap::new(),
                 pending_ghost_mapping_crosscheck: Vec::new(),
+                pending_subscribe_resync_completions: std::collections::BTreeSet::new(),
             },
             services: ClientServices::new(),
         }
@@ -1700,6 +1748,22 @@ impl NetworkedClient {
                 // subscribe-driven leaves the cursor behind `at_tick`, so
                 // retained entries are future ops both peers still apply.
                 self.sim_state.requests.scheduled_spatial_universe.clear();
+                // A Full resync supersedes any in-flight subscribe-driven
+                // completion and any still-deferred subscribe-driven world
+                // bundle. The Full context/bundles are world-set-authoritative
+                // (the D9 reconcile drops omitted worlds), so a straddling
+                // subscribe-driven payload deferred at some tick is pre-Full
+                // state that must not install over the freshly-rebuilt world
+                // set. Clearing the bundle map closes a divergence hazard: a
+                // subscribe-driven bundle deferred at tick T that straddles a
+                // Full resync either installs its stale pre-Full snapshot when
+                // the cursor lands exactly on T (via the defensive drain
+                // below) or lingers unmatched forever when the cursor jumps
+                // past T. This clear precedes the defensive drain by
+                // construction; Full-stream bundles applied immediately (never
+                // deferred), so nothing legitimate is dropped.
+                self.sim_state.pending_subscribe_resync_completions.clear();
+                self.sim_state.deferred_world_bundles.clear();
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -1707,6 +1771,18 @@ impl NetworkedClient {
                 // `last_drone_apply_tick` is also untouched —
                 // subscribe-driven doesn't reshape universe-tier
                 // drone state.
+                //
+                // The completion barrier fires when this resync's world
+                // bundle installs locally, which is deferred until the cursor
+                // reaches `at_tick` (`apply_deferred_world_bundles_inner`).
+                // Stash the pending completion tick so whichever drain call
+                // site installs the bundle at `at_tick` — the tick path or the
+                // defensive drain below — emits `ResyncCompleted` at that
+                // moment. A set keyed by tick so overlapping subscribe-driven
+                // resyncs each fire their own.
+                self.sim_state
+                    .pending_subscribe_resync_completions
+                    .insert(at_tick);
             }
         }
         self.sim_state.assigned_worlds = assigned_worlds;
@@ -1714,6 +1790,16 @@ impl NetworkedClient {
 
         let buffered = std::mem::take(&mut self.sim_state.buffered_inputs);
         let mut outputs: Vec<ClientOutput> = Vec::new();
+        // Full: emit the completion barrier as the FIRST output, ahead of the
+        // buffered-input replay. `apply_universe_context` already installed
+        // everything and jumped the cursor to `at_tick`, and
+        // `is_stale_buffered_input` discards buffered inputs at or before
+        // `at_tick`, so every replayed output that follows is genuinely
+        // post-barrier. (SubscribeDriven can't emit here — its bundle is
+        // deferred; it emits from the drain that installs the bundle.)
+        if matches!(kind, factory_protocol::ResyncKind::Full) {
+            outputs.push(ClientOutput::ResyncCompleted { at_tick, kind });
+        }
         for input in buffered {
             if is_stale_buffered_input(&input, at_tick, kind) {
                 continue;
@@ -1739,6 +1825,28 @@ impl NetworkedClient {
         // `Add` applies. Idempotent + complete (a full scan of all `Building`
         // rows), covering both full + subscribe-driven resync.
         rebuild_ghost_add_handles_from_rows(&mut self.sim_state, &self.spatial);
+        // Zero-bundle fallback for a subscribe-driven completion: if the
+        // resync stream shipped no world bundle at `at_tick`, there is
+        // nothing for the deferred-bundle drain to install and thus nothing to
+        // wait for — so the completion would never fire from a drain. Emit it
+        // now. (`at_tick` still stashed AND no bundle deferred at it; if a
+        // bundle IS deferred, the tick-path drain emits when the cursor
+        // reaches it, and if the defensive drain above already installed one
+        // it already removed `at_tick` from the set.)
+        if self
+            .sim_state
+            .pending_subscribe_resync_completions
+            .contains(&at_tick)
+            && !self.sim_state.deferred_world_bundles.contains_key(&at_tick)
+        {
+            self.sim_state
+                .pending_subscribe_resync_completions
+                .remove(&at_tick);
+            outputs.push(ClientOutput::ResyncCompleted {
+                at_tick,
+                kind: factory_protocol::ResyncKind::SubscribeDriven,
+            });
+        }
         outputs
     }
 
@@ -4348,6 +4456,22 @@ pub fn apply_deferred_world_bundles_inner(
     // installed rows so the handle-match teardown works on the newly-subscribed
     // world.
     rebuild_ghost_add_handles_from_rows(sim_state, spatial_sim);
+    // The world's barrier snapshot is now fully installed at `current`. If a
+    // subscribe-driven resync stashed a pending completion at this tick, emit
+    // it here — after the install effects above are observable — so an
+    // embedder-side out-of-band subsystem can align its own mirror at the same
+    // barrier. Only subscribe-driven resyncs stash into this set (Full applies
+    // its bundles immediately, never deferred), so a hit is always genuinely a
+    // subscribe-driven completion.
+    if sim_state
+        .pending_subscribe_resync_completions
+        .remove(&current)
+    {
+        outputs.push(ClientOutput::ResyncCompleted {
+            at_tick: current,
+            kind: factory_protocol::ResyncKind::SubscribeDriven,
+        });
+    }
     outputs
 }
 
@@ -5639,6 +5763,9 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     sim_state.pending_cargo_dropped = None;
     sim_state.ghost_add_handles.clear();
     sim_state.pending_ghost_mapping_crosscheck.clear();
+    // Drop any pending subscribe-driven resync completion — the deferred
+    // bundle it waits on is per-session and won't survive the reconnect.
+    sim_state.pending_subscribe_resync_completions.clear();
     vec![]
 }
 
@@ -6680,5 +6807,365 @@ mod resync_refire_232_tests {
             ),
             other => panic!("expected Ok cancel of the rehydrated handle, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod resync_completion_output_tests {
+    //! The `ClientOutput::ResyncCompleted` barrier signal an embedder-side
+    //! out-of-band subsystem aligns its own mirror against. Pins the per-kind
+    //! emission timing: `Full` prepends (ahead of the buffered-input replay);
+    //! `SubscribeDriven` emits when the deferred world bundle installs at its
+    //! `at_tick` — NOT in the `ReceiveResyncComplete` batch. Tests 3 and 5 are
+    //! the regression pins for the two hazards the emission timing guards
+    //! against: a completion firing before its SubscribeDriven world installs,
+    //! and a straddling stale bundle installing over post-Full state.
+    use super::*;
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_drone::ConstructionFlightArrays;
+    use factory_protocol::{ResyncKind, ScheduledMutationOrigin, WorldSnapshotBundle};
+    use factory_spatial::WorldCoords;
+    use factory_types::{ClientId, SegmentId, Ticks, WorldId};
+
+    /// A source universe with `w = WorldId(0)` carrying `n` segments — the
+    /// authoritative state a bundle reships into the client mirror (REPLACE).
+    fn src_world_with_segments(n: usize) -> (Universe, WorldId) {
+        let mut src = Universe::new_sequential();
+        let w = src.add_world(WorldCoords::default());
+        for _ in 0..n {
+            let seg = SegmentBuilder::new().build_for_world(&src, w);
+            src.add_segment(w, seg).unwrap();
+        }
+        (src, w)
+    }
+
+    fn bundle_for(src: &Universe, w: WorldId, at_tick: Ticks) -> WorldSnapshotBundle {
+        let world = src.world_snapshot(w).unwrap();
+        let segments = src
+            .segment_to_world()
+            .iter()
+            .filter(|(_, wid)| **wid == w)
+            .map(|(id, _)| (*id, src.segment(*id).unwrap().lock().unwrap().clone()))
+            .collect();
+        WorldSnapshotBundle {
+            world_id: w,
+            world,
+            segments,
+            at_tick,
+            pending_segment_mutations: vec![],
+            pending_world_mutations: vec![],
+            handle_id_mappings: vec![],
+        }
+    }
+
+    fn empty_spatial(w: WorldId, at_tick: Ticks) -> SpatialWorldBundle {
+        SpatialWorldBundle {
+            world_id: w,
+            at_tick,
+            active_flights_touching_world: vec![],
+            pending_demand_expired_applies_touching_world: vec![],
+            segment_spatial_touching_world: vec![],
+            pending_spatial_segment_mutations: vec![],
+            construction_build_queue: vec![],
+            construction_depot: None,
+            construction_flights: ConstructionFlightArrays::default(),
+            construction_build_time: 0,
+            construction_transport_cost: None,
+            pending_ghost_mutations: vec![],
+            ghost_handle_mappings: vec![],
+        }
+    }
+
+    fn resync_complete(at_tick: Ticks, kind: ResyncKind, w: WorldId) -> ClientInput {
+        ClientInput::ReceiveResyncComplete {
+            at_tick,
+            worlds: vec![w],
+            assigned_worlds: vec![w],
+            kind,
+        }
+    }
+
+    fn segment_count_for_world(client: &NetworkedClient, w: WorldId) -> usize {
+        client
+            .universe()
+            .segment_to_world()
+            .iter()
+            .filter(|(_, wid)| **wid == w)
+            .count()
+    }
+
+    fn is_completed(o: &ClientOutput, want_at: Ticks, want_kind: ResyncKind) -> bool {
+        matches!(
+            o,
+            ClientOutput::ResyncCompleted { at_tick, kind }
+                if *at_tick == want_at && *kind == want_kind
+        )
+    }
+
+    // ---- 1. Full resync emits the completion barrier ------------------------
+
+    #[test]
+    fn full_resync_emits_completion_first() {
+        // A `Full` `ReceiveResyncComplete` emits `ResyncCompleted { Full }` as
+        // the first output of the batch (the universe/bundles already installed
+        // and jumped the cursor to `at_tick` before this terminator).
+        let mut client = NetworkedClient::new();
+        let outputs = client.process(resync_complete(10, ResyncKind::Full, WorldId(0)));
+
+        assert!(
+            is_completed(&outputs[0], 10, ResyncKind::Full),
+            "the first output is ResyncCompleted {{ Full, at_tick: 10 }}, got {:?}",
+            outputs.first()
+        );
+    }
+
+    // ---- 2. Full ordering is a prepend, non-vacuous -------------------------
+
+    #[test]
+    fn full_resync_completion_precedes_replayed_output() {
+        // A buffered own-op broadcast that survives `is_stale_buffered_input`
+        // (accepted > at_tick) provably produces a `SegmentMutationAccepted` on
+        // replay. The completion barrier must PRECEDE it in the batch — this
+        // fails if the emission is appended instead of prepended.
+        let mut client = NetworkedClient::new();
+        client.sim_state.my_client_id = Some(ClientId(7));
+        let request_id = 500u64;
+        // The pending entry the (dropped) accept broadcast would have removed;
+        // its presence makes the replayed broadcast emit our accept ack.
+        client.sim_state.requests.pending.insert(request_id, 5);
+        client.sim_state.awaiting_resync = true;
+        client
+            .sim_state
+            .buffered_inputs
+            .push_back(ClientInput::ReceiveSegmentMutationScheduled(
+                SegmentMutationScheduled {
+                    request_id,
+                    handle: ScheduledMutationHandle::new(1, 400),
+                    origin: ScheduledMutationOrigin::Client(ClientId(7)),
+                    segment_id: SegmentId::new(3, 0),
+                    operations: vec![],
+                    reconfig_rejected: vec![],
+                    accepted_at_tick: 15, // > at_tick → survives the staleness filter
+                    apply_at_tick: 20,
+                },
+            ));
+
+        let outputs = client.process(resync_complete(10, ResyncKind::Full, WorldId(0)));
+
+        let completion_idx = outputs
+            .iter()
+            .position(|o| is_completed(o, 10, ResyncKind::Full))
+            .expect("ResyncCompleted { Full } present");
+        let ack_idx = outputs
+            .iter()
+            .position(|o| {
+                matches!(
+                    o,
+                    ClientOutput::SegmentMutationAccepted { request_id: r, apply_at_tick }
+                        if *r == request_id && *apply_at_tick == 20
+                )
+            })
+            .expect("the replayed broadcast produced a SegmentMutationAccepted");
+        assert!(
+            completion_idx < ack_idx,
+            "the completion barrier precedes the replayed post-barrier output \
+             (completion at {completion_idx}, ack at {ack_idx})"
+        );
+    }
+
+    // ---- 3. SubscribeDriven defers the completion (regression pin) ----------
+
+    #[test]
+    fn subscribe_driven_completion_deferred_to_bundle_install() {
+        // Regression pin: a subscribe-driven resync whose bundle
+        // `at_tick` is ahead of the client cursor must NOT emit the completion
+        // in the `ReceiveResyncComplete` batch (the world isn't installed yet);
+        // it emits later, from the tick-path drain that installs the bundle at
+        // `at_tick`, after the install effects are observable. Fails against a
+        // naive unconditional prepend.
+        let mut client = NetworkedClient::new();
+        let (src, w) = src_world_with_segments(1);
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+        // Cursor is behind at_tick (0 < 10); stash the deferred bundle as the
+        // subscribe-driven world-snapshot path would.
+        client
+            .sim_state
+            .deferred_world_bundles
+            .entry(10)
+            .or_default()
+            .push((bundle_for(&src, w, 10), empty_spatial(w, 10)));
+
+        let batch = client.process(resync_complete(10, ResyncKind::SubscribeDriven, w));
+
+        assert!(
+            !batch
+                .iter()
+                .any(|o| is_completed(o, 10, ResyncKind::SubscribeDriven)),
+            "the completion is NOT in the ReceiveResyncComplete batch (deferred)"
+        );
+        assert!(
+            client
+                .sim_state
+                .pending_subscribe_resync_completions
+                .contains(&10),
+            "the pending completion is stashed, awaiting the deferred install"
+        );
+        assert_eq!(
+            segment_count_for_world(&client, w),
+            0,
+            "the deferred bundle has not installed yet (cursor behind at_tick)"
+        );
+
+        // The universe cursor reaches at_tick; the tick-path drain
+        // (`apply_deferred_world_bundles_inner`, called from `handle_tick`)
+        // installs the bundle and emits the completion.
+        client.host.universe_mut().set_current_tick(10);
+        let drained = apply_deferred_world_bundles_inner(
+            client.host.universe_mut(),
+            &mut client.sim_state,
+            &mut client.services,
+            &mut client.spatial,
+        );
+
+        assert_eq!(
+            segment_count_for_world(&client, w),
+            1,
+            "the deferred bundle installed at at_tick (install effect observable)"
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|o| is_completed(o, 10, ResyncKind::SubscribeDriven)),
+            "the completion fires from the drain that installed the bundle"
+        );
+        assert!(
+            client
+                .sim_state
+                .pending_subscribe_resync_completions
+                .is_empty(),
+            "the pending completion is consumed once emitted"
+        );
+    }
+
+    // ---- 4. SubscribeDriven same-batch (cursor already at at_tick) ----------
+
+    #[test]
+    fn subscribe_driven_completion_same_batch_via_defensive_drain() {
+        // Cursor already at at_tick when `ReceiveResyncComplete` processes and
+        // no buffered ticks: the defensive drain inside `handle_resync_complete`
+        // installs the bundle and the completion fires in the SAME batch, after
+        // the install.
+        let mut client = NetworkedClient::new();
+        let (src, w) = src_world_with_segments(1);
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+        client.host.universe_mut().set_current_tick(10);
+        client
+            .sim_state
+            .deferred_world_bundles
+            .entry(10)
+            .or_default()
+            .push((bundle_for(&src, w, 10), empty_spatial(w, 10)));
+
+        let batch = client.process(resync_complete(10, ResyncKind::SubscribeDriven, w));
+
+        assert_eq!(
+            segment_count_for_world(&client, w),
+            1,
+            "the defensive drain installed the bundle in-batch"
+        );
+        assert!(
+            batch
+                .iter()
+                .any(|o| is_completed(o, 10, ResyncKind::SubscribeDriven)),
+            "the completion fires in the same ReceiveResyncComplete batch"
+        );
+        assert!(
+            client
+                .sim_state
+                .pending_subscribe_resync_completions
+                .is_empty(),
+            "no pending completion lingers"
+        );
+    }
+
+    // ---- 5. Full supersedes a straddling deferred bundle (regression pin) ---
+
+    #[test]
+    fn full_resync_supersedes_straddling_deferred_bundle() {
+        // Regression pin for the pre-existing straddle hazard: a subscribe-driven
+        // bundle deferred at tick T straddles a Full resync completing at the
+        // same T. The Full branch's `deferred_world_bundles.clear()` drops the
+        // stale bundle so it never installs over the authoritative post-Full
+        // state, and no SubscribeDriven completion fires. Bidirectional: with
+        // the `.clear()` neutered, the defensive drain installs the stale
+        // 2-segment bundle over the 1-segment Full state and this fails.
+        let mut client = NetworkedClient::new();
+        let w = WorldId(0);
+        client
+            .host
+            .universe_mut()
+            .ensure_world(w, WorldCoords::default());
+
+        // Install the authoritative "Full" state: a single segment at the
+        // current cursor (0).
+        let (src_full, _) = src_world_with_segments(1);
+        let _ = apply_world_snapshot_bundle_immediate_inner(
+            client.host.universe_mut(),
+            &mut client.sim_state,
+            &mut client.services,
+            &mut client.spatial,
+            bundle_for(&src_full, w, 0),
+            empty_spatial(w, 0),
+        );
+        assert_eq!(
+            segment_count_for_world(&client, w),
+            1,
+            "Full state: 1 segment"
+        );
+
+        // A prior subscribe-driven resync left a DIFFERENT (2-segment) bundle
+        // deferred at tick 10, plus its pending completion.
+        let (src_stale, _) = src_world_with_segments(2);
+        client
+            .sim_state
+            .deferred_world_bundles
+            .entry(10)
+            .or_default()
+            .push((bundle_for(&src_stale, w, 10), empty_spatial(w, 10)));
+        client
+            .sim_state
+            .pending_subscribe_resync_completions
+            .insert(10);
+
+        // A Full resync completes at the same at_tick (10) — set_current_tick(10)
+        // in the Full branch lands the cursor exactly on the stale bundle's key.
+        let batch = client.process(resync_complete(10, ResyncKind::Full, w));
+
+        assert_eq!(
+            segment_count_for_world(&client, w),
+            1,
+            "the stale 2-segment bundle did NOT install — Full state preserved"
+        );
+        assert!(
+            !batch
+                .iter()
+                .any(|o| is_completed(o, 10, ResyncKind::SubscribeDriven)),
+            "no SubscribeDriven completion fires (the pending completion was cleared)"
+        );
+        assert!(
+            batch.iter().any(|o| is_completed(o, 10, ResyncKind::Full)),
+            "the Full completion fires"
+        );
+        assert!(
+            client.sim_state.deferred_world_bundles.is_empty(),
+            "the straddling deferred bundle map was cleared"
+        );
     }
 }
