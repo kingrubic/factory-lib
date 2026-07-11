@@ -76,6 +76,12 @@
 
 pub mod concurrent;
 
+/// Re-exported error types named by `ListenHost`'s public signatures
+/// (`schedule_server_*` return `Result<_, ScheduleError>`; the cancel
+/// path returns `Result<_, CancelError>`), so a single-player embedder
+/// can match on them without a direct `factory-server` dependency.
+pub use factory_server::{CancelError, ScheduleError};
+
 use factory_addon_types::decode_addon_frame;
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
 use factory_client::factory_core::logistics::{SlotLimitConfig, StackSizeConfig};
@@ -99,8 +105,7 @@ use factory_protocol::power_topology::{
 };
 use factory_protocol::{CancellationReason, ScheduledMutationHandle};
 use factory_server::{
-    CancelError, LISTEN_HOST_LOCAL_CLIENT, ScheduleError, ServerInput, ServerOutput,
-    ServerSubsystem, ServerView,
+    LISTEN_HOST_LOCAL_CLIENT, ServerInput, ServerOutput, ServerSubsystem, ServerView,
 };
 use factory_types::{
     CompactPower, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate,
